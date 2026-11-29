@@ -175,6 +175,20 @@ static void right_click_point(ui_harness *h, float x, float y) {
     step_frame(h);
 }
 
+static void drag_mouse(ui_harness *h, float x0, float y0, float x1, float y1, int steps) {
+    cui_input_mouse_move(h->ui, x0, y0);
+    step_frame(h);
+    cui_input_mouse_button(h->ui, CUI_MOUSE_LEFT, true);
+    step_frame(h);
+    for (int i = 1; i <= steps; ++i) {
+        float t = (float)i / (float)steps;
+        cui_input_mouse_move(h->ui, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+        step_frame(h);
+    }
+    cui_input_mouse_button(h->ui, CUI_MOUSE_LEFT, false);
+    step_frame(h);
+}
+
 static void focus_composer_and_type(ui_harness *h, mcode_thread *t, const char *txt) {
     t->composer_draft[0] = '\0';
     mcode_ui_focus_composer(&h->mcode, h->ui);
@@ -1942,6 +1956,125 @@ int main(int argc, char **argv) {
             CHECK(!h.mcode.rename_thread_open);
             CHECK_STR(t->title, "Refactored Auth Flow");
             CHECK(t->title_auto_fallback[0] == '\0');
+        }
+    }
+
+    /* TEST 20: Markdown drag-selection starting from empty space, gutters, code padding, and table rows */
+    {
+        mcode_project *p0 = mcode_store_find_project_by_path(&h.mcode.store, repo_dir);
+        CHECK(p0 != NULL);
+        mcode_thread *mt = p0 ? mcode_store_add_thread(&h.mcode.store, p0, "Markdown drag selection",
+                                                       APP_AGENT_CLAUDE, "", false, p0->path, "main") : NULL;
+        CHECK(mt != NULL);
+        if (mt) {
+            mt->is_draft = false;
+            mcode_turn *tr = mcode_thread_add_turn(mt, "Explain markdown selection");
+            CHECK(tr != NULL);
+            if (tr) {
+                tr->running = false;
+                mcode_block *b0 = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+                char repo_file_abs[MCODE_PATH_MAX];
+                snprintf(repo_file_abs, sizeof repo_file_abs, "%s/src/z_target_needle.c", repo_dir);
+                char md_body[MCODE_PATH_MAX + 512];
+                snprintf(md_body, sizeof md_body,
+                         "## Summary\n\n"
+                         "Short first paragraph.\n\n"
+                         "- Bullet item one\n"
+                         "- Bullet item two\n\n"
+                         "[src/z_target_needle.c](file://%s#L2)\n\n"
+                         "```c\n"
+                         "int answer = 42;\n"
+                         "```\n\n"
+                         "| Key | Value |\n"
+                         "|---|---|\n"
+                         "| mode | **ready** |",
+                         repo_file_abs);
+                if (b0) mcode_str_set(&b0->text, md_body);
+            }
+
+            mcode_ui_select_thread(&h.mcode, mt->id);
+            h.mcode.active_tab = -1;
+            h.mcode.store.show_diff_panel = false;
+            h.mcode.store.show_terminal_panel = false;
+            step_frames(&h, 6);
+
+            cui_push_id(h.ui, "thread-transcript");
+            cui_push_id(h.ui, mt->id);
+            cui_push_id_int(h.ui, 0);
+            cui_rect md_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0"));
+            cui_push_id(h.ui, "blk-0-0");
+            cui_rect code_r = cui_get_rect(h.ui, cui_make_id(h.ui, "code0"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+
+            CHECK(md_r.w > 300.0f && md_r.h > 140.0f);
+            CHECK(code_r.w > 200.0f && code_r.h > 50.0f);
+
+            float right_empty_x = md_r.x + md_r.w - 16.0f;
+            float heading_y = md_r.y + 12.0f;
+            cui_input_mouse_move(h.ui, right_empty_x, heading_y);
+            step_frames(&h, 2);
+            CHECK(cui_get_cursor(h.ui) == CUI_CURSOR_TEXT);
+
+            /* Drag from empty space right of heading */
+            s_fake_clip_set_buf[0] = '\0';
+            drag_mouse(&h, right_empty_x, heading_y, md_r.x + 1.0f, heading_y, 6);
+            press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
+            CHECK_STR(s_fake_clip_set_buf, "Summary");
+
+            /* Drag from empty code area past left edge -> text cursor persists, multi-block selected */
+            s_fake_clip_set_buf[0] = '\0';
+            float code_right_x = code_r.x + code_r.w - 20.0f;
+            float code_line_y = code_r.y + code_r.h - 24.0f;
+            cui_input_mouse_move(h.ui, code_right_x, code_line_y);
+            step_frame(&h);
+            cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+            step_frame(&h);
+            cui_input_mouse_move(h.ui, md_r.x - 16.0f, heading_y);
+            step_frame(&h);
+            CHECK(cui_get_cursor(h.ui) == CUI_CURSOR_TEXT);
+            cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+            step_frame(&h);
+            press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
+            CHECK(strstr(s_fake_clip_set_buf, "Summary") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "Bullet item one") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "int answer = 42;") != NULL);
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            save_screenshot(&h, "36_md_drag_select_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "37_md_drag_select_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Code Copy button, link hover/right-click, list gutter, and table body-row empty padding */
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, (cui_rect){ code_r.x + code_r.w - 30.0f, code_r.y + 8.0f, 22.0f, 24.0f });
+            CHECK_STR(s_fake_clip_set_buf, "int answer = 42;");
+
+            float link_y = code_r.y - 22.0f;
+            cui_input_mouse_move(h.ui, md_r.x + 28.0f, link_y);
+            step_frames(&h, 2);
+            CHECK(cui_get_cursor(h.ui) == CUI_CURSOR_HAND);
+            right_click_point(&h, md_r.x + 28.0f, link_y);
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_CHAT);
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 2);
+
+            s_fake_clip_set_buf[0] = '\0';
+            drag_mouse(&h, md_r.x + 4.0f, link_y - 34.0f, right_empty_x, link_y - 34.0f, 6);
+            press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
+            CHECK_STR(s_fake_clip_set_buf, "Bullet item two");
+
+            s_fake_clip_set_buf[0] = '\0';
+            float tbl_row_y = md_r.y + md_r.h - 14.0f;
+            drag_mouse(&h, md_r.x + md_r.w - 12.0f, tbl_row_y, md_r.x + 4.0f, tbl_row_y, 6);
+            press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
+            CHECK_STR(s_fake_clip_set_buf, "mode\tready");
         }
     }
 
