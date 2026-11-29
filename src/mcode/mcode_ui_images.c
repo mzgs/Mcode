@@ -801,6 +801,7 @@ void mcode_ui_open_image_lightbox(mcode_app *app, const char *abs_path, const ch
         snprintf(app->image_lightbox_title, sizeof app->image_lightbox_title, "%s", lbl);
     }
     memset(&app->image_lightbox_view, 0, sizeof app->image_lightbox_view);
+    app->image_lightbox_snap_frames = 2;
     app->image_lightbox_open = true;
 }
 

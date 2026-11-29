@@ -181,6 +181,7 @@ typedef struct {
 
     /* Image preview lightbox modal state */
     bool image_lightbox_open;
+    int image_lightbox_snap_frames;
     char image_lightbox_path[MCODE_PATH_MAX];
     char image_lightbox_title[256];
     cui_image_view image_lightbox_view;

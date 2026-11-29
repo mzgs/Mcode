@@ -1,6 +1,7 @@
 #include "mcode_ui_internal.h"
 #include "mcode_git.h"
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -902,48 +903,92 @@ static void draw_unsaved_changes_dialog(mcode_app *app, cui_ctx *ui) {
 
 static void draw_image_lightbox_dialog(mcode_app *app, cui_ctx *ui) {
     cui_vec2 vp = cui_viewport_size(ui);
-    float dlg_w = (vp.x > 0.0f) ? (vp.x - 96.0f) : 760.0f;
-    if (dlg_w > 960.0f) dlg_w = 960.0f;
-    if (dlg_w < 420.0f) dlg_w = 420.0f;
-    float viewer_h = (vp.y > 0.0f) ? (vp.y - 230.0f) : 440.0f;
-    if (viewer_h > 620.0f) viewer_h = 620.0f;
-    if (viewer_h < 220.0f) viewer_h = 220.0f;
+    float max_dlg_w = (vp.x > 0.0f) ? (vp.x - 96.0f) : 760.0f;
+    if (max_dlg_w > 960.0f) max_dlg_w = 960.0f;
+    if (max_dlg_w < 360.0f) max_dlg_w = 360.0f;
+    if (vp.x > 0.0f && max_dlg_w > vp.x - 32.0f) max_dlg_w = fmaxf(240.0f, vp.x - 32.0f);
+    float max_viewer_w = max_dlg_w - 48.0f; /* cui_dialog horizontal padding (24 * 2) */
+    float max_viewer_h = (vp.y > 0.0f) ? (vp.y - 160.0f) : 480.0f;
+    if (max_viewer_h > 680.0f) max_viewer_h = 680.0f;
+    if (max_viewer_h < 220.0f) max_viewer_h = 220.0f;
 
     const char *title = app->image_lightbox_title[0] ? app->image_lightbox_title : "Image Preview";
     const mcode_image_cache_entry *img = app->image_lightbox_open
         ? mcode_ui_image_get(app, ui, app->image_lightbox_path)
         : NULL;
 
-    char short_p[MCODE_PATH_MAX] = "";
-    char desc[MCODE_PATH_MAX + 96] = "";
-    if (app->image_lightbox_path[0]) {
-        mcode_git_shorten_home_path(app->image_lightbox_path, short_p, sizeof short_p);
-        if (img) {
-            char sz_buf[32];
-            mcode_ui_format_file_size(img->file_size, sz_buf, sizeof sz_buf);
-            snprintf(desc, sizeof desc, "%s · %d×%d · %s",
-                     short_p, img->width, img->height, sz_buf);
-        } else {
-            snprintf(desc, sizeof desc, "%s", short_p);
-        }
+    float dlg_w = fminf(max_dlg_w, 460.0f);
+    float viewer_h = max_viewer_h;
+    float fit_scale = 0.0f;
+    if (img && img->tex && img->width > 0 && img->height > 0) {
+        float iw = (float)img->width;
+        float ih = (float)img->height;
+        float scale = fminf(max_viewer_w / iw, max_viewer_h / ih);
+        float fit_w = floorf(iw * scale + 0.5f);
+        float fit_h = floorf(ih * scale + 0.5f);
+        if (fit_w > max_viewer_w) fit_w = max_viewer_w;
+        if (fit_h > max_viewer_h) fit_h = max_viewer_h;
+        if (fit_w < 272.0f) fit_w = fminf(max_viewer_w, 272.0f);
+        if (fit_h < 120.0f) fit_h = 120.0f;
+        dlg_w = fit_w + 48.0f;
+        if (dlg_w > max_dlg_w) dlg_w = max_dlg_w;
+        viewer_h = fit_h;
+        fit_scale = fminf((dlg_w - 48.0f) / iw, viewer_h / ih);
+    }
+
+    char dlg_title[320];
+    if (img) {
+        char sz_buf[32];
+        mcode_ui_format_file_size(img->file_size, sz_buf, sizeof sz_buf);
+        snprintf(dlg_title, sizeof dlg_title, "%s · %d×%d · %s###image-lightbox",
+                 title, img->width, img->height, sz_buf);
+    } else {
+        snprintf(dlg_title, sizeof dlg_title, "%s###image-lightbox", title);
     }
 
     cui_push_id(ui, "image-lightbox-modal");
-    cui_dialog(ui, title, &app->image_lightbox_open,
-               .description = desc[0] ? desc : NULL,
-               .width = dlg_w) {
+    cui_theme *theme = cui_theme_get(ui);
+    float saved_h4 = theme->heading[3];
+    float saved_sm = theme->control_sm;
+    float saved_motion = theme->motion;
+    theme->heading[3] = 14.0f;
+    theme->control_sm = 24.0f;
+    theme->motion = 0.0f;
+    bool modal_open = cui_dialog_begin(ui, dlg_title, &app->image_lightbox_open,
+                                       &(cui_dialog_opts){ .width = dlg_w });
+    theme->heading[3] = saved_h4;
+    theme->control_sm = saved_sm;
+    theme->motion = saved_motion;
+    if (modal_open) {
         if (img && img->tex) {
             cui_push_id(ui, app->image_lightbox_path);
             cui_id vid = cui_make_id(ui, "img-lightbox-viewer");
-            if (cui_get_rect(ui, vid).w <= 0.0f) {
+            bool viewer_unmeasured = (cui_get_rect(ui, vid).w <= 0.0f);
+            if (viewer_unmeasured) {
                 cui_request_redraw(ui);
             }
+            bool snap_open = viewer_unmeasured || app->image_lightbox_snap_frames > 0;
+            /* Seed first-frame zoom directly to the fitted scale so CUI's 480px fallback
+             * never flashes or springs the image in on first open. */
+            cui_image_view init_view = {
+                .zoom = fit_scale,
+                .cx = (float)img->width * 0.5f,
+                .cy = (float)img->height * 0.5f,
+            };
+            bool use_init_view = viewer_unmeasured && app->image_lightbox_view.zoom <= 0.0f &&
+                                 fit_scale > 0.0f;
+            if (snap_open) theme->motion = 0.0f;
             cui_image_viewer(ui, "img-lightbox-viewer",
                              img->tex, img->width, img->height,
-                             &app->image_lightbox_view,
+                             use_init_view ? &init_view : &app->image_lightbox_view,
                              .width = CUI_FILL,
                              .height = CUI_PX(viewer_h),
-                             .checkerboard = true);
+                             .checkerboard = true,
+                             .no_toolbar = viewer_unmeasured);
+            if (snap_open) theme->motion = saved_motion;
+            if (!viewer_unmeasured && app->image_lightbox_snap_frames > 0) {
+                app->image_lightbox_snap_frames--;
+            }
             cui_pop_id(ui);
         } else {
             cui_column(ui, .width = CUI_FILL, .height = CUI_PX(220),
@@ -953,6 +998,7 @@ static void draw_image_lightbox_dialog(mcode_app *app, cui_ctx *ui) {
                 cui_muted(ui, "Image could not be loaded.");
             }
         }
+        cui_dialog_end(ui);
     }
     cui_pop_id(ui);
 }

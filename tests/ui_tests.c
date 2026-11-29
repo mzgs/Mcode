@@ -1643,10 +1643,8 @@ int main(int argc, char **argv) {
             CHECK(h.mcode.image_lightbox_open);
             step_frames(&h, 12);
             {
-                const char *lb_title = h.mcode.image_lightbox_title[0]
-                    ? h.mcode.image_lightbox_title : "Image Preview";
                 cui_push_id(h.ui, "image-lightbox-modal");
-                cui_id dlg_id = cui_make_id(h.ui, lb_title) ^ 0xD1A106u;
+                cui_id dlg_id = cui_make_id(h.ui, "###image-lightbox") ^ 0xD1A106u;
                 cui_rect panel_r = cui_get_rect(h.ui, dlg_id ^ 0x9A4Eu);
                 cui_push_id_int(h.ui, (int)dlg_id);
                 cui_rect close_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Close"));
@@ -1658,9 +1656,13 @@ int main(int argc, char **argv) {
                 cui_pop_id(h.ui);
                 CHECK(panel_r.w > 300.0f && viewer_r.w > 300.0f && viewer_r.h >= 220.0f);
                 CHECK(close_btn_r.w == 0.0f && open_ext_r.w == 0.0f);
-                /* Viewer sits directly above the dialog's 24px bottom padding (no bottom hint or footer) */
+                /* Compact single-line top header (~64px), no bottom hint/footer (~24px),
+                 * and viewer matches the 96x96 image's 1:1 aspect ratio without letterbox bars. */
+                float top_area = viewer_r.y - panel_r.y;
                 float bottom_margin = (panel_r.y + panel_r.h) - (viewer_r.y + viewer_r.h);
+                CHECK(top_area >= 56.0f && top_area <= 68.0f);
                 CHECK(bottom_margin >= 20.0f && bottom_margin <= 30.0f);
+                CHECK(fabsf(viewer_r.w - viewer_r.h) <= 2.0f);
             }
             save_screenshot(&h, "26_image_lightbox_dark.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
@@ -1673,6 +1675,65 @@ int main(int argc, char **argv) {
             click_rect_center(&h, scrim_click);
             step_frames(&h, 4);
             CHECK(!h.mcode.image_lightbox_open);
+
+            /* Landscape image (220x138 ~= 1.594:1) trims viewer height to match aspect ratio */
+            {
+                char wide_img[MCODE_PATH_MAX];
+                snprintf(wide_img, sizeof wide_img, "%s/assets/wide.png", repo_dir);
+                enum { WW = 220, WH = 138 };
+                uint8_t *wrgba = malloc((size_t)WW * WH * 4);
+                CHECK(wrgba != NULL);
+                if (wrgba) {
+                    for (int y = 0; y < WH; ++y) {
+                        for (int x = 0; x < WW; ++x) {
+                            uint8_t *p = wrgba + (y * WW + x) * 4;
+                            p[0] = (uint8_t)(40 + (x * 160) / WW);
+                            p[1] = (uint8_t)(120 + (y * 100) / WH);
+                            p[2] = (uint8_t)(220 - (y * 120) / WH);
+                            p[3] = 255;
+                        }
+                    }
+                    CHECK(cui_write_png(wide_img, wrgba, WW, WH, WW * 4));
+                    free(wrgba);
+                }
+                mcode_ui_open_image_lightbox(&h.mcode, wide_img, "wide.png");
+                /* Frame 1: dialog opens immediately at full size/opacity and the image fills
+                 * edge-to-edge on the very first frame (no entrance or first-open zoom animation). */
+                step_frame(&h);
+                cui_push_id(h.ui, "image-lightbox-modal");
+                cui_id dlg_id = cui_make_id(h.ui, "###image-lightbox") ^ 0xD1A106u;
+                cui_push_id_int(h.ui, (int)dlg_id);
+                cui_push_id(h.ui, h.mcode.image_lightbox_path);
+                cui_rect wide_vr = cui_get_rect(h.ui, cui_make_id(h.ui, "img-lightbox-viewer"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(wide_vr.w > 800.0f && wide_vr.h > 500.0f && wide_vr.h < 600.0f);
+                CHECK(fabsf((wide_vr.w / wide_vr.h) - ((float)WW / (float)WH)) < 0.02f);
+                {
+                    const cui_draw_data *dd = cui_get_draw_data(h.ui);
+                    CHECK(dd != NULL);
+                    if (dd) {
+                        cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+                        int sx = (int)(wide_vr.x + 12.0f);
+                        int sy = (int)(wide_vr.y + wide_vr.h * 0.5f);
+                        CHECK(sx >= 0 && sx < h.width && sy >= 0 && sy < h.height);
+                        const uint8_t *px = h.pixels + ((size_t)sy * (size_t)h.width + (size_t)sx) * 4;
+                        /* Expected cyan-green gradient pixel (~42, 170, 160), not dark background */
+                        CHECK(px[1] > 130 && px[2] > 120);
+                    }
+                }
+                step_frames(&h, 2);
+                CHECK(h.mcode.image_lightbox_snap_frames == 0);
+                save_screenshot(&h, "28_image_lightbox_wide_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 4);
+                save_screenshot(&h, "29_image_lightbox_wide_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                press_key(&h, CUI_KEY_ESCAPE, 0);
+                step_frames(&h, 4);
+                CHECK(!h.mcode.image_lightbox_open);
+            }
 
             /* 16h. External file link (outside workspace): no Copy Relative Path, Open / Edit works */
             REFRESH_CHAT_CTX_RECTS();
