@@ -1216,15 +1216,86 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Visual check: Settings -> General (Default permissions) & New Thread dialog in dark + light */
+        /* Visual + pixel check: Settings dialog bg adapts to the active app theme */
         h.chrome.settings_open = true;
         h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
-        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
-        step_frames(&h, 3);
-        save_screenshot(&h, "14_settings_defaults_dark.png");
-        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
-        step_frames(&h, 3);
-        save_screenshot(&h, "15_settings_defaults_light.png");
+        {
+            static const app_theme_mode k_checked_themes[] = {
+                APP_THEME_DARK,
+                APP_THEME_LIGHT,
+                APP_THEME_TOKYO_NIGHT,
+                APP_THEME_CATPPUCCIN_LATTE,
+                APP_THEME_SOLARIZED_LIGHT,
+            };
+            cui_id dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+            for (size_t ti = 0; ti < sizeof k_checked_themes / sizeof k_checked_themes[0]; ++ti) {
+                app_theme_mode tm = k_checked_themes[ti];
+                const app_theme_spec *spec = app_theme_spec_get(tm);
+                h.chrome.settings.appearance.theme_mode = tm;
+                step_frames(&h, 3);
+                const cui_draw_data *dd = cui_get_draw_data(h.ui);
+                CHECK(dd != NULL);
+                if (dd) {
+                    cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+                }
+                cui_push_id_int(h.ui, (int)dlg_id);
+                cui_rect sb_r = cui_get_rect(h.ui, cui_make_id(h.ui, "settings-sidebar"));
+                cui_pop_id(h.ui);
+                CHECK(sb_r.w > 40.0f && sb_r.h > 220.0f);
+                if (sb_r.w > 40.0f && sb_r.h > 220.0f) {
+                    int sx = (int)(sb_r.x + 20.0f);
+                    int sy = (int)(sb_r.y + sb_r.h - 20.0f);
+                    CHECK(sx >= 0 && sx < h.width && sy >= 0 && sy < h.height);
+                    const uint8_t *px = h.pixels + ((size_t)sy * (size_t)h.width + (size_t)sx) * 4;
+                    CHECK(px[0] == spec->background.r &&
+                          px[1] == spec->background.g &&
+                          px[2] == spec->background.b);
+                }
+                /* Temporary SURFACE_RAISED override must be restored for child popups/controls */
+                cui_color raised = cui_theme_get(h.ui)->colors[CUI_TOKEN_SURFACE_RAISED];
+                CHECK(raised.r == spec->surface_raised.r &&
+                      raised.g == spec->surface_raised.g &&
+                      raised.b == spec->surface_raised.b);
+                if (tm == APP_THEME_DARK) save_screenshot(&h, "14_settings_defaults_dark.png");
+                if (tm == APP_THEME_LIGHT) save_screenshot(&h, "15_settings_defaults_light.png");
+            }
+
+            /* Interactive theme card switch inside Settings -> Appearance updates dialog bg live */
+            h.chrome.settings_section = SETTINGS_SECTION_APPEARANCE;
+            h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "15b_settings_appearance_tokyo_night.png");
+
+            cui_push_id_int(h.ui, (int)dlg_id);
+            cui_push_id(h.ui, app_theme_spec_get(APP_THEME_CATPPUCCIN_LATTE)->id);
+            cui_rect latte_r = cui_get_rect(h.ui, cui_make_id(h.ui, "theme-card"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(latte_r.w > 40.0f && latte_r.h > 40.0f);
+            if (latte_r.w > 40.0f && latte_r.h > 40.0f) {
+                click_rect_center(&h, latte_r);
+                step_frames(&h, 3);
+                CHECK(h.chrome.settings.appearance.theme_mode == APP_THEME_CATPPUCCIN_LATTE);
+                const cui_draw_data *dd = cui_get_draw_data(h.ui);
+                if (dd) {
+                    cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+                }
+                cui_push_id_int(h.ui, (int)dlg_id);
+                cui_rect sb_r = cui_get_rect(h.ui, cui_make_id(h.ui, "settings-sidebar"));
+                cui_pop_id(h.ui);
+                if (sb_r.w > 40.0f && sb_r.h > 220.0f) {
+                    int sx = (int)(sb_r.x + 20.0f);
+                    int sy = (int)(sb_r.y + sb_r.h - 20.0f);
+                    const uint8_t *px = h.pixels + ((size_t)sy * (size_t)h.width + (size_t)sx) * 4;
+                    const app_theme_spec *latte = app_theme_spec_get(APP_THEME_CATPPUCCIN_LATTE);
+                    CHECK(px[0] == latte->background.r &&
+                          px[1] == latte->background.g &&
+                          px[2] == latte->background.b);
+                }
+                save_screenshot(&h, "15c_settings_appearance_catppuccin_latte.png");
+            }
+            h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+        }
         h.chrome.settings_open = false;
         step_frames(&h, 2);
 

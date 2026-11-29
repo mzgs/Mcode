@@ -664,7 +664,14 @@ void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui) {
     app_update_snapshot nav_upd;
     chrome_updater_snapshot(chrome, &nav_upd);
 
-    cui_dialog(ui, "Settings", &chrome->settings_open, .width = size.x * 0.9f) {
+    cui_theme *theme = cui_theme_get(ui);
+    cui_color saved_surface_raised = theme->colors[CUI_TOKEN_SURFACE_RAISED];
+    /* shortcut: pinned cui_dialog_begin reads SURFACE_RAISED for its panel bg; use a dialog bg option if CUI adds one. */
+    theme->colors[CUI_TOKEN_SURFACE_RAISED] = theme->colors[CUI_TOKEN_BACKGROUND];
+    bool modal_open = cui_dialog_begin(ui, "Settings", &chrome->settings_open,
+                                       &(cui_dialog_opts){ .width = size.x * 0.9f });
+    theme->colors[CUI_TOKEN_SURFACE_RAISED] = saved_surface_raised;
+    if (modal_open) {
         /* shortcut: pinned CUI adds 94pt for the header, padding and gap; revisit if its layout changes. */
         cui_column(ui, .height = CUI_PX(fmaxf(0.0f, fminf(size.y * 0.9f, size.y - 48) - 94))) {
             cui_row(ui, .height = CUI_FILL, .gap = 16, .align = CUI_ALIGN_STRETCH) {
@@ -711,6 +718,7 @@ void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui) {
                 }
             }
         }
+        cui_dialog_end(ui);
     }
     if (!chrome->settings_open && chrome->settings_dirty) {
         chrome_save_settings(chrome, ui);
