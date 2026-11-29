@@ -13,7 +13,7 @@ bool mcode_git_inspect_repo(const char *dir, bool *is_repo,
 /* Initialize a new Git repository in `dir` (`git init`). */
 bool mcode_git_init_repo(const char *dir, char *err, size_t err_cap);
 
-/* Resolve a sensible default parent folder for new/cloned projects (e.g. ~/Developer). */
+/* Resolve the default parent folder for new/cloned projects (~/.mcode/projects). */
 void mcode_git_default_projects_dir(char *out, size_t cap);
 
 /* Create a new project folder `<parent_dir>/<folder_name>` and optionally run `git init`. */

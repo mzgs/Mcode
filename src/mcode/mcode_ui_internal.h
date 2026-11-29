@@ -80,6 +80,7 @@ int mcode_ui_draw_commit_msg_input(mcode_app *app, cui_ctx *ui, const char *id,
 /* Project lifecycle & dialogs */
 void mcode_ui_promote_project(mcode_app *app, const char *project_id);
 void mcode_ui_open_project_dialog(mcode_app *app, mcode_project_dialog_mode mode);
+void mcode_ui_set_project_dialog_parent(mcode_app *app, mcode_project_dialog_mode mode);
 void mcode_ui_refresh_discovered_repos(mcode_app *app);
 mcode_project *mcode_ui_add_project_and_open(mcode_app *app, cui_ctx *ui,
                                              const char *path, const char *name);

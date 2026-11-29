@@ -1125,6 +1125,16 @@ static void remember_parent_dir(mcode_app *app, const char *project_path) {
     }
 }
 
+void mcode_ui_set_project_dialog_parent(mcode_app *app, mcode_project_dialog_mode mode) {
+    if (!app) return;
+    if (mode == MCODE_PROJ_DIALOG_CREATE || !app->store.default_project_dir[0]) {
+        mcode_git_default_projects_dir(app->new_proj_parent, sizeof app->new_proj_parent);
+    } else {
+        snprintf(app->new_proj_parent, sizeof app->new_proj_parent, "%s",
+                 app->store.default_project_dir);
+    }
+}
+
 void mcode_ui_open_project_dialog(mcode_app *app, mcode_project_dialog_mode mode) {
     if (!app) return;
     app->project_dialog_mode = (int)mode;
@@ -1136,12 +1146,7 @@ void mcode_ui_open_project_dialog(mcode_app *app, mcode_project_dialog_mode mode
     app->clone_folder_edited = false;
     app->discovered_filter[0] = '\0';
 
-    if (app->store.default_project_dir[0]) {
-        snprintf(app->new_proj_parent, sizeof app->new_proj_parent, "%s",
-                 app->store.default_project_dir);
-    } else {
-        mcode_git_default_projects_dir(app->new_proj_parent, sizeof app->new_proj_parent);
-    }
+    mcode_ui_set_project_dialog_parent(app, mode);
     if (mode == MCODE_PROJ_DIALOG_OPEN) {
         mcode_ui_refresh_discovered_repos(app);
     }

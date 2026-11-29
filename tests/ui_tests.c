@@ -20,6 +20,7 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <windows.h>
 #include <direct.h>
 #include <process.h>
 #define getpid _getpid
@@ -2147,6 +2148,120 @@ int main(int argc, char **argv) {
             press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
             CHECK_STR(s_fake_clip_set_buf, "mode\tready");
         }
+    }
+
+    /* New Project dialog always defaults Location to ~/.mcode/projects even when another
+     * parent folder is remembered in store.default_project_dir or ~/Developer exists. */
+    {
+        char fake_home[MCODE_PATH_MAX], dev_dir[MCODE_PATH_MAX], expected_dir[MCODE_PATH_MAX];
+        make_temp_dir(fake_home, sizeof fake_home, "proj-dlg-home");
+#ifdef _WIN32
+        for (char *p = fake_home; *p; ++p) if (*p == '/') *p = '\\';
+        snprintf(dev_dir, sizeof dev_dir, "%s\\Developer", fake_home);
+        (void)_mkdir(dev_dir);
+        snprintf(expected_dir, sizeof expected_dir, "%s\\.mcode\\projects", fake_home);
+
+        char saved_home[MCODE_PATH_MAX] = "";
+        DWORD slen = GetEnvironmentVariableA("USERPROFILE", saved_home, sizeof saved_home);
+        bool had_home = (slen > 0 && slen < sizeof saved_home);
+        CHECK(SetEnvironmentVariableA("USERPROFILE", fake_home) != 0);
+#else
+        snprintf(dev_dir, sizeof dev_dir, "%s/Developer", fake_home);
+        (void)mkdir(dev_dir, 0755);
+        snprintf(expected_dir, sizeof expected_dir, "%s/.mcode/projects", fake_home);
+
+        const char *orig_home = getenv("HOME");
+        char saved_home[MCODE_PATH_MAX] = "";
+        bool had_home = (orig_home != NULL);
+        if (had_home) snprintf(saved_home, sizeof saved_home, "%s", orig_home);
+        CHECK(setenv("HOME", fake_home, 1) == 0);
+#endif
+        snprintf(h.mcode.store.default_project_dir, sizeof h.mcode.store.default_project_dir,
+                 "%s", dev_dir);
+
+        /* Open in Open Folder mode, then click the New Project segment */
+        mcode_ui_open_project_dialog(&h.mcode, MCODE_PROJ_DIALOG_OPEN);
+        step_frames(&h, 3);
+        CHECK(h.mcode.project_dialog_open && h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_OPEN);
+
+        cui_id dlg_id = cui_make_id(h.ui, "Add Project") ^ 0xD1A106u;
+        cui_push_id_int(h.ui, (int)dlg_id);
+        cui_rect seg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "proj-dialog-mode"));
+        cui_pop_id(h.ui);
+        CHECK(seg_r.w > 120.0f && seg_r.h > 16.0f);
+        if (seg_r.w > 120.0f && seg_r.h > 16.0f) {
+            cui_rect new_seg = { seg_r.x + seg_r.w / 3.0f, seg_r.y, seg_r.w / 3.0f, seg_r.h };
+            cui_rect clone_seg = { seg_r.x + seg_r.w * 2.0f / 3.0f, seg_r.y, seg_r.w / 3.0f, seg_r.h };
+            click_rect_center(&h, new_seg);
+            step_frames(&h, 2);
+            CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
+            CHECK_STR(h.mcode.new_proj_parent, expected_dir);
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            save_screenshot(&h, "38_new_project_dialog_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "39_new_project_dialog_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Clone tab retains remembered default_project_dir, switching back resets New Project */
+            cui_push_id_int(h.ui, (int)dlg_id);
+            seg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "proj-dialog-mode"));
+            cui_pop_id(h.ui);
+            clone_seg = (cui_rect){ seg_r.x + seg_r.w * 2.0f / 3.0f, seg_r.y, seg_r.w / 3.0f, seg_r.h };
+            click_rect_center(&h, clone_seg);
+            step_frames(&h, 2);
+            CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CLONE);
+            CHECK_STR(h.mcode.new_proj_parent, dev_dir);
+
+            cui_push_id_int(h.ui, (int)dlg_id);
+            seg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "proj-dialog-mode"));
+            cui_pop_id(h.ui);
+            new_seg = (cui_rect){ seg_r.x + seg_r.w / 3.0f, seg_r.y, seg_r.w / 3.0f, seg_r.h };
+            click_rect_center(&h, new_seg);
+            step_frames(&h, 2);
+            CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
+            CHECK_STR(h.mcode.new_proj_parent, expected_dir);
+
+            /* Type project name and create project inside .mcode/projects */
+            cui_push_id_int(h.ui, (int)dlg_id);
+            cui_rect name_r = cui_get_rect(h.ui, cui_make_id(h.ui, "new-proj-name"));
+            cui_rect create_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Create Project"));
+            cui_pop_id(h.ui);
+            CHECK(name_r.w > 100.0f && create_r.w > 60.0f);
+            if (name_r.w > 100.0f && create_r.w > 60.0f) {
+                click_rect_center(&h, name_r);
+                type_text(&h, "sandbox-app");
+                step_frames(&h, 1);
+                CHECK_STR(h.mcode.new_proj_name, "sandbox-app");
+                click_rect_center(&h, create_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.project_dialog_open);
+
+                char created_proj[MCODE_PATH_MAX];
+                snprintf(created_proj, sizeof created_proj, "%s/sandbox-app", expected_dir);
+                CHECK(mcode_store_find_project_by_path(&h.mcode.store, created_proj) != NULL);
+            }
+        }
+
+        /* Opening directly in New Project mode also ignores remembered default_project_dir */
+        snprintf(h.mcode.store.default_project_dir, sizeof h.mcode.store.default_project_dir,
+                 "%s", dev_dir);
+        mcode_ui_open_project_dialog(&h.mcode, MCODE_PROJ_DIALOG_CREATE);
+        step_frames(&h, 2);
+        CHECK(h.mcode.project_dialog_open && h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
+        CHECK_STR(h.mcode.new_proj_parent, expected_dir);
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.project_dialog_open);
+
+#ifdef _WIN32
+        SetEnvironmentVariableA("USERPROFILE", had_home ? saved_home : NULL);
+#else
+        if (had_home) setenv("HOME", saved_home, 1); else unsetenv("HOME");
+#endif
     }
 
     mcode_app_shutdown(&h.mcode);

@@ -15,8 +15,10 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <windows.h>
 #include <direct.h>
 #include <process.h>
+#include <sys/stat.h>
 #define getpid _getpid
 #else
 #include <sys/stat.h>
@@ -1055,6 +1057,49 @@ static void test_prior_context_after_fork_and_rewind(void) {
     mcode_store_free(&s);
 }
 
+static void test_default_projects_dir(void) {
+    char fake_home[MCODE_PATH_MAX], dev_dir[MCODE_PATH_MAX], expected[MCODE_PATH_MAX];
+    make_temp_dir(fake_home, sizeof fake_home, "projhome");
+#ifdef _WIN32
+    for (char *p = fake_home; *p; ++p) if (*p == '/') *p = '\\';
+    snprintf(dev_dir, sizeof dev_dir, "%s\\Developer", fake_home);
+    (void)_mkdir(dev_dir);
+    snprintf(expected, sizeof expected, "%s\\.mcode\\projects", fake_home);
+
+    char saved_home[MCODE_PATH_MAX] = "";
+    DWORD slen = GetEnvironmentVariableA("USERPROFILE", saved_home, sizeof saved_home);
+    bool had_home = (slen > 0 && slen < sizeof saved_home);
+    CHECK(SetEnvironmentVariableA("USERPROFILE", fake_home) != 0);
+#else
+    snprintf(dev_dir, sizeof dev_dir, "%s/Developer", fake_home);
+    (void)mkdir(dev_dir, 0755);
+    snprintf(expected, sizeof expected, "%s/.mcode/projects", fake_home);
+
+    const char *orig_home = getenv("HOME");
+    char saved_home[MCODE_PATH_MAX] = "";
+    bool had_home = (orig_home != NULL);
+    if (had_home) snprintf(saved_home, sizeof saved_home, "%s", orig_home);
+    CHECK(setenv("HOME", fake_home, 1) == 0);
+#endif
+
+    char got[MCODE_PATH_MAX] = "";
+    mcode_git_default_projects_dir(got, sizeof got);
+    CHECK_STR(got, expected);
+
+    char created[MCODE_PATH_MAX] = "", err[256] = "";
+    CHECK(mcode_git_create_project_dir(got, "starter", false, created, sizeof created, err, sizeof err));
+    CHECK(strstr(created, ".mcode") != NULL && strstr(created, "projects") != NULL &&
+          strstr(created, "starter") != NULL);
+    struct stat st;
+    CHECK(stat(created, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR);
+
+#ifdef _WIN32
+    SetEnvironmentVariableA("USERPROFILE", had_home ? saved_home : NULL);
+#else
+    if (had_home) setenv("HOME", saved_home, 1); else unsetenv("HOME");
+#endif
+}
+
 int main(void) {
     test_agent_parsers();
     test_prior_context_after_fork_and_rewind();
@@ -1063,6 +1108,7 @@ int main(void) {
     test_store_pagination_lazy_fts_and_usage();
     test_files_crud_and_search();
     test_git_workflows();
+    test_default_projects_dir();
     test_proc_kill_and_capture();
     test_image_cache_eviction();
     test_image_attachments_and_store();

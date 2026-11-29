@@ -7,6 +7,7 @@
 #include "mcode_proc.h"
 #include "mcode_thread.h"
 #include "app_log.h"
+#include "settings.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -127,24 +128,14 @@ static bool path_exists(const char *path) {
 void mcode_git_default_projects_dir(char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
-    const char *home = getenv("HOME");
+    char base[MCODE_PATH_MAX] = "";
+    if (!app_settings_dir(base, sizeof base, NULL, false) || !base[0]) return;
 #ifdef _WIN32
-    if (!home || !home[0]) home = getenv("USERPROFILE");
+    int n = snprintf(out, cap, "%s\\projects", base);
+#else
+    int n = snprintf(out, cap, "%s/projects", base);
 #endif
-    if (!home || !home[0]) return;
-
-    static const char *const k_candidates[] = {
-        "Developer", "Projects", "projects", "Code", "code", "src", "workspace", "repos"
-    };
-    char probe[MCODE_PATH_MAX];
-    for (size_t i = 0; i < sizeof k_candidates / sizeof k_candidates[0]; ++i) {
-        snprintf(probe, sizeof probe, "%s/%s", home, k_candidates[i]);
-        if (path_is_dir(probe)) {
-            snprintf(out, cap, "%s", probe);
-            return;
-        }
-    }
-    snprintf(out, cap, "%s", home);
+    if (n <= 0 || (size_t)n >= cap) out[0] = '\0';
 }
 
 void mcode_git_shorten_home_path(const char *path, char *out, size_t out_cap) {

@@ -73,6 +73,9 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
                 app->project_dialog_err[0] = '\0';
                 if (app->project_dialog_mode == MCODE_PROJ_DIALOG_OPEN) {
                     mcode_ui_refresh_discovered_repos(app);
+                } else {
+                    mcode_ui_set_project_dialog_parent(
+                        app, (mcode_project_dialog_mode)app->project_dialog_mode);
                 }
             }
         }
@@ -189,7 +192,7 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
                 int lf = cui_input(ui, "new-proj-parent", app->new_proj_parent,
                                    sizeof app->new_proj_parent,
                                    .label = "Location",
-                                   .placeholder = "~/Developer",
+                                   .placeholder = "~/.mcode/projects",
                                    .width = CUI_FILL);
                 if (lf & CUI_CHANGED) app->project_dialog_err[0] = '\0';
                 if (cui_button(ui, "Browse...", .variant = CUI_BUTTON_OUTLINE,
@@ -247,7 +250,7 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
                 int lf = cui_input(ui, "clone-parent", app->new_proj_parent,
                                    sizeof app->new_proj_parent,
                                    .label = "Location",
-                                   .placeholder = "~/Developer",
+                                   .placeholder = "~/.mcode/projects",
                                    .disabled = cloning,
                                    .width = CUI_FILL);
                 if (lf & CUI_CHANGED) app->project_dialog_err[0] = '\0';
