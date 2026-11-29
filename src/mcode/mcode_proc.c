@@ -292,14 +292,106 @@ static void *win32_waiter_main(void *arg) {
     GetExitCodeProcess(proc->process, &code);
 
     mcode_mutex_lock(&proc->mu);
-    bool skip_cb = proc->abort_io;
-    bool killed = proc->stop_requested;
+    bool killed = proc->stop_requested || proc->abort_io;
     proc->running = false;
     mcode_cond_broadcast(&proc->done_cond);
     mcode_mutex_unlock(&proc->mu);
 
-    if (!skip_cb && proc->on_exit) proc->on_exit((int)code, killed, proc->user);
+    if (proc->on_exit) proc->on_exit((int)code, killed, proc->user);
     return NULL;
+}
+
+static bool win32_resolve_npm_cmd_shim(const char *cmd_path,
+                                       char *node_out, size_t node_cap,
+                                       char *js_out, size_t js_cap) {
+    wchar_t *wpath = win32_utf8_to_wide(cmd_path);
+    if (!wpath) return false;
+    FILE *f = _wfopen(wpath, L"rb");
+    free(wpath);
+    if (!f) return false;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+
+    const char *dp = strstr(buf, "%dp0%\\");
+    if (!dp) dp = strstr(buf, "%~dp0\\");
+    if (!dp) return false;
+    const char *rel = strchr(dp, '\\');
+    if (!rel) return false;
+    rel++;
+    const char *end = rel;
+    while (*end && *end != '"' && *end != '\r' && *end != '\n' && *end != ' ') ++end;
+    size_t rlen = (size_t)(end - rel);
+    if (rlen < 4 || (_strnicmp(end - 3, ".js", 3) != 0 && _strnicmp(end - 4, ".mjs", 4) != 0 &&
+                     _strnicmp(end - 4, ".cjs", 4) != 0)) {
+        return false;
+    }
+
+    const char *last_sep = strrchr(cmd_path, '\\');
+    const char *last_fwd = strrchr(cmd_path, '/');
+    if (last_fwd && (!last_sep || last_fwd > last_sep)) last_sep = last_fwd;
+    if (!last_sep) return false;
+    size_t dlen = (size_t)(last_sep - cmd_path);
+    if (dlen + 1 + rlen >= js_cap) return false;
+    memcpy(js_out, cmd_path, dlen);
+    js_out[dlen] = '\\';
+    memcpy(js_out + dlen + 1, rel, rlen);
+    js_out[dlen + 1 + rlen] = '\0';
+
+    wchar_t *wjs = win32_utf8_to_wide(js_out);
+    bool js_ok = wjs && win32_is_file(wjs);
+    free(wjs);
+    if (!js_ok) return false;
+
+    char sibling_node[MCODE_PATH_MAX];
+    if (dlen + 10 < sizeof sibling_node) {
+        memcpy(sibling_node, cmd_path, dlen);
+        memcpy(sibling_node + dlen, "\\node.exe", 10);
+        wchar_t *wn = win32_utf8_to_wide(sibling_node);
+        bool sn_ok = wn && win32_is_file(wn);
+        free(wn);
+        if (sn_ok) {
+            snprintf(node_out, node_cap, "%s", sibling_node);
+            return true;
+        }
+    }
+    return mcode_find_executable("node.exe", node_out, node_cap);
+}
+
+static bool win32_append_cmd_arg(mcode_str *cmd, const char *arg) {
+    if (cmd->len > 0) mcode_str_append_cstr(cmd, " ");
+    if (!arg || !arg[0]) {
+        mcode_str_append_cstr(cmd, "\"\"");
+        return true;
+    }
+    /* cmd.exe cannot safely pass newlines in a command line. */
+    for (const char *p = arg; *p; ++p) {
+        if (*p == '\r' || *p == '\n') return false;
+    }
+    mcode_str_append(cmd, "\"", 1);
+    size_t backslashes = 0;
+    for (const char *p = arg; *p; ++p) {
+        char c = *p;
+        if (c == '\\') {
+            ++backslashes;
+        } else if (c == '"') {
+            for (size_t i = 0; i < backslashes * 2 + 1; ++i) mcode_str_append(cmd, "\\", 1);
+            mcode_str_append_cstr(cmd, "^\"");
+            backslashes = 0;
+        } else {
+            for (size_t i = 0; i < backslashes; ++i) mcode_str_append(cmd, "\\", 1);
+            backslashes = 0;
+            if (c == '%' || c == '^' || c == '&' || c == '|' || c == '<' || c == '>' ||
+                c == '(' || c == ')' || c == '!') {
+                mcode_str_append(cmd, "^", 1);
+            }
+            mcode_str_append(cmd, &c, 1);
+        }
+    }
+    for (size_t i = 0; i < backslashes * 2; ++i) mcode_str_append(cmd, "\\", 1);
+    mcode_str_append(cmd, "\"", 1);
+    return true;
 }
 
 static void win32_start_reader(mcode_proc *proc, HANDLE *pipe_slot, bool is_stderr,
@@ -328,12 +420,32 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
                      (_stricmp(exe + elen - 4, ".cmd") == 0 ||
                       _stricmp(exe + elen - 4, ".bat") == 0));
 
+    char shim_node[MCODE_PATH_MAX] = "";
+    char shim_js[MCODE_PATH_MAX] = "";
+    bool bypass_cmd = is_batch && win32_resolve_npm_cmd_shim(exe, shim_node, sizeof shim_node,
+                                                             shim_js, sizeof shim_js);
+
     mcode_str cmdline;
     mcode_str_init(&cmdline);
-    if (is_batch) mcode_str_append_cstr(&cmdline, "cmd.exe /d /s /c \"");
-    win32_append_quoted_arg(&cmdline, exe);
-    for (size_t i = 1; desc->argv[i]; ++i) win32_append_quoted_arg(&cmdline, desc->argv[i]);
-    if (is_batch) mcode_str_append_cstr(&cmdline, "\"");
+    if (bypass_cmd) {
+        win32_append_quoted_arg(&cmdline, shim_node);
+        win32_append_quoted_arg(&cmdline, shim_js);
+        for (size_t i = 1; desc->argv[i]; ++i) win32_append_quoted_arg(&cmdline, desc->argv[i]);
+    } else if (is_batch) {
+        mcode_str_append_cstr(&cmdline, "cmd.exe /d /s /c \"");
+        bool args_ok = win32_append_cmd_arg(&cmdline, exe);
+        for (size_t i = 1; args_ok && desc->argv[i]; ++i) {
+            args_ok = win32_append_cmd_arg(&cmdline, desc->argv[i]);
+        }
+        mcode_str_append_cstr(&cmdline, "\"");
+        if (!args_ok) {
+            mcode_str_free(&cmdline);
+            return NULL;
+        }
+    } else {
+        win32_append_quoted_arg(&cmdline, exe);
+        for (size_t i = 1; desc->argv[i]; ++i) win32_append_quoted_arg(&cmdline, desc->argv[i]);
+    }
     wchar_t *wcmd = win32_utf8_to_wide(mcode_str_cstr(&cmdline));
     mcode_str_free(&cmdline);
     if (!wcmd) return NULL;
@@ -495,26 +607,8 @@ void mcode_proc_close_stdin(mcode_proc *proc) {
     mcode_mutex_unlock(&proc->write_mu);
 }
 
-mcode_proc *mcode_proc_spawn_shell(const char *command, const char *cwd,
-                                   mcode_proc_bytes_fn on_bytes,
-                                   mcode_proc_exit_fn on_exit, void *user) {
-    if (!command || !command[0]) return NULL;
-    const char *comspec = getenv("COMSPEC");
-    if (!comspec || !comspec[0]) comspec = "cmd.exe";
-    const char *argv[] = { comspec, "/c", command, NULL };
-    return mcode_proc_spawn(&(mcode_proc_desc){
-        .argv = argv,
-        .cwd = cwd,
-        .merge_stderr = true,
-        .on_bytes = on_bytes,
-        .on_exit = on_exit,
-        .user = user,
-    });
-}
-
 static void win32_terminate_proc(mcode_proc *proc, bool abort_io) {
     if (!proc) return;
-    mcode_proc_close_stdin(proc);
     mcode_mutex_lock(&proc->mu);
     bool running = proc->running;
     proc->stop_requested = true;
@@ -524,6 +618,7 @@ static void win32_terminate_proc(mcode_proc *proc, bool abort_io) {
         if (proc->job) TerminateJobObject(proc->job, 1);
         else if (proc->process) TerminateProcess(proc->process, 1);
     }
+    if (abort_io) mcode_proc_close_stdin(proc);
 }
 
 void mcode_proc_stop(mcode_proc *proc) { win32_terminate_proc(proc, false); }
@@ -540,7 +635,6 @@ bool mcode_proc_is_running(const mcode_proc *proc) {
 
 void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms) {
     if (!proc) return;
-    mcode_proc_close_stdin(proc);
     mcode_mutex_lock(&proc->mu);
     bool running = proc->running;
     bool already_killing = proc->abort_io;
@@ -562,6 +656,7 @@ void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms) {
         mcode_thread_join(proc->wait_thread);
         proc->wait_thread_started = false;
     }
+    mcode_proc_close_stdin(proc);
     if (proc->stdout_rd) CloseHandle(proc->stdout_rd);
     if (proc->stderr_rd) CloseHandle(proc->stderr_rd);
     if (proc->job) CloseHandle(proc->job);
@@ -580,11 +675,19 @@ void mcode_proc_destroy(mcode_proc *proc) {
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
+
+static pthread_once_t g_sigpipe_once = PTHREAD_ONCE_INIT;
+static void ignore_sigpipe_once(void) {
+    (void)signal(SIGPIPE, SIG_IGN);
+}
 
 struct mcode_proc {
     pid_t pid;
@@ -696,20 +799,124 @@ bool mcode_find_executable(const char *name_or_path, char *out, size_t cap) {
     return false;
 }
 
-static void augment_child_path(void) {
+static void posix_free_strv(char **vec) {
+    if (!vec) return;
+    for (size_t i = 0; vec[i]; ++i) free(vec[i]);
+    free(vec);
+}
+
+static bool posix_env_set(char ***vec, size_t *len, size_t *cap, const char *kv) {
+    const char *eq = strchr(kv, '=');
+    if (!eq || eq == kv) return true;
+    size_t klen = (size_t)(eq - kv);
+    char *copy = strdup(kv);
+    if (!copy) return false;
+    for (size_t i = 0; i < *len; ++i) {
+        if (strncmp((*vec)[i], kv, klen) == 0 && (*vec)[i][klen] == '=') {
+            free((*vec)[i]);
+            (*vec)[i] = copy;
+            return true;
+        }
+    }
+    if (*len + 2 > *cap) {
+        size_t ncap = (*cap == 0) ? 32 : (*cap * 2);
+        char **grown = realloc(*vec, ncap * sizeof(char *));
+        if (!grown) {
+            free(copy);
+            return false;
+        }
+        *vec = grown;
+        *cap = ncap;
+    }
+    (*vec)[(*len)++] = copy;
+    (*vec)[*len] = NULL;
+    return true;
+}
+
+static char **posix_build_child_envp(const char *const *overrides,
+                                     char *out_path_env, size_t out_path_cap) {
+    char **vec = NULL;
+    size_t len = 0, cap = 0;
+    bool has_term = false;
+    if (environ) {
+        for (size_t i = 0; environ[i]; ++i) {
+            if (strncmp(environ[i], "TERM=", 5) == 0) has_term = true;
+            if (!posix_env_set(&vec, &len, &cap, environ[i])) {
+                posix_free_strv(vec);
+                return NULL;
+            }
+        }
+    }
+
     const char *cur = getenv("PATH");
     const char *home = getenv("HOME");
     char next_path[4096];
     if (home && home[0]) {
         snprintf(next_path, sizeof next_path,
-                 "%s/.local/bin:%s/.gemini/bin:/opt/homebrew/bin:/usr/local/bin:%s",
+                 "PATH=%s/.local/bin:%s/.gemini/bin:/opt/homebrew/bin:/usr/local/bin:%s",
                  home, home, (cur && cur[0]) ? cur : "/usr/bin:/bin");
     } else {
         snprintf(next_path, sizeof next_path,
-                 "/opt/homebrew/bin:/usr/local/bin:%s",
+                 "PATH=/opt/homebrew/bin:/usr/local/bin:%s",
                  (cur && cur[0]) ? cur : "/usr/bin:/bin");
     }
-    setenv("PATH", next_path, 1);
+    if (!posix_env_set(&vec, &len, &cap, next_path)) {
+        posix_free_strv(vec);
+        return NULL;
+    }
+    if (!has_term && !posix_env_set(&vec, &len, &cap, "TERM=xterm-256color")) {
+        posix_free_strv(vec);
+        return NULL;
+    }
+    if (overrides) {
+        for (size_t i = 0; overrides[i]; ++i) {
+            if (!posix_env_set(&vec, &len, &cap, overrides[i])) {
+                posix_free_strv(vec);
+                return NULL;
+            }
+        }
+    }
+    if (out_path_env && out_path_cap > 0) {
+        out_path_env[0] = '\0';
+        for (size_t i = 0; i < len; ++i) {
+            if (strncmp(vec[i], "PATH=", 5) == 0) {
+                snprintf(out_path_env, out_path_cap, "%s", vec[i] + 5);
+                break;
+            }
+        }
+    }
+    if (!vec) {
+        vec = calloc(1, sizeof(char *));
+    }
+    return vec;
+}
+
+static bool posix_resolve_exe_in_path(const char *exe, const char *path_env,
+                                      char *out, size_t cap) {
+    if (!exe || !exe[0] || !out || cap == 0) return false;
+    out[0] = '\0';
+    if (strchr(exe, '/')) {
+        snprintf(out, cap, "%s", exe);
+        return true;
+    }
+    if (path_env && path_env[0]) {
+        const char *p = path_env;
+        while (*p) {
+            const char *colon = strchr(p, ':');
+            size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+            if (dlen > 0 && dlen < 900) {
+                char cand[1024];
+                int n = snprintf(cand, sizeof cand, "%.*s/%s", (int)dlen, p, exe);
+                if (n > 0 && (size_t)n < sizeof cand && is_executable_file(cand)) {
+                    snprintf(out, cap, "%s", cand);
+                    return true;
+                }
+            }
+            if (!colon) break;
+            p = colon + 1;
+        }
+    }
+    return mcode_find_executable(exe, out, cap);
 }
 
 static void set_cloexec(int fd) {
@@ -873,19 +1080,19 @@ static void *proc_reader_main(void *arg) {
     }
 
     mcode_mutex_lock(&proc->mu);
-    bool skip_cb = proc->abort_io;
-    if (proc->stop_requested) killed = true;
+    if (proc->stop_requested || proc->abort_io) killed = true;
     proc->pid = -1;
     proc->running = false;
     mcode_cond_broadcast(&proc->done_cond);
     mcode_mutex_unlock(&proc->mu);
 
-    if (!skip_cb && proc->on_exit) proc->on_exit(exit_code, killed, proc->user);
+    if (proc->on_exit) proc->on_exit(exit_code, killed, proc->user);
     return NULL;
 }
 
 mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
     if (!desc || !desc->argv || !desc->argv[0] || !desc->argv[0][0]) return NULL;
+    pthread_once(&g_sigpipe_once, ignore_sigpipe_once);
 
     int in_pipe[2] = { -1, -1 };
     int out_pipe[2] = { -1, -1 };
@@ -947,27 +1154,26 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
     for (size_t i = 0; i < argc; ++i) {
         child_argv[i] = strdup(desc->argv[i]);
     }
-    size_t envc = 0;
-    if (desc->env) {
-        while (desc->env[envc]) ++envc;
-    }
-    char **child_env = NULL;
-    if (envc > 0) {
-        child_env = calloc(envc + 1, sizeof(char *));
-        if (child_env) {
-            for (size_t i = 0; i < envc; ++i) child_env[i] = strdup(desc->env[i]);
-        }
-    }
+    char path_env[4096] = "";
+    char **child_envp = posix_build_child_envp(desc->env, path_env, sizeof path_env);
+    char resolved_exe[1024] = "";
+    bool have_exe = posix_resolve_exe_in_path(child_argv[0], path_env, resolved_exe, sizeof resolved_exe);
     char *child_cwd = (desc->cwd && desc->cwd[0]) ? strdup(desc->cwd) : NULL;
+
+    if (!child_envp) {
+        posix_free_strv(child_argv);
+        free(child_cwd);
+        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+        close(out_pipe[0]); close(out_pipe[1]);
+        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        close(wake_pipe[0]); close(wake_pipe[1]);
+        return NULL;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
-        for (size_t i = 0; i < argc; ++i) free(child_argv[i]);
-        free(child_argv);
-        if (child_env) {
-            for (size_t i = 0; i < envc; ++i) free(child_env[i]);
-            free(child_env);
-        }
+        posix_free_strv(child_argv);
+        posix_free_strv(child_envp);
         free(child_cwd);
         if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
         close(out_pipe[0]); close(out_pipe[1]);
@@ -977,6 +1183,7 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
     }
 
     if (pid == 0) {
+        (void)signal(SIGPIPE, SIG_DFL);
         setpgid(0, 0);
         if (in_pipe[0] >= 0) {
             if (in_pipe[0] != STDIN_FILENO) dup2(in_pipe[0], STDIN_FILENO);
@@ -1008,28 +1215,14 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
         if (child_cwd && chdir(child_cwd) != 0) {
             _exit(126);
         }
-        augment_child_path();
-        setenv("TERM", "xterm-256color", 0);
-        if (child_env) {
-            for (size_t i = 0; i < envc; ++i) {
-                if (!child_env[i]) continue;
-                char *eq = strchr(child_env[i], '=');
-                if (eq && eq > child_env[i]) {
-                    *eq = '\0';
-                    setenv(child_env[i], eq + 1, 1);
-                }
-            }
+        if (have_exe && resolved_exe[0]) {
+            execve(resolved_exe, child_argv, child_envp);
         }
-        execvp(child_argv[0], child_argv);
         _exit(127);
     }
 
-    for (size_t i = 0; i < argc; ++i) free(child_argv[i]);
-    free(child_argv);
-    if (child_env) {
-        for (size_t i = 0; i < envc; ++i) free(child_env[i]);
-        free(child_env);
-    }
+    posix_free_strv(child_argv);
+    posix_free_strv(child_envp);
     free(child_cwd);
 
     if (in_pipe[0] >= 0) close(in_pipe[0]);
@@ -1116,32 +1309,14 @@ void mcode_proc_close_stdin(mcode_proc *proc) {
     mcode_mutex_unlock(&proc->write_mu);
 }
 
-mcode_proc *mcode_proc_spawn_shell(const char *command, const char *cwd,
-                                   mcode_proc_bytes_fn on_bytes,
-                                   mcode_proc_exit_fn on_exit, void *user) {
-    if (!command || !command[0]) return NULL;
-    const char *shell = getenv("SHELL");
-    if (!shell || !shell[0]) shell = "/bin/zsh";
-    if (!is_executable_file(shell)) shell = "/bin/sh";
-    const char *argv[] = { shell, "-c", command, NULL };
-    return mcode_proc_spawn(&(mcode_proc_desc){
-        .argv = argv,
-        .cwd = cwd,
-        .merge_stderr = true,
-        .on_bytes = on_bytes,
-        .on_exit = on_exit,
-        .user = user,
-    });
-}
-
 void mcode_proc_stop(mcode_proc *proc) {
     if (!proc) return;
-    mcode_proc_close_stdin(proc);
     mcode_mutex_lock(&proc->mu);
     bool running = proc->running;
     proc->stop_requested = true;
     pid_t pid = proc->pid;
     mcode_mutex_unlock(&proc->mu);
+    /* Never block on write_mu here; SIGTERM alone requests shutdown. */
     if (running && pid > 0) {
         kill(-pid, SIGTERM);
         kill(pid, SIGTERM);
@@ -1150,7 +1325,6 @@ void mcode_proc_stop(mcode_proc *proc) {
 
 void mcode_proc_kill(mcode_proc *proc) {
     if (!proc) return;
-    mcode_proc_close_stdin(proc);
     mcode_mutex_lock(&proc->mu);
     bool running = proc->running;
     proc->stop_requested = true;
@@ -1162,6 +1336,7 @@ void mcode_proc_kill(mcode_proc *proc) {
         kill(pid, SIGKILL);
     }
     proc_wake(proc);
+    mcode_proc_close_stdin(proc);
 }
 
 bool mcode_proc_is_running(const mcode_proc *proc) {
@@ -1195,7 +1370,6 @@ static void proc_free_resources(mcode_proc *proc) {
 
 void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms) {
     if (!proc) return;
-    mcode_proc_close_stdin(proc);
     mcode_mutex_lock(&proc->mu);
     bool running = proc->running;
     bool already_killing = proc->abort_io;
@@ -1222,19 +1396,29 @@ void mcode_proc_destroy(mcode_proc *proc) {
 
 #endif
 
+#define MCODE_PROC_CAPTURE_DEFAULT_MAX (32u * 1024u * 1024u)
+
 typedef struct {
     mcode_str buf;
     mcode_mutex mu;
     mcode_cond cond;
+    bool merge_stderr;
+    size_t max_bytes;
     bool done;
     int exit_code;
 } capture_ctx;
 
 static void capture_bytes(const char *data, size_t len, bool is_stderr, void *user) {
-    (void)is_stderr;
     capture_ctx *ctx = (capture_ctx *)user;
+    if (is_stderr && !ctx->merge_stderr) return;
     mcode_mutex_lock(&ctx->mu);
-    mcode_str_append(&ctx->buf, data, len);
+    if (ctx->max_bytes == 0 || ctx->buf.len < ctx->max_bytes) {
+        size_t take = len;
+        if (ctx->max_bytes > 0 && take > ctx->max_bytes - ctx->buf.len) {
+            take = ctx->max_bytes - ctx->buf.len;
+        }
+        if (take > 0) mcode_str_append(&ctx->buf, data, take);
+    }
     mcode_mutex_unlock(&ctx->mu);
 }
 
@@ -1248,9 +1432,10 @@ static void capture_exit(int exit_code, bool killed, void *user) {
     mcode_mutex_unlock(&ctx->mu);
 }
 
-bool mcode_proc_run_capture_env(const char *const *argv, const char *cwd,
-                                const char *const *env, bool merge_stderr,
-                                int *out_exit, char **out_buf, size_t *out_len) {
+static bool proc_run_capture_internal(const char *const *argv, const char *cwd,
+                                      const char *const *env, bool merge_stderr,
+                                      size_t max_bytes,
+                                      int *out_exit, char **out_buf, size_t *out_len) {
     if (out_exit) *out_exit = -1;
     if (out_buf) *out_buf = NULL;
     if (out_len) *out_len = 0;
@@ -1259,6 +1444,8 @@ bool mcode_proc_run_capture_env(const char *const *argv, const char *cwd,
     mcode_str_init(&ctx.buf);
     mcode_mutex_init(&ctx.mu);
     mcode_cond_init(&ctx.cond);
+    ctx.merge_stderr = merge_stderr;
+    ctx.max_bytes = max_bytes > 0 ? max_bytes : MCODE_PROC_CAPTURE_DEFAULT_MAX;
     ctx.done = false;
     ctx.exit_code = -1;
 
@@ -1299,8 +1486,23 @@ bool mcode_proc_run_capture_env(const char *const *argv, const char *cwd,
     return true;
 }
 
+bool mcode_proc_run_capture_env(const char *const *argv, const char *cwd,
+                                const char *const *env, bool merge_stderr,
+                                int *out_exit, char **out_buf, size_t *out_len) {
+    return proc_run_capture_internal(argv, cwd, env, merge_stderr, 0,
+                                     out_exit, out_buf, out_len);
+}
+
 bool mcode_proc_run_capture(const char *const *argv, const char *cwd,
                             bool merge_stderr, int *out_exit,
                             char **out_buf, size_t *out_len) {
-    return mcode_proc_run_capture_env(argv, cwd, NULL, merge_stderr, out_exit, out_buf, out_len);
+    return proc_run_capture_internal(argv, cwd, NULL, merge_stderr, 0,
+                                     out_exit, out_buf, out_len);
+}
+
+bool mcode_proc_run_capture_limit(const char *const *argv, const char *cwd,
+                                  bool merge_stderr, size_t max_bytes,
+                                  int *out_exit, char **out_buf, size_t *out_len) {
+    return proc_run_capture_internal(argv, cwd, NULL, merge_stderr, max_bytes,
+                                     out_exit, out_buf, out_len);
 }

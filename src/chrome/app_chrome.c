@@ -326,16 +326,6 @@ bool chrome_trigger_action_index(app_chrome *chrome, cui_ctx *ui, int index) {
     return true;
 }
 
-bool app_chrome_trigger_action(app_chrome *chrome, cui_ctx *ui, const char *id) {
-    if (!chrome || !id || !id[0]) return false;
-    if (strcmp(id, APP_KEYBINDING_COMMAND_PALETTE) == 0) {
-        chrome->palette_open = true;
-        return true;
-    }
-    int index = find_action_by_id(chrome, id);
-    return chrome_trigger_action_index(chrome, ui, index);
-}
-
 bool app_chrome_set_action_enabled(app_chrome *chrome, const char *id, bool enabled) {
     int index = find_action_by_id(chrome, id);
     if (index < 0) return false;

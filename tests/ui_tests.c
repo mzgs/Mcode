@@ -881,6 +881,200 @@ int main(int argc, char **argv) {
     step_frames(&h, 4);
     save_screenshot(&h, "07_light_mode.png");
 
+    /* TEST 13: Unsaved buffer guards, discard confirmation, modal isolation, UAF & >40 image cache */
+    {
+        /* 13a. Unsaved dirty editor tab prompts on Cmd+W; Escape cancels; Save writes & closes */
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        mcode_ui_close_inspector(&h.mcode);
+        mcode_ui_open_file_at_line(&h.mcode, h.ui, repo_dir, "src/z_target_needle.c", 1);
+        step_frames(&h, 3);
+        type_text(&h, "/* DIRTY_GUARD */ ");
+        step_frames(&h, 2);
+        CHECK(h.mcode.tab_count == 1 && h.mcode.tabs[0].dirty);
+
+        press_key(&h, CUI_KEY_W, CUI_MOD_PRIMARY);
+        step_frames(&h, 3);
+        CHECK(h.mcode.unsaved_dialog_open && h.mcode.tab_count == 1 && h.mcode.tabs[0].dirty);
+        save_screenshot(&h, "10_unsaved_dialog_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "11_unsaved_dialog_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.unsaved_dialog_open && h.mcode.tab_count == 1 && h.mcode.tabs[0].dirty);
+
+        /* Re-trigger and save */
+        press_key(&h, CUI_KEY_W, CUI_MOD_PRIMARY);
+        step_frames(&h, 2);
+        CHECK(h.mcode.unsaved_dialog_open);
+        mcode_ui_finish_unsaved_action(&h.mcode, h.ui, true);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.unsaved_dialog_open && h.mcode.tab_count == 0);
+        check_file_contains(repo_dir, "src/z_target_needle.c", "DIRTY_GUARD");
+
+        /* Switching thread while dirty prompts and honors Discard */
+        mcode_ui_open_file_at_line(&h.mcode, h.ui, repo_dir, "src/z_target_needle.c", 1);
+        step_frames(&h, 3);
+        type_text(&h, "/* UNSAVED_SWITCH */ ");
+        step_frames(&h, 2);
+        CHECK(h.mcode.tabs[0].dirty);
+        char before_tid[MCODE_ID_MAX];
+        snprintf(before_tid, sizeof before_tid, "%s", h.mcode.store.selected_thread_id);
+        mcode_ui_select_thread(&h.mcode, orig_tid);
+        step_frames(&h, 2);
+        CHECK(h.mcode.unsaved_dialog_open && strcmp(h.mcode.store.selected_thread_id, before_tid) == 0);
+        mcode_ui_finish_unsaved_action(&h.mcode, h.ui, false);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.unsaved_dialog_open && strcmp(h.mcode.store.selected_thread_id, orig_tid) == 0 &&
+              h.mcode.tab_count == 0);
+
+        /* 13b. Single-file discard confirmation reloads clean file tab & closes stale diff tab */
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        int z_diff = -1;
+        for (int i = 0; i < h.mcode.git_file_count; ++i) {
+            if (strcmp(h.mcode.git_files[i].path, "src/z_target_needle.c") == 0) { z_diff = i; break; }
+        }
+        CHECK(z_diff >= 0);
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/z_target_needle.c");
+        if (z_diff >= 0) mcode_ui_open_diff_file(&h.mcode, z_diff);
+        step_frames(&h, 2);
+        CHECK(h.mcode.tab_count == 2);
+
+        mcode_ui_open_discard_file_dialog(&h.mcode, repo_dir, "src/z_target_needle.c", false);
+        step_frames(&h, 3);
+        CHECK(h.mcode.discard_dialog_open && mcode_ui_any_modal_open(&h.mcode));
+        save_screenshot(&h, "12_discard_file_dialog_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "13_discard_file_dialog_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.discard_dialog_open);
+        check_file_contains(repo_dir, "src/z_target_needle.c", "DIRTY_GUARD");
+
+        mcode_ui_open_discard_file_dialog(&h.mcode, repo_dir, "src/z_target_needle.c", false);
+        step_frames(&h, 2);
+        mcode_ui_perform_discard(&h.mcode, h.ui);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.discard_dialog_open);
+        /* Diff tab for z_target_needle.c must be closed; clean file tab reloaded without DIRTY_GUARD */
+        bool found_z_diff_tab = false, found_z_file_tab = false;
+        for (int ti = 0; ti < h.mcode.tab_count; ++ti) {
+            if (strcmp(h.mcode.tabs[ti].rel_path, "src/z_target_needle.c") == 0) {
+                if (h.mcode.tabs[ti].kind == MCODE_TAB_DIFF) found_z_diff_tab = true;
+                if (h.mcode.tabs[ti].kind == MCODE_TAB_FILE) {
+                    found_z_file_tab = true;
+                    CHECK(h.mcode.tabs[ti].text && strstr(h.mcode.tabs[ti].text, "DIRTY_GUARD") == NULL);
+                }
+            }
+        }
+        CHECK(!found_z_diff_tab && found_z_file_tab);
+
+        /* Nested stash drop confirm over Git Tools: Escape closes confirm only */
+        mcode_ui_open_git_tools(&h.mcode, h.ui, 1);
+        step_frames(&h, 2);
+        mcode_ui_open_drop_stash_dialog(&h.mcode, repo_dir, "stash@{0}");
+        step_frames(&h, 2);
+        CHECK(h.mcode.git_tools_open && h.mcode.discard_dialog_open);
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.discard_dialog_open && h.mcode.git_tools_open);
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.git_tools_open);
+
+        /* 13c. Image lightbox blocks Cmd+W tab close via mcode_ui_any_modal_open */
+        char lb_img[MCODE_PATH_MAX];
+        snprintf(lb_img, sizeof lb_img, "%s/assets/logo.png", repo_dir);
+        int tabs_before_lb = h.mcode.tab_count;
+        CHECK(tabs_before_lb >= 1);
+        mcode_ui_open_image_lightbox(&h.mcode, lb_img, "logo.png");
+        step_frames(&h, 2);
+        CHECK(h.mcode.image_lightbox_open && mcode_ui_any_modal_open(&h.mcode));
+        press_key(&h, CUI_KEY_W, CUI_MOD_PRIMARY);
+        step_frames(&h, 2);
+        CHECK(h.mcode.tab_count == tabs_before_lb);
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.image_lightbox_open);
+
+        /* 13d. Closing last diff tab when git_file_count drops to 0 */
+        {
+            char tmp_repo[MCODE_PATH_MAX], err[256] = "";
+            make_temp_dir(tmp_repo, sizeof tmp_repo, "lastdiff");
+            CHECK(mcode_git_init_repo(tmp_repo, err, sizeof err));
+            const char *gn[] = { "git", "config", "user.name", "Test", NULL };
+            const char *gm[] = { "git", "config", "user.email", "t@t", NULL };
+            run_git(tmp_repo, gn);
+            run_git(tmp_repo, gm);
+            CHECK(mcode_file_write(tmp_repo, "only.txt", "v1\n", 3, err, sizeof err));
+            CHECK(mcode_git_commit_all(tmp_repo, "init", err, sizeof err));
+            mcode_project *p2 = mcode_ui_add_project_and_open(&h.mcode, h.ui, tmp_repo, "LastDiff");
+            CHECK(p2 != NULL);
+            CHECK(mcode_file_write(tmp_repo, "only.txt", "v2\n", 3, err, sizeof err));
+            mcode_ui_refresh_workspace_git(&h.mcode);
+            CHECK(h.mcode.git_file_count == 1);
+            mcode_ui_open_diff_file(&h.mcode, 0);
+            CHECK(h.mcode.tab_count == 1 && h.mcode.tabs[0].kind == MCODE_TAB_DIFF);
+            CHECK(mcode_git_discard_file(tmp_repo, "only.txt", false, err, sizeof err));
+            mcode_ui_refresh_workspace_git(&h.mcode);
+            CHECK(h.mcode.git_file_count == 0 && h.mcode.tab_count == 0);
+        }
+
+        /* 13e. Deleting selected thread clears inspector cleanly + fork past capacity (16->32) */
+        mcode_ui_select_thread(&h.mcode, orig_tid);
+        step_frames(&h, 2);
+        h.mcode.store.show_terminal_panel = true;
+        h.mcode.store.show_diff_panel = true;
+        mcode_project *p0 = mcode_store_find_project(&h.mcode.store,
+                                                     mcode_store_selected_thread(&h.mcode.store)->project_id);
+        while (h.mcode.store.thread_count < 16 && p0) {
+            (void)mcode_store_add_thread(&h.mcode.store, p0, "Pad", APP_AGENT_CLAUDE, "", false, p0->path, "main");
+        }
+        mcode_ui_fork_thread(&h.mcode, h.ui, orig_tid, -1);
+        step_frames(&h, 3);
+        CHECK(h.mcode.store.thread_count >= 17);
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "docs/guide.md");
+        CHECK(h.mcode.tab_count >= 1);
+        char del_tid[MCODE_ID_MAX];
+        snprintf(del_tid, sizeof del_tid, "%s", h.mcode.store.selected_thread_id);
+        mcode_ui_delete_thread(&h.mcode, h.ui, del_tid);
+        step_frames(&h, 2);
+        CHECK(h.mcode.tab_count == 0);
+
+        /* 13f. >40 distinct images in a single frame must all retain distinct non-zero textures */
+        {
+            char many_dir[MCODE_PATH_MAX];
+            snprintf(many_dir, sizeof many_dir, "%s/many_imgs", tmp_base);
+            make_dir_p(many_dir);
+            enum { N_IMGS = 45 };
+            cui_texture seen[N_IMGS];
+            memset(seen, 0, sizeof seen);
+            cui_begin_frame(h.ui, 1.0f / 60.0f);
+            for (int i = 0; i < N_IMGS; ++i) {
+                char ipath[MCODE_PATH_MAX];
+                snprintf(ipath, sizeof ipath, "%s/img_%02d.png", many_dir, i);
+                write_test_png(ipath, (uint8_t)(i * 5), (uint8_t)(255 - i * 4), 120, 200, 180, 90);
+                const mcode_image_cache_entry *e = mcode_ui_image_get(&h.mcode, h.ui, ipath);
+                CHECK(e != NULL && e->tex != 0);
+                if (e) {
+                    seen[i] = e->tex;
+                    for (int j = 0; j < i; ++j) {
+                        CHECK(seen[j] != e->tex);
+                    }
+                }
+            }
+            cui_end_frame(h.ui);
+            step_frames(&h, 2);
+        }
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

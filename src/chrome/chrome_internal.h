@@ -32,13 +32,4 @@ void chrome_updater_snapshot(app_chrome *chrome, app_update_snapshot *out);
 void chrome_draw_command_palette(app_chrome *chrome, cui_ctx *ui);
 void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui);
 
-/* Exposed for unit tests: collect & stably coalesce palette commands for chrome. */
-typedef struct {
-    cui_command commands[APP_MAX_PALETTE_COMMANDS];
-    int count;
-    char text_pool[8192];
-    size_t text_used;
-} chrome_palette_snapshot;
-void chrome_collect_palette_snapshot(app_chrome *chrome, cui_ctx *ui, chrome_palette_snapshot *out);
-
 #endif

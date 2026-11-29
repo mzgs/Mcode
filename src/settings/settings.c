@@ -218,13 +218,6 @@ void app_settings_reset_keybindings(app_settings *settings) {
     settings->deferred_keybinding_count = 0;
 }
 
-bool app_keybinding_pressed(cui_ctx *ui, const app_settings *settings, int index) {
-    if (!ui || !settings || index < 0 || index >= settings->keybinding_count) return false;
-    if (cui_wants_keyboard(ui)) return false;
-    cui_key_combo combo = settings->keybindings[index].combo;
-    return combo.key != CUI_KEY_NONE && cui_shortcut(ui, combo.mods, combo.key);
-}
-
 static bool is_reserved_combo(cui_key_combo combo) {
     if (combo.key == CUI_KEY_COMMA && combo.mods == CUI_MOD_PRIMARY)
         return true;
@@ -232,8 +225,7 @@ static bool is_reserved_combo(cui_key_combo combo) {
     if (combo.key == CUI_KEY_F && combo.mods == (CUI_MOD_PRIMARY | CUI_MOD_CTRL))
         return true;
     if (combo.mods == CUI_MOD_PRIMARY &&
-        (combo.key == CUI_KEY_Q || combo.key == CUI_KEY_W ||
-         combo.key == CUI_KEY_M || combo.key == CUI_KEY_H))
+        (combo.key == CUI_KEY_Q || combo.key == CUI_KEY_M || combo.key == CUI_KEY_H))
         return true;
 #else
     if (combo.key == CUI_KEY_Q && combo.mods == CUI_MOD_PRIMARY)
@@ -747,6 +739,16 @@ bool app_settings_save(const app_settings *settings, const char *override) {
              yyjson_mut_obj_add_str(doc, entry, "key", cui_key_name(combo.key)) &&
              yyjson_mut_obj_add_strcpy(doc, entry, "mods", mods_buf) &&
              yyjson_mut_obj_add_val(doc, keybindings, settings->keybindings[i].id, entry);
+    }
+    for (int i = 0; ok && i < settings->deferred_keybinding_count; ++i) {
+        cui_key_combo combo = settings->deferred_keybindings[i].combo;
+        char mods_buf[32];
+        format_mods(combo.mods, mods_buf, sizeof mods_buf);
+        yyjson_mut_val *entry = yyjson_mut_obj(doc);
+        ok = entry &&
+             yyjson_mut_obj_add_str(doc, entry, "key", cui_key_name(combo.key)) &&
+             yyjson_mut_obj_add_strcpy(doc, entry, "mods", mods_buf) &&
+             yyjson_mut_obj_add_val(doc, keybindings, settings->deferred_keybindings[i].id, entry);
     }
     bool saved = ok && write_settings(path, doc);
     yyjson_mut_doc_free(doc);

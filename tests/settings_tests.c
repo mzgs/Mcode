@@ -91,11 +91,25 @@ int main(void) {
     CHECK(loaded.appearance.theme_mode == APP_THEME_TOKYO_NIGHT);
     CHECK(loaded.window.width == 1440 && loaded.window.height == 900);
 
-    /* Deferred keybinding should apply when later registered */
-    int r = app_settings_register_keybinding(&loaded, "search", "Search",
+    /* Deferred keybinding should survive an intermediate save before registration */
+    CHECK(app_settings_save(&loaded, path));
+
+    app_settings loaded2;
+    memset(&loaded2, 0, sizeof loaded2);
+    loaded2.defer_unknown_keybindings = true;
+    CHECK(app_settings_load(&loaded2, path));
+    int r = app_settings_register_keybinding(&loaded2, "search", "Search",
                                              (cui_key_combo){ CUI_MOD_PRIMARY, CUI_KEY_F });
     CHECK(r == 0);
-    CHECK(loaded.keybindings[r].combo.key == CUI_KEY_G);
+    CHECK(loaded2.keybindings[r].combo.key == CUI_KEY_G);
+
+    /* Reserved shortcut check: Cmd+, is reserved for Settings; Cmd+W is allowed (Close Tab) */
+    int kb_set = app_settings_register_keybinding(&loaded2, "open_settings_clash", "Settings Clash",
+                                                  (cui_key_combo){ CUI_MOD_PRIMARY, CUI_KEY_COMMA });
+    CHECK(app_keybinding_conflict(&loaded2, kb_set) == APP_CONFLICT_SETTINGS);
+    int kb_close = app_settings_register_keybinding(&loaded2, "close_tab", "Close Tab",
+                                                    (cui_key_combo){ CUI_MOD_PRIMARY, CUI_KEY_W });
+    CHECK(app_keybinding_conflict(&loaded2, kb_close) == APP_CONFLICT_NONE);
 
     (void)remove(path);
 

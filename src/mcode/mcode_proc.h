@@ -29,11 +29,6 @@ bool mcode_proc_write(mcode_proc *proc, const char *data, size_t len);
 /* Close the subprocess's stdin pipe (signals EOF). Thread-safe. */
 void mcode_proc_close_stdin(mcode_proc *proc);
 
-/* Spawn an interactive shell command (`sh -c <cmd>`) with merged output. */
-mcode_proc *mcode_proc_spawn_shell(const char *command, const char *cwd,
-                                   mcode_proc_bytes_fn on_bytes,
-                                   mcode_proc_exit_fn on_exit, void *user);
-
 /* Request termination (SIGTERM to process group). */
 void mcode_proc_stop(mcode_proc *proc);
 
@@ -58,6 +53,10 @@ bool mcode_proc_run_capture_env(const char *const *argv, const char *cwd,
 bool mcode_proc_run_capture(const char *const *argv, const char *cwd,
                             bool merge_stderr, int *out_exit,
                             char **out_buf, size_t *out_len);
+/* Same as mcode_proc_run_capture, capping buffered bytes at max_bytes (0 = default 32 MiB). */
+bool mcode_proc_run_capture_limit(const char *const *argv, const char *cwd,
+                                  bool merge_stderr, size_t max_bytes,
+                                  int *out_exit, char **out_buf, size_t *out_len);
 
 /* Resolve an executable name or path (checks explicit path, PATH, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin).
  * Returns true if executable was found and writes its resolved path to out. */

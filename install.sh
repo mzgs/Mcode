@@ -56,9 +56,9 @@ if [ -n "$VERSION" ]; then
         *)  TAG="v$VERSION" ;;
     esac
 else
-    LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")"
+    LATEST_URL="$(curl -fsSLI --proto =https --proto-redir =https --tlsv1.2 -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")"
     case "$LATEST_URL" in
-        */releases/tag/*)
+        https://github.com/*/releases/tag/*)
             TAG="${LATEST_URL##*/releases/tag/}"
             ;;
         *)
@@ -94,11 +94,31 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 ARCHIVE="$TMP_DIR/$ASSET"
+SUMS_FILE="$TMP_DIR/SHA256SUMS.txt"
+SUMS_URL="https://github.com/$REPO/releases/download/$TAG/SHA256SUMS.txt"
 echo "Downloading $REPO $TAG ($OS/$ARCH)..."
-if ! curl -fsSL -o "$ARCHIVE" "$URL"; then
+if ! curl -fsSL --proto =https --proto-redir =https --tlsv1.2 -o "$ARCHIVE" "$URL"; then
     echo "Failed to download $URL" >&2
     echo "Check that release $TAG has an asset for $OS/$ARCH." >&2
     exit 1
+fi
+if curl -fsSL --proto =https --proto-redir =https --tlsv1.2 -o "$SUMS_FILE" "$SUMS_URL" 2>/dev/null; then
+    EXPECTED_SHA="$(awk -v f="$ASSET" '{name=$2; sub(/^\*/, "", name); if (name == f) { print tolower($1); exit }}' "$SUMS_FILE")"
+    if [ -z "$EXPECTED_SHA" ]; then
+        echo "SHA256SUMS.txt did not contain $ASSET." >&2
+        exit 1
+    fi
+    if command -v shasum >/dev/null 2>&1; then
+        ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE" | awk '{print tolower($1)}')"
+    elif command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL_SHA="$(sha256sum "$ARCHIVE" | awk '{print tolower($1)}')"
+    else
+        ACTUAL_SHA=""
+    fi
+    if [ -n "$ACTUAL_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+        echo "SHA-256 verification failed for $ASSET." >&2
+        exit 1
+    fi
 fi
 
 EXTRACT_DIR="$TMP_DIR/extract"
@@ -136,6 +156,12 @@ if [ "$OS" = "macos" ]; then
     BACKUP_DEST="$TARGET_DIR/.${APP_BASENAME}.backup.$$"
 
     ditto "$APP_SRC" "$STAGED_DEST"
+    if codesign -dv "$STAGED_DEST" >/dev/null 2>&1; then
+        if ! codesign --verify --deep --strict "$STAGED_DEST" >/dev/null 2>&1; then
+            echo "Code signature verification failed for $APP_BASENAME." >&2
+            exit 1
+        fi
+    fi
     xattr -dr com.apple.quarantine "$STAGED_DEST" 2>/dev/null || true
 
     if [ -e "$DEST" ]; then

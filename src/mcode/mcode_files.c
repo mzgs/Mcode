@@ -135,23 +135,6 @@ static void apply_git_status_to_nodes(mcode_file_tree *tree) {
     }
 }
 
-void mcode_file_tree_apply_git_status(mcode_file_tree *tree,
-                                      const mcode_diff_file *git_files, int git_file_count) {
-    if (!tree) return;
-    free(tree->git_files);
-    tree->git_files = NULL;
-    tree->git_file_count = 0;
-
-    if (git_files && git_file_count > 0) {
-        tree->git_files = malloc((size_t)git_file_count * sizeof *tree->git_files);
-        if (tree->git_files) {
-            memcpy(tree->git_files, git_files, (size_t)git_file_count * sizeof *tree->git_files);
-            tree->git_file_count = git_file_count;
-        }
-    }
-    apply_git_status_to_nodes(tree);
-}
-
 static void load_git_ignored(mcode_file_tree *tree) {
     free(tree->ignored_paths);
     tree->ignored_paths = NULL;
@@ -160,7 +143,9 @@ static void load_git_ignored(mcode_file_tree *tree) {
 
     if (!tree->is_git_repo || !tree->root_path[0]) return;
 
-    const char *argv[] = { "git", "status", "--ignored=matching", "--porcelain=v1", NULL };
+    const char *argv[] = {
+        "git", "-c", "core.quotepath=false", "status", "--ignored=matching", "--porcelain=v1", NULL
+    };
     int rc = -1;
     char *out = NULL;
     if (!mcode_proc_run_capture(argv, tree->root_path, false, &rc, &out, NULL) || rc != 0 || !out) {
@@ -228,7 +213,7 @@ static int append_node(mcode_file_tree *tree, int parent_idx, int depth,
     return idx;
 }
 
-static void load_directory_children(mcode_file_tree *tree, int parent_idx) {
+static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool apply_status) {
     if (!tree || !tree->root_path[0]) return;
     if (parent_idx >= 0) {
         if (parent_idx >= tree->count || !tree->nodes[parent_idx].is_dir) return;
@@ -350,7 +335,7 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx) {
         tree->first_root = first_child;
     }
 
-    apply_git_status_to_nodes(tree);
+    if (apply_status) apply_git_status_to_nodes(tree);
 }
 
 static int find_node_by_rel_path(const mcode_file_tree *tree, const char *rel_path) {
@@ -419,19 +404,20 @@ void mcode_file_tree_refresh(mcode_file_tree *tree, const char *root_path, bool 
     }
 
     load_git_ignored(tree);
-    load_directory_children(tree, -1);
+    load_directory_children(tree, -1, false);
 
     if (saved_expanded) {
         for (int i = 0; i < saved_count; ++i) {
             int idx = find_node_by_rel_path(tree, saved_expanded[i]);
             if (idx >= 0 && tree->nodes[idx].is_dir) {
                 tree->nodes[idx].expanded = true;
-                load_directory_children(tree, idx);
+                load_directory_children(tree, idx, false);
             }
             free(saved_expanded[i]);
         }
         free(saved_expanded);
     }
+    apply_git_status_to_nodes(tree);
 }
 
 bool mcode_file_tree_toggle(mcode_file_tree *tree, int node_idx) {
@@ -439,7 +425,7 @@ bool mcode_file_tree_toggle(mcode_file_tree *tree, int node_idx) {
     if (!tree->nodes[node_idx].is_dir) return false;
     tree->nodes[node_idx].expanded = !tree->nodes[node_idx].expanded;
     if (tree->nodes[node_idx].expanded && !tree->nodes[node_idx].children_loaded) {
-        load_directory_children(tree, node_idx);
+        load_directory_children(tree, node_idx, true);
     }
     return tree->nodes[node_idx].expanded;
 }
@@ -451,6 +437,41 @@ void mcode_file_tree_collapse_all(mcode_file_tree *tree) {
     }
 }
 
+bool mcode_rel_path_is_safe(const char *rel) {
+    if (!rel || !rel[0] || rel[0] == '/' || rel[0] == '\\') return false;
+    if (isalpha((unsigned char)rel[0]) && rel[1] == ':') return false;
+    const char *p = rel;
+    while (*p) {
+        const char *seg = p;
+        while (*p && *p != '/' && *p != '\\') ++p;
+        size_t slen = (size_t)(p - seg);
+        if (slen == 0) return false;
+        if ((slen == 1 && seg[0] == '.') || (slen == 2 && seg[0] == '.' && seg[1] == '.')) {
+            return false;
+        }
+        if (*p) {
+            ++p;
+            if (!*p) return false; /* Reject trailing slash (e.g. "./" or "dir/") */
+        }
+    }
+    return true;
+}
+
+static bool fs_resolve_safe(const char *root_path, const char *rel_path,
+                            char *full, size_t full_cap,
+                            const char *bad_msg, char *err, size_t err_cap) {
+    if (!root_path || !root_path[0] || !mcode_rel_path_is_safe(rel_path)) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", bad_msg);
+        return false;
+    }
+    int n = snprintf(full, full_cap, "%s/%s", root_path, rel_path);
+    if (n <= 0 || (size_t)n >= full_cap) {
+        if (err && err_cap) snprintf(err, err_cap, "Path is too long.");
+        return false;
+    }
+    return true;
+}
+
 bool mcode_file_read_preview(const char *root_path, const char *rel_path,
                              char **out_buf, size_t *out_cap,
                              bool *out_is_binary, bool *out_truncated,
@@ -460,30 +481,32 @@ bool mcode_file_read_preview(const char *root_path, const char *rel_path,
     if (out_is_binary) *out_is_binary = false;
     if (out_truncated) *out_truncated = false;
     if (out_file_size) *out_file_size = 0;
-    if (!root_path || !root_path[0] || !rel_path || !rel_path[0]) return false;
 
     char full[MCODE_PATH_MAX + 512];
-    int fn = snprintf(full, sizeof full, "%s/%s", root_path, rel_path);
-    if (fn <= 0 || (size_t)fn >= sizeof full) return false;
+    if (!fs_resolve_safe(root_path, rel_path, full, sizeof full, "Invalid path.", NULL, 0)) {
+        return false;
+    }
+
+    int64_t sz = 0;
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(full, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) return false;
+    sz = (int64_t)st.st_size;
+#else
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    sz = (int64_t)st.st_size;
+#endif
+    if (sz < 0) sz = 0;
 
     FILE *f = fopen(full, "rb");
     if (!f) return false;
-
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return false;
-    }
-    long sz = ftell(f);
-    if (sz < 0) sz = 0;
-    fseek(f, 0, SEEK_SET);
-    if (out_file_size) *out_file_size = (int64_t)sz;
+    if (out_file_size) *out_file_size = sz;
 
     bool truncated = false;
-    size_t to_read = (size_t)sz;
-    if (to_read > MCODE_FS_PREVIEW_MAX_BYTES) {
-        to_read = MCODE_FS_PREVIEW_MAX_BYTES;
-        truncated = true;
-    }
+    size_t to_read = (uint64_t)sz > (uint64_t)MCODE_FS_PREVIEW_MAX_BYTES
+        ? (size_t)MCODE_FS_PREVIEW_MAX_BYTES : (size_t)sz;
+    if ((uint64_t)sz > (uint64_t)MCODE_FS_PREVIEW_MAX_BYTES) truncated = true;
 
     size_t alloc_cap = to_read + 1;
     char *buf = malloc(alloc_cap);
@@ -517,34 +540,7 @@ bool mcode_file_read_preview(const char *root_path, const char *rel_path,
     return true;
 }
 
-static bool fs_rel_safe(const char *rel) {
-    if (!rel || !rel[0] || rel[0] == '/' || rel[0] == '\\') return false;
-    for (const char *p = rel; *p; ++p) {
-        if (p[0] == '.' && p[1] == '.' &&
-            (p[2] == '\0' || p[2] == '/' || p[2] == '\\') &&
-            (p == rel || p[-1] == '/' || p[-1] == '\\')) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool fs_resolve_safe(const char *root_path, const char *rel_path,
-                            char *full, size_t full_cap,
-                            const char *bad_msg, char *err, size_t err_cap) {
-    if (!root_path || !root_path[0] || !fs_rel_safe(rel_path)) {
-        if (err && err_cap) snprintf(err, err_cap, "%s", bad_msg);
-        return false;
-    }
-    int n = snprintf(full, full_cap, "%s/%s", root_path, rel_path);
-    if (n <= 0 || (size_t)n >= full_cap) {
-        if (err && err_cap) snprintf(err, err_cap, "Path is too long.");
-        return false;
-    }
-    return true;
-}
-
-static bool fs_mkdir_p(const char *path) {
+bool mcode_mkdir_p(const char *path) {
     if (!path || !path[0]) return false;
     char buf[MCODE_PATH_MAX + 512];
     int n = snprintf(buf, sizeof buf, "%s", path);
@@ -576,14 +572,14 @@ static bool fs_ensure_parent(const char *full_path) {
 #endif
     if (!slash || slash <= parent) return true;
     *slash = '\0';
-    return fs_mkdir_p(parent);
+    return mcode_mkdir_p(parent);
 }
 
 bool mcode_file_write(const char *root_path, const char *rel_path,
                       const char *data, size_t len,
                       char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
-    char full[MCODE_PATH_MAX + 512], tmp[MCODE_PATH_MAX + 544];
+    char full[MCODE_PATH_MAX + 512], tmp[MCODE_PATH_MAX + 560];
     if (!fs_resolve_safe(root_path, rel_path, full, sizeof full, "Invalid file path.", err, err_cap)) {
         return false;
     }
@@ -591,34 +587,77 @@ bool mcode_file_write(const char *root_path, const char *rel_path,
         if (err && err_cap) snprintf(err, err_cap, "Could not create parent folder.");
         return false;
     }
-    int tn = snprintf(tmp, sizeof tmp, "%s.mcode.tmp", full);
+
+#ifdef _WIN32
+    static volatile long tmp_seq = 0;
+    long seq = InterlockedIncrement(&tmp_seq);
+    int tn = snprintf(tmp, sizeof tmp, "%s.mcode.%lu.%ld.tmp",
+                      full, (unsigned long)GetCurrentProcessId(), seq);
     if (tn <= 0 || (size_t)tn >= sizeof tmp) {
         if (err && err_cap) snprintf(err, err_cap, "Temporary path is too long.");
         return false;
     }
-
     FILE *f = fopen(tmp, "wb");
     if (!f) {
-        if (err && err_cap) snprintf(err, err_cap, "Could not open file for writing: %s", strerror(errno));
+        int saved_err = errno;
+        if (err && err_cap) snprintf(err, err_cap, "Could not open file for writing: %s", strerror(saved_err));
         return false;
     }
+#else
+    struct stat orig_st;
+    bool had_orig = (stat(full, &orig_st) == 0);
+    int tn = snprintf(tmp, sizeof tmp, "%s.mcode.XXXXXX", full);
+    if (tn <= 0 || (size_t)tn >= sizeof tmp) {
+        if (err && err_cap) snprintf(err, err_cap, "Temporary path is too long.");
+        return false;
+    }
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        int saved_err = errno;
+        if (err && err_cap) snprintf(err, err_cap, "Could not open file for writing: %s", strerror(saved_err));
+        return false;
+    }
+    if (had_orig) {
+        (void)fchmod(fd, orig_st.st_mode & 0777);
+    } else {
+        mode_t um = umask(0);
+        umask(um);
+        (void)fchmod(fd, (mode_t)(0666 & ~um));
+    }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        int saved_err = errno;
+        close(fd);
+        (void)unlink(tmp);
+        if (err && err_cap) snprintf(err, err_cap, "Could not open file for writing: %s", strerror(saved_err));
+        return false;
+    }
+#endif
     bool ok = (len == 0 || fwrite(data, 1, len, f) == len) && fflush(f) == 0;
     if (fclose(f) != 0) ok = false;
     if (!ok) {
+        int saved_err = errno;
         (void)remove(tmp);
-        if (err && err_cap) snprintf(err, err_cap, "Write failed: %s", strerror(errno));
+        if (err && err_cap) snprintf(err, err_cap, "Write failed: %s", strerror(saved_err));
         return false;
     }
 #ifdef _WIN32
     bool moved = MoveFileExA(tmp, full, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
-    bool moved = rename(tmp, full) == 0;
-#endif
     if (!moved) {
+        DWORD werr = GetLastError();
         (void)remove(tmp);
-        if (err && err_cap) snprintf(err, err_cap, "Could not save file: %s", strerror(errno));
+        if (err && err_cap) snprintf(err, err_cap, "Could not save file (error %lu).", (unsigned long)werr);
         return false;
     }
+#else
+    bool moved = rename(tmp, full) == 0;
+    if (!moved) {
+        int saved_err = errno;
+        (void)unlink(tmp);
+        if (err && err_cap) snprintf(err, err_cap, "Could not save file: %s", strerror(saved_err));
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -661,7 +700,7 @@ bool mcode_dir_create(const char *root_path, const char *rel_path,
         if (err && err_cap) snprintf(err, err_cap, "Folder already exists: %s", rel_path);
         return false;
     }
-    if (!fs_mkdir_p(full)) {
+    if (!mcode_mkdir_p(full)) {
         if (err && err_cap) snprintf(err, err_cap, "Could not create folder: %s", strerror(errno));
         return false;
     }
@@ -694,10 +733,13 @@ bool mcode_file_rename(const char *root_path, const char *old_rel,
 
 static bool remove_recursive(const char *path, int depth) {
     if (!path || !path[0] || depth > 48) return false;
-    struct stat st;
 #ifdef _WIN32
-    if (stat(path, &st) != 0) return false;
-    if ((st.st_mode & S_IFMT) == S_IFDIR) {
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+        return (attrs & FILE_ATTRIBUTE_DIRECTORY) ? (_rmdir(path) == 0) : (DeleteFileA(path) != 0);
+    }
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
         char pattern[MCODE_PATH_MAX + 520];
         snprintf(pattern, sizeof pattern, "%s\\*", path);
         WIN32_FIND_DATAA fd;
@@ -715,6 +757,7 @@ static bool remove_recursive(const char *path, int depth) {
     }
     return remove(path) == 0;
 #else
+    struct stat st;
     if (lstat(path, &st) != 0) return false;
     if (S_ISDIR(st.st_mode)) {
         DIR *d = opendir(path);
@@ -850,7 +893,7 @@ int mcode_project_list_files(const char *root_path, bool is_git_repo,
 
     if (is_git_repo) {
         const char *argv[] = {
-            "git", "ls-files", "--cached", "--others", "--exclude-standard", NULL
+            "git", "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard", NULL
         };
         int rc = -1;
         char *text = NULL;
@@ -878,7 +921,7 @@ static bool run_grep_tool(const char *const *argv, const char *root_path, bool h
                           mcode_search_hit *out, int max_hits, int *out_count) {
     int rc = -1;
     char *text = NULL;
-    if (!mcode_proc_run_capture(argv, root_path, false, &rc, &text, NULL) ||
+    if (!mcode_proc_run_capture_limit(argv, root_path, false, 4u * 1024u * 1024u, &rc, &text, NULL) ||
         (rc != 0 && rc != 1) || !text) {
         free(text);
         return false;
@@ -951,9 +994,11 @@ int mcode_project_search_text(const char *root_path, bool is_git_repo,
         if (run_grep_tool(argv, root_path, true, out, max_hits, &count)) return count;
     }
     if (is_git_repo) {
-        const char *argv[10];
+        const char *argv[14];
         int n = 0;
-        argv[n++] = "git"; argv[n++] = "grep"; argv[n++] = "-n"; argv[n++] = "-I"; argv[n++] = "-F";
+        argv[n++] = "git"; argv[n++] = "-c"; argv[n++] = "core.quotepath=false";
+        argv[n++] = "grep"; argv[n++] = "-n"; argv[n++] = "-I"; argv[n++] = "-F";
+        argv[n++] = "--max-count"; argv[n++] = "12";
         if (!case_sensitive) argv[n++] = "-i";
         argv[n++] = "-e"; argv[n++] = query; argv[n] = NULL;
         if (run_grep_tool(argv, root_path, false, out, max_hits, &count)) return count;

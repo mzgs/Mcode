@@ -334,10 +334,6 @@ typedef struct {
     int total_added;
     int total_removed;
     int selected_diff_file;
-    char *diff_old_text;
-    char *diff_new_text;
-    char diff_loaded_path[512];
-    int diff_change_idx;
 
     char composer_draft[MCODE_COMPOSER_MAX];
     mcode_image_list composer_images;
@@ -373,13 +369,10 @@ void mcode_thread_free_runtime(mcode_thread *thread);
 void mcode_thread_free(mcode_thread *thread);
 
 /* Per-thread follow-up message queue helpers (FIFO). */
-mcode_queued_msg *mcode_thread_queue_push(mcode_thread *thread, const char *text);
 mcode_queued_msg *mcode_thread_queue_push_ex(mcode_thread *thread, const char *text,
                                              const char *const *images, int image_count);
-mcode_queued_msg *mcode_thread_queue_push_front(mcode_thread *thread, const char *text);
 mcode_queued_msg *mcode_thread_queue_push_front_ex(mcode_thread *thread, const char *text,
                                                    const char *const *images, int image_count);
-bool mcode_thread_queue_pop_front(mcode_thread *thread, mcode_str *out_text);
 bool mcode_thread_queue_pop_front_ex(mcode_thread *thread, mcode_str *out_text,
                                      mcode_image_list *out_images);
 bool mcode_thread_queue_remove(mcode_thread *thread, int index);

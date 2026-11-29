@@ -49,15 +49,17 @@ void mcode_file_tree_clear(mcode_file_tree *tree);
 void mcode_file_tree_refresh(mcode_file_tree *tree, const char *root_path, bool is_git_repo,
                              const mcode_diff_file *git_files, int git_file_count);
 
-/* Re-apply git status decorations onto loaded nodes (and remember snapshot for future expands). */
-void mcode_file_tree_apply_git_status(mcode_file_tree *tree,
-                                      const mcode_diff_file *git_files, int git_file_count);
-
 /* Toggle expand/collapse on a directory node (lazy-loads children on first expand). */
 bool mcode_file_tree_toggle(mcode_file_tree *tree, int node_idx);
 
 /* Collapse all expanded directories in the tree. */
 void mcode_file_tree_collapse_all(mcode_file_tree *tree);
+
+/* Validate that `rel` is a safe relative path inside a workspace (rejects absolute, drive, `.`, `..`). */
+bool mcode_rel_path_is_safe(const char *rel);
+
+/* Recursively create `path` and any missing parent directories. */
+bool mcode_mkdir_p(const char *path);
 
 /* Read a project file for preview/viewing (capped at max_bytes, default 512KB).
  * Caller owns *out_buf (freed with free()). *out_cap receives allocated buffer size (>= len + 1). */

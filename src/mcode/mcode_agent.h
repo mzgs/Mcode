@@ -35,6 +35,7 @@ typedef struct mcode_model_fetch mcode_model_fetch;
 typedef struct mcode_usage_fetch mcode_usage_fetch;
 typedef struct mcode_reset_consume mcode_reset_consume;
 typedef struct mcode_simple_fetch mcode_simple_fetch;
+typedef struct mcode_claude_scan mcode_claude_scan;
 
 typedef enum {
     MCODE_RESET_OUTCOME_NONE = 0,
@@ -51,6 +52,7 @@ typedef struct {
     mcode_reset_consume *codex_reset;
     mcode_simple_fetch *agy_fetch;
     mcode_simple_fetch *claude_fetch;
+    mcode_claude_scan *claude_scan;
     bool agy_refresh_pending;
     bool codex_reset_done;
     mcode_reset_credit_outcome codex_reset_outcome;
@@ -134,9 +136,6 @@ bool mcode_agent_parse_codex_rate_limits_json(const char *json, size_t len,
                                               mcode_provider_quota *out);
 mcode_reset_credit_outcome mcode_agent_parse_codex_reset_consume_json(const char *json, size_t len,
                                                                       char *err_out, size_t err_cap);
-bool mcode_agent_parse_codex_account_usage_json(const char *json, size_t len,
-                                                const char *today_ymd,
-                                                mcode_provider_quota *out);
 bool mcode_agent_parse_agy_usage_json(const char *json, size_t len,
                                       mcode_provider_quota *out);
 bool mcode_agent_parse_claude_auth_json(const char *json, size_t len,
@@ -160,8 +159,6 @@ const char *mcode_agent_icon(app_agent_kind kind);
 
 /* Start a streaming turn for `thread` using the configured CLI adapter.
  * Appends a new running mcode_turn to `thread` and returns its live run handle. */
-mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *settings,
-                                   const char *prompt, char *err, size_t err_cap);
 mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *settings,
                                       const mcode_project *project,
                                       const char *prompt,

@@ -42,7 +42,12 @@ typedef struct {
 typedef struct mcode_remote_image_loader mcode_remote_image_loader;
 
 typedef struct {
-    mcode_image_cache_entry entries[MCODE_IMAGE_CACHE_MAX];
+    mcode_image_cache_entry *entries;
+    int entry_cap;
+    cui_texture *retired_tex;
+    int retired_count;
+    int retired_cap;
+    uint64_t retired_flushed_frame;
     mcode_remote_image_loader *remote_loader;
     char remote_cache_dir[MCODE_PATH_MAX];
 } mcode_image_cache;
@@ -81,7 +86,7 @@ typedef struct {
     cui_image_view img_old_view;
     char img_path[MCODE_PATH_MAX];
     char img_old_path[MCODE_PATH_MAX];
-    char img_loaded_key[600];
+    char img_loaded_key[128];
     int img_diff_gen;
 
     /* Diff state (MCODE_TAB_DIFF) */
@@ -126,6 +131,20 @@ typedef enum {
     MCODE_COMMIT_GEN_SIDEBAR,
     MCODE_COMMIT_GEN_DIALOG,
 } mcode_commit_gen_target;
+
+typedef enum {
+    MCODE_DISCARD_ALL = 0,
+    MCODE_DISCARD_FILE,
+    MCODE_DISCARD_STASH,
+} mcode_discard_kind;
+
+typedef enum {
+    MCODE_UNSAVED_NONE = 0,
+    MCODE_UNSAVED_CLOSE_TAB,
+    MCODE_UNSAVED_SELECT_THREAD,
+    MCODE_UNSAVED_NAV_JUMP,
+    MCODE_UNSAVED_QUICK_NEW_THREAD,
+} mcode_unsaved_action;
 
 typedef struct {
     app_chrome *chrome;
@@ -287,12 +306,22 @@ typedef struct {
     char pr_title[160];
     char pr_body[2048];
 
-    /* Discard All Changes confirmation dialog state */
+    /* Discard / Drop confirmation dialog state */
     bool discard_dialog_open;
+    mcode_discard_kind discard_dialog_kind;
     char discard_dialog_workdir[MCODE_PATH_MAX];
+    char discard_dialog_target[512];
+    bool discard_dialog_untracked;
     int discard_dialog_tracked_count;
     int discard_dialog_untracked_count;
     int discard_dialog_staged_count;
+
+    /* Unsaved editor changes confirmation dialog state */
+    bool unsaved_dialog_open;
+    mcode_unsaved_action unsaved_action;
+    int unsaved_tab_id;
+    int unsaved_nav_idx;
+    char unsaved_target_id[MCODE_ID_MAX];
 
     /* Right sidebar (Source Control + Project Files Tree) & Center Multi-Tab Inspector */
     mcode_file_tree file_tree;

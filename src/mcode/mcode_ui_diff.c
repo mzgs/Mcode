@@ -360,15 +360,6 @@ static void promote_project_for_workdir(mcode_app *app, const char *workdir) {
     }
 }
 
-static bool str_is_blank(const char *s) {
-    if (!s) return true;
-    while (*s) {
-        if (!isspace((unsigned char)*s)) return false;
-        ++s;
-    }
-    return true;
-}
-
 typedef enum {
     MCODE_POST_COMMIT_NONE = 0,
     MCODE_POST_COMMIT_PUSH,
@@ -391,7 +382,7 @@ static void format_sync_changes_text(const mcode_git_sync_status *sync, char *ou
 static void perform_sidebar_commit(mcode_app *app, cui_ctx *ui, const char *workdir,
                                    mcode_post_commit_action post_action) {
     if (!app || !workdir || !workdir[0]) return;
-    if (str_is_blank(app->sidebar_commit_msg)) {
+    if (mcode_ui_str_is_blank(app->sidebar_commit_msg)) {
         if (ui) app_chrome_notify(app->chrome, ui, "Enter a commit message first.", CUI_TONE_WARNING);
         app->sidebar_commit_want_focus = true;
         return;
@@ -657,7 +648,7 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
             placeholder, CUI_SIZE_SM, 13.0f, input_bg, input_bdr, 6.0f,
             workdir, staged_count > 0, has_changes, MCODE_COMMIT_GEN_SIDEBAR);
 
-        bool can_commit = (!str_is_blank(app->sidebar_commit_msg) && has_changes && !op_busy);
+        bool can_commit = (!mcode_ui_str_is_blank(app->sidebar_commit_msg) && has_changes && !op_busy);
         if (can_commit && ((flags & CUI_SUBMITTED) ||
                            ((flags & CUI_FOCUSED) &&
                             cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_ENTER)))) {
@@ -891,12 +882,7 @@ static void draw_change_group_header(mcode_app *app, cui_ctx *ui, const char *wo
                                      bool persist_toggle) {
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
-    bool hover_blocked = (app->git_dialog_open || app->project_dialog_open ||
-                          app->rename_project_open || app->new_thread_open ||
-                          app->actions_dialog_open || app->discard_dialog_open ||
-                          app->file_ctx_open ||
-                          (app->chrome && (app->chrome->settings_open ||
-                                           app->chrome->palette_open)));
+    bool hover_blocked = mcode_ui_any_modal_open(app) || app->file_ctx_open;
 
     cui_push_id(ui, id_prefix);
     cui_vec2 mp = cui_mouse_pos(ui);
@@ -1121,14 +1107,7 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
                                        disc_hov, btn_bg, CUI_COLOR_DANGER,
                                        is_untracked ? "Delete Untracked File" : "Discard File Changes") &&
                     !mutated) {
-                    char err[256] = "";
-                    if (mcode_git_discard_file(workdir, path_copy, is_untracked, err, sizeof err)) {
-                        promote_project_for_workdir(app, workdir);
-                        mcode_ui_refresh_workspace_git(app);
-                        mutated = true;
-                    } else if (err[0]) {
-                        app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
-                    }
+                    mcode_ui_open_discard_file_dialog(app, workdir, path_copy, is_untracked);
                 }
                 if (draw_mini_icon_btn(ui, "stgbtn", want_staged ? CUI_ICON_MINUS : CUI_ICON_PLUS,
                                        20.0f, 11.5f, 4.0f, btn_hov, btn_bg, CUI_COLOR_FOREGROUND,
@@ -1789,14 +1768,8 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                                        app->file_ctx_is_untracked ? "Delete Untracked File"
                                                                                   : "Discard File Changes",
                                                        false)) {
-                                char err[256] = "";
-                                if (mcode_git_discard_file(workdir, rel_path, app->file_ctx_is_untracked,
-                                                           err, sizeof err)) {
-                                    promote_project_for_workdir(app, workdir);
-                                    mcode_ui_refresh_workspace_git(app);
-                                } else if (err[0]) {
-                                    app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
-                                }
+                                mcode_ui_open_discard_file_dialog(app, workdir, rel_path,
+                                                                  app->file_ctx_is_untracked);
                                 close_now = true;
                             }
                         }
@@ -1885,10 +1858,14 @@ static void extract_diff_img_ref(const mcode_inspector_tab *tab, const char *cac
 
 static void prepare_image_diff_tab(mcode_app *app, mcode_inspector_tab *tab) {
     if (!app || !tab || tab->kind != MCODE_TAB_DIFF) return;
-    char key[640];
-    snprintf(key, sizeof key, "%s|%s|%d|%s|%d|%u",
-             tab->workdir, tab->rel_path, tab->staged ? 1 : 0,
-             tab->diff_status, tab->diff_untracked ? 1 : 0, tab->img_diff_gen);
+    uint64_t h1 = fnv1a_hash_str(tab->workdir);
+    uint64_t h2 = fnv1a_hash_str(tab->rel_path);
+    char key[128];
+    snprintf(key, sizeof key, "%016llx-%016llx|%zu|%zu|%d|%s|%d|%u",
+             (unsigned long long)h1, (unsigned long long)h2,
+             strlen(tab->workdir), strlen(tab->rel_path),
+             tab->staged ? 1 : 0, tab->diff_status,
+             tab->diff_untracked ? 1 : 0, tab->img_diff_gen);
     if (strcmp(tab->img_loaded_key, key) == 0) return;
 
     snprintf(tab->img_loaded_key, sizeof tab->img_loaded_key, "%s", key);
@@ -1973,14 +1950,18 @@ static void draw_image_diff_pane(cui_ctx *ui, const char *badge, cui_tone tone,
 
 static void draw_visual_image_diff(mcode_app *app, cui_ctx *ui, mcode_inspector_tab *tab) {
     prepare_image_diff_tab(app, tab);
-    const mcode_image_cache_entry *old_img = tab->img_old_path[0]
-        ? mcode_ui_image_get(app, ui, tab->img_old_path) : NULL;
+    mcode_image_cache_entry old_copy;
+    bool has_old = false;
+    if (tab->img_old_path[0]) {
+        const mcode_image_cache_entry *o = mcode_ui_image_get(app, ui, tab->img_old_path);
+        if (o) { old_copy = *o; has_old = true; }
+    }
     const mcode_image_cache_entry *new_img = tab->img_path[0]
         ? mcode_ui_image_get(app, ui, tab->img_path) : NULL;
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 8, .gap = 8) {
         cui_row(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 10, .align = CUI_ALIGN_STRETCH) {
-            draw_image_diff_pane(ui, "Before", CUI_TONE_DANGER, old_img,
+            draw_image_diff_pane(ui, "Before", CUI_TONE_DANGER, has_old ? &old_copy : NULL,
                                  "New image (not in base)", "No previous version",
                                  "img-diff-old", tab->img_old_path, &tab->img_old_view);
             draw_image_diff_pane(ui, "After", CUI_TONE_SUCCESS, new_img,
@@ -2040,7 +2021,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
             mcode_ui_save_inspector_tab(app, ui, app->active_tab);
         } else if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_W)) {
             cui_key_consume(ui, CUI_KEY_W);
-            mcode_ui_close_inspector_tab(app, app->active_tab);
+            mcode_ui_request_close_tab(app, app->active_tab);
             if (app->tab_count <= 0) {
                 mcode_ui_draw_chat(app, ui, thread);
                 return;
@@ -2154,7 +2135,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
             }
 
             if (close_tab_idx >= 0) {
-                mcode_ui_close_inspector_tab(app, close_tab_idx);
+                mcode_ui_request_close_tab(app, close_tab_idx);
             }
         }
         cui_separator(ui);
@@ -2244,31 +2225,41 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                                        .tooltip = "Save File (Ctrl+S)")) {
 #endif
                             mcode_ui_save_inspector_tab(app, ui, app->active_tab);
+                            cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
+                                ? &app->tabs[app->active_tab] : NULL;
                         }
-                        if (cur->dirty) {
+                        if (cur && cur->kind == MCODE_TAB_FILE && cur->dirty) {
                             if (cui_icon_button(ui, CUI_ICON_UNDO_2, .size = CUI_SIZE_SM,
                                                 .variant = CUI_BUTTON_GHOST,
                                                 .tooltip = "Revert Unsaved Changes")) {
                                 mcode_ui_reload_inspector_tab(app, ui, app->active_tab);
+                                cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
+                                    ? &app->tabs[app->active_tab] : NULL;
                             }
                         }
                     }
-                    int diff_idx = find_diff_index_for_path(app, cur->rel_path);
-                    if (diff_idx >= 0) {
-                        if (cui_button(ui, "Diff", .variant = CUI_BUTTON_GHOST,
-                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_LAYERS)) {
-                            mcode_ui_open_diff_file(app, diff_idx);
+                    if (cur && cur->kind == MCODE_TAB_FILE) {
+                        int diff_idx = find_diff_index_for_path(app, cur->rel_path);
+                        if (diff_idx >= 0) {
+                            if (cui_button(ui, "Diff", .variant = CUI_BUTTON_GHOST,
+                                           .size = CUI_SIZE_SM, .icon = CUI_ICON_LAYERS)) {
+                                mcode_ui_open_diff_file(app, diff_idx);
+                                cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
+                                    ? &app->tabs[app->active_tab] : NULL;
+                            }
                         }
                     }
-                    cui_copy_button(ui, "ws-copy-path", cur->rel_path);
-                    cui_tooltip(ui, "Copy Relative Path");
-                    if (cur->workdir[0]) {
-                        if (cui_icon_button(ui, CUI_ICON_EXTERNAL_LINK, .size = CUI_SIZE_SM,
-                                            .variant = CUI_BUTTON_GHOST,
-                                            .tooltip = "Open Externally")) {
-                            char full[MCODE_PATH_MAX + 512];
-                            snprintf(full, sizeof full, "%s/%s", cur->workdir, cur->rel_path);
-                            cui_app_open_url(full);
+                    if (cur && cur->kind == MCODE_TAB_FILE) {
+                        cui_copy_button(ui, "ws-copy-path", cur->rel_path);
+                        cui_tooltip(ui, "Copy Relative Path");
+                        if (cur->workdir[0]) {
+                            if (cui_icon_button(ui, CUI_ICON_EXTERNAL_LINK, .size = CUI_SIZE_SM,
+                                                .variant = CUI_BUTTON_GHOST,
+                                                .tooltip = "Open Externally")) {
+                                char full[MCODE_PATH_MAX + 512];
+                                snprintf(full, sizeof full, "%s/%s", cur->workdir, cur->rel_path);
+                                cui_app_open_url(full);
+                            }
                         }
                     }
                 } else if (cur->kind == MCODE_TAB_COMMIT) {

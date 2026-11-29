@@ -4,20 +4,6 @@
 #include <stdio.h>
 #include <string.h>
 
-static bool contains_icase(const char *hay, const char *needle) {
-    if (!needle || !needle[0]) return true;
-    if (!hay) return false;
-    for (; *hay; ++hay) {
-        const char *a = hay, *b = needle;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            ++a;
-            ++b;
-        }
-        if (!*b) return true;
-    }
-    return false;
-}
-
 static bool rect_contains(cui_rect r, cui_vec2 p) {
     return r.w > 0.0f && r.h > 0.0f &&
            p.x >= r.x && p.x <= r.x + r.w &&
@@ -26,19 +12,19 @@ static bool rect_contains(cui_rect r, cui_vec2 p) {
 
 static bool thread_matches_query(mcode_app *app, const mcode_thread *t, const mcode_project *p) {
     if (!app->thread_search[0]) return true;
-    if (contains_icase(t->title, app->thread_search)) return true;
-    if (t->branch[0] && contains_icase(t->branch, app->thread_search)) return true;
-    if (p && contains_icase(p->name, app->thread_search)) return true;
+    if (mcode_ui_contains_icase(t->title, app->thread_search)) return true;
+    if (t->branch[0] && mcode_ui_contains_icase(t->branch, app->thread_search)) return true;
+    if (p && mcode_ui_contains_icase(p->name, app->thread_search)) return true;
     /* Full-text match across turn prompts and assistant text blocks */
     for (int i = 0; i < t->turn_count; ++i) {
         const mcode_turn *turn = &t->turns[i];
-        if (turn->prompt.len > 0 && contains_icase(mcode_str_cstr(&turn->prompt), app->thread_search)) {
+        if (turn->prompt.len > 0 && mcode_ui_contains_icase(mcode_str_cstr(&turn->prompt), app->thread_search)) {
             return true;
         }
         for (int b = 0; b < turn->block_count; ++b) {
             if (turn->blocks[b].kind == MCODE_BLOCK_TEXT &&
                 turn->blocks[b].text.len > 0 &&
-                contains_icase(mcode_str_cstr(&turn->blocks[b].text), app->thread_search)) {
+                mcode_ui_contains_icase(mcode_str_cstr(&turn->blocks[b].text), app->thread_search)) {
                 return true;
             }
         }
@@ -292,7 +278,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
     snprintf(proj_id, sizeof proj_id, "%s", p->id);
 
     bool searching = (app->thread_search[0] != '\0');
-    bool proj_name_matches = !searching || contains_icase(p->name, app->thread_search);
+    bool proj_name_matches = !searching || mcode_ui_contains_icase(p->name, app->thread_search);
 
     int matching_open_count = 0;
     int running_count = 0;

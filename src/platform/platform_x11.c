@@ -402,9 +402,12 @@ void app_window_set_dark(void *native_window, const char *backend, bool dark) {
     if (!native_window || !backend) return;
 #ifdef APP_HAVE_X11
     if (strcmp(backend, "x11") == 0) {
+        static Window last_win = 0;
+        static int last_dark = -1;
+        Window win = (Window)(uintptr_t)native_window;
+        if (win == last_win && (int)dark == last_dark) return;
         Display *dpy = x11_display();
         if (!dpy) return;
-        Window win = (Window)(uintptr_t)native_window;
         Atom variant = XInternAtom(dpy, "_GTK_THEME_VARIANT", False);
         Atom utf8 = XInternAtom(dpy, "UTF8_STRING", False);
         if (variant && utf8) {
@@ -412,6 +415,8 @@ void app_window_set_dark(void *native_window, const char *backend, bool dark) {
             XChangeProperty(dpy, win, variant, utf8, 8, PropModeReplace,
                             (const unsigned char *)val, (int)strlen(val));
             XFlush(dpy);
+            last_win = win;
+            last_dark = (int)dark;
         }
     }
 #else
@@ -693,8 +698,8 @@ bool app_http_resolve_redirect(const char *url, char *final_url, size_t capacity
         return false;
     }
     char *argv[] = {
-        "curl", "-fsSLI", "--max-time", "15",
-        "-o", "/dev/null", "-w", "%{url_effective}",
+        "curl", "-fsSLI", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+        "--max-time", "15", "-o", "/dev/null", "-w", "%{url_effective}",
         "--", (char *)url, NULL
     };
     return linux_run_process(argv, final_url, capacity, should_abort, abort_user,
@@ -731,6 +736,7 @@ bool app_http_download_file(const char *url, const char *dest_path, size_t max_b
 typedef struct {
     bool initialized;
     bool available;
+    void *(*get_file_info)(const char *filename, int *width, int *height);
     void *(*new_from_file_at_scale)(const char *filename, int width, int height,
                                     int preserve_aspect_ratio, void **error);
     void *(*new_from_file)(const char *filename, void **error);
@@ -752,6 +758,7 @@ static bool linux_load_gdkpixbuf(void) {
     void *lib = dlopen("libgdk_pixbuf-2.0.so.0", RTLD_LAZY);
     if (!lib) lib = dlopen("libgdk_pixbuf-2.0.so", RTLD_LAZY);
     if (!lib) return false;
+    *(void **)&g_pixbuf.get_file_info = dlsym(lib, "gdk_pixbuf_get_file_info");
     *(void **)&g_pixbuf.new_from_file_at_scale = dlsym(lib, "gdk_pixbuf_new_from_file_at_scale");
     *(void **)&g_pixbuf.new_from_file = dlsym(lib, "gdk_pixbuf_new_from_file");
     *(void **)&g_pixbuf.get_width = dlsym(lib, "gdk_pixbuf_get_width");
@@ -779,7 +786,15 @@ bool app_image_decode_file_rgba(const char *path, int max_dim,
     if (linux_load_gdkpixbuf()) {
         void *err = NULL;
         int limit = max_dim > 0 ? max_dim : 4096;
-        void *pb = g_pixbuf.new_from_file_at_scale
+        bool need_downscale = false;
+        if (g_pixbuf.get_file_info) {
+            int orig_w = 0, orig_h = 0;
+            if (g_pixbuf.get_file_info(path, &orig_w, &orig_h) &&
+                (orig_w > limit || orig_h > limit)) {
+                need_downscale = true;
+            }
+        }
+        void *pb = (need_downscale && g_pixbuf.new_from_file_at_scale)
             ? g_pixbuf.new_from_file_at_scale(path, limit, limit, 1, &err)
             : g_pixbuf.new_from_file(path, &err);
         if (err && g_pixbuf.error_free) g_pixbuf.error_free(err);
@@ -827,6 +842,52 @@ bool app_updater_can_self_update(void) {
            access(parent_dir, W_OK) == 0;
 }
 
+static bool linux_verify_sha256_sums(const char *sums_path, const char *asset_name,
+                                     const char *archive_path,
+                                     app_updater_abort_fn should_abort, void *abort_user) {
+    FILE *f = fopen(sums_path, "rb");
+    if (!f) return false;
+    char expected[65] = "";
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        char *sp = p;
+        while (*sp && *sp != ' ' && *sp != '\t') ++sp;
+        if ((size_t)(sp - p) != 64) continue;
+        bool hex_ok = true;
+        for (int i = 0; i < 64; ++i) {
+            if (!isxdigit((unsigned char)p[i])) { hex_ok = false; break; }
+        }
+        if (!hex_ok) continue;
+        char *fn = sp;
+        while (*fn == ' ' || *fn == '\t') ++fn;
+        if (*fn == '*') ++fn;
+        size_t flen = strlen(fn);
+        while (flen > 0 && (fn[flen - 1] == '\r' || fn[flen - 1] == '\n' || fn[flen - 1] == ' ')) {
+            fn[--flen] = '\0';
+        }
+        if (strcmp(fn, asset_name) == 0) {
+            for (int i = 0; i < 64; ++i) expected[i] = (char)tolower((unsigned char)p[i]);
+            expected[64] = '\0';
+            break;
+        }
+    }
+    fclose(f);
+    if (!expected[0]) return false;
+
+    char out[256] = "";
+    char *argv[] = { "sha256sum", (char *)archive_path, NULL };
+    if (!linux_run_process(argv, out, sizeof out, should_abort, abort_user, NULL, NULL, NULL, 0)) {
+        return false;
+    }
+    if (strlen(out) < 64) return false;
+    for (int i = 0; i < 64; ++i) {
+        if (tolower((unsigned char)out[i]) != expected[i]) return false;
+    }
+    return true;
+}
+
 bool app_updater_install_release(const char *repo, const char *tag,
                                  char *relaunch_path, size_t relaunch_cap,
                                  app_updater_abort_fn should_abort, void *abort_user,
@@ -849,10 +910,13 @@ bool app_updater_install_release(const char *repo, const char *tag,
         return false;
     }
 
-    char url[1024];
+    char asset_name[256], url[1024], sums_url[1024];
+    snprintf(asset_name, sizeof asset_name, "%s-%s-linux-%s.tar.gz", slash + 1, tag, arch);
     int un = snprintf(url, sizeof url,
-                      "https://github.com/%s/releases/download/%s/%s-%s-linux-%s.tar.gz",
-                      repo, tag, slash + 1, tag, arch);
+                      "https://github.com/%s/releases/download/%s/%s",
+                      repo, tag, asset_name);
+    snprintf(sums_url, sizeof sums_url,
+             "https://github.com/%s/releases/download/%s/SHA256SUMS.txt", repo, tag);
     if (un < 0 || (size_t)un >= sizeof url) {
         linux_set_err(err, err_cap, "Release download URL is too long.");
         return false;
@@ -867,25 +931,38 @@ bool app_updater_install_release(const char *repo, const char *tag,
         return false;
     }
 
-    char archive_path[PATH_MAX], extract_dir[PATH_MAX], staged_path[PATH_MAX] = "";
+    char archive_path[PATH_MAX], sums_path[PATH_MAX], extract_dir[PATH_MAX], staged_path[PATH_MAX] = "";
     bool ok = false;
 
     do {
         if (snprintf(archive_path, sizeof archive_path, "%s/update.tar.gz", tmp_dir) >= (int)sizeof archive_path ||
+            snprintf(sums_path, sizeof sums_path, "%s/SHA256SUMS.txt", tmp_dir) >= (int)sizeof sums_path ||
             snprintf(extract_dir, sizeof extract_dir, "%s/extract", tmp_dir) >= (int)sizeof extract_dir) {
             linux_set_err(err, err_cap, "Temporary path is too long.");
             break;
         }
 
         char *curl_argv[] = {
-            "curl", "-fsSL", "--max-time", "180",
-            "-o", archive_path, "--", url, NULL
+            "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+            "--max-time", "180", "-o", archive_path, "--", url, NULL
         };
         if (!linux_run_process(curl_argv, NULL, 0, should_abort, abort_user,
                                "Update cancelled.",
                                "Could not download the Linux release archive.",
                                err, err_cap))
             break;
+
+        char *sums_argv[] = {
+            "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+            "--max-time", "20", "-o", sums_path, "--", sums_url, NULL
+        };
+        if (linux_run_process(sums_argv, NULL, 0, should_abort, abort_user, NULL, NULL, NULL, 0)) {
+            if (!linux_verify_sha256_sums(sums_path, asset_name, archive_path,
+                                          should_abort, abort_user)) {
+                linux_set_err(err, err_cap, "Downloaded update failed SHA-256 checksum verification.");
+                break;
+            }
+        }
         if (mkdir(extract_dir, 0700) != 0) {
             linux_set_err(err, err_cap, "Could not create extraction directory.");
             break;
@@ -973,7 +1050,32 @@ static bool linux_file_has_png_sig(const char *path) {
     return n == 8 && memcmp(sig, k_png, 8) == 0;
 }
 
-static bool linux_capture_to_file(char *const argv[], const char *dest_path) {
+static int64_t linux_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static bool linux_deadline_expired(void *user) {
+    int64_t deadline = *(const int64_t *)user;
+    return linux_now_ms() >= deadline;
+}
+
+/* Avoid deadlocking X11 when Mcode's own blocked UI window owns CLIPBOARD. */
+static bool linux_x11_clipboard_is_self_or_empty(void) {
+#ifdef APP_HAVE_X11
+    Display *dpy = x11_display();
+    if (!dpy) return false;
+    Atom clip = XInternAtom(dpy, "CLIPBOARD", False);
+    Window owner = clip ? XGetSelectionOwner(dpy, clip) : None;
+    if (owner == None) return true;
+    void *self_win = cui_app_native_window(NULL);
+    if (self_win && owner == (Window)(uintptr_t)self_win) return true;
+#endif
+    return false;
+}
+
+static bool linux_capture_to_file(char *const argv[], const char *dest_path, int timeout_ms) {
     int out_fd = open(dest_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (out_fd < 0) return false;
     pid_t pid = fork();
@@ -996,8 +1098,24 @@ static bool linux_capture_to_file(char *const argv[], const char *dest_path) {
     }
     close(out_fd);
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 && linux_file_has_png_sig(dest_path);
+    int64_t deadline = linux_now_ms() + (timeout_ms > 0 ? timeout_ms : 500);
+    bool reaped = false, killed = false;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) { reaped = true; break; }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (!killed && linux_now_ms() >= deadline) {
+            killed = true;
+            (void)kill(pid, SIGKILL);
+        }
+        struct timespec ts = { 0, 10000000L };
+        (void)nanosleep(&ts, NULL);
+    }
+    bool ok = reaped && !killed && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+              linux_file_has_png_sig(dest_path);
     if (!ok) unlink(dest_path);
     return ok;
 }
@@ -1043,14 +1161,17 @@ int app_clipboard_get_file_paths(char (*out_paths)[4096], int max_paths) {
     char buf[16384];
     const char *wayland = getenv("WAYLAND_DISPLAY");
     if (wayland && wayland[0]) {
+        int64_t dl = linux_now_ms() + 500;
         char *argv[] = { "wl-paste", "--no-newline", "--type", "text/uri-list", NULL };
-        if (linux_run_process(argv, buf, sizeof buf, NULL, NULL, NULL, NULL, NULL, 0)) {
+        if (linux_run_process(argv, buf, sizeof buf, linux_deadline_expired, &dl, NULL, NULL, NULL, 0)) {
             int n = linux_parse_uri_list(buf, out_paths, max_paths);
             if (n > 0) return n;
         }
     }
+    if (linux_x11_clipboard_is_self_or_empty()) return 0;
+    int64_t dl = linux_now_ms() + 500;
     char *xclip_argv[] = { "xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o", NULL };
-    return linux_run_process(xclip_argv, buf, sizeof buf, NULL, NULL, NULL, NULL, NULL, 0)
+    return linux_run_process(xclip_argv, buf, sizeof buf, linux_deadline_expired, &dl, NULL, NULL, NULL, 0)
         ? linux_parse_uri_list(buf, out_paths, max_paths) : 0;
 }
 
@@ -1059,10 +1180,11 @@ bool app_clipboard_save_image(const char *dest_png_path) {
     const char *wayland = getenv("WAYLAND_DISPLAY");
     if (wayland && wayland[0]) {
         char *argv[] = { "wl-paste", "--no-newline", "--type", "image/png", NULL };
-        if (linux_capture_to_file(argv, dest_png_path)) return true;
+        if (linux_capture_to_file(argv, dest_png_path, 500)) return true;
     }
+    if (linux_x11_clipboard_is_self_or_empty()) return false;
     char *xclip_argv[] = { "xclip", "-selection", "clipboard", "-t", "image/png", "-o", NULL };
-    if (linux_capture_to_file(xclip_argv, dest_png_path)) return true;
+    if (linux_capture_to_file(xclip_argv, dest_png_path, 500)) return true;
     return false;
 }
 

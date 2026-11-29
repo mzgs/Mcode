@@ -77,9 +77,19 @@ bool app_updater_valid_repo(const char *repo) {
     return len < 128;
 }
 
+static bool url_is_github_https(const char *url) {
+    if (!url) return false;
+    static const char prefix[] = "https://github.com/";
+    for (size_t i = 0; prefix[i]; ++i) {
+        if (!url[i] || tolower((unsigned char)url[i]) != prefix[i]) return false;
+    }
+    return true;
+}
+
 bool app_updater_extract_release_tag(const char *url, char *tag, size_t cap) {
     if (!url || !tag || cap == 0) return false;
     tag[0] = '\0';
+    if (!url_is_github_https(url)) return false;
     static const char marker[] = "/releases/tag/";
     const char *start = strstr(url, marker);
     if (!start) return false;
@@ -242,7 +252,7 @@ bool app_updater_check_due(int64_t last_checked, int64_t now) {
 }
 
 static bool url_is_empty_releases_page(const char *url) {
-    if (!url) return false;
+    if (!url_is_github_https(url)) return false;
     size_t len = strlen(url);
     while (len > 0 && url[len - 1] == '/') --len;
     static const char suffix[] = "/releases";
@@ -340,7 +350,8 @@ static void run_check_worker(app_updater *u) {
         if (!app_updater_extract_release_tag(resolved_url, tag, sizeof tag)) {
             if (url_is_empty_releases_page(resolved_url)) {
                 next.state = APP_UPDATE_UP_TO_DATE;
-                snprintf(next.release_url, sizeof next.release_url, "%s", resolved_url);
+                snprintf(next.release_url, sizeof next.release_url,
+                         "https://github.com/%s/releases", u->repo);
             } else {
                 next.state = APP_UPDATE_ERROR;
                 snprintf(next.error, sizeof next.error, "Could not determine latest release version.");
@@ -350,7 +361,8 @@ static void run_check_worker(app_updater *u) {
             int cmp = app_updater_compare_versions(ver, u->current_version);
             snprintf(next.latest_tag, sizeof next.latest_tag, "%s", tag);
             snprintf(next.latest_version, sizeof next.latest_version, "%s", ver);
-            snprintf(next.release_url, sizeof next.release_url, "%s", resolved_url);
+            snprintf(next.release_url, sizeof next.release_url,
+                     "https://github.com/%s/releases/tag/%s", u->repo, tag);
             if (cmp > 0) {
                 next.state = APP_UPDATE_AVAILABLE;
                 next.has_update = true;
@@ -506,15 +518,6 @@ void app_updater_snapshot(app_updater *updater, app_update_snapshot *out) {
     mutex_unlock(&updater->mu);
 }
 
-bool app_updater_is_busy(app_updater *updater) {
-    if (!updater) return false;
-    mutex_lock(&updater->mu);
-    bool busy = updater->snap.state == APP_UPDATE_CHECKING ||
-                updater->snap.state == APP_UPDATE_UPDATING;
-    mutex_unlock(&updater->mu);
-    return busy;
-}
-
 bool app_updater_relaunch(const char *relaunch_path) {
 #ifdef _WIN32
     if (!relaunch_path || !relaunch_path[0]) return false;
@@ -524,7 +527,7 @@ bool app_updater_relaunch(const char *relaunch_path) {
     size_t len = wcslen(wpath);
     bool is_cmd = (len >= 4 && _wcsicmp(wpath + len - 4, L".cmd") == 0);
     if (is_cmd) {
-        swprintf(wcmd, 2200, L"cmd.exe /c \"%ls\"", wpath);
+        swprintf(wcmd, 2200, L"cmd.exe /d /s /c \"\"%ls\"\"", wpath);
     } else {
         swprintf(wcmd, 2200, L"\"%ls\"", wpath);
     }

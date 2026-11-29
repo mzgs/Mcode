@@ -940,9 +940,12 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             }
         }
         if (need_thread_file) {
-            if (save_thread_turns_file(path, t)) {
-                t->turns_dirty = false;
+            if (!save_thread_turns_file(path, t)) {
+                app_log_error("Could not save turns for thread %s; aborting state save", t->id);
+                yyjson_mut_doc_free(doc);
+                return false;
             }
+            t->turns_dirty = false;
         }
 
         yyjson_mut_val *to = yyjson_mut_obj(doc);

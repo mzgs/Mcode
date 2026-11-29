@@ -155,7 +155,6 @@ cui_app_desc app_chrome_app_desc(const app_chrome *chrome);
 bool app_chrome_register_action(app_chrome *chrome, const app_action_desc *desc);
 int app_chrome_register_actions(app_chrome *chrome, const app_action_desc *descs,
                                 size_t count, void *default_user);
-bool app_chrome_trigger_action(app_chrome *chrome, cui_ctx *ui, const char *id);
 bool app_chrome_set_action_enabled(app_chrome *chrome, const char *id, bool enabled);
 bool app_chrome_set_action_checked(app_chrome *chrome, const char *id, bool checked);
 

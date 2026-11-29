@@ -38,7 +38,6 @@ static inline void mcode_mutex_unlock(mcode_mutex *m)  { LeaveCriticalSection(m)
 
 static inline int  mcode_cond_init(mcode_cond *c)      { InitializeConditionVariable(c); return 0; }
 static inline void mcode_cond_destroy(mcode_cond *c)   { (void)c; }
-static inline void mcode_cond_signal(mcode_cond *c)    { WakeConditionVariable(c); }
 static inline void mcode_cond_broadcast(mcode_cond *c) { WakeAllConditionVariable(c); }
 static inline bool mcode_cond_timedwait_ms(mcode_cond *c, mcode_mutex *m, int timeout_ms) {
     return SleepConditionVariableCS(c, m, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms) != 0;
@@ -55,8 +54,6 @@ static inline bool mcode_thread_create(mcode_thread_handle *out, mcode_thread_fn
     return true;
 }
 static inline void mcode_thread_join(mcode_thread_handle h)   { if (h) { WaitForSingleObject(h, INFINITE); CloseHandle(h); } }
-static inline void mcode_thread_detach(mcode_thread_handle h) { if (h) CloseHandle(h); }
-static inline void mcode_sleep_ms(int ms)                     { if (ms > 0) Sleep((DWORD)ms); }
 
 #else
 
@@ -75,7 +72,6 @@ static inline void mcode_mutex_unlock(mcode_mutex *m)  { pthread_mutex_unlock(m)
 
 static inline int  mcode_cond_init(mcode_cond *c)      { return pthread_cond_init(c, NULL); }
 static inline void mcode_cond_destroy(mcode_cond *c)   { pthread_cond_destroy(c); }
-static inline void mcode_cond_signal(mcode_cond *c)    { pthread_cond_signal(c); }
 static inline void mcode_cond_broadcast(mcode_cond *c) { pthread_cond_broadcast(c); }
 static inline bool mcode_cond_timedwait_ms(mcode_cond *c, mcode_mutex *m, int timeout_ms) {
     if (timeout_ms < 0) return pthread_cond_wait(c, m) == 0;
@@ -95,12 +91,6 @@ static inline bool mcode_thread_create(mcode_thread_handle *out, mcode_thread_fn
     return true;
 }
 static inline void mcode_thread_join(mcode_thread_handle h)   { pthread_join(h, NULL); }
-static inline void mcode_thread_detach(mcode_thread_handle h) { pthread_detach(h); }
-static inline void mcode_sleep_ms(int ms) {
-    if (ms <= 0) return;
-    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
-    (void)nanosleep(&ts, NULL);
-}
 
 #endif
 

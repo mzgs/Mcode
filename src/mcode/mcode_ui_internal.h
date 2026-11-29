@@ -17,15 +17,16 @@ void mcode_ui_mark_dirty(mcode_app *app);
 void mcode_ui_focus_composer(mcode_app *app, cui_ctx *ui);
 void mcode_ui_select_thread(mcode_app *app, const char *thread_id);
 void mcode_ui_refresh_thread_diff(mcode_thread *thread);
-void mcode_ui_load_selected_diff(mcode_thread *thread);
 void mcode_ui_refresh_workspace_git(mcode_app *app);
 void mcode_ui_load_workspace_diff(mcode_app *app);
 bool mcode_ui_start_git_op(mcode_app *app, cui_ctx *ui, mcode_git_op_kind kind,
                            const char *workdir, bool commit_followup);
 bool mcode_ui_is_git_op_running(const mcode_app *app, const char *workdir);
 void mcode_ui_open_discard_all_dialog(mcode_app *app, const char *workdir);
-void mcode_ui_perform_discard_all(mcode_app *app, cui_ctx *ui);
-void mcode_ui_refresh_file_tree(mcode_app *app);
+void mcode_ui_open_discard_file_dialog(mcode_app *app, const char *workdir,
+                                       const char *rel_path, bool untracked);
+void mcode_ui_open_drop_stash_dialog(mcode_app *app, const char *workdir, const char *stash_ref);
+void mcode_ui_perform_discard(mcode_app *app, cui_ctx *ui);
 void mcode_ui_invalidate_project_file_cache(mcode_app *app);
 void mcode_ui_ensure_project_file_cache(mcode_app *app, const char *root_path, bool is_git);
 void mcode_ui_open_diff_file(mcode_app *app, int file_idx);
@@ -37,6 +38,8 @@ void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
                               const char *hash, const char *subject);
 bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
 void mcode_ui_reload_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
+bool mcode_ui_request_close_tab(mcode_app *app, int tab_idx);
+void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first);
 void mcode_ui_close_inspector_tab(mcode_app *app, int tab_idx);
 void mcode_ui_close_inspector(mcode_app *app);
 bool mcode_ui_any_modal_open(const mcode_app *app);
@@ -97,13 +100,10 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
 mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_project *proj);
 void mcode_ui_open_new_thread_dialog(mcode_app *app, const mcode_project *proj);
 
-void mcode_ui_send_prompt(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt);
 void mcode_ui_send_prompt_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                              const char *prompt, const char *const *images, int image_count);
-void mcode_ui_queue_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt);
 void mcode_ui_queue_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                const char *prompt, const char *const *images, int image_count);
-void mcode_ui_steer_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt);
 void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                const char *prompt, const char *const *images, int image_count);
 void mcode_ui_steer_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int index);
@@ -114,17 +114,18 @@ void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id);
 
 bool mcode_ui_ensure_terminal(mcode_app *app, const char *cwd);
 void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, const char *cwd);
-void mcode_ui_stop_terminal(mcode_app *app);
 
 void mcode_ui_format_elapsed(float seconds, char *out, size_t cap);
 void mcode_ui_format_file_size(int64_t bytes, char *out, size_t cap);
 bool mcode_ui_contains_icase(const char *hay, const char *needle);
+bool mcode_ui_str_is_blank(const char *s);
 bool mcode_ui_score_path_match(const char *path, const char *query, int *out_score);
 void mcode_ui_draw_project_badge(cui_ctx *ui, const char *name, float size);
 void mcode_ui_draw_provider_icon(mcode_app *app, cui_ctx *ui, app_agent_kind agent,
                                  float size, cui_color tint);
 
 /* Shared local & remote image resolution, LRU texture cache, and inline preview cards */
+void mcode_ui_images_begin_frame(mcode_app *app, cui_ctx *ui);
 void mcode_ui_images_shutdown(mcode_app *app);
 void mcode_ui_images_prune_cache(mcode_app *app);
 int mcode_images_prune_dir(const char *dir, size_t max_bytes, int64_t max_age_sec);

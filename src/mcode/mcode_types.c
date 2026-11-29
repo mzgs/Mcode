@@ -274,11 +274,6 @@ void mcode_thread_free_runtime(mcode_thread *thread) {
     free(thread->diff_files);
     thread->diff_files = NULL;
     thread->diff_file_count = 0;
-    free(thread->diff_old_text);
-    thread->diff_old_text = NULL;
-    free(thread->diff_new_text);
-    thread->diff_new_text = NULL;
-    thread->diff_loaded_path[0] = '\0';
     mcode_str_free(&thread->pending_steer);
     mcode_image_list_free(&thread->pending_steer_images);
     mcode_image_list_free(&thread->composer_images);
@@ -333,10 +328,6 @@ mcode_queued_msg *mcode_thread_queue_push_ex(mcode_thread *thread, const char *t
     return m;
 }
 
-mcode_queued_msg *mcode_thread_queue_push(mcode_thread *thread, const char *text) {
-    return mcode_thread_queue_push_ex(thread, text, NULL, 0);
-}
-
 mcode_queued_msg *mcode_thread_queue_push_front_ex(mcode_thread *thread, const char *text,
                                                    const char *const *images, int image_count) {
     bool has_text = (text && text[0]);
@@ -369,10 +360,6 @@ mcode_queued_msg *mcode_thread_queue_push_front_ex(mcode_thread *thread, const c
     return m;
 }
 
-mcode_queued_msg *mcode_thread_queue_push_front(mcode_thread *thread, const char *text) {
-    return mcode_thread_queue_push_front_ex(thread, text, NULL, 0);
-}
-
 bool mcode_thread_queue_pop_front_ex(mcode_thread *thread, mcode_str *out_text,
                                      mcode_image_list *out_images) {
     if (!thread || thread->queued_count <= 0) return false;
@@ -390,10 +377,6 @@ bool mcode_thread_queue_pop_front_ex(mcode_thread *thread, mcode_str *out_text,
     }
     thread->queued_count--;
     return true;
-}
-
-bool mcode_thread_queue_pop_front(mcode_thread *thread, mcode_str *out_text) {
-    return mcode_thread_queue_pop_front_ex(thread, out_text, NULL);
 }
 
 bool mcode_thread_queue_remove(mcode_thread *thread, int index) {

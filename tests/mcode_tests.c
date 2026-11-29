@@ -141,23 +141,84 @@ static void test_agent_parsers(void) {
     CHECK(mcode_command_is_benign_probe_exit("rg foo src/", "", 1));
     CHECK(!mcode_command_is_benign_probe_exit("cmake --build build", "error: syntax", 2));
 
-    /* 9. Streaming line parser: AGY ACP interactive question & text chunk */
-    mcode_thread thr;
-    memset(&thr, 0, sizeof thr);
-    snprintf(thr.id, sizeof thr.id, "t_test");
-    thr.agent = APP_AGENT_AGY;
-    mcode_turn *turn = mcode_thread_add_turn(&thr, "hello");
-    CHECK(turn != NULL);
-    const char *agy_q =
-        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/ask_user\","
-        "\"params\":{\"question\":\"Pick a test framework\",\"options\":[\"CTest\",\"Catch2\"]}}";
-    mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, agy_q, false);
-    CHECK(thr.pending_question.active);
-    CHECK(thr.pending_question.count == 1);
-    CHECK_STR(thr.pending_question.items[0].question, "Pick a test framework");
-    CHECK(thr.pending_question.items[0].option_count == 2);
-    CHECK_STR(thr.pending_question.items[0].options[0].label, "CTest");
-    mcode_thread_free(&thr);
+    /* 9. AGY models text parser with CRLF + spinner prefix */
+    {
+        const char *agy_models =
+            "Fetching...\r  gemini-2.5-pro\tGemini 2.5 Pro\r\n"
+            "  claude-sonnet-4   Claude Sonnet 4\r\n";
+        mcode_model_option aopts[8];
+        int an = mcode_agent_parse_agy_models_text(agy_models, aopts, 8);
+        CHECK(an == 2);
+        if (an == 2) {
+            CHECK_STR(aopts[0].id, "gemini-2.5-pro");
+            CHECK_STR(aopts[0].label, "Gemini 2.5 Pro");
+            CHECK_STR(aopts[1].id, "claude-sonnet-4");
+            CHECK_STR(aopts[1].label, "Claude Sonnet 4");
+        }
+    }
+
+    /* 10. Streaming line parsers: AGY ACP, Claude CTL, Codex RPC (non-clobber tool output) */
+    {
+        mcode_thread thr;
+        memset(&thr, 0, sizeof thr);
+        snprintf(thr.id, sizeof thr.id, "t_test");
+        thr.agent = APP_AGENT_AGY;
+        mcode_turn *turn = mcode_thread_add_turn(&thr, "hello");
+        CHECK(turn != NULL);
+        const char *agy_q =
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/ask_user\","
+            "\"params\":{\"question\":\"Pick a test framework\",\"options\":[\"CTest\",\"Catch2\"]}}";
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, agy_q, false);
+        CHECK(thr.pending_question.active);
+        CHECK(thr.pending_question.count == 1);
+        CHECK_STR(thr.pending_question.items[0].question, "Pick a test framework");
+        CHECK(thr.pending_question.items[0].option_count == 2);
+        CHECK_STR(thr.pending_question.items[0].options[0].label, "CTest");
+        mcode_thread_free(&thr);
+    }
+
+    {
+        mcode_thread thr;
+        memset(&thr, 0, sizeof thr);
+        snprintf(thr.id, sizeof thr.id, "t_claude");
+        thr.agent = APP_AGENT_CLAUDE;
+        mcode_turn *turn = mcode_thread_add_turn(&thr, "run");
+        CHECK(turn != NULL);
+        mcode_agent_parse_line_for_test(
+            APP_AGENT_CLAUDE, &thr, turn,
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}}",
+            false);
+        CHECK(turn->block_count >= 1);
+        CHECK_STR(mcode_str_cstr(&turn->blocks[0].text), "Done.");
+        mcode_thread_free(&thr);
+    }
+
+    {
+        mcode_thread thr;
+        memset(&thr, 0, sizeof thr);
+        snprintf(thr.id, sizeof thr.id, "t_codex");
+        thr.agent = APP_AGENT_CODEX;
+        mcode_turn *turn = mcode_thread_add_turn(&thr, "check");
+        CHECK(turn != NULL);
+        mcode_agent_parse_line_for_test(
+            APP_AGENT_CODEX, &thr, turn,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"item/started\",\"params\":{\"item\":{\"id\":\"c1\",\"type\":\"commandExecution\",\"command\":\"echo hi\"}}}",
+            false);
+        mcode_agent_parse_line_for_test(
+            APP_AGENT_CODEX, &thr, turn,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"item/commandExecution/outputDelta\",\"params\":{\"itemId\":\"c1\",\"delta\":\"streamed output\\n\"}}",
+            false);
+        /* Completion with empty aggregatedOutput must preserve streamed output */
+        mcode_agent_parse_line_for_test(
+            APP_AGENT_CODEX, &thr, turn,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"c1\",\"type\":\"commandExecution\",\"aggregatedOutput\":\"\",\"exitCode\":0}}}",
+            false);
+        CHECK(turn->block_count >= 1);
+        if (turn->block_count >= 1) {
+            CHECK(strstr(mcode_str_cstr(&turn->blocks[0].output), "streamed output") != NULL);
+        }
+        mcode_thread_free(&thr);
+    }
 }
 
 static void test_cli_updates_helpers(void) {
@@ -263,6 +324,46 @@ static void test_store_split_v2_and_migration(void) {
 
     mcode_store_free(&s1);
     mcode_store_free(&s2);
+
+    /* v1 monolithic JSON migration + save failure preservation */
+    {
+        char v1dir[MCODE_PATH_MAX], v1path[MCODE_PATH_MAX];
+        make_temp_dir(v1dir, sizeof v1dir, "storev1");
+        snprintf(v1path, sizeof v1path, "%s/mcode-state.json", v1dir);
+        FILE *f = fopen(v1path, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            const char *v1json =
+                "{\"version\":1,\"projects\":[{\"id\":\"p1\",\"name\":\"V1\",\"path\":\"/tmp\"}],"
+                "\"threads\":[{\"id\":\"t1\",\"project_id\":\"p1\",\"title\":\"Old\","
+                "\"turns\":[{\"prompt\":\"from v1\",\"blocks\":[{\"kind\":0,\"text\":\"ok\"}]}]}]}";
+            fwrite(v1json, 1, strlen(v1json), f);
+            fclose(f);
+        }
+        mcode_store sv;
+        mcode_store_init(&sv);
+        CHECK(mcode_store_load(&sv, v1path));
+        CHECK(sv.thread_count == 1 && sv.threads[0].turn_count == 1);
+        CHECK(sv.threads[0].turns_dirty);
+        CHECK_STR(mcode_str_cstr(&sv.threads[0].turns[0].prompt), "from v1");
+
+        /* Block threads/ directory with a regular file -> mcode_store_save must fail safely */
+        char blocker[MCODE_PATH_MAX];
+        snprintf(blocker, sizeof blocker, "%s/threads", v1dir);
+        FILE *bf = fopen(blocker, "wb");
+        if (bf) { fputs("block", bf); fclose(bf); }
+        CHECK(!mcode_store_save(&sv, v1path));
+        (void)remove(blocker);
+
+        /* Removing blocker allows clean save + split file creation */
+        CHECK(mcode_store_save(&sv, v1path));
+        char split_f[MCODE_PATH_MAX];
+        snprintf(split_f, sizeof split_f, "%s/threads/t1.json", v1dir);
+        FILE *sf = fopen(split_f, "rb");
+        CHECK(sf != NULL);
+        if (sf) fclose(sf);
+        mcode_store_free(&sv);
+    }
 }
 
 static void test_files_crud_and_search(void) {
@@ -284,8 +385,27 @@ static void test_files_crud_and_search(void) {
     CHECK_STR(buf, src);
     free(buf);
 
-    /* Path traversal rejected */
+    /* Path traversal, root delete, and directory preview rejected */
     CHECK(!mcode_file_write(dir, "../escape.txt", "x", 1, err, sizeof err));
+    CHECK(!mcode_file_delete(dir, ".", err, sizeof err));
+    CHECK(!mcode_file_delete(dir, "./", err, sizeof err));
+    CHECK(!mcode_file_delete(dir, "/", err, sizeof err));
+    CHECK(!mcode_file_read_preview(dir, "../escape.txt", &buf, &cap, &is_bin, &trunc, &fsz));
+    CHECK(!mcode_file_read_preview(dir, "sub", &buf, &cap, &is_bin, &trunc, &fsz));
+
+#ifndef _WIN32
+    /* Rewriting an executable file preserves its POSIX mode bits */
+    {
+        char sh_full[MCODE_PATH_MAX];
+        snprintf(sh_full, sizeof sh_full, "%s/sub/run.sh", dir);
+        CHECK(mcode_file_write(dir, "sub/run.sh", "#!/bin/sh\necho 1\n", 17, err, sizeof err));
+        CHECK(chmod(sh_full, 0755) == 0);
+        CHECK(mcode_file_write(dir, "sub/run.sh", "#!/bin/sh\necho 2\n", 17, err, sizeof err));
+        struct stat st;
+        CHECK(stat(sh_full, &st) == 0 && (st.st_mode & 0111) != 0);
+        CHECK(mcode_file_delete(dir, "sub/run.sh", err, sizeof err));
+    }
+#endif
 
     /* Rename */
     CHECK(mcode_file_rename(dir, "sub/hello.c", "sub/world.c", err, sizeof err));
@@ -379,6 +499,93 @@ static void test_git_workflows(void) {
     mcode_git_worktree wts[8];
     CHECK(mcode_git_list_worktrees(repo, wts, 8) >= 2);
     CHECK(mcode_git_worktree_remove(repo, wt_path, false, err, sizeof err));
+
+    /* Option-injection arguments rejected */
+    CHECK(!mcode_git_create_branch(repo, "-bad", NULL, err, sizeof err));
+    CHECK(!mcode_git_checkout_branch(repo, "--help", err, sizeof err));
+    CHECK(!mcode_git_delete_branch(repo, "-D", false, err, sizeof err));
+    CHECK(!mcode_git_stash_drop(repo, "--all", err, sizeof err));
+    CHECK(!mcode_git_restore_tree(repo, "--patch", err, sizeof err));
+
+    /* Non-ASCII filename roundtrip (requires core.quotepath=false) */
+    {
+        const char *u_name = "caf\xc3\xa9.txt";
+        CHECK(mcode_file_write(repo, u_name, "espresso\n", 9, err, sizeof err));
+        mcode_diff_file *df = NULL;
+        int dcnt = 0, add = 0, rem = 0;
+        CHECK(mcode_git_list_changes(repo, &df, &dcnt, &add, &rem));
+        bool found_utf8 = false;
+        for (int i = 0; i < dcnt; ++i) {
+            if (strcmp(df[i].path, u_name) == 0) found_utf8 = true;
+        }
+        CHECK(found_utf8);
+        free(df);
+        CHECK(mcode_git_stage_file(repo, u_name, err, sizeof err));
+        CHECK(mcode_git_unstage_file(repo, u_name, err, sizeof err));
+        CHECK(mcode_git_discard_file(repo, u_name, true, err, sizeof err));
+    }
+}
+
+typedef struct {
+    mcode_mutex mu;
+    bool exited;
+    bool killed;
+} proc_kill_state;
+
+static void on_proc_kill_exit(int exit_code, bool killed, void *user) {
+    (void)exit_code;
+    proc_kill_state *st = (proc_kill_state *)user;
+    mcode_mutex_lock(&st->mu);
+    st->exited = true;
+    st->killed = killed;
+    mcode_mutex_unlock(&st->mu);
+}
+
+static void test_proc_kill_and_capture(void) {
+#ifndef _WIN32
+    /* 1. mcode_proc_kill must still deliver on_exit(..., killed=true) */
+    proc_kill_state st;
+    memset(&st, 0, sizeof st);
+    mcode_mutex_init(&st.mu);
+    const char *sleep_argv[] = { "sleep", "30", NULL };
+    mcode_proc *p = mcode_proc_spawn(&(mcode_proc_desc){
+        .argv = sleep_argv,
+        .merge_stderr = true,
+        .on_exit = on_proc_kill_exit,
+        .user = &st,
+    });
+    CHECK(p != NULL);
+    if (p) {
+        mcode_proc_kill(p);
+        mcode_proc_destroy(p);
+        CHECK(st.exited && st.killed);
+    }
+    mcode_mutex_destroy(&st.mu);
+
+    /* 2. merge_stderr=false must exclude stderr from captured stdout */
+    const char *split_argv[] = { "sh", "-c", "printf out_only; printf err_only >&2", NULL };
+    int rc = -1;
+    char *out = NULL;
+    size_t out_len = 0;
+    CHECK(mcode_proc_run_capture(split_argv, NULL, false, &rc, &out, &out_len));
+    CHECK(rc == 0 && out != NULL);
+    if (out) {
+        CHECK_STR(out, "out_only");
+        CHECK(strstr(out, "err_only") == NULL);
+        free(out);
+    }
+
+    /* 3. mcode_proc_run_capture_limit caps output bytes */
+    const char *cap_argv[] = { "sh", "-c", "printf 0123456789", NULL };
+    out = NULL;
+    out_len = 0;
+    CHECK(mcode_proc_run_capture_limit(cap_argv, NULL, true, 5, &rc, &out, &out_len));
+    CHECK(rc == 0 && out_len == 5 && out != NULL);
+    if (out) {
+        CHECK_STR(out, "01234");
+        free(out);
+    }
+#endif
 }
 
 static void test_image_cache_eviction(void) {
@@ -480,6 +687,7 @@ int main(void) {
     test_store_split_v2_and_migration();
     test_files_crud_and_search();
     test_git_workflows();
+    test_proc_kill_and_capture();
     test_image_cache_eviction();
     test_image_attachments_and_store();
 

@@ -290,10 +290,46 @@ static bool stat_image_file(const char *path, int64_t *out_size,
     return true;
 }
 
-static void cache_entry_load(mcode_image_cache_entry *e, cui_ctx *ui, const char *abs_path,
-                             int64_t fsz, int64_t msec, int64_t mnsec, double now) {
+static void cache_retire_texture(mcode_image_cache *cache, cui_ctx *ui, cui_texture tex) {
+    if (!tex) return;
+    if (!cache) {
+        if (ui) cui_image_destroy(ui, tex);
+        return;
+    }
+    if (cache->retired_count >= cache->retired_cap) {
+        int ncap = cache->retired_cap > 0 ? cache->retired_cap * 2 : 16;
+        cui_texture *grown = realloc(cache->retired_tex, (size_t)ncap * sizeof *grown);
+        if (!grown) {
+            if (ui) cui_image_destroy(ui, tex);
+            return;
+        }
+        cache->retired_tex = grown;
+        cache->retired_cap = ncap;
+    }
+    cache->retired_tex[cache->retired_count++] = tex;
+}
+
+void mcode_ui_images_begin_frame(mcode_app *app, cui_ctx *ui) {
+    if (!app || !ui) return;
+    mcode_image_cache *cache = &app->image_cache;
+    uint64_t frame = cui_frame_count(ui);
+    if (cache->retired_count == 0) {
+        cache->retired_flushed_frame = frame;
+        return;
+    }
+    if (frame == cache->retired_flushed_frame) return;
+    for (int i = 0; i < cache->retired_count; ++i) {
+        cui_image_destroy(ui, cache->retired_tex[i]);
+    }
+    cache->retired_count = 0;
+    cache->retired_flushed_frame = frame;
+}
+
+static void cache_entry_load(mcode_image_cache *cache, mcode_image_cache_entry *e, cui_ctx *ui,
+                             const char *abs_path, int64_t fsz, int64_t msec, int64_t mnsec,
+                             double now) {
     if (e->tex) {
-        cui_image_destroy(ui, e->tex);
+        cache_retire_texture(cache, ui, e->tex);
         e->tex = 0;
     }
     e->width = 0;
@@ -606,13 +642,22 @@ bool mcode_ui_images_poll(mcode_app *app, bool *out_loading) {
 }
 
 void mcode_ui_images_shutdown(mcode_app *app) {
-    if (!app || !app->image_cache.remote_loader) return;
-    mcode_remote_image_loader *L = app->image_cache.remote_loader;
-    app->image_cache.remote_loader = NULL;
-    mcode_mutex_lock(&L->mu);
-    L->shutting_down = true;
-    mcode_mutex_unlock(&L->mu);
-    rloader_release(L);
+    if (!app) return;
+    if (app->image_cache.remote_loader) {
+        mcode_remote_image_loader *L = app->image_cache.remote_loader;
+        app->image_cache.remote_loader = NULL;
+        mcode_mutex_lock(&L->mu);
+        L->shutting_down = true;
+        mcode_mutex_unlock(&L->mu);
+        rloader_release(L);
+    }
+    free(app->image_cache.entries);
+    app->image_cache.entries = NULL;
+    app->image_cache.entry_cap = 0;
+    free(app->image_cache.retired_tex);
+    app->image_cache.retired_tex = NULL;
+    app->image_cache.retired_count = 0;
+    app->image_cache.retired_cap = 0;
 }
 
 void mcode_ui_draw_image_loading_card(cui_ctx *ui, const char *caption, float max_w) {
@@ -632,16 +677,24 @@ const mcode_image_cache_entry *mcode_ui_image_get(mcode_app *app, cui_ctx *ui,
                                                   const char *abs_path) {
     if (!app || !ui || !abs_path || !abs_path[0]) return NULL;
 
+    mcode_ui_images_begin_frame(app, ui);
+
     mcode_image_cache *cache = &app->image_cache;
+    if (!cache->entries) {
+        cache->entries = calloc(MCODE_IMAGE_CACHE_MAX, sizeof *cache->entries);
+        if (!cache->entries) return NULL;
+        cache->entry_cap = MCODE_IMAGE_CACHE_MAX;
+    }
+
     uint64_t frame = cui_frame_count(ui);
     double now = mcode_now_mono();
 
     int found = -1;
     int empty = -1;
-    int lru = 0;
+    int lru = -1;
     uint64_t lru_frame = UINT64_MAX;
 
-    for (int i = 0; i < MCODE_IMAGE_CACHE_MAX; ++i) {
+    for (int i = 0; i < cache->entry_cap; ++i) {
         mcode_image_cache_entry *e = &cache->entries[i];
         if (!e->occupied) {
             if (empty < 0) empty = i;
@@ -651,7 +704,7 @@ const mcode_image_cache_entry *mcode_ui_image_get(mcode_app *app, cui_ctx *ui,
             found = i;
             break;
         }
-        if (e->last_used_frame < lru_frame) {
+        if (e->last_used_frame != frame && e->last_used_frame < lru_frame) {
             lru_frame = e->last_used_frame;
             lru = i;
         }
@@ -659,12 +712,13 @@ const mcode_image_cache_entry *mcode_ui_image_get(mcode_app *app, cui_ctx *ui,
 
     if (found >= 0) {
         mcode_image_cache_entry *e = &cache->entries[found];
+        bool same_frame = (e->last_used_frame == frame);
         e->last_used_frame = frame;
-        if (now - e->checked_mono >= MCODE_IMAGE_STAT_INTERVAL_SEC) {
+        if (!same_frame && now - e->checked_mono >= MCODE_IMAGE_STAT_INTERVAL_SEC) {
             int64_t fsz = 0, msec = 0, mnsec = 0;
             if (!stat_image_file(abs_path, &fsz, &msec, &mnsec)) {
                 if (e->tex) {
-                    cui_image_destroy(ui, e->tex);
+                    cache_retire_texture(cache, ui, e->tex);
                     e->tex = 0;
                 }
                 e->width = 0;
@@ -675,7 +729,7 @@ const mcode_image_cache_entry *mcode_ui_image_get(mcode_app *app, cui_ctx *ui,
                 e->failed = true;
                 e->checked_mono = now;
             } else if (fsz != e->file_size || msec != e->mtime_sec || mnsec != e->mtime_nsec) {
-                cache_entry_load(e, ui, abs_path, fsz, msec, mnsec, now);
+                cache_entry_load(cache, e, ui, abs_path, fsz, msec, mnsec, now);
             } else {
                 e->checked_mono = now;
             }
@@ -683,10 +737,28 @@ const mcode_image_cache_entry *mcode_ui_image_get(mcode_app *app, cui_ctx *ui,
         return (!e->failed && e->tex != 0 && e->width > 0 && e->height > 0) ? e : NULL;
     }
 
-    int slot = (empty >= 0) ? empty : lru;
+    int slot = empty;
+    if (slot < 0) slot = lru;
+    if (slot < 0) {
+        /* Every slot is already referenced in this frame; grow before recycling. */
+        if (cache->entry_cap < 512) {
+            int ncap = cache->entry_cap * 2;
+            if (ncap > 512) ncap = 512;
+            mcode_image_cache_entry *grown = realloc(cache->entries, (size_t)ncap * sizeof *grown);
+            if (grown) {
+                memset(grown + cache->entry_cap, 0,
+                       (size_t)(ncap - cache->entry_cap) * sizeof *grown);
+                slot = cache->entry_cap;
+                cache->entries = grown;
+                cache->entry_cap = ncap;
+            }
+        }
+        if (slot < 0) slot = 0;
+    }
+
     mcode_image_cache_entry *e = &cache->entries[slot];
     if (e->occupied && e->tex) {
-        cui_image_destroy(ui, e->tex);
+        cache_retire_texture(cache, ui, e->tex);
     }
     memset(e, 0, sizeof *e);
     e->occupied = true;
@@ -700,7 +772,7 @@ const mcode_image_cache_entry *mcode_ui_image_get(mcode_app *app, cui_ctx *ui,
         return NULL;
     }
 
-    cache_entry_load(e, ui, abs_path, fsz, msec, mnsec, now);
+    cache_entry_load(cache, e, ui, abs_path, fsz, msec, mnsec, now);
     return (!e->failed && e->tex != 0 && e->width > 0 && e->height > 0) ? e : NULL;
 }
 

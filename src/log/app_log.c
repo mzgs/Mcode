@@ -267,16 +267,6 @@ app_log_level app_log_get_level(void) {
     return level;
 }
 
-void app_log_set_stderr(bool enabled) {
-    log_lock();
-    g_mirror_all_stderr = enabled;
-    log_unlock();
-}
-
-const char *app_log_path(void) {
-    return g_path;
-}
-
 bool app_log_copy_path(char *out, size_t capacity) {
     if (!out || capacity == 0) return false;
     out[0] = '\0';
@@ -560,6 +550,8 @@ static void crash_sigabrt_handler(int sig) {
 void app_log_install_crash_handler(void) {
     log_lock();
     if (!g_crash_handler_installed) {
+        ULONG guarantee = 32768;
+        (void)SetThreadStackGuarantee(&guarantee);
         InterlockedExchange(&g_in_crash, 0);
         g_prev_exception_filter = SetUnhandledExceptionFilter(crash_exception_filter);
         g_prev_sigabrt = signal(SIGABRT, crash_sigabrt_handler);
@@ -694,22 +686,27 @@ static void crash_signal_handler(int sig, siginfo_t *info, void *ucontext) {
     if (fd != STDERR_FILENO) write_all_fd(STDERR_FILENO, buf, pos);
 
 #ifdef APP_LOG_HAVE_EXECINFO
+    /* Guard unwind with alarm() so a loader-lock deadlock cannot hang a crashing process,
+     * and format raw PCs without calling async-signal-unsafe backtrace_symbols_fd(). */
+    (void)alarm(3);
     void *frames[64];
     int nframes = backtrace(frames, 64);
+    (void)alarm(0);
     if (nframes > 0) {
-        char hdr[64];
-        size_t hpos = 0;
-        crash_append_str(hdr, sizeof hdr, &hpos, "Backtrace (");
-        crash_append_int(hdr, sizeof hdr, &hpos, nframes);
-        crash_append_str(hdr, sizeof hdr, &hpos, " frames):\n");
-        if (fd >= 0) {
-            write_all_fd(fd, hdr, hpos);
-            backtrace_symbols_fd(frames, nframes, fd);
+        char bt_buf[2048];
+        size_t bpos = 0;
+        crash_append_str(bt_buf, sizeof bt_buf, &bpos, "Backtrace (");
+        crash_append_int(bt_buf, sizeof bt_buf, &bpos, nframes);
+        crash_append_str(bt_buf, sizeof bt_buf, &bpos, " frames):\n");
+        for (int i = 0; i < nframes; ++i) {
+            crash_append_str(bt_buf, sizeof bt_buf, &bpos, "  #");
+            crash_append_int(bt_buf, sizeof bt_buf, &bpos, i);
+            crash_append_char(bt_buf, sizeof bt_buf, &bpos, ' ');
+            crash_append_hex(bt_buf, sizeof bt_buf, &bpos, (uintptr_t)frames[i], 1);
+            crash_append_char(bt_buf, sizeof bt_buf, &bpos, '\n');
         }
-        if (fd != STDERR_FILENO) {
-            write_all_fd(STDERR_FILENO, hdr, hpos);
-            backtrace_symbols_fd(frames, nframes, STDERR_FILENO);
-        }
+        if (fd >= 0) write_all_fd(fd, bt_buf, bpos);
+        if (fd != STDERR_FILENO) write_all_fd(STDERR_FILENO, bt_buf, bpos);
     }
 #endif
 

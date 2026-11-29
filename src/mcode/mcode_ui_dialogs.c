@@ -4,18 +4,11 @@
 #include <stdio.h>
 #include <string.h>
 
-static bool dialog_contains_icase(const char *hay, const char *needle) {
-    if (!needle || !needle[0]) return true;
-    if (!hay || !hay[0]) return false;
-    for (; *hay; ++hay) {
-        const char *a = hay, *b = needle;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            ++a;
-            ++b;
-        }
-        if (!*b) return true;
+static void dlg_handle_escape(cui_ctx *ui, bool *open) {
+    if (*open && cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
+        *open = false;
+        cui_key_consume(ui, CUI_KEY_ESCAPE);
     }
-    return false;
 }
 
 static void format_join_preview(const char *parent, const char *leaf, char *out, size_t cap) {
@@ -132,8 +125,8 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
                     for (int i = 0; i < app->discovered_repo_count; ++i) {
                         const mcode_discovered_repo *r = &app->discovered_repos[i];
                         if (mcode_store_find_project_by_path(&app->store, r->path)) continue;
-                        if (!dialog_contains_icase(r->name, app->discovered_filter) &&
-                            !dialog_contains_icase(r->path, app->discovered_filter)) {
+                        if (!mcode_ui_contains_icase(r->name, app->discovered_filter) &&
+                            !mcode_ui_contains_icase(r->path, app->discovered_filter)) {
                             continue;
                         }
                         ++shown;
@@ -743,39 +736,66 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
     }
 }
 
-static void draw_discard_all_dialog(mcode_app *app, cui_ctx *ui) {
-    int tracked = app->discard_dialog_tracked_count;
-    int untracked = app->discard_dialog_untracked_count;
-    int total = tracked + untracked;
-    int staged = app->discard_dialog_staged_count;
+static void draw_discard_dialog(mcode_app *app, cui_ctx *ui) {
+    const char *title = "Discard All Changes?###discard-confirm";
+    const char *btn_lbl = "Discard All Changes";
+    const char *btn_icon = CUI_ICON_UNDO_2;
+    char desc[640] = "";
+    const char *warn_desc = "";
 
-    char desc[256];
-    if (tracked > 0 && untracked > 0) {
-        snprintf(desc, sizeof desc,
-                 "Revert %d modified %s and permanently delete %d untracked %s.",
-                 tracked, tracked == 1 ? "file" : "files",
-                 untracked, untracked == 1 ? "file" : "files");
-    } else if (untracked > 0) {
-        snprintf(desc, sizeof desc,
-                 "Permanently delete %d untracked %s.",
-                 untracked, untracked == 1 ? "file" : "files");
+    if (app->discard_dialog_kind == MCODE_DISCARD_FILE) {
+        if (app->discard_dialog_untracked) {
+            title = "Delete Untracked File?###discard-confirm";
+            btn_lbl = "Delete File";
+            btn_icon = CUI_ICON_TRASH_2;
+            warn_desc = "This untracked file will be permanently deleted from disk.";
+        } else {
+            title = "Discard File Changes?###discard-confirm";
+            btn_lbl = "Discard Changes";
+            warn_desc = "All uncommitted changes in this file will be permanently lost.";
+        }
+        snprintf(desc, sizeof desc, "%s", app->discard_dialog_target);
+    } else if (app->discard_dialog_kind == MCODE_DISCARD_STASH) {
+        title = "Drop Stash?###discard-confirm";
+        btn_lbl = "Drop Stash";
+        btn_icon = CUI_ICON_TRASH_2;
+        snprintf(desc, sizeof desc, "Permanently remove %s from the stash list.",
+                 app->discard_dialog_target);
+        warn_desc = "The stashed changes cannot be recovered after dropping.";
     } else {
-        snprintf(desc, sizeof desc,
-                 "Revert uncommitted changes in %d %s.",
-                 total, total == 1 ? "file" : "files");
+        int tracked = app->discard_dialog_tracked_count;
+        int untracked = app->discard_dialog_untracked_count;
+        int total = tracked + untracked;
+        int staged = app->discard_dialog_staged_count;
+
+        if (tracked > 0 && untracked > 0) {
+            snprintf(desc, sizeof desc,
+                     "Revert %d modified %s and permanently delete %d untracked %s.",
+                     tracked, tracked == 1 ? "file" : "files",
+                     untracked, untracked == 1 ? "file" : "files");
+        } else if (untracked > 0) {
+            snprintf(desc, sizeof desc,
+                     "Permanently delete %d untracked %s.",
+                     untracked, untracked == 1 ? "file" : "files");
+        } else {
+            snprintf(desc, sizeof desc,
+                     "Revert uncommitted changes in %d %s.",
+                     total, total == 1 ? "file" : "files");
+        }
+
+        warn_desc = staged > 0
+            ? "Staged changes will remain intact in the index."
+            : (tracked > 0 && untracked > 0)
+                  ? "All unstaged edits and untracked files will be permanently lost."
+                  : (untracked > 0)
+                        ? "These untracked files will be permanently deleted from disk."
+                        : "All unstaged working tree edits will be permanently lost.";
     }
 
-    const char *warn_desc = staged > 0
-        ? "Staged changes will remain intact in the index."
-        : (tracked > 0 && untracked > 0)
-              ? "All unstaged edits and untracked files will be permanently lost."
-              : (untracked > 0)
-                    ? "These untracked files will be permanently deleted from disk."
-                    : "All unstaged working tree edits will be permanently lost.";
-
-    cui_dialog(ui, "Discard All Changes?", &app->discard_dialog_open,
-               .description = desc,
+    cui_dialog(ui, title, &app->discard_dialog_open,
+               .description = desc[0] ? desc : NULL,
                .width = 430) {
+        dlg_handle_escape(ui, &app->discard_dialog_open);
         cui_alert(ui, "This action cannot be undone.",
                   .description = warn_desc,
                   .tone = CUI_TONE_DANGER);
@@ -784,12 +804,76 @@ static void draw_discard_all_dialog(mcode_app *app, cui_ctx *ui) {
             if (cui_button(ui, "Cancel")) {
                 app->discard_dialog_open = false;
             }
-            if (cui_button(ui, "Discard All Changes",
+            if (cui_button(ui, btn_lbl,
                            .variant = CUI_BUTTON_DANGER,
-                           .icon = CUI_ICON_UNDO_2)) {
-                mcode_ui_perform_discard_all(app, ui);
+                           .icon = btn_icon)) {
+                mcode_ui_perform_discard(app, ui);
             }
         }
+    }
+}
+
+static void draw_unsaved_changes_dialog(mcode_app *app, cui_ctx *ui) {
+    char desc[256] = "You have unsaved changes.";
+    int dirty_count = 0;
+
+    if (app->unsaved_dialog_open) {
+        if (app->unsaved_action == MCODE_UNSAVED_CLOSE_TAB) {
+            const mcode_inspector_tab *found = NULL;
+            for (int i = 0; i < app->tab_count; ++i) {
+                if (app->tabs[i].id == app->unsaved_tab_id && app->tabs[i].dirty) {
+                    found = &app->tabs[i];
+                    break;
+                }
+            }
+            if (!found) {
+                app->unsaved_dialog_open = false;
+                app->unsaved_action = MCODE_UNSAVED_NONE;
+            } else {
+                dirty_count = 1;
+                snprintf(desc, sizeof desc, "\"%s\" has unsaved changes.", found->title);
+            }
+        } else {
+            const char *first_title = NULL;
+            for (int i = 0; i < app->tab_count; ++i) {
+                if (app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty) {
+                    if (!first_title) first_title = app->tabs[i].title;
+                    ++dirty_count;
+                }
+            }
+            if (dirty_count == 0) {
+                app->unsaved_dialog_open = false;
+                app->unsaved_action = MCODE_UNSAVED_NONE;
+            } else if (dirty_count == 1) {
+                snprintf(desc, sizeof desc, "\"%s\" has unsaved changes.", first_title);
+            } else {
+                snprintf(desc, sizeof desc, "%d open files have unsaved changes.", dirty_count);
+            }
+        }
+    }
+
+    cui_dialog(ui, "Unsaved Changes###unsaved-confirm", &app->unsaved_dialog_open,
+               .description = desc, .width = 430) {
+        dlg_handle_escape(ui, &app->unsaved_dialog_open);
+        cui_alert(ui, "Your changes will be lost if you don't save them.",
+                  .tone = CUI_TONE_WARNING);
+
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "Cancel")) {
+                app->unsaved_dialog_open = false;
+                app->unsaved_action = MCODE_UNSAVED_NONE;
+            }
+            if (cui_button(ui, "Discard", .variant = CUI_BUTTON_DANGER)) {
+                mcode_ui_finish_unsaved_action(app, ui, false);
+            }
+            if (cui_button(ui, dirty_count > 1 ? "Save All" : "Save",
+                           .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_SAVE)) {
+                mcode_ui_finish_unsaved_action(app, ui, true);
+            }
+        }
+    }
+    if (!app->unsaved_dialog_open) {
+        app->unsaved_action = MCODE_UNSAVED_NONE;
     }
 }
 
@@ -869,13 +953,6 @@ static void draw_image_lightbox_dialog(mcode_app *app, cui_ctx *ui) {
     cui_pop_id(ui);
 }
 
-static void dlg_handle_escape(cui_ctx *ui, bool *open) {
-    if (*open && cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
-        *open = false;
-        cui_key_consume(ui, CUI_KEY_ESCAPE);
-    }
-}
-
 static void dlg_focus_last(cui_ctx *ui, bool *want_focus) {
     cui_id id = cui_last_id(ui);
     if (*want_focus && id != 0) {
@@ -907,7 +984,7 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
 
     cui_dialog(ui, "Git Repository Tools", &app->git_tools_open,
                .description = short_wd[0] ? short_wd : NULL, .width = 620) {
-        dlg_handle_escape(ui, &app->git_tools_open);
+        if (!app->discard_dialog_open) dlg_handle_escape(ui, &app->git_tools_open);
         static const char *const tabs[] = { "Branches", "Stashes", "History", "Worktrees" };
         cui_segmented(ui, "git-tools-tabs", tabs, 4, &app->git_tools_tab, .full_width = true);
         if (app->git_tools_err[0]) cui_alert(ui, app->git_tools_err, .tone = CUI_TONE_DANGER);
@@ -1020,8 +1097,7 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
                 bool ok = mcode_git_stash_apply(wd, stash_ref, err, sizeof err);
                 git_tools_finish(app, ui, ok, err, "Could not apply stash.", "Applied stash.", CUI_TONE_SUCCESS, false, true);
             } else if (stash_op == 3 && stash_ref[0]) {
-                bool ok = mcode_git_stash_drop(wd, stash_ref, err, sizeof err);
-                git_tools_finish(app, ui, ok, err, "Could not drop stash.", NULL, CUI_TONE_INFO, true, false);
+                mcode_ui_open_drop_stash_dialog(app, wd, stash_ref);
             }
         } else if (app->git_tools_tab == 2) {
             char open_hash[64] = "", open_subj[256] = "";
@@ -1152,6 +1228,7 @@ static void draw_fs_modal_dialog(mcode_app *app, cui_ctx *ui) {
                 if (ok) {
                     for (int t = 0; t < app->tab_count; ++t) {
                         if (app->tabs[t].kind == MCODE_TAB_FILE &&
+                            strcmp(app->tabs[t].workdir, app->fs_modal_workdir) == 0 &&
                             strcmp(app->tabs[t].rel_path, app->fs_modal_target) == 0) {
                             snprintf(app->tabs[t].rel_path, sizeof app->tabs[t].rel_path, "%s", app->fs_modal_input);
                             const char *b = strrchr(app->fs_modal_input, '/');
@@ -1166,6 +1243,7 @@ static void draw_fs_modal_dialog(mcode_app *app, cui_ctx *ui) {
                 if (ok) {
                     for (int t = app->tab_count - 1; t >= 0; --t) {
                         if (app->tabs[t].kind == MCODE_TAB_FILE &&
+                            strcmp(app->tabs[t].workdir, app->fs_modal_workdir) == 0 &&
                             strcmp(app->tabs[t].rel_path, app->fs_modal_target) == 0) {
                             mcode_ui_close_inspector_tab(app, t);
                         }
@@ -1343,7 +1421,8 @@ void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui) {
     draw_new_thread_dialog(app, ui);
     draw_git_dialog(app, ui);
     draw_project_actions_dialog(app, ui);
-    draw_discard_all_dialog(app, ui);
+    draw_discard_dialog(app, ui);
+    draw_unsaved_changes_dialog(app, ui);
     draw_image_lightbox_dialog(app, ui);
     draw_git_tools_dialog(app, ui);
     draw_fs_modal_dialog(app, ui);

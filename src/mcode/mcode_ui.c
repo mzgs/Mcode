@@ -86,36 +86,6 @@ void mcode_ui_draw_provider_icon(mcode_app *app, cui_ctx *ui, app_agent_kind age
     }
 }
 
-void mcode_ui_load_selected_diff(mcode_thread *thread) {
-    if (!thread) return;
-    if (thread->diff_file_count <= 0) {
-        thread->selected_diff_file = -1;
-        free(thread->diff_old_text);
-        thread->diff_old_text = NULL;
-        free(thread->diff_new_text);
-        thread->diff_new_text = NULL;
-        thread->diff_loaded_path[0] = '\0';
-        return;
-    }
-    if (thread->selected_diff_file < 0 || thread->selected_diff_file >= thread->diff_file_count) {
-        thread->selected_diff_file = 0;
-    }
-    const mcode_diff_file *f = &thread->diff_files[thread->selected_diff_file];
-    char *old_t = NULL;
-    char *new_t = NULL;
-    if (mcode_git_load_file_diff(thread->workdir, f, &old_t, &new_t)) {
-        free(thread->diff_old_text);
-        free(thread->diff_new_text);
-        thread->diff_old_text = old_t;
-        thread->diff_new_text = new_t;
-        snprintf(thread->diff_loaded_path, sizeof thread->diff_loaded_path, "%s", f->path);
-        thread->diff_change_idx = 0;
-    } else {
-        free(old_t);
-        free(new_t);
-    }
-}
-
 void mcode_ui_refresh_thread_diff(mcode_thread *thread) {
     if (!thread || !thread->workdir[0]) return;
     char prev_path[512] = "";
@@ -144,7 +114,6 @@ void mcode_ui_refresh_thread_diff(mcode_thread *thread) {
         }
     }
     thread->selected_diff_file = next_sel;
-    mcode_ui_load_selected_diff(thread);
 }
 
 static void resolve_active_project_root(mcode_app *app, const char **out_root,
@@ -212,14 +181,16 @@ static void populate_diff_tab(mcode_inspector_tab *tab, const char *workdir,
 
 void mcode_ui_load_workspace_diff(mcode_app *app) {
     if (!app) return;
-    if (app->git_file_count <= 0 || !app->git_workdir[0]) {
+    if (!app->git_workdir[0]) {
         app->git_selected_idx = -1;
         return;
     }
-    if (app->git_selected_idx < 0 || app->git_selected_idx >= app->git_file_count) {
+    if (app->git_file_count <= 0) {
+        app->git_selected_idx = -1;
+    } else if (app->git_selected_idx < 0 || app->git_selected_idx >= app->git_file_count) {
         app->git_selected_idx = 0;
     }
-    /* Refresh any open diff tabs that belong to this workdir */
+    /* Refresh or close any open diff tabs that belong to this workdir */
     for (int t = app->tab_count - 1; t >= 0; --t) {
         mcode_inspector_tab *tab = &app->tabs[t];
         if (tab->kind != MCODE_TAB_DIFF) continue;
@@ -402,26 +373,78 @@ void mcode_ui_open_discard_all_dialog(mcode_app *app, const char *workdir) {
         }
     }
     if (tracked + untracked == 0) return;
+    app->discard_dialog_kind = MCODE_DISCARD_ALL;
     snprintf(app->discard_dialog_workdir, sizeof app->discard_dialog_workdir, "%s", workdir);
+    app->discard_dialog_target[0] = '\0';
+    app->discard_dialog_untracked = false;
     app->discard_dialog_tracked_count = tracked;
     app->discard_dialog_untracked_count = untracked;
     app->discard_dialog_staged_count = staged;
     app->discard_dialog_open = true;
 }
 
-void mcode_ui_perform_discard_all(mcode_app *app, cui_ctx *ui) {
+void mcode_ui_open_discard_file_dialog(mcode_app *app, const char *workdir,
+                                       const char *rel_path, bool untracked) {
+    if (!app || !workdir || !workdir[0] || !rel_path || !rel_path[0]) return;
+    app->discard_dialog_kind = MCODE_DISCARD_FILE;
+    snprintf(app->discard_dialog_workdir, sizeof app->discard_dialog_workdir, "%s", workdir);
+    snprintf(app->discard_dialog_target, sizeof app->discard_dialog_target, "%s", rel_path);
+    app->discard_dialog_untracked = untracked;
+    app->discard_dialog_tracked_count = untracked ? 0 : 1;
+    app->discard_dialog_untracked_count = untracked ? 1 : 0;
+    app->discard_dialog_staged_count = 0;
+    app->discard_dialog_open = true;
+}
+
+void mcode_ui_open_drop_stash_dialog(mcode_app *app, const char *workdir, const char *stash_ref) {
+    if (!app || !workdir || !workdir[0] || !stash_ref || !stash_ref[0]) return;
+    app->discard_dialog_kind = MCODE_DISCARD_STASH;
+    snprintf(app->discard_dialog_workdir, sizeof app->discard_dialog_workdir, "%s", workdir);
+    snprintf(app->discard_dialog_target, sizeof app->discard_dialog_target, "%s", stash_ref);
+    app->discard_dialog_untracked = false;
+    app->discard_dialog_tracked_count = 0;
+    app->discard_dialog_untracked_count = 0;
+    app->discard_dialog_staged_count = 0;
+    app->discard_dialog_open = true;
+}
+
+void mcode_ui_perform_discard(mcode_app *app, cui_ctx *ui) {
     if (!app || !app->discard_dialog_workdir[0]) {
         if (app) app->discard_dialog_open = false;
         return;
     }
 
+    mcode_discard_kind kind = app->discard_dialog_kind;
     char workdir[MCODE_PATH_MAX];
+    char target[512];
     snprintf(workdir, sizeof workdir, "%s", app->discard_dialog_workdir);
+    snprintf(target, sizeof target, "%s", app->discard_dialog_target);
+    bool untracked = app->discard_dialog_untracked;
     int staged_before = app->discard_dialog_staged_count;
 
     char err[256] = "";
-    bool ok = mcode_git_discard_all(workdir, err, sizeof err);
     app->discard_dialog_open = false;
+
+    if (kind == MCODE_DISCARD_STASH) {
+        bool ok = mcode_git_stash_drop(workdir, target, err, sizeof err);
+        if (ok) {
+            app->git_tools_err[0] = '\0';
+            mcode_ui_refresh_git_tools(app);
+            if (ui) app_chrome_notify(app->chrome, ui, "Dropped stash.", CUI_TONE_INFO);
+        } else {
+            snprintf(app->git_tools_err, sizeof app->git_tools_err, "%s",
+                     err[0] ? err : "Could not drop stash.");
+            if (ui) {
+                app_chrome_notify(app->chrome, ui, err[0] ? err : "Could not drop stash.",
+                                  CUI_TONE_DANGER);
+            }
+        }
+        return;
+    }
+
+    bool ok = (kind == MCODE_DISCARD_FILE)
+        ? mcode_git_discard_file(workdir, target, untracked, err, sizeof err)
+        : mcode_git_discard_all(workdir, err, sizeof err);
 
     if (ok) {
         mcode_project *p = mcode_store_find_project_by_path(&app->store, workdir);
@@ -437,15 +460,17 @@ void mcode_ui_perform_discard_all(mcode_app *app, cui_ctx *ui) {
         }
         for (int t = app->tab_count - 1; t >= 0; --t) {
             mcode_inspector_tab *tab = &app->tabs[t];
-            if (tab->kind == MCODE_TAB_FILE && strcmp(tab->workdir, workdir) == 0 && !tab->dirty) {
+            if (tab->kind == MCODE_TAB_FILE && strcmp(tab->workdir, workdir) == 0 && !tab->dirty &&
+                (kind == MCODE_DISCARD_ALL || strcmp(tab->rel_path, target) == 0)) {
                 mcode_ui_reload_inspector_tab(app, NULL, t);
             }
         }
         if (ui) {
-            app_chrome_notify(app->chrome, ui,
-                              staged_before > 0 ? "Discarded all unstaged changes."
-                                                : "Discarded all changes.",
-                              CUI_TONE_INFO);
+            const char *msg = (kind == MCODE_DISCARD_FILE)
+                ? (untracked ? "Deleted untracked file." : "Discarded file changes.")
+                : (staged_before > 0 ? "Discarded all unstaged changes."
+                                     : "Discarded all changes.");
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
         }
     } else {
         mcode_ui_refresh_workspace_git(app);
@@ -455,15 +480,6 @@ void mcode_ui_perform_discard_all(mcode_app *app, cui_ctx *ui) {
                               CUI_TONE_DANGER);
         }
     }
-}
-
-void mcode_ui_refresh_file_tree(mcode_app *app) {
-    if (!app) return;
-    const char *root = NULL;
-    bool is_git = false;
-    resolve_active_project_root(app, &root, &is_git);
-    mcode_file_tree_refresh(&app->file_tree, root, is_git, app->git_files, app->git_file_count);
-    mcode_ui_invalidate_project_file_cache(app);
 }
 
 void mcode_ui_invalidate_project_file_cache(mcode_app *app) {
@@ -504,6 +520,47 @@ void mcode_ui_close_inspector_tab(mcode_app *app, int tab_idx) {
     }
 }
 
+static bool has_dirty_inspector_tabs(const mcode_app *app) {
+    if (!app) return false;
+    for (int i = 0; i < app->tab_count; ++i) {
+        if (app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty) return true;
+    }
+    return false;
+}
+
+static int find_inspector_tab_by_id(const mcode_app *app, int tab_id) {
+    if (!app || tab_id <= 0) return -1;
+    for (int i = 0; i < app->tab_count; ++i) {
+        if (app->tabs[i].id == tab_id) return i;
+    }
+    return -1;
+}
+
+static void close_clean_inspector_tabs(mcode_app *app) {
+    if (!app) return;
+    for (int i = app->tab_count - 1; i >= 0; --i) {
+        if (!(app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty)) {
+            mcode_ui_close_inspector_tab(app, i);
+        }
+    }
+    app->active_tab = -1;
+}
+
+bool mcode_ui_request_close_tab(mcode_app *app, int tab_idx) {
+    if (!app || tab_idx < 0 || tab_idx >= app->tab_count) return false;
+    const mcode_inspector_tab *tab = &app->tabs[tab_idx];
+    if (tab->kind == MCODE_TAB_FILE && tab->dirty) {
+        app->unsaved_action = MCODE_UNSAVED_CLOSE_TAB;
+        app->unsaved_tab_id = tab->id;
+        app->unsaved_nav_idx = -1;
+        app->unsaved_target_id[0] = '\0';
+        app->unsaved_dialog_open = true;
+        return false;
+    }
+    mcode_ui_close_inspector_tab(app, tab_idx);
+    return true;
+}
+
 void mcode_ui_close_inspector(mcode_app *app) {
     if (!app) return;
     for (int i = 0; i < app->tab_count; ++i) {
@@ -513,12 +570,19 @@ void mcode_ui_close_inspector(mcode_app *app) {
     app->active_tab = -1;
 }
 
-static int alloc_or_evict_inspector_tab(mcode_app *app) {
+static int alloc_or_evict_inspector_tab(mcode_app *app, cui_ctx *ui) {
     if (app->tab_count >= MCODE_MAX_INSPECTOR_TABS) {
-        /* Evict oldest non-dirty tab if full, else oldest tab */
-        int evict = 0;
+        int evict = -1;
         for (int i = 0; i < app->tab_count; ++i) {
             if (!app->tabs[i].dirty) { evict = i; break; }
+        }
+        if (evict < 0) {
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  "All open tabs have unsaved changes. Save or close a tab first.",
+                                  CUI_TONE_WARNING);
+            }
+            return -1;
         }
         mcode_ui_close_inspector_tab(app, evict);
     }
@@ -545,7 +609,8 @@ void mcode_ui_open_diff_file(mcode_app *app, int file_idx) {
         }
     }
 
-    int idx = alloc_or_evict_inspector_tab(app);
+    int idx = alloc_or_evict_inspector_tab(app, NULL);
+    if (idx < 0) return;
     mcode_inspector_tab *tab = &app->tabs[idx];
     tab->kind = MCODE_TAB_DIFF;
     populate_diff_tab(tab, app->git_workdir, f);
@@ -611,7 +676,8 @@ void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_pa
         }
     }
 
-    int idx = alloc_or_evict_inspector_tab(app);
+    int idx = alloc_or_evict_inspector_tab(app, ui);
+    if (idx < 0) return;
     mcode_inspector_tab *tab = &app->tabs[idx];
     tab->kind = MCODE_TAB_FILE;
     if (!load_file_into_tab(tab, root_path, rel_path)) {
@@ -640,7 +706,11 @@ void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
         if (ui) app_chrome_notify(app->chrome, ui, "Could not load commit diff.", CUI_TONE_DANGER);
         return;
     }
-    int idx = alloc_or_evict_inspector_tab(app);
+    int idx = alloc_or_evict_inspector_tab(app, ui);
+    if (idx < 0) {
+        free(patch);
+        return;
+    }
     mcode_inspector_tab *tab = &app->tabs[idx];
     tab->kind = MCODE_TAB_COMMIT;
     snprintf(tab->workdir, sizeof tab->workdir, "%s", workdir);
@@ -657,6 +727,8 @@ bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) {
     if (!app || tab_idx < 0 || tab_idx >= app->tab_count) return false;
     mcode_inspector_tab *tab = &app->tabs[tab_idx];
     if (tab->kind != MCODE_TAB_FILE || tab->is_binary || tab->truncated || !tab->text) return false;
+    char saved_title[128];
+    snprintf(saved_title, sizeof saved_title, "%s", tab->title);
     char err[256] = "";
     if (!mcode_file_write(tab->workdir, tab->rel_path, tab->text, strlen(tab->text),
                           err, sizeof err)) {
@@ -668,7 +740,7 @@ bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) {
     mcode_ui_refresh_workspace_git(app);
     if (ui) {
         char msg[192];
-        snprintf(msg, sizeof msg, "Saved %s", tab->title);
+        snprintf(msg, sizeof msg, "Saved %s", saved_title);
         app_chrome_notify(app->chrome, ui, msg, CUI_TONE_SUCCESS);
     }
     return true;
@@ -749,6 +821,14 @@ static void nav_history_jump(mcode_app *app, cui_ctx *ui, int target_idx) {
     char target_id[MCODE_ID_MAX];
     snprintf(target_id, sizeof target_id, "%s", app->nav_history[target_idx]);
     bool was_selected = (strcmp(app->store.selected_thread_id, target_id) == 0);
+    if (!was_selected && has_dirty_inspector_tabs(app)) {
+        app->unsaved_action = MCODE_UNSAVED_NAV_JUMP;
+        app->unsaved_tab_id = 0;
+        app->unsaved_nav_idx = target_idx;
+        app->unsaved_target_id[0] = '\0';
+        app->unsaved_dialog_open = true;
+        return;
+    }
     discard_draft_threads(app, target_id);
     mcode_thread *t = mcode_store_find_thread(&app->store, target_id);
     if (!t) return;
@@ -770,6 +850,14 @@ void mcode_ui_select_thread(mcode_app *app, const char *thread_id) {
     char target_id[MCODE_ID_MAX];
     snprintf(target_id, sizeof target_id, "%s", thread_id);
     bool was_selected = (strcmp(app->store.selected_thread_id, target_id) == 0);
+    if (!was_selected && has_dirty_inspector_tabs(app)) {
+        app->unsaved_action = MCODE_UNSAVED_SELECT_THREAD;
+        app->unsaved_tab_id = 0;
+        app->unsaved_nav_idx = -1;
+        snprintf(app->unsaved_target_id, sizeof app->unsaved_target_id, "%s", target_id);
+        app->unsaved_dialog_open = true;
+        return;
+    }
     discard_draft_threads(app, target_id);
     mcode_thread *t = mcode_store_find_thread(&app->store, target_id);
     if (!t) return;
@@ -784,6 +872,53 @@ void mcode_ui_select_thread(mcode_app *app, const char *thread_id) {
     mcode_ui_close_inspector(app);
     mcode_ui_refresh_workspace_git(app);
     if (!t->is_draft) mcode_ui_mark_dirty(app);
+}
+
+void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first) {
+    if (!app) return;
+    mcode_unsaved_action act = app->unsaved_action;
+    int tab_id = app->unsaved_tab_id;
+    int nav_idx = app->unsaved_nav_idx;
+    char target_id[MCODE_ID_MAX];
+    snprintf(target_id, sizeof target_id, "%s", app->unsaved_target_id);
+    app->unsaved_dialog_open = false;
+    app->unsaved_action = MCODE_UNSAVED_NONE;
+
+    if (act == MCODE_UNSAVED_CLOSE_TAB) {
+        int idx = find_inspector_tab_by_id(app, tab_id);
+        if (idx < 0) return;
+        if (save_first) {
+            if (!mcode_ui_save_inspector_tab(app, ui, idx)) return;
+            idx = find_inspector_tab_by_id(app, tab_id);
+            if (idx < 0) return;
+        }
+        mcode_ui_close_inspector_tab(app, idx);
+        return;
+    }
+
+    if (save_first) {
+        for (;;) {
+            int dirty_idx = -1;
+            for (int i = 0; i < app->tab_count; ++i) {
+                if (app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty) {
+                    dirty_idx = i;
+                    break;
+                }
+            }
+            if (dirty_idx < 0) break;
+            if (!mcode_ui_save_inspector_tab(app, ui, dirty_idx)) return;
+        }
+    }
+
+    mcode_ui_close_inspector(app);
+    if (act == MCODE_UNSAVED_SELECT_THREAD && target_id[0]) {
+        mcode_ui_select_thread(app, target_id);
+    } else if (act == MCODE_UNSAVED_NAV_JUMP && nav_idx >= 0) {
+        nav_history_jump(app, ui, nav_idx);
+    } else if (act == MCODE_UNSAVED_QUICK_NEW_THREAD && target_id[0]) {
+        mcode_project *p = mcode_store_find_project(&app->store, target_id);
+        if (p) mcode_ui_quick_new_thread(app, ui, p);
+    }
 }
 
 static void append_shell_quoted(mcode_str *out, const char *s) {
@@ -841,12 +976,6 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
     cui_vterm_write(term, line.data, line.len);
     mcode_str_free(&line);
     if (ui) cui_request_redraw(ui);
-}
-
-void mcode_ui_stop_terminal(mcode_app *app) {
-    cui_vterm_session *term = mcode_ui_active_terminal(app);
-    if (!term || !cui_vterm_is_running(term)) return;
-    cui_vterm_write(term, "\x03", 1);
 }
 
 void mcode_ui_refresh_discovered_repos(mcode_app *app) {
@@ -970,7 +1099,7 @@ void mcode_ui_remove_project(mcode_app *app, cui_ctx *ui, const char *project_id
         app->rename_project_open = false;
     }
 
-    mcode_ui_close_inspector(app);
+    close_clean_inspector_tabs(app);
     mcode_ui_refresh_workspace_git(app);
     mcode_ui_refresh_discovered_repos(app);
     mcode_ui_mark_dirty(app);
@@ -1199,7 +1328,7 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
         proj->collapsed = false;
         snprintf(app->store.selected_project_id, sizeof app->store.selected_project_id,
                  "%s", proj->id);
-        mcode_ui_close_inspector(app);
+        close_clean_inspector_tabs(app);
         mcode_ui_refresh_workspace_git(app);
         mcode_ui_focus_composer(app, ui);
     }
@@ -1219,9 +1348,17 @@ mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_proje
         proj->collapsed = false;
         snprintf(app->store.selected_project_id, sizeof app->store.selected_project_id,
                  "%s", proj->id);
-        mcode_ui_close_inspector(app);
+        app->active_tab = -1;
         mcode_ui_focus_composer(app, ui);
         return sel;
+    }
+    if (has_dirty_inspector_tabs(app)) {
+        app->unsaved_action = MCODE_UNSAVED_QUICK_NEW_THREAD;
+        app->unsaved_tab_id = 0;
+        app->unsaved_nav_idx = -1;
+        snprintf(app->unsaved_target_id, sizeof app->unsaved_target_id, "%s", proj->id);
+        app->unsaved_dialog_open = true;
+        return NULL;
     }
     const app_settings *s = app_chrome_settings(app->chrome);
     bool auto_app = s ? s->mcode.auto_approve_permissions : false;
@@ -1252,7 +1389,7 @@ void mcode_ui_open_new_thread_dialog(mcode_app *app, const mcode_project *proj) 
     app->new_thread_open = true;
 }
 
-static bool prompt_is_blank(const char *s) {
+bool mcode_ui_str_is_blank(const char *s) {
     if (!s) return true;
     while (*s) {
         if (!isspace((unsigned char)*s)) return false;
@@ -1265,7 +1402,7 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                               const char *prompt,
                               const char *const *images, int image_count,
                               bool is_steer) {
-    bool blank_text = prompt_is_blank(prompt);
+    bool blank_text = mcode_ui_str_is_blank(prompt);
     bool has_imgs = (images && image_count > 0);
     if (!app || !thread || (blank_text && !has_imgs)) return false;
     if (thread->active_run) return false;
@@ -1361,13 +1498,9 @@ void mcode_ui_send_prompt_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     (void)start_thread_turn(app, ui, thread, prompt, images, image_count, false);
 }
 
-void mcode_ui_send_prompt(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt) {
-    mcode_ui_send_prompt_ex(app, ui, thread, prompt, NULL, 0);
-}
-
 void mcode_ui_queue_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                const char *prompt, const char *const *images, int image_count) {
-    bool blank_text = prompt_is_blank(prompt);
+    bool blank_text = mcode_ui_str_is_blank(prompt);
     bool has_imgs = (images && image_count > 0);
     if (!app || !thread || (blank_text && !has_imgs)) return;
     if (!thread->active_run && !thread->queue_paused && thread->queued_count == 0) {
@@ -1383,13 +1516,9 @@ void mcode_ui_queue_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
     }
 }
 
-void mcode_ui_queue_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt) {
-    mcode_ui_queue_message_ex(app, ui, thread, prompt, NULL, 0);
-}
-
 void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                const char *prompt, const char *const *images, int image_count) {
-    bool blank_text = prompt_is_blank(prompt);
+    bool blank_text = mcode_ui_str_is_blank(prompt);
     bool has_imgs = (images && image_count > 0);
     if (!app || !thread || (blank_text && !has_imgs)) return;
     if (!prompt) prompt = "";
@@ -1446,10 +1575,6 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
     }
 }
 
-void mcode_ui_steer_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt) {
-    mcode_ui_steer_message_ex(app, ui, thread, prompt, NULL, 0);
-}
-
 void mcode_ui_steer_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int index) {
     if (!app || !thread || index < 0 || index >= thread->queued_count) return;
     char *copy = strdup(mcode_str_cstr(&thread->queued_msgs[index].text));
@@ -1477,7 +1602,7 @@ void mcode_ui_send_next_queued(mcode_app *app, cui_ctx *ui, mcode_thread *thread
     mcode_str_init(&next);
     mcode_image_list_init(&next_imgs);
     if (mcode_thread_queue_pop_front_ex(thread, &next, &next_imgs) &&
-        (!prompt_is_blank(mcode_str_cstr(&next)) || next_imgs.count > 0)) {
+        (!mcode_ui_str_is_blank(mcode_str_cstr(&next)) || next_imgs.count > 0)) {
         if (!start_thread_turn(app, ui, thread, mcode_str_cstr(&next),
                                (const char *const *)next_imgs.items, next_imgs.count, false)) {
             /* Put it back at the front if the CLI failed to launch */
@@ -1536,6 +1661,7 @@ void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id) 
     if (!app || !thread_id) return;
     mcode_thread *t = mcode_store_find_thread(&app->store, thread_id);
     if (!t) return;
+    bool was_selected = (strcmp(app->store.selected_thread_id, thread_id) == 0);
     if (t->active_run) {
         mcode_agent_destroy(t->active_run);
         t->active_run = NULL;
@@ -1552,8 +1678,13 @@ void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id) 
     }
     mcode_store_delete_thread_file(app->state_path, thread_id);
     mcode_store_remove_thread(&app->store, thread_id);
-    mcode_thread *next = mcode_store_selected_thread(&app->store);
-    if (next) mcode_ui_refresh_thread_diff(next);
+    if (was_selected) {
+        close_clean_inspector_tabs(app);
+        mcode_ui_refresh_workspace_git(app);
+    } else {
+        mcode_thread *next = mcode_store_selected_thread(&app->store);
+        if (next) mcode_ui_refresh_thread_diff(next);
+    }
     mcode_ui_mark_dirty(app);
     if (ui) {
         app_chrome_notify(app->chrome, ui,
@@ -1877,7 +2008,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
 
             /* Dispatch pending steer redirect immediately (ahead of queued messages). */
             if (!was_stopped && t->steer_pending &&
-                (!prompt_is_blank(mcode_str_cstr(&t->pending_steer)) ||
+                (!mcode_ui_str_is_blank(mcode_str_cstr(&t->pending_steer)) ||
                  t->pending_steer_images.count > 0)) {
                 char *steer_prompt = strdup(mcode_str_cstr(&t->pending_steer));
                 mcode_image_list steer_imgs;
@@ -1905,7 +2036,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                 mcode_str_init(&next_msg);
                 mcode_image_list_init(&next_imgs);
                 if (mcode_thread_queue_pop_front_ex(t, &next_msg, &next_imgs) &&
-                    (!prompt_is_blank(mcode_str_cstr(&next_msg)) || next_imgs.count > 0)) {
+                    (!mcode_ui_str_is_blank(mcode_str_cstr(&next_msg)) || next_imgs.count > 0)) {
                     if (!start_thread_turn(app, ui, t, mcode_str_cstr(&next_msg),
                                            (const char *const *)next_imgs.items,
                                            next_imgs.count, false)) {
@@ -2494,17 +2625,17 @@ static void draw_topbar_left_controls(mcode_app *app, cui_ctx *ui, bool fill_wid
 }
 
 static bool draw_actions_pop_item(cui_ctx *ui, const char *id, const char *icon,
-                                  const char *label, const char *shortcut, bool danger) {
+                                  const char *label, const char *shortcut, bool disabled) {
     cui_id cid = cui_make_id(ui, id);
     cui_rect r = cui_get_rect(ui, cid);
     cui_vec2 mp = cui_mouse_pos(ui);
-    bool hov = r.w > 0.0f && mp.x >= r.x && mp.x <= r.x + r.w &&
+    bool hov = !disabled && r.w > 0.0f && mp.x >= r.x && mp.x <= r.x + r.w &&
                mp.y >= r.y && mp.y <= r.y + r.h;
     cui_color bg = hov
-        ? cui_alpha(cui_color_of(ui, danger ? CUI_COLOR_DANGER : CUI_COLOR_FOREGROUND), 0.08f)
+        ? cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), 0.08f)
         : CUI_RGBA(0x00000001u);
-    cui_color fg = danger ? CUI_COLOR_DANGER : CUI_COLOR_FOREGROUND;
-    cui_color ic = danger ? CUI_COLOR_DANGER : CUI_COLOR_TEXT_SECONDARY;
+    cui_color fg = disabled ? CUI_COLOR_TEXT_MUTED : CUI_COLOR_FOREGROUND;
+    cui_color ic = disabled ? CUI_COLOR_TEXT_MUTED : CUI_COLOR_TEXT_SECONDARY;
 
     bool clicked = cui_card_begin(ui, &(cui_card_opts){
         .id = id,
@@ -2514,7 +2645,7 @@ static bool draw_actions_pop_item(cui_ctx *ui, const char *id, const char *icon,
         .pad_x = 9,
         .pad_y = 6,
         .gap = 8,
-        .hoverable = true,
+        .hoverable = !disabled,
         .border = -1.0f,
         .radius = 6,
         .bg = bg,
@@ -2527,7 +2658,7 @@ static bool draw_actions_pop_item(cui_ctx *ui, const char *id, const char *icon,
         cui_text(ui, shortcut, .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
     }
     cui_card_end(ui);
-    return clicked;
+    return !disabled && clicked;
 }
 
 static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
@@ -2816,6 +2947,7 @@ static void draw_center_workspace_body(mcode_app *app, cui_ctx *ui, mcode_thread
                   .width = CUI_FILL, .height = CUI_FILL) {
             mcode_ui_draw_workspace_main(app, ui, thread);
             cui_split_next(ui);
+            thread = mcode_store_selected_thread(&app->store);
             mcode_ui_draw_terminal(app, ui, thread);
         }
     } else {
@@ -2840,6 +2972,7 @@ static void draw_workspace_area(mcode_app *app, cui_ctx *ui, mcode_thread *threa
                        .bg = sidebar_bg, .gap = 0) {
                 thread = mcode_store_selected_thread(&app->store);
                 draw_topbar_right_controls(app, ui, thread, true);
+                thread = mcode_store_selected_thread(&app->store);
                 mcode_ui_draw_diff(app, ui, thread);
             }
         }
@@ -2858,8 +2991,10 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
            app->new_thread_open ||
            app->git_dialog_open ||
            app->discard_dialog_open ||
+           app->unsaved_dialog_open ||
            app->actions_dialog_open ||
            app->rename_project_open ||
+           app->image_lightbox_open ||
            app->git_tools_open ||
            app->fs_modal_open ||
            app->quick_open_open ||
@@ -2869,6 +3004,7 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
 
 void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     if (!app || !ui) return;
+    mcode_ui_images_begin_frame(app, ui);
     int running_count = 0;
     poll_background_work(app, ui, &running_count);
     mcode_ui_keep_thread_scrolls_alive(app, ui);
@@ -3304,7 +3440,7 @@ void mcode_app_action_find_in_chat(cui_ctx *ui, void *user) {
 void mcode_app_action_close_tab(cui_ctx *ui, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app || app->active_tab < 0) return;
-    mcode_ui_close_inspector_tab(app, app->active_tab);
+    mcode_ui_request_close_tab(app, app->active_tab);
     if (ui) cui_request_redraw(ui);
 }
 

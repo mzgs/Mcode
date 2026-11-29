@@ -966,10 +966,6 @@ static void draw_bar_provider_segment(mcode_app *app, cui_ctx *ui, app_agent_kin
 void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     if (!app || !ui) return;
 
-    int64_t now_epoch = mcode_now_epoch();
-    usage_snapshot snap;
-    compute_usage_snapshot(app, thread, now_epoch, &snap);
-
     cui_vec2 vp = cui_viewport_size(ui);
     float vw = vp.x > 0.0f ? vp.x : 1280.0f;
 
@@ -1037,6 +1033,9 @@ void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *threa
 
     cui_popover(ui, "mcode-usage-pop", .placement = CUI_PLACE_TOP_START,
                 .width = 412, .pad = 12, .gap = 8) {
+        int64_t now_epoch = mcode_now_epoch();
+        usage_snapshot snap;
+        compute_usage_snapshot(app, thread, now_epoch, &snap);
         draw_usage_popover_body(app, ui, thread, &snap, now_epoch);
     }
 

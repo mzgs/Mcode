@@ -12,6 +12,8 @@
 #include <process.h>
 #define getpid _getpid
 #else
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -56,6 +58,61 @@ int main(void) {
     FILE *f1 = fopen(rot, "rb");
     CHECK(f1 != NULL);
     if (f1) fclose(f1);
+
+    /* Level filtering: INFO filtered out when threshold is WARN */
+    (void)remove(path);
+    (void)remove(rot);
+    CHECK(app_log_init(path, 65536));
+    app_log_set_level(APP_LOG_WARN);
+    app_log_info("filtered_info_marker");
+    app_log_warn("visible_warn_marker");
+    app_log_shutdown();
+    {
+        FILE *f = fopen(path, "rb");
+        CHECK(f != NULL);
+        if (f) {
+            char buf[2048] = "";
+            size_t n = fread(buf, 1, sizeof buf - 1, f);
+            buf[n] = '\0';
+            fclose(f);
+            CHECK(strstr(buf, "filtered_info_marker") == NULL);
+            CHECK(strstr(buf, "visible_warn_marker") != NULL);
+        }
+    }
+
+#ifndef _WIN32
+    /* Crash handler writes async-signal-safe FATAL + hex backtrace without deadlocking */
+    {
+        char cpath[1024];
+        snprintf(cpath, sizeof cpath, "%s/mcode-crash-test-%d.log", tmp, (int)getpid());
+        (void)remove(cpath);
+        pid_t pid = fork();
+        if (pid == 0) {
+            app_log_init(cpath, 65536);
+            app_log_install_crash_handler();
+            raise(SIGABRT);
+            _exit(0);
+        }
+        CHECK(pid > 0);
+        if (pid > 0) {
+            int st = 0;
+            CHECK(waitpid(pid, &st, 0) == pid);
+            CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT);
+            FILE *cf = fopen(cpath, "rb");
+            CHECK(cf != NULL);
+            if (cf) {
+                char buf[4096] = "";
+                size_t n = fread(buf, 1, sizeof buf - 1, cf);
+                buf[n] = '\0';
+                fclose(cf);
+                CHECK(strstr(buf, "[FATAL] Crash in") != NULL);
+                CHECK(strstr(buf, "SIGABRT") != NULL);
+                CHECK(strstr(buf, "0x") != NULL);
+            }
+        }
+        (void)remove(cpath);
+    }
+#endif
 
     (void)remove(path);
     (void)remove(rot);

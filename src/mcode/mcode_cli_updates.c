@@ -383,6 +383,7 @@ static bool run_version_probe(mcode_cli_check_job *job, char *ver_out, size_t ve
         if (!timed_out && (mcode_now_mono() - started) > 5.0) {
             timed_out = true;
             mcode_proc_kill(proc);
+            break;
         }
         sleep_short_ms(15);
     }
@@ -639,24 +640,18 @@ void mcode_cli_updates_init(mcode_cli_updates *u) {
 
 void mcode_cli_updates_begin_shutdown(mcode_cli_updates *u) {
     if (!u || !u->initialized) return;
-    mcode_proc *procs_to_kill[APP_AGENT_COUNT * 2];
-    int kill_count = 0;
-
+    /* Kill while holding u->mu so worker threads cannot destroy proc concurrently. */
     mcode_mutex_lock(&u->mu);
     u->abort_requested = true;
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         if (u->check_jobs[i] && u->check_jobs[i]->ver_proc) {
-            procs_to_kill[kill_count++] = u->check_jobs[i]->ver_proc;
+            mcode_proc_kill(u->check_jobs[i]->ver_proc);
         }
         if (u->install_jobs[i] && u->install_jobs[i]->proc) {
-            procs_to_kill[kill_count++] = u->install_jobs[i]->proc;
+            mcode_proc_kill(u->install_jobs[i]->proc);
         }
     }
     mcode_mutex_unlock(&u->mu);
-
-    for (int i = 0; i < kill_count; ++i) {
-        mcode_proc_kill(procs_to_kill[i]);
-    }
 }
 
 void mcode_cli_updates_free(mcode_cli_updates *u) {

@@ -704,7 +704,11 @@ forHTTPHeaderField:@"User-Agent"];
         } else {
             NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
             NSInteger code = http.statusCode;
-            if (!destPath) {
+            BOOL origHttps = [url.scheme.lowercaseString isEqualToString:@"https"];
+            BOOL finalHttps = [http.URL.scheme.lowercaseString isEqualToString:@"https"];
+            if (origHttps && !finalHttps) {
+                errMsg = @"Refused insecure redirect from HTTPS to HTTP.";
+            } else if (!destPath) {
                 if (code < 200 || code >= 400) {
                     errMsg = [NSString stringWithFormat:@"Server returned HTTP %ld.", (long)code];
                 } else {
@@ -822,7 +826,9 @@ bool app_image_decode_file_rgba(const char *path, int max_dim,
     if (out_h) *out_h = 0;
     if (!path || !path[0] || !out_rgba || !out_w || !out_h) return false;
     @autoreleasepool {
-        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path
+                                                    isDirectory:NO
+                                                  relativeToURL:nil];
         CGImageSourceRef src = url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL) : NULL;
         if (!src || CGImageSourceGetCount(src) == 0) {
             if (src) CFRelease(src);
@@ -933,6 +939,51 @@ static bool macos_run_tool(NSString *launchPath, NSArray<NSString *> *args,
     return ok;
 }
 
+static bool macos_verify_sha256_sums(NSString *sumsPath, NSString *assetName, NSString *filePath,
+                                     app_updater_abort_fn should_abort, void *abort_user) {
+    NSString *contents = [NSString stringWithContentsOfFile:sumsPath
+                                                   encoding:NSUTF8StringEncoding error:nil];
+    if (!contents.length) return false;
+    NSString *expected = nil;
+    for (NSString *line in [contents componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSArray<NSString *> *parts = [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+        for (NSString *tok in parts) {
+            if (tok.length > 0) [tokens addObject:tok];
+        }
+        if (tokens.count >= 2) {
+            NSString *fname = tokens[1];
+            if ([fname hasPrefix:@"*"]) fname = [fname substringFromIndex:1];
+            if ([fname isEqualToString:assetName] && tokens[0].length == 64) {
+                expected = tokens[0].lowercaseString;
+                break;
+            }
+        }
+    }
+    if (!expected.length) return false;
+
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/shasum"];
+    task.arguments = @[ @"-a", @"256", filePath ];
+    NSPipe *outPipe = [NSPipe pipe];
+    task.standardOutput = outPipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    if (![task launchAndReturnError:nil]) return false;
+    while (task.isRunning) {
+        if (should_abort && should_abort(abort_user)) {
+            [task terminate];
+            return false;
+        }
+        usleep(10000);
+    }
+    [task waitUntilExit];
+    if (task.terminationStatus != 0) return false;
+    NSData *data = [outPipe.fileHandleForReading readDataToEndOfFile];
+    NSString *outStr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSString *actual = [[outStr componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]].firstObject lowercaseString];
+    return actual.length == 64 && [actual isEqualToString:expected];
+}
+
 bool app_updater_install_release(const char *repo, const char *tag,
                                  char *relaunch_path, size_t relaunch_cap,
                                  app_updater_abort_fn should_abort, void *abort_user,
@@ -954,10 +1005,12 @@ bool app_updater_install_release(const char *repo, const char *tag,
         NSString *parentDir = [bundlePath stringByDeletingLastPathComponent];
         NSString *bundleName = [bundlePath lastPathComponent];
 
+        NSString *assetName = [NSString stringWithFormat:@"%s-%s-macos-%s.zip", slash + 1, tag, arch];
         NSString *urlStr = [NSString stringWithFormat:
-            @"https://github.com/%s/releases/download/%s/%s-%s-macos-%s.zip",
-            repo, tag, slash + 1, tag, arch];
+            @"https://github.com/%s/releases/download/%s/%@", repo, tag, assetName];
         NSURL *url = [NSURL URLWithString:urlStr];
+        NSURL *sumsUrl = [NSURL URLWithString:[NSString stringWithFormat:
+            @"https://github.com/%s/releases/download/%s/SHA256SUMS.txt", repo, tag]];
         if (!url) {
             macos_set_err(err, err_cap, "Invalid release download URL.");
             return false;
@@ -973,6 +1026,7 @@ bool app_updater_install_release(const char *repo, const char *tag,
         }
         NSString *tmpDir = [fm stringWithFileSystemRepresentation:tmpTemplate length:strlen(tmpTemplate)];
         NSString *archivePath = [tmpDir stringByAppendingPathComponent:@"update.zip"];
+        NSString *sumsPath = [tmpDir stringByAppendingPathComponent:@"SHA256SUMS.txt"];
         NSString *extractDir = [tmpDir stringByAppendingPathComponent:@"extract"];
         NSString *stagedPath = nil;
         bool ok = false;
@@ -980,6 +1034,13 @@ bool app_updater_install_release(const char *repo, const char *tag,
         do {
             if (!macos_url_fetch(url, archivePath, 30.0, 180.0, should_abort, abort_user, NULL, err, err_cap)) {
                 break;
+            }
+            if (sumsUrl &&
+                macos_url_fetch(sumsUrl, sumsPath, 10.0, 20.0, should_abort, abort_user, NULL, NULL, 0)) {
+                if (!macos_verify_sha256_sums(sumsPath, assetName, archivePath, should_abort, abort_user)) {
+                    macos_set_err(err, err_cap, "Downloaded update failed SHA-256 checksum verification.");
+                    break;
+                }
             }
             if (![fm createDirectoryAtPath:extractDir withIntermediateDirectories:YES attributes:nil error:nil]) {
                 macos_set_err(err, err_cap, "Could not prepare extraction directory.");
@@ -1014,6 +1075,17 @@ bool app_updater_install_release(const char *repo, const char *tag,
 
             if (!macos_run_tool(@"/usr/bin/ditto", @[ srcApp, stagedPath ],
                                 should_abort, abort_user, "Could not stage updated app bundle.", err, err_cap)) {
+                break;
+            }
+            /* Verify code signature before stripping quarantine whenever the installed app is signed. */
+            bool curSigned = macos_run_tool(@"/usr/bin/codesign",
+                                            @[ @"--verify", @"--deep", @"--strict", bundlePath ],
+                                            should_abort, abort_user, NULL, NULL, 0);
+            if (curSigned &&
+                !macos_run_tool(@"/usr/bin/codesign",
+                                @[ @"--verify", @"--deep", @"--strict", stagedPath ],
+                                should_abort, abort_user,
+                                "Downloaded app bundle failed code signature verification.", err, err_cap)) {
                 break;
             }
             (void)macos_run_tool(@"/usr/bin/xattr", @[ @"-dr", @"com.apple.quarantine", stagedPath ],

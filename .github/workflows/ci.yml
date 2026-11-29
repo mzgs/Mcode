@@ -136,6 +136,10 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Generate SHA256SUMS
+        run: |
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

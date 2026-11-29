@@ -1284,15 +1284,6 @@ static void draw_empty_workspace(mcode_app *app, cui_ctx *ui) {
     }
 }
 
-static bool composer_draft_is_blank(const char *s) {
-    if (!s) return true;
-    while (*s) {
-        if (!isspace((unsigned char)*s)) return false;
-        ++s;
-    }
-    return true;
-}
-
 static void draw_user_message(mcode_app *app, cui_ctx *ui, const char *thread_id,
                               const char *workdir, const char *text,
                               const mcode_image_list *attached_images, bool steered) {
@@ -1382,7 +1373,7 @@ static void draw_user_message(mcode_app *app, cui_ctx *ui, const char *thread_id
                     }
                 }
             }
-            if (!composer_draft_is_blank(text)) {
+            if (!mcode_ui_str_is_blank(text)) {
                 cui_text(ui, text, .color = CUI_COLOR_FOREGROUND,
                          .line_height = 1.45f, .selectable = true);
             }
@@ -1827,8 +1818,9 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                         free(retry_prompt);
                     }
                     mcode_image_list_free(&retry_imgs);
+                    mutated = true;
                 }
-                if (!thread->active_run) {
+                if (!mutated && !thread->active_run) {
                     if (cui_icon_button(ui, CUI_ICON_GIT_BRANCH, .size = CUI_SIZE_SM,
                                         .variant = CUI_BUTTON_GHOST, .width = CUI_PX(24),
                                         .tooltip = "Fork thread from this turn")) {
@@ -1881,20 +1873,6 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
 
     cui_pop_id(ui);
     return mutated;
-}
-
-static bool model_contains_icase(const char *hay, const char *needle) {
-    if (!needle || !needle[0]) return true;
-    if (!hay || !hay[0]) return false;
-    for (; *hay; ++hay) {
-        const char *a = hay, *b = needle;
-        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
-            ++a;
-            ++b;
-        }
-        if (!*b) return true;
-    }
-    return false;
 }
 
 static const char *reasoning_row_label(const char *slug) {
@@ -2244,8 +2222,8 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
                         exact_id_match = true;
                     }
                     bool ok = !filtering ||
-                              model_contains_icase(entries[i].label, app->model_search) ||
-                              model_contains_icase(entries[i].primary_id, app->model_search);
+                              mcode_ui_contains_icase(entries[i].label, app->model_search) ||
+                              mcode_ui_contains_icase(entries[i].primary_id, app->model_search);
                     if (ok) match_indices[match_count++] = i;
                 }
 
@@ -2958,7 +2936,7 @@ static void draw_message_queue_dock(mcode_app *app, cui_ctx *ui, mcode_thread *t
         mcode_image_list_init(&pulled_imgs);
         mcode_image_list_copy(&pulled_imgs, &thread->queued_msgs[act_edit].images);
         if (pulled) {
-            if (!composer_draft_is_blank(thread->composer_draft) || thread->composer_images.count > 0) {
+            if (!mcode_ui_str_is_blank(thread->composer_draft) || thread->composer_images.count > 0) {
                 /* Swap current draft and images into this queue slot so nothing is lost. */
                 mcode_str_set(&thread->queued_msgs[act_edit].text, thread->composer_draft);
                 mcode_image_list_copy(&thread->queued_msgs[act_edit].images, &thread->composer_images);
@@ -3066,22 +3044,6 @@ bool mcode_ui_attach_composer_path(mcode_app *app, cui_ctx *ui, mcode_thread *th
     return true;
 }
 
-static bool composer_blocked_by_modal(const mcode_app *app) {
-    if (!app) return false;
-    return app->project_dialog_open ||
-           app->rename_project_open ||
-           app->new_thread_open ||
-           app->git_dialog_open ||
-           app->discard_dialog_open ||
-           app->actions_dialog_open ||
-           app->image_lightbox_open ||
-           app->git_tools_open ||
-           app->fs_modal_open ||
-           app->quick_open_open ||
-           app->project_search_open ||
-           (app->chrome && (app->chrome->settings_open || app->chrome->palette_open));
-}
-
 typedef struct {
     const char *cmd;
     const char *desc;
@@ -3186,7 +3148,7 @@ static void autocomplete_close(mcode_app *app) {
 static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                        cui_id composer_fid, bool focused) {
     if (!app || !thread) return false;
-    if (composer_blocked_by_modal(app)) { autocomplete_close(app); return false; }
+    if (mcode_ui_any_modal_open(app)) { autocomplete_close(app); return false; }
 
     const char *draft = thread->composer_draft;
     size_t len = strlen(draft);
@@ -3418,7 +3380,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
     bool busy = (thread->active_run != NULL);
     const app_settings *settings = app_chrome_settings(app->chrome);
     bool steer_default = (settings && settings->mcode.busy_submit_mode == APP_BUSY_SUBMIT_STEER);
-    bool draft_blank = composer_draft_is_blank(thread->composer_draft);
+    bool draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
 
     cui_id composer_id = cui_make_id(ui, "thread-composer");
     cui_id composer_fid = composer_id ^ 0xF1E1Du;
@@ -3430,7 +3392,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
     draw_message_queue_dock(app, ui, thread, busy, composer_fid);
     /* Refresh blank/busy status in case queue dock actions mutated draft or started a turn */
     busy = (thread->active_run != NULL);
-    draft_blank = composer_draft_is_blank(thread->composer_draft);
+    draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
 
     chat_ref_image text_draft_imgs[MCODE_MAX_PROMPT_IMAGES];
     int text_draft_img_count = extract_prompt_images(app, ui, thread->workdir,
@@ -3493,7 +3455,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
     bool want_queue = false;
     bool want_steer = false;
     bool autocomplete_handled = false;
-    if (app->composer_want_focus && !composer_blocked_by_modal(app)) {
+    if (app->composer_want_focus && !mcode_ui_any_modal_open(app)) {
         cui_set_focus(ui, composer_fid);
         app->composer_want_focus = false;
     }
@@ -3504,7 +3466,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         thread = mcode_store_selected_thread(&app->store);
         if (!thread) return;
         busy = (thread->active_run != NULL);
-        draft_blank = composer_draft_is_blank(thread->composer_draft);
+        draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
         composer_focused = cui_is_focused(ui, composer_fid);
     }
     bool has_images = (thread->composer_images.count > 0);
@@ -3538,7 +3500,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                     app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
                     cui_request_redraw(ui);
                 }
-                draft_blank = composer_draft_is_blank(thread->composer_draft);
+                draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
                 has_images = (thread->composer_images.count > 0);
             } else if (!s_test_clip_override) {
                 char pasted_img[MCODE_PATH_MAX] = "";
@@ -3573,7 +3535,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                 thread = mcode_store_selected_thread(&app->store);
                 if (!thread) return;
                 busy = (thread->active_run != NULL);
-                draft_blank = composer_draft_is_blank(thread->composer_draft);
+                draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
                 has_images = (thread->composer_images.count > 0);
             } else if (mods & (CUI_MOD_PRIMARY | CUI_MOD_ALT)) {
                 cui_key_consume(ui, CUI_KEY_ENTER);
@@ -3595,14 +3557,14 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
             if (thread->queued_count == 0) thread->queue_paused = false;
             app->composer_cursor_to_end = true;
             mcode_ui_mark_dirty(app);
-            draft_blank = composer_draft_is_blank(thread->composer_draft);
+            draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
             has_images = (thread->composer_images.count > 0);
         }
     }
 
     bool injected_end = false;
     int saved_mods = cui_key_mods(ui);
-    if (app->composer_cursor_to_end && cui_is_focused(ui, composer_fid) && !composer_blocked_by_modal(app)) {
+    if (app->composer_cursor_to_end && cui_is_focused(ui, composer_fid) && !mcode_ui_any_modal_open(app)) {
         cui_input_key(ui, CUI_KEY_END, true, CUI_MOD_PRIMARY);
         injected_end = true;
         app->composer_cursor_to_end = false;
@@ -3666,7 +3628,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                 centered ? CUI_PLACE_BOTTOM_END : CUI_PLACE_TOP_END);
 
             if (busy) {
-                bool can_submit = !composer_draft_is_blank(thread->composer_draft) || has_images;
+                bool can_submit = !mcode_ui_str_is_blank(thread->composer_draft) || has_images;
                 char qtip[128];
                 snprintf(qtip, sizeof qtip, "Queue for next turn (%s)",
                          steer_default ? alt_key : "Enter");
@@ -3685,7 +3647,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
             }
         }
 
-        if (!busy && composer_draft_is_blank(thread->composer_draft) && has_images) {
+        if (!busy && mcode_ui_str_is_blank(thread->composer_draft) && has_images) {
             bool has_accent = app_theme_has_accent(ui);
             cui_color send_bg = has_accent
                 ? cui_color_of(ui, CUI_COLOR_ACCENT)
@@ -3735,7 +3697,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         cui_input_key(ui, CUI_KEY_NONE, true, saved_mods);
     }
 
-    if (cui_is_focused(ui, composer_fid) && !composer_blocked_by_modal(app) &&
+    if (cui_is_focused(ui, composer_fid) && !mcode_ui_any_modal_open(app) &&
         composer_draft_has_autocomplete_token(thread->composer_draft)) {
         cui_claim_text_input(ui, composer_fid, true, (cui_rect){ 0 });
     }
@@ -3754,11 +3716,11 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         }
     }
 
-    bool submit_has_content = !composer_draft_is_blank(thread->composer_draft) ||
+    bool submit_has_content = !mcode_ui_str_is_blank(thread->composer_draft) ||
                               thread->composer_images.count > 0;
     bool submit_send = (want_send || (ev & CUI_COMPOSER_SEND)) && !want_steer && !want_queue;
     if (!autocomplete_handled && submit_has_content && (want_steer || want_queue || submit_send)) {
-        if (submit_send && !composer_draft_is_blank(thread->composer_draft) &&
+        if (submit_send && !mcode_ui_str_is_blank(thread->composer_draft) &&
             composer_is_builtin_slash(thread->composer_draft)) {
             char *copy = strdup(thread->composer_draft);
             thread->composer_draft[0] = '\0';
@@ -3815,7 +3777,7 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     }
 
     /* Accept drag-and-dropped files/images onto the chat view directly into the composer. */
-    if (!composer_blocked_by_modal(app)) {
+    if (!mcode_ui_any_modal_open(app)) {
         int ndrop = cui_dropped_file_count(ui);
         if (ndrop > 0) {
             for (int di = 0; di < ndrop; ++di) {

@@ -190,38 +190,6 @@ static void populate_palette(app_chrome *chrome, cui_ctx *ui, app_palette_builde
     }
 }
 
-static const char *rebase_pool_ptr(const char *ptr, const char *src_base, size_t src_len,
-                                   const char *dst_base) {
-    if (!ptr) return NULL;
-    uintptr_t p = (uintptr_t)ptr;
-    uintptr_t base = (uintptr_t)src_base;
-    if (p >= base && p - base < src_len) {
-        return dst_base + (size_t)(p - base);
-    }
-    return ptr;
-}
-
-void chrome_collect_palette_snapshot(app_chrome *chrome, cui_ctx *ui, chrome_palette_snapshot *out) {
-    if (!chrome || !out) return;
-    memset(out, 0, sizeof *out);
-    app_palette_builder builder;
-    populate_palette(chrome, ui, &builder);
-    memcpy(out->text_pool, builder.text_pool, builder.text_used);
-    out->text_used = builder.text_used;
-    out->count = builder.count;
-    coalesce_groups(&builder, out->commands, NULL);
-    for (int i = 0; i < out->count; ++i) {
-        out->commands[i].title = rebase_pool_ptr(out->commands[i].title,
-                                                 builder.text_pool, builder.text_used, out->text_pool);
-        out->commands[i].icon = rebase_pool_ptr(out->commands[i].icon,
-                                                builder.text_pool, builder.text_used, out->text_pool);
-        out->commands[i].group = rebase_pool_ptr(out->commands[i].group,
-                                                 builder.text_pool, builder.text_used, out->text_pool);
-        out->commands[i].shortcut = rebase_pool_ptr(out->commands[i].shortcut,
-                                                    builder.text_pool, builder.text_used, out->text_pool);
-    }
-}
-
 static void dispatch_builtin(app_chrome *chrome, cui_ctx *ui, int builtin_id) {
     if (builtin_id >= BUILTIN_THEME_FIRST &&
         builtin_id < BUILTIN_THEME_FIRST + APP_THEME_COUNT) {
