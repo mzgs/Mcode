@@ -49,7 +49,7 @@ endif()
 include(FetchContent)
 FetchContent_Declare(cui
     GIT_REPOSITORY https://github.com/mzgs/Better-C-UI.git
-    GIT_TAG 2b0ff0e61b406ccae8e230a56b0485c8df1fc61f)
+    GIT_TAG de939c7e91c67830aae1da283ee3de757eb20130)
 FetchContent_Declare(yyjson
     GIT_REPOSITORY https://github.com/ibireme/yyjson.git
     GIT_TAG 6447536015f3d600f3d65323b10976103b337ca7)
