@@ -131,7 +131,7 @@ typedef struct {
     bool defer_unknown_keybindings;
 } app_settings;
 
-/* A NULL path uses the app's per-user settings.json. */
+/* A NULL path uses the app's per-user ~/.mcode/settings.json. */
 bool app_settings_load(app_settings *settings, const char *path);
 bool app_settings_save(const app_settings *settings, const char *path);
 bool app_settings_dir(char *out, size_t capacity, const char *path, bool create);

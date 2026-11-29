@@ -72,8 +72,6 @@ typedef struct {
 void app_window_set_hooks(void *native_window, const char *backend, const app_window_hooks *hooks);
 
 #ifdef __APPLE__
-/* Resolve the default per-user macOS settings.json path. */
-bool macos_settings_path(char *path, size_t capacity);
 /* Test helper: round-trip a Finder-style fileReferenceURL + filename string through an isolated NSPasteboard. */
 bool macos_test_pasteboard_file_url_roundtrip(const char *file_path, char *out_path, size_t out_cap);
 #endif

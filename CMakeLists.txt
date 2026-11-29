@@ -6,7 +6,7 @@ project(mcode VERSION 0.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-set(APP_NAME "Mcode" CACHE STRING "App name used for the window and settings folder")
+set(APP_NAME "Mcode" CACHE STRING "App name used for the window and OS metadata")
 set(APP_DESCRIPTION "Native desktop control plane for AI coding agents." CACHE STRING "Short app description for OS metadata and About")
 set(APP_AUTHOR "mzgs" CACHE STRING "Publisher / author name for OS executable metadata")
 set(APP_COPYRIGHT "" CACHE STRING "Optional copyright notice for macOS Info.plist and Windows version info")

@@ -3,7 +3,6 @@
 #endif
 
 #include "settings.h"
-#include "app_config.h"
 #include "app_log.h"
 #include "platform.h"
 #include <yyjson.h>
@@ -27,6 +26,7 @@ typedef wchar_t path_char;
 /* shortcut: GetTempFileNameW uses MAX_PATH, switch to long-path-aware file creation if needed. */
 enum { SETTINGS_PATH_CAP = MAX_PATH };
 #else
+#include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 typedef char path_char;
@@ -43,16 +43,26 @@ static bool settings_path(path_char *path, const char *override) {
             if (*p == L'/') *p = L'\\';
         return true;
     }
-    wchar_t name[SETTINGS_PATH_CAP];
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, APP_NAME, -1, name, SETTINGS_PATH_CAP))
-        return false;
-    PWSTR base = NULL;
-    if (FAILED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_CREATE, NULL, &base))) {
+    wchar_t home[SETTINGS_PATH_CAP];
+    DWORD env_len = GetEnvironmentVariableW(L"USERPROFILE", home, SETTINGS_PATH_CAP);
+    if (env_len == 0 || env_len >= SETTINGS_PATH_CAP) {
+        PWSTR base = NULL;
+        if (FAILED(SHGetKnownFolderPath(&FOLDERID_Profile, KF_FLAG_CREATE, NULL, &base))) {
+            CoTaskMemFree(base);
+            return false;
+        }
+        int n = swprintf(home, SETTINGS_PATH_CAP, L"%ls", base);
         CoTaskMemFree(base);
-        return false;
+        if (n <= 0 || n >= SETTINGS_PATH_CAP) return false;
     }
-    int len = swprintf(path, SETTINGS_PATH_CAP, L"%ls\\%ls\\settings.json", base, name);
-    CoTaskMemFree(base);
+    for (wchar_t *p = home; *p; ++p)
+        if (*p == L'/') *p = L'\\';
+    size_t hlen = wcslen(home);
+    while (hlen > 1 && home[hlen - 1] == L'\\' && !(hlen == 3 && home[1] == L':')) --hlen;
+    home[hlen] = L'\0';
+    if (hlen == 0) return false;
+    const wchar_t *sep = (home[hlen - 1] == L'\\') ? L"" : L"\\";
+    int len = swprintf(path, SETTINGS_PATH_CAP, L"%ls%ls.mcode\\settings.json", home, sep);
     return len >= 0 && len < SETTINGS_PATH_CAP;
 #else
     if (override) {
@@ -60,19 +70,24 @@ static bool settings_path(path_char *path, const char *override) {
         int len = snprintf(path, SETTINGS_PATH_CAP, "%s", override);
         return len >= 0 && len < SETTINGS_PATH_CAP;
     }
-#ifdef __APPLE__
-    return macos_settings_path(path, SETTINGS_PATH_CAP);
-#else
-    const char *base = getenv("XDG_CONFIG_HOME");
-    const char *suffix = "";
-    if (!base || base[0] != '/') {
-        base = getenv("HOME");
-        suffix = "/.config";
+    const char *home = getenv("HOME");
+    struct passwd pw;
+    struct passwd *pw_res = NULL;
+    char pw_buf[4096];
+    if (!home || home[0] != '/') {
+        if (getpwuid_r(getuid(), &pw, pw_buf, sizeof pw_buf, &pw_res) == 0 &&
+            pw_res && pw_res->pw_dir && pw_res->pw_dir[0] == '/') {
+            home = pw_res->pw_dir;
+        }
     }
-    if (!base || base[0] != '/') return false;
-    int len = snprintf(path, SETTINGS_PATH_CAP, "%s%s/%s/settings.json", base, suffix, APP_NAME);
+    if (!home || home[0] != '/') return false;
+    size_t hlen = strlen(home);
+    while (hlen > 1 && home[hlen - 1] == '/') --hlen;
+    if (hlen >= SETTINGS_PATH_CAP) return false;
+    const char *sep = (hlen == 1 && home[0] == '/') ? "" : "/";
+    int len = snprintf(path, SETTINGS_PATH_CAP, "%.*s%s.mcode/settings.json",
+                       (int)hlen, home, sep);
     return len >= 0 && len < SETTINGS_PATH_CAP;
-#endif
 #endif
 }
 

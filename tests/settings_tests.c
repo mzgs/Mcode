@@ -9,9 +9,11 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <windows.h>
 #include <direct.h>
 #include <process.h>
 #define getpid _getpid
+#define rmdir _rmdir
 #else
 #include <sys/stat.h>
 #include <unistd.h>
@@ -164,6 +166,78 @@ int main(void) {
     }
 
     (void)remove(path);
+
+    /* Default settings/data directory resolves to <userfolder>/.mcode */
+    {
+        char clean_tmp[512];
+        snprintf(clean_tmp, sizeof clean_tmp, "%s", tmp);
+        size_t tlen = strlen(clean_tmp);
+#ifdef _WIN32
+        for (size_t i = 0; i < tlen; ++i)
+            if (clean_tmp[i] == '/') clean_tmp[i] = '\\';
+        while (tlen > 1 && clean_tmp[tlen - 1] == '\\' && !(tlen == 3 && clean_tmp[1] == ':'))
+            clean_tmp[--tlen] = '\0';
+        char fake_home[768], fake_home_slash[768], expected_dir[1024], expected_file[1024];
+        snprintf(fake_home, sizeof fake_home, "%s\\mcode-home-test-%d", clean_tmp, (int)getpid());
+        snprintf(fake_home_slash, sizeof fake_home_slash, "%s\\", fake_home);
+        snprintf(expected_dir, sizeof expected_dir, "%s\\.mcode", fake_home);
+        snprintf(expected_file, sizeof expected_file, "%s\\settings.json", expected_dir);
+
+        char saved_home[1024] = "";
+        DWORD saved_len = GetEnvironmentVariableA("USERPROFILE", saved_home, sizeof saved_home);
+        bool had_home = (saved_len > 0 && saved_len < sizeof saved_home);
+        CHECK(SetEnvironmentVariableA("USERPROFILE", fake_home_slash) != 0);
+#else
+        while (tlen > 1 && clean_tmp[tlen - 1] == '/') clean_tmp[--tlen] = '\0';
+        char fake_home[768], fake_home_slash[768], expected_dir[1024], expected_file[1024];
+        snprintf(fake_home, sizeof fake_home, "%s/mcode-home-test-%d", clean_tmp, (int)getpid());
+        snprintf(fake_home_slash, sizeof fake_home_slash, "%s/", fake_home);
+        snprintf(expected_dir, sizeof expected_dir, "%s/.mcode", fake_home);
+        snprintf(expected_file, sizeof expected_file, "%s/settings.json", expected_dir);
+
+        const char *orig_home = getenv("HOME");
+        const char *orig_xdg = getenv("XDG_CONFIG_HOME");
+        char saved_home[1024] = "", saved_xdg[1024] = "";
+        bool had_home = orig_home != NULL;
+        bool had_xdg = orig_xdg != NULL;
+        if (had_home) snprintf(saved_home, sizeof saved_home, "%s", orig_home);
+        if (had_xdg) snprintf(saved_xdg, sizeof saved_xdg, "%s", orig_xdg);
+        CHECK(setenv("HOME", fake_home_slash, 1) == 0);
+        CHECK(setenv("XDG_CONFIG_HOME", "/nonexistent/xdg-should-be-ignored", 1) == 0);
+#endif
+        char dir[1024];
+        CHECK(app_settings_dir(dir, sizeof dir, NULL, false));
+        CHECK_STR(dir, expected_dir);
+
+        app_settings def_save;
+        memset(&def_save, 0, sizeof def_save);
+        def_save.mcode.default_agent = APP_AGENT_AGY;
+        def_save.appearance.theme_mode = APP_THEME_NORD;
+        def_save.appearance.font_scale = 1.0f;
+        def_save.window.width = 1200;
+        def_save.window.height = 800;
+        CHECK(app_settings_save(&def_save, NULL));
+
+        FILE *check_f = fopen(expected_file, "rb");
+        CHECK(check_f != NULL);
+        if (check_f) fclose(check_f);
+
+        app_settings def_load;
+        memset(&def_load, 0, sizeof def_load);
+        CHECK(app_settings_load(&def_load, NULL));
+        CHECK(def_load.mcode.default_agent == APP_AGENT_AGY);
+        CHECK(def_load.appearance.theme_mode == APP_THEME_NORD);
+
+#ifdef _WIN32
+        SetEnvironmentVariableA("USERPROFILE", had_home ? saved_home : NULL);
+#else
+        if (had_home) setenv("HOME", saved_home, 1); else unsetenv("HOME");
+        if (had_xdg) setenv("XDG_CONFIG_HOME", saved_xdg, 1); else unsetenv("XDG_CONFIG_HOME");
+#endif
+        (void)remove(expected_file);
+        (void)rmdir(expected_dir);
+        (void)rmdir(fake_home);
+    }
 
     if (g_failures > 0) {
         fprintf(stderr, "settings_tests: %d failure(s)\n", g_failures);
