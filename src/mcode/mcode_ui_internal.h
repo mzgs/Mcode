@@ -98,8 +98,14 @@ mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_proje
 void mcode_ui_open_new_thread_dialog(mcode_app *app, const mcode_project *proj);
 
 void mcode_ui_send_prompt(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt);
+void mcode_ui_send_prompt_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                             const char *prompt, const char *const *images, int image_count);
 void mcode_ui_queue_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt);
+void mcode_ui_queue_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                               const char *prompt, const char *const *images, int image_count);
 void mcode_ui_steer_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt);
+void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                               const char *prompt, const char *const *images, int image_count);
 void mcode_ui_steer_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int index);
 void mcode_ui_send_next_queued(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_cancel_pending_steer(mcode_app *app, mcode_thread *thread);
@@ -124,9 +130,12 @@ void mcode_ui_images_prune_cache(mcode_app *app);
 int mcode_images_prune_dir(const char *dir, size_t max_bytes, int64_t max_age_sec);
 bool mcode_ui_paste_clipboard_image(mcode_app *app, char *out_path, size_t out_cap);
 void mcode_ui_set_test_clipboard_files(const char *const *paths, int count);
+bool mcode_ui_attach_composer_path(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                                   const char *fpath, bool *out_was_image);
 bool mcode_ui_images_poll(mcode_app *app, bool *out_loading);
 bool mcode_image_is_http_url(const char *s);
 bool mcode_image_has_supported_ext(const char *path);
+const char *mcode_image_display_label(const char *abs_path, const char *caption);
 bool mcode_ui_resolve_local_path(const char *raw_link, const char *workdir,
                                  bool strip_line_suffix,
                                  char *out_path, size_t out_cap);
@@ -138,6 +147,10 @@ void mcode_ui_open_image_lightbox(mcode_app *app, const char *abs_path, const ch
 bool mcode_ui_draw_image_preview_card(mcode_app *app, cui_ctx *ui, const char *id,
                                       const char *abs_path, const char *caption,
                                       float max_w, float max_h, bool compact);
+bool mcode_ui_draw_image_preview_card_ex(mcode_app *app, cui_ctx *ui, const char *id,
+                                         const char *abs_path, const char *caption,
+                                         float max_w, float max_h, bool compact,
+                                         bool *out_removed);
 void mcode_ui_draw_image_loading_card(cui_ctx *ui, const char *caption, float max_w);
 
 /* Panel renderers */

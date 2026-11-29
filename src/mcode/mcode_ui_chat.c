@@ -1284,15 +1284,48 @@ static void draw_empty_workspace(mcode_app *app, cui_ctx *ui) {
     }
 }
 
+static bool composer_draft_is_blank(const char *s) {
+    if (!s) return true;
+    while (*s) {
+        if (!isspace((unsigned char)*s)) return false;
+        ++s;
+    }
+    return true;
+}
+
 static void draw_user_message(mcode_app *app, cui_ctx *ui, const char *thread_id,
-                              const char *workdir, const char *text, bool steered) {
+                              const char *workdir, const char *text,
+                              const mcode_image_list *attached_images, bool steered) {
     if (!text) text = "";
     cui_push_id(ui, (thread_id && thread_id[0]) ? thread_id : "thread");
     cui_push_id(ui, "user-msg");
 
     chat_ref_image prompt_imgs[MCODE_CHAT_MAX_REF_IMAGES];
-    int prompt_img_count = extract_prompt_images(app, ui, workdir, text,
-                                                 prompt_imgs, MCODE_CHAT_MAX_REF_IMAGES);
+    int prompt_img_count = 0;
+    if (attached_images) {
+        for (int ai = 0; ai < attached_images->count && prompt_img_count < MCODE_CHAT_MAX_REF_IMAGES; ++ai) {
+            const char *raw = attached_images->items[ai];
+            if (!raw || !raw[0]) continue;
+            char resolved[MCODE_PATH_MAX] = "";
+            if (!mcode_ui_resolve_local_path(raw, workdir, false, resolved, sizeof resolved)) {
+                snprintf(resolved, sizeof resolved, "%s", raw);
+            }
+            if (has_resolved_in_refs(prompt_imgs, prompt_img_count, resolved)) continue;
+            chat_ref_image *rf = &prompt_imgs[prompt_img_count++];
+            snprintf(rf->resolved, sizeof rf->resolved, "%s", resolved);
+            rf->label[0] = '\0';
+        }
+    }
+    if (prompt_img_count < MCODE_CHAT_MAX_REF_IMAGES && text[0]) {
+        chat_ref_image text_imgs[MCODE_CHAT_MAX_REF_IMAGES];
+        int n_text = extract_prompt_images(app, ui, workdir, text,
+                                           text_imgs, MCODE_CHAT_MAX_REF_IMAGES);
+        for (int ti = 0; ti < n_text && prompt_img_count < MCODE_CHAT_MAX_REF_IMAGES; ++ti) {
+            if (!has_resolved_in_refs(prompt_imgs, prompt_img_count, text_imgs[ti].resolved)) {
+                prompt_imgs[prompt_img_count++] = text_imgs[ti];
+            }
+        }
+    }
 
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     bool has_accent = app_theme_has_accent(ui);
@@ -1332,15 +1365,27 @@ static void draw_user_message(mcode_app *app, cui_ctx *ui, const char *thread_id
                     for (int pi = 0; pi < prompt_img_count; ++pi) {
                         char pid[32];
                         snprintf(pid, sizeof pid, "uimg-%d", pi);
-                        mcode_ui_draw_image_preview_card(app, ui, pid,
-                                                         prompt_imgs[pi].resolved,
-                                                         prompt_imgs[pi].label,
-                                                         max_w, max_h, true);
+                        if (!mcode_ui_draw_image_preview_card(app, ui, pid,
+                                                              prompt_imgs[pi].resolved,
+                                                              prompt_imgs[pi].label,
+                                                              max_w, max_h, true)) {
+                            const char *lbl = mcode_image_display_label(
+                                prompt_imgs[pi].resolved, prompt_imgs[pi].label);
+                            cui_row(ui, .gap = 6, .pad_x = 9, .pad_y = 6, .radius = 8,
+                                    .border = 1.0f, .border_color = CUI_COLOR_BORDER,
+                                    .bg = CUI_COLOR_SURFACE, .align = CUI_ALIGN_CENTER) {
+                                cui_icon(ui, CUI_ICON_IMAGE, 13, CUI_COLOR_TEXT_MUTED);
+                                cui_text(ui, lbl, .size = 12.0f, .color = CUI_COLOR_TEXT_SECONDARY,
+                                         .nowrap = true);
+                            }
+                        }
                     }
                 }
             }
-            cui_text(ui, text, .color = CUI_COLOR_FOREGROUND,
-                     .line_height = 1.45f, .selectable = true);
+            if (!composer_draft_is_blank(text)) {
+                cui_text(ui, text, .color = CUI_COLOR_FOREGROUND,
+                         .line_height = 1.45f, .selectable = true);
+            }
         }
     }
 
@@ -1383,7 +1428,7 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
         }
         /* User prompt bubble */
         draw_user_message(app, ui, thread->id, thread->workdir,
-                          mcode_str_cstr(&turn->prompt), turn->steered);
+                          mcode_str_cstr(&turn->prompt), &turn->prompt_images, turn->steered);
 
         /* Assistant stream blocks */
         const char *last_text = NULL;
@@ -1531,9 +1576,9 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                           .tone = CUI_TONE_DANGER);
             } else if (b->kind == MCODE_BLOCK_STEER) {
                 const char *stxt = mcode_str_cstr(&b->text);
-                if (stxt[0]) {
+                if (stxt[0] || b->images.count > 0) {
                     cui_push_id(ui, bid);
-                    draw_user_message(app, ui, thread->id, thread->workdir, stxt, true);
+                    draw_user_message(app, ui, thread->id, thread->workdir, stxt, &b->images, true);
                     cui_pop_id(ui);
                 }
             }
@@ -1772,10 +1817,16 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                                                .no_share = true);
                 if (act & CUI_RESPONSE_REGENERATE) {
                     char *retry_prompt = strdup(mcode_str_cstr(&turn->prompt));
+                    mcode_image_list retry_imgs;
+                    mcode_image_list_init(&retry_imgs);
+                    mcode_image_list_copy(&retry_imgs, &turn->prompt_images);
                     if (retry_prompt) {
-                        mcode_ui_send_prompt(app, ui, thread, retry_prompt);
+                        mcode_ui_send_prompt_ex(app, ui, thread, retry_prompt,
+                                                (const char *const *)retry_imgs.items,
+                                                retry_imgs.count);
                         free(retry_prompt);
                     }
+                    mcode_image_list_free(&retry_imgs);
                 }
                 if (!thread->active_run) {
                     if (cui_icon_button(ui, CUI_ICON_GIT_BRANCH, .size = CUI_SIZE_SM,
@@ -2612,15 +2663,6 @@ static void draw_composer_options_strip(mcode_app *app, cui_ctx *ui, mcode_threa
     }
 }
 
-static bool composer_draft_is_blank(const char *s) {
-    if (!s) return true;
-    while (*s) {
-        if (!isspace((unsigned char)*s)) return false;
-        ++s;
-    }
-    return true;
-}
-
 static void format_single_line_preview(const char *src, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
@@ -2732,6 +2774,11 @@ static void draw_queued_item_row(cui_ctx *ui, const mcode_queued_msg *qm, int id
     snprintf(num_lbl, sizeof num_lbl, "%d", idx + 1);
     char preview[256];
     format_single_line_preview(mcode_str_cstr(&qm->text), preview, sizeof preview);
+    char img_lbl[32] = "";
+    if (qm->images.count > 0) {
+        snprintf(img_lbl, sizeof img_lbl, qm->images.count == 1 ? "1 image" : "%d images",
+                 qm->images.count);
+    }
 
     cui_row(ui, .id = "qrow", .width = CUI_FILL, .pad_x = 8, .pad_y = 5, .gap = 6,
             .align = CUI_ALIGN_CENTER, .radius = 8, .bg = row_bg) {
@@ -2741,9 +2788,19 @@ static void draw_queued_item_row(cui_ctx *ui, const mcode_queued_msg *qm, int id
             cui_text(ui, num_lbl, .font = CUI_FONT_MONO, .size = 10.5f,
                      .color = CUI_COLOR_TEXT_MUTED, .tabular = true, .nowrap = true);
         }
-        cui_text(ui, preview[0] ? preview : "(empty)", .size = 12.5f,
-                 .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL, .nowrap = true);
-        cui_tooltip(ui, mcode_str_cstr(&qm->text));
+        if (img_lbl[0]) {
+            cui_badge(ui, img_lbl, .icon = CUI_ICON_IMAGE, .size = CUI_SIZE_SM);
+        }
+        if (preview[0]) {
+            cui_text(ui, preview, .size = 12.5f,
+                     .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL, .nowrap = true);
+            cui_tooltip(ui, mcode_str_cstr(&qm->text));
+        } else if (!img_lbl[0]) {
+            cui_text(ui, "(empty)", .size = 12.5f,
+                     .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL, .nowrap = true);
+        } else {
+            cui_spacer(ui);
+        }
 
         cui_row(ui, .gap = 2, .align = CUI_ALIGN_CENTER) {
             if (idx > 0) {
@@ -2780,7 +2837,8 @@ static void draw_queued_item_row(cui_ctx *ui, const mcode_queued_msg *qm, int id
 
 static void draw_message_queue_dock(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                     bool busy, cui_id composer_fid) {
-    bool has_steer = thread->steer_pending && thread->pending_steer.len > 0;
+    bool has_steer = thread->steer_pending &&
+                     (thread->pending_steer.len > 0 || thread->pending_steer_images.count > 0);
     bool has_queue = thread->queued_count > 0;
     if (!has_steer && !has_queue) return;
 
@@ -2805,12 +2863,25 @@ static void draw_message_queue_dock(mcode_app *app, cui_ctx *ui, mcode_thread *t
             char spreview[256];
             format_single_line_preview(mcode_str_cstr(&thread->pending_steer),
                                        spreview, sizeof spreview);
+            char simg_lbl[32] = "";
+            if (thread->pending_steer_images.count > 0) {
+                snprintf(simg_lbl, sizeof simg_lbl,
+                         thread->pending_steer_images.count == 1 ? "1 image" : "%d images",
+                         thread->pending_steer_images.count);
+            }
             cui_row(ui, .width = CUI_FILL, .gap = 7, .align = CUI_ALIGN_CENTER) {
                 cui_spinner(ui, 12);
                 cui_badge(ui, "Steering", .tone = CUI_TONE_ACCENT, .size = CUI_SIZE_SM);
-                cui_text(ui, spreview, .size = 12.5f, .color = CUI_COLOR_FOREGROUND,
-                         .width = CUI_FILL, .nowrap = true);
-                cui_tooltip(ui, mcode_str_cstr(&thread->pending_steer));
+                if (simg_lbl[0]) {
+                    cui_badge(ui, simg_lbl, .icon = CUI_ICON_IMAGE, .size = CUI_SIZE_SM);
+                }
+                if (spreview[0]) {
+                    cui_text(ui, spreview, .size = 12.5f, .color = CUI_COLOR_FOREGROUND,
+                             .width = CUI_FILL, .nowrap = true);
+                    cui_tooltip(ui, mcode_str_cstr(&thread->pending_steer));
+                } else {
+                    cui_spacer(ui);
+                }
                 if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM,
                                     .variant = CUI_BUTTON_GHOST, .width = CUI_PX(24),
                                     .tooltip = "Cancel steer")) {
@@ -2883,19 +2954,25 @@ static void draw_message_queue_dock(mcode_app *app, cui_ctx *ui, mcode_thread *t
         mcode_ui_mark_dirty(app);
     } else if (act_edit >= 0 && act_edit < thread->queued_count) {
         char *pulled = strdup(mcode_str_cstr(&thread->queued_msgs[act_edit].text));
+        mcode_image_list pulled_imgs;
+        mcode_image_list_init(&pulled_imgs);
+        mcode_image_list_copy(&pulled_imgs, &thread->queued_msgs[act_edit].images);
         if (pulled) {
-            if (!composer_draft_is_blank(thread->composer_draft)) {
-                /* Swap current draft into this queue slot so typed text is never lost. */
+            if (!composer_draft_is_blank(thread->composer_draft) || thread->composer_images.count > 0) {
+                /* Swap current draft and images into this queue slot so nothing is lost. */
                 mcode_str_set(&thread->queued_msgs[act_edit].text, thread->composer_draft);
+                mcode_image_list_copy(&thread->queued_msgs[act_edit].images, &thread->composer_images);
             } else {
                 mcode_thread_queue_remove(thread, act_edit);
                 if (thread->queued_count == 0) thread->queue_paused = false;
             }
             snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", pulled);
+            mcode_image_list_copy(&thread->composer_images, &pulled_imgs);
             free(pulled);
             mcode_ui_mark_dirty(app);
             cui_set_focus(ui, composer_fid);
         }
+        mcode_image_list_free(&pulled_imgs);
     } else if (act_remove >= 0 && act_remove < thread->queued_count) {
         mcode_thread_queue_remove(thread, act_remove);
         if (thread->queued_count == 0) thread->queue_paused = false;
@@ -2960,6 +3037,33 @@ static void append_attached_path_to_draft(mcode_thread *thread, const char *fpat
                  sizeof thread->composer_draft - cur_len,
                  "%s@%s ", need_sep ? " " : "", rel);
     }
+}
+
+bool mcode_ui_attach_composer_path(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                                   const char *fpath, bool *out_was_image) {
+    if (out_was_image) *out_was_image = false;
+    if (!thread || !fpath || !fpath[0]) return false;
+    if (mcode_image_has_supported_ext(fpath)) {
+        if (out_was_image) *out_was_image = true;
+        char resolved[MCODE_PATH_MAX] = "";
+        if (!mcode_ui_resolve_local_path(fpath, thread->workdir, false, resolved, sizeof resolved)) {
+            snprintf(resolved, sizeof resolved, "%s", fpath);
+        }
+        if (!mcode_image_list_add(&thread->composer_images, resolved)) {
+            if (ui && app && app->chrome) {
+                app_chrome_notify(app->chrome, ui,
+                                  "Up to 6 images can be attached per message.",
+                                  CUI_TONE_WARNING);
+            }
+            return false;
+        }
+        if (ui) cui_request_redraw(ui);
+        return true;
+    }
+    append_attached_path_to_draft(thread, fpath);
+    if (app) app->composer_cursor_to_end = true;
+    if (ui) cui_request_redraw(ui);
+    return true;
 }
 
 static bool composer_blocked_by_modal(const mcode_app *app) {
@@ -3251,8 +3355,10 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
                 cui_text(ui, sc->desc, .size = 12.0f, .color = CUI_COLOR_TEXT_SECONDARY,
                          .width = CUI_FILL, .nowrap = true);
             } else {
-                cui_icon(ui, CUI_ICON_FILE_TEXT, 12, CUI_COLOR_TEXT_SECONDARY);
-                cui_text(ui, app->cached_project_files[items[i]], .font = CUI_FONT_MONO, .size = 12.0f,
+                const char *fpath = app->cached_project_files[items[i]];
+                cui_icon(ui, mcode_image_has_supported_ext(fpath) ? CUI_ICON_IMAGE : CUI_ICON_FILE_TEXT,
+                         12, CUI_COLOR_TEXT_SECONDARY);
+                cui_text(ui, fpath, .font = CUI_FONT_MONO, .size = 12.0f,
                          .color = sel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
                          .width = CUI_FILL, .nowrap = true);
             }
@@ -3282,14 +3388,26 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
         }
     } else {
         const char *rel = app->cached_project_files[picked];
-        bool need_quotes = false;
-        for (const char *p = rel; *p; ++p) {
-            if (is_token_delim((unsigned char)*p)) { need_quotes = true; break; }
+        if (mcode_image_has_supported_ext(rel)) {
+            char resolved[MCODE_PATH_MAX] = "";
+            mcode_project *proj = mcode_store_find_project(&app->store, thread->project_id);
+            const char *root = thread->workdir[0] ? thread->workdir : (proj ? proj->path : "");
+            if (!mcode_ui_resolve_local_path(rel, root, false, resolved, sizeof resolved)) {
+                snprintf(resolved, sizeof resolved, "%s", rel);
+            }
+            (void)mcode_ui_attach_composer_path(app, ui, thread, resolved, NULL);
+            thread->composer_draft[tok_start] = '\0';
+            app->composer_cursor_to_end = true;
+        } else {
+            bool need_quotes = false;
+            for (const char *p = rel; *p; ++p) {
+                if (is_token_delim((unsigned char)*p)) { need_quotes = true; break; }
+            }
+            snprintf(thread->composer_draft + tok_start,
+                     sizeof thread->composer_draft - tok_start,
+                     need_quotes ? "@\"%s\" " : "@%s ", rel);
+            app->composer_cursor_to_end = true;
         }
-        snprintf(thread->composer_draft + tok_start,
-                 sizeof thread->composer_draft - tok_start,
-                 need_quotes ? "@\"%s\" " : "@%s ", rel);
-        app->composer_cursor_to_end = true;
     }
     cui_set_focus(ui, composer_fid);
     cui_request_redraw(ui);
@@ -3314,22 +3432,64 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
     busy = (thread->active_run != NULL);
     draft_blank = composer_draft_is_blank(thread->composer_draft);
 
-    chat_ref_image draft_imgs[6];
-    int draft_img_count = extract_prompt_images(app, ui, thread->workdir,
-                                                thread->composer_draft, draft_imgs, 6);
-    if (draft_img_count > 0) {
+    chat_ref_image text_draft_imgs[MCODE_MAX_PROMPT_IMAGES];
+    int text_draft_img_count = extract_prompt_images(app, ui, thread->workdir,
+                                                     thread->composer_draft,
+                                                     text_draft_imgs, MCODE_MAX_PROMPT_IMAGES);
+    int rm_composer_img = -1;
+    if (thread->composer_images.count > 0 || text_draft_img_count > 0) {
         cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true, .align = CUI_ALIGN_START) {
-            for (int di = 0; di < draft_img_count; ++di) {
+            for (int ci = 0; ci < thread->composer_images.count; ++ci) {
+                const char *img_path = thread->composer_images.items[ci];
                 char did[32];
-                snprintf(did, sizeof did, "draft-img-%d", di);
+                snprintf(did, sizeof did, "draft-img-%d", ci);
+                bool rm = false;
+                if (!mcode_ui_draw_image_preview_card_ex(app, ui, did, img_path, NULL,
+                                                         96.0f, 64.0f, true, &rm)) {
+                    const char *lbl = mcode_image_display_label(img_path, NULL);
+                    cui_push_id(ui, did);
+                    cui_row(ui, .id = "fallback", .gap = 6, .pad_x = 8, .pad_y = 6, .radius = 8,
+                            .border = 1.0f, .border_color = CUI_COLOR_BORDER,
+                            .bg = CUI_COLOR_SURFACE, .align = CUI_ALIGN_CENTER) {
+                        cui_icon(ui, CUI_ICON_IMAGE, 13, CUI_COLOR_TEXT_MUTED);
+                        cui_text(ui, lbl, .size = 11.5f, .color = CUI_COLOR_TEXT_SECONDARY,
+                                 .nowrap = true);
+                        if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM,
+                                            .variant = CUI_BUTTON_GHOST, .width = CUI_PX(22),
+                                            .tooltip = "Remove image")) {
+                            rm = true;
+                        }
+                    }
+                    cui_pop_id(ui);
+                }
+                if (rm && rm_composer_img < 0) rm_composer_img = ci;
+            }
+            int ref_idx = 0;
+            for (int di = 0; di < text_draft_img_count; ++di) {
+                bool dup = false;
+                for (int ci = 0; ci < thread->composer_images.count; ++ci) {
+                    if (thread->composer_images.items[ci] &&
+                        strcmp(thread->composer_images.items[ci], text_draft_imgs[di].resolved) == 0) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                char did[32];
+                snprintf(did, sizeof did, "draft-ref-img-%d", ref_idx++);
                 mcode_ui_draw_image_preview_card(app, ui, did,
-                                                 draft_imgs[di].resolved,
-                                                 draft_imgs[di].label,
+                                                 text_draft_imgs[di].resolved,
+                                                 text_draft_imgs[di].label,
                                                  96.0f, 64.0f, true);
             }
         }
     }
+    if (rm_composer_img >= 0) {
+        mcode_image_list_remove(&thread->composer_images, rm_composer_img);
+        cui_request_redraw(ui);
+    }
 
+    bool want_send = false;
     bool want_queue = false;
     bool want_steer = false;
     bool autocomplete_handled = false;
@@ -3347,6 +3507,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         draft_blank = composer_draft_is_blank(thread->composer_draft);
         composer_focused = cui_is_focused(ui, composer_fid);
     }
+    bool has_images = (thread->composer_images.count > 0);
     if (composer_focused) {
         /* Clipboard file/image paste: intercept Primary+V if OS clipboard has copied file(s)
          * (e.g. Finder/Explorer Cmd+C on Desktop/image.jpg) or raw image data. */
@@ -3355,41 +3516,53 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
             int nfiles = read_composer_clipboard_files(clip_files, 16);
             if (nfiles > 0) {
                 cui_key_consume(ui, CUI_KEY_V);
+                int attached = 0;
                 int img_count = 0;
                 for (int fi = 0; fi < nfiles; ++fi) {
-                    append_attached_path_to_draft(thread, clip_files[fi]);
-                    if (mcode_image_has_supported_ext(clip_files[fi])) img_count++;
+                    bool was_img = false;
+                    if (mcode_ui_attach_composer_path(app, ui, thread, clip_files[fi], &was_img)) {
+                        attached++;
+                        if (was_img) img_count++;
+                    }
                 }
-                app->composer_cursor_to_end = true;
-                mcode_ui_mark_dirty(app);
-                char msg[96];
-                if (nfiles == 1) {
-                    snprintf(msg, sizeof msg, img_count == 1 ? "Attached pasted image." : "Attached pasted file.");
-                } else if (img_count == nfiles) {
-                    snprintf(msg, sizeof msg, "Attached %d pasted images.", nfiles);
-                } else {
-                    snprintf(msg, sizeof msg, "Attached %d pasted files.", nfiles);
+                if (attached > 0) {
+                    mcode_ui_mark_dirty(app);
+                    char msg[96];
+                    if (attached == 1) {
+                        snprintf(msg, sizeof msg, img_count == 1 ? "Attached pasted image." : "Attached pasted file.");
+                    } else if (img_count == attached) {
+                        snprintf(msg, sizeof msg, "Attached %d pasted images.", attached);
+                    } else {
+                        snprintf(msg, sizeof msg, "Attached %d pasted files.", attached);
+                    }
+                    app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+                    cui_request_redraw(ui);
                 }
-                app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
-                cui_request_redraw(ui);
-                draft_blank = false;
+                draft_blank = composer_draft_is_blank(thread->composer_draft);
+                has_images = (thread->composer_images.count > 0);
             } else if (!s_test_clip_override) {
                 char pasted_img[MCODE_PATH_MAX] = "";
                 if (mcode_ui_paste_clipboard_image(app, pasted_img, sizeof pasted_img)) {
                     cui_key_consume(ui, CUI_KEY_V);
-                    append_attached_path_to_draft(thread, pasted_img);
-                    app->composer_cursor_to_end = true;
-                    mcode_ui_mark_dirty(app);
-                    app_chrome_notify(app->chrome, ui, "Attached pasted clipboard image.", CUI_TONE_INFO);
-                    cui_request_redraw(ui);
-                    draft_blank = false;
+                    if (mcode_ui_attach_composer_path(app, ui, thread, pasted_img, NULL)) {
+                        mcode_ui_mark_dirty(app);
+                        app_chrome_notify(app->chrome, ui, "Attached pasted clipboard image.", CUI_TONE_INFO);
+                        cui_request_redraw(ui);
+                    }
+                    has_images = (thread->composer_images.count > 0);
                 }
             }
         }
         int mods = cui_key_mods(ui);
-        if (!autocomplete_handled && busy && !draft_blank &&
+        bool can_submit_now = !draft_blank || has_images;
+        if (!autocomplete_handled && !busy && draft_blank && has_images &&
+            cui_key_pressed(ui, CUI_KEY_ENTER) &&
+            !(mods & (CUI_MOD_SHIFT | CUI_MOD_CTRL | CUI_MOD_SUPER))) {
+            cui_key_consume(ui, CUI_KEY_ENTER);
+            want_send = true;
+        } else if (!autocomplete_handled && busy && can_submit_now &&
             cui_key_pressed(ui, CUI_KEY_ENTER) && !(mods & CUI_MOD_SHIFT)) {
-            if (composer_is_builtin_slash(thread->composer_draft)) {
+            if (!draft_blank && composer_is_builtin_slash(thread->composer_draft)) {
                 cui_key_consume(ui, CUI_KEY_ENTER);
                 char *copy = strdup(thread->composer_draft);
                 thread->composer_draft[0] = '\0';
@@ -3401,6 +3574,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                 if (!thread) return;
                 busy = (thread->active_run != NULL);
                 draft_blank = composer_draft_is_blank(thread->composer_draft);
+                has_images = (thread->composer_images.count > 0);
             } else if (mods & (CUI_MOD_PRIMARY | CUI_MOD_ALT)) {
                 cui_key_consume(ui, CUI_KEY_ENTER);
                 if (steer_default) want_queue = true;
@@ -3410,17 +3584,19 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                 if (steer_default) want_steer = true;
                 else want_queue = true;
             }
-        } else if (!autocomplete_handled && draft_blank && thread->queued_count > 0 &&
+        } else if (!autocomplete_handled && draft_blank && !has_images && thread->queued_count > 0 &&
                    cui_key_pressed(ui, CUI_KEY_UP) && mods == 0) {
             cui_key_consume(ui, CUI_KEY_UP);
             int last = thread->queued_count - 1;
             snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s",
                      mcode_str_cstr(&thread->queued_msgs[last].text));
+            mcode_image_list_copy(&thread->composer_images, &thread->queued_msgs[last].images);
             mcode_thread_queue_remove(thread, last);
             if (thread->queued_count == 0) thread->queue_paused = false;
             app->composer_cursor_to_end = true;
             mcode_ui_mark_dirty(app);
             draft_blank = composer_draft_is_blank(thread->composer_draft);
+            has_images = (thread->composer_images.count > 0);
         }
     }
 
@@ -3490,7 +3666,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                 centered ? CUI_PLACE_BOTTOM_END : CUI_PLACE_TOP_END);
 
             if (busy) {
-                bool can_submit = !composer_draft_is_blank(thread->composer_draft);
+                bool can_submit = !composer_draft_is_blank(thread->composer_draft) || has_images;
                 char qtip[128];
                 snprintf(qtip, sizeof qtip, "Queue for next turn (%s)",
                          steer_default ? alt_key : "Enter");
@@ -3506,6 +3682,49 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                                               compact_actions, steer_default, can_submit, stip)) {
                     want_steer = true;
                 }
+            }
+        }
+
+        if (!busy && composer_draft_is_blank(thread->composer_draft) && has_images) {
+            bool has_accent = app_theme_has_accent(ui);
+            cui_color send_bg = has_accent
+                ? cui_color_of(ui, CUI_COLOR_ACCENT)
+                : cui_color_of(ui, CUI_COLOR_FOREGROUND);
+            cui_color send_fg = has_accent
+                ? cui_color_of(ui, CUI_COLOR_ACCENT_FOREGROUND)
+                : cui_color_of(ui, CUI_COLOR_BACKGROUND);
+            cui_id sbtn_id = cui_make_id(ui, "cmp-img-send");
+            cui_rect sbtn_r = cui_get_rect(ui, sbtn_id);
+            cui_vec2 mp = cui_mouse_pos(ui);
+            bool sbtn_hov = sbtn_r.w > 0.0f && mp.x >= sbtn_r.x && mp.x <= sbtn_r.x + sbtn_r.w &&
+                            mp.y >= sbtn_r.y && mp.y <= sbtn_r.y + sbtn_r.h;
+            if (sbtn_hov) {
+                send_bg = cui_mix(send_bg, cui_color_of(ui, CUI_COLOR_BACKGROUND), 0.12f);
+            }
+            float send_rad = cui_theme_get(ui)->radius_surface - 10.0f;
+            if (send_rad < 6.0f) send_rad = 6.0f;
+            cui_row(ui, .width = CUI_FILL, .justify = CUI_JUSTIFY_END,
+                    .pad_right = 10.0f, .pad_bottom = 10.0f) {
+                bool sclk = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "cmp-img-send",
+                    .dir = CUI_ROW,
+                    .align = CUI_ALIGN_CENTER,
+                    .width = CUI_PX(32.0f),
+                    .height = CUI_PX(32.0f),
+                    .pad_x = 1.0f,
+                    .pad_y = 1.0f,
+                    .hoverable = true,
+                    .border = -1.0f,
+                    .radius = send_rad,
+                    .bg = send_bg,
+                });
+                cui_box(ui, .dir = CUI_STACK, .width = CUI_FILL, .height = CUI_FILL,
+                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                    cui_icon(ui, CUI_ICON_ARROW_UP, 16.0f, send_fg);
+                }
+                cui_card_end(ui);
+                cui_tooltip(ui, "Send");
+                if (sclk) want_send = true;
             }
         }
     }
@@ -3531,33 +3750,37 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                 .kind = CUI_FILE_OPEN,
                 .title = "Attach File or Image to Prompt",
             }, fpath, sizeof fpath)) {
-            append_attached_path_to_draft(thread, fpath);
-            app->composer_cursor_to_end = true;
+            (void)mcode_ui_attach_composer_path(app, ui, thread, fpath, NULL);
         }
     }
-    if (!autocomplete_handled && want_steer && !composer_draft_is_blank(thread->composer_draft)) {
-        char *copy = strdup(thread->composer_draft);
-        thread->composer_draft[0] = '\0';
-        if (copy) {
-            mcode_ui_steer_message(app, ui, thread, copy);
-            free(copy);
-        }
-    } else if (!autocomplete_handled && want_queue && !composer_draft_is_blank(thread->composer_draft)) {
-        char *copy = strdup(thread->composer_draft);
-        thread->composer_draft[0] = '\0';
-        if (copy) {
-            mcode_ui_queue_message(app, ui, thread, copy);
-            free(copy);
-        }
-    } else if (!autocomplete_handled && (ev & CUI_COMPOSER_SEND) &&
-               !composer_draft_is_blank(thread->composer_draft)) {
-        char *copy = strdup(thread->composer_draft);
-        thread->composer_draft[0] = '\0';
-        if (copy) {
-            if (!execute_builtin_slash_command(app, ui, thread, copy)) {
-                mcode_ui_send_prompt(app, ui, thread, copy);
+
+    bool submit_has_content = !composer_draft_is_blank(thread->composer_draft) ||
+                              thread->composer_images.count > 0;
+    bool submit_send = (want_send || (ev & CUI_COMPOSER_SEND)) && !want_steer && !want_queue;
+    if (!autocomplete_handled && submit_has_content && (want_steer || want_queue || submit_send)) {
+        if (submit_send && !composer_draft_is_blank(thread->composer_draft) &&
+            composer_is_builtin_slash(thread->composer_draft)) {
+            char *copy = strdup(thread->composer_draft);
+            thread->composer_draft[0] = '\0';
+            if (copy) {
+                (void)execute_builtin_slash_command(app, ui, thread, copy);
+                free(copy);
             }
-            free(copy);
+        } else {
+            char *copy = strdup(thread->composer_draft);
+            mcode_image_list imgs;
+            mcode_image_list_init(&imgs);
+            mcode_image_list_copy(&imgs, &thread->composer_images);
+            thread->composer_draft[0] = '\0';
+            mcode_image_list_clear(&thread->composer_images);
+            if (copy) {
+                const char *const *img_ptrs = (const char *const *)imgs.items;
+                if (want_steer) mcode_ui_steer_message_ex(app, ui, thread, copy, img_ptrs, imgs.count);
+                else if (want_queue) mcode_ui_queue_message_ex(app, ui, thread, copy, img_ptrs, imgs.count);
+                else mcode_ui_send_prompt_ex(app, ui, thread, copy, img_ptrs, imgs.count);
+                free(copy);
+            }
+            mcode_image_list_free(&imgs);
         }
     }
     if (ev & CUI_COMPOSER_STOP) {
@@ -3598,7 +3821,7 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             for (int di = 0; di < ndrop; ++di) {
                 const char *dp = cui_dropped_file(ui, di);
                 if (dp && dp[0]) {
-                    append_attached_path_to_draft(thread, dp);
+                    (void)mcode_ui_attach_composer_path(app, ui, thread, dp, NULL);
                 }
             }
             cui_dropped_files_claim(ui);

@@ -16,6 +16,7 @@ enum {
     MCODE_SESSION_MAX = 192,
     MCODE_MAX_QUICK_ACTIONS = 16,
     MCODE_COMPOSER_MAX = 8192,
+    MCODE_MAX_PROMPT_IMAGES = 6,
 };
 
 typedef struct {
@@ -31,6 +32,20 @@ bool mcode_str_append(mcode_str *s, const char *data, size_t n);
 bool mcode_str_append_cstr(mcode_str *s, const char *cstr);
 bool mcode_str_set(mcode_str *s, const char *cstr);
 const char *mcode_str_cstr(const mcode_str *s);
+
+typedef struct {
+    char **items;
+    int count;
+    int cap;
+} mcode_image_list;
+
+void mcode_image_list_init(mcode_image_list *list);
+void mcode_image_list_free(mcode_image_list *list);
+void mcode_image_list_clear(mcode_image_list *list);
+bool mcode_image_list_add(mcode_image_list *list, const char *path);
+bool mcode_image_list_remove(mcode_image_list *list, int index);
+bool mcode_image_list_copy(mcode_image_list *dst, const mcode_image_list *src);
+bool mcode_image_list_append_from(mcode_image_list *dst, const char *const *paths, int count);
 
 typedef struct {
     char name[64];
@@ -80,6 +95,8 @@ typedef struct {
 
     /* Image block fields */
     char image_path[MCODE_PATH_MAX];
+    /* Attached images for inline steer blocks (MCODE_BLOCK_STEER) */
+    mcode_image_list images;
 
     /* Notice block fields */
     cui_tone notice_tone;
@@ -102,6 +119,7 @@ typedef struct {
 
 typedef struct {
     mcode_str prompt;
+    mcode_image_list prompt_images;
     int64_t created_at;
     double started_mono;
     float duration_sec;
@@ -258,6 +276,7 @@ typedef struct {
 typedef struct {
     char id[MCODE_ID_MAX];
     mcode_str text;
+    mcode_image_list images;
     int64_t created_at;
 } mcode_queued_msg;
 
@@ -308,6 +327,7 @@ typedef struct {
     bool stop_requested;
     bool steer_pending;
     mcode_str pending_steer;
+    mcode_image_list pending_steer_images;
 
     mcode_diff_file *diff_files;
     int diff_file_count;
@@ -320,6 +340,7 @@ typedef struct {
     int diff_change_idx;
 
     char composer_draft[MCODE_COMPOSER_MAX];
+    mcode_image_list composer_images;
 
     /* Persisted transcript scroll state */
     float scroll_y;
@@ -353,8 +374,14 @@ void mcode_thread_free(mcode_thread *thread);
 
 /* Per-thread follow-up message queue helpers (FIFO). */
 mcode_queued_msg *mcode_thread_queue_push(mcode_thread *thread, const char *text);
+mcode_queued_msg *mcode_thread_queue_push_ex(mcode_thread *thread, const char *text,
+                                             const char *const *images, int image_count);
 mcode_queued_msg *mcode_thread_queue_push_front(mcode_thread *thread, const char *text);
+mcode_queued_msg *mcode_thread_queue_push_front_ex(mcode_thread *thread, const char *text,
+                                                   const char *const *images, int image_count);
 bool mcode_thread_queue_pop_front(mcode_thread *thread, mcode_str *out_text);
+bool mcode_thread_queue_pop_front_ex(mcode_thread *thread, mcode_str *out_text,
+                                     mcode_image_list *out_images);
 bool mcode_thread_queue_remove(mcode_thread *thread, int index);
 bool mcode_thread_queue_move(mcode_thread *thread, int from_idx, int to_idx);
 void mcode_thread_queue_clear(mcode_thread *thread);

@@ -394,6 +394,86 @@ static void test_image_cache_eviction(void) {
     CHECK(mcode_images_prune_dir(dir, 1500, 0) >= 2);
 }
 
+static void test_image_attachments_and_store(void) {
+    /* 1. mcode_image_list add / dedup / cap / remove / copy */
+    mcode_image_list list;
+    mcode_image_list_init(&list);
+    CHECK(mcode_image_list_add(&list, "/Users/test/Desktop/img1.jpg"));
+    CHECK(mcode_image_list_add(&list, "/Users/test/Desktop/img1.jpg")); /* dedup */
+    CHECK(list.count == 1);
+    for (int i = 2; i <= MCODE_MAX_PROMPT_IMAGES; ++i) {
+        char p[128];
+        snprintf(p, sizeof p, "/Users/test/Desktop/img%d.png", i);
+        CHECK(mcode_image_list_add(&list, p));
+    }
+    CHECK(list.count == MCODE_MAX_PROMPT_IMAGES);
+    CHECK(!mcode_image_list_add(&list, "/Users/test/Desktop/overflow.png"));
+    CHECK(mcode_image_list_remove(&list, 0));
+    CHECK(list.count == MCODE_MAX_PROMPT_IMAGES - 1);
+    CHECK_STR(list.items[0], "/Users/test/Desktop/img2.png");
+
+    mcode_image_list copy;
+    mcode_image_list_init(&copy);
+    CHECK(mcode_image_list_copy(&copy, &list));
+    CHECK(copy.count == list.count);
+    CHECK_STR(copy.items[0], list.items[0]);
+    mcode_image_list_free(&copy);
+    mcode_image_list_free(&list);
+
+    /* 2. Store persistence + fork + export for turn prompt_images, steer images & queued images */
+    char dir[MCODE_PATH_MAX], state_path[MCODE_PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "imgstore");
+    snprintf(state_path, sizeof state_path, "%s/mcode-state.json", dir);
+
+    mcode_store s;
+    mcode_store_init(&s);
+    mcode_project *p = mcode_store_add_project(&s, dir, "imgstore");
+    CHECK(p != NULL);
+    mcode_thread *t = mcode_store_add_thread(&s, p, "Image thread", APP_AGENT_CLAUDE,
+                                             "", false, dir, "main");
+    CHECK(t != NULL);
+    mcode_turn *tr = mcode_thread_add_turn(t, "explain");
+    CHECK(tr != NULL);
+    CHECK(mcode_image_list_add(&tr->prompt_images, "/Users/test/Desktop/image.jpg"));
+    mcode_block *sb = mcode_turn_add_block(tr, MCODE_BLOCK_STEER);
+    CHECK(sb != NULL);
+    mcode_str_set(&sb->text, "also check bottom right");
+    CHECK(mcode_image_list_add(&sb->images, "/Users/test/Desktop/detail.png"));
+
+    const char *qimgs[] = { "/Users/test/Desktop/queued.webp" };
+    CHECK(mcode_thread_queue_push_ex(t, "", qimgs, 1) != NULL); /* image-only queued msg */
+    CHECK(mcode_store_save(&s, state_path));
+
+    mcode_thread *forked = mcode_store_fork_thread(&s, t, -1, "Forked Image Thread");
+    CHECK(forked != NULL && forked->turn_count == 1);
+    CHECK(forked->turns[0].prompt_images.count == 1);
+    CHECK_STR(forked->turns[0].prompt_images.items[0], "/Users/test/Desktop/image.jpg");
+    CHECK(forked->turns[0].block_count == 1 && forked->turns[0].blocks[0].images.count == 1);
+    CHECK_STR(forked->turns[0].blocks[0].images.items[0], "/Users/test/Desktop/detail.png");
+
+    char *md = mcode_store_export_thread_markdown(forked, p);
+    CHECK(md != NULL && strstr(md, "![image.jpg](/Users/test/Desktop/image.jpg)") != NULL &&
+          strstr(md, "explain") != NULL);
+    free(md);
+
+    mcode_store loaded;
+    mcode_store_init(&loaded);
+    CHECK(mcode_store_load(&loaded, state_path));
+    CHECK(loaded.thread_count == 1 && loaded.threads[0].turn_count == 1);
+    CHECK_STR(mcode_str_cstr(&loaded.threads[0].turns[0].prompt), "explain");
+    CHECK(loaded.threads[0].turns[0].prompt_images.count == 1);
+    CHECK_STR(loaded.threads[0].turns[0].prompt_images.items[0], "/Users/test/Desktop/image.jpg");
+    CHECK(loaded.threads[0].turns[0].block_count == 1 &&
+          loaded.threads[0].turns[0].blocks[0].images.count == 1);
+    CHECK_STR(loaded.threads[0].turns[0].blocks[0].images.items[0], "/Users/test/Desktop/detail.png");
+    CHECK(loaded.threads[0].queued_count == 1 &&
+          loaded.threads[0].queued_msgs[0].images.count == 1);
+    CHECK_STR(loaded.threads[0].queued_msgs[0].images.items[0], "/Users/test/Desktop/queued.webp");
+
+    mcode_store_free(&loaded);
+    mcode_store_free(&s);
+}
+
 int main(void) {
     test_agent_parsers();
     test_cli_updates_helpers();
@@ -401,6 +481,7 @@ int main(void) {
     test_files_crud_and_search();
     test_git_workflows();
     test_image_cache_eviction();
+    test_image_attachments_and_store();
 
     if (g_failures > 0) {
         fprintf(stderr, "mcode_tests: %d failure(s)\n", g_failures);

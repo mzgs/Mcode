@@ -66,6 +66,87 @@ const char *mcode_str_cstr(const mcode_str *s) {
     return (s && s->data) ? s->data : "";
 }
 
+void mcode_image_list_init(mcode_image_list *list) {
+    if (!list) return;
+    list->items = NULL;
+    list->count = 0;
+    list->cap = 0;
+}
+
+void mcode_image_list_clear(mcode_image_list *list) {
+    if (!list) return;
+    for (int i = 0; i < list->count; ++i) {
+        free(list->items[i]);
+    }
+    list->count = 0;
+}
+
+void mcode_image_list_free(mcode_image_list *list) {
+    if (!list) return;
+    mcode_image_list_clear(list);
+    free(list->items);
+    list->items = NULL;
+    list->cap = 0;
+}
+
+bool mcode_image_list_add(mcode_image_list *list, const char *path) {
+    if (!list || !path || !path[0]) return false;
+    char norm[MCODE_PATH_MAX];
+    mcode_normalize_path(norm, sizeof norm, path);
+    if (!norm[0]) return false;
+    for (int i = 0; i < list->count; ++i) {
+        if (list->items[i] && strcmp(list->items[i], norm) == 0) {
+            return true;
+        }
+    }
+    if (list->count >= MCODE_MAX_PROMPT_IMAGES) return false;
+    if (list->count >= list->cap) {
+        int ncap = list->cap ? list->cap * 2 : 4;
+        if (ncap > MCODE_MAX_PROMPT_IMAGES) ncap = MCODE_MAX_PROMPT_IMAGES;
+        char **grown = realloc(list->items, (size_t)ncap * sizeof *grown);
+        if (!grown) return false;
+        list->items = grown;
+        list->cap = ncap;
+    }
+    size_t len = strlen(norm);
+    char *copy = malloc(len + 1);
+    if (!copy) return false;
+    memcpy(copy, norm, len + 1);
+    list->items[list->count++] = copy;
+    return true;
+}
+
+bool mcode_image_list_remove(mcode_image_list *list, int index) {
+    if (!list || index < 0 || index >= list->count) return false;
+    free(list->items[index]);
+    if (index + 1 < list->count) {
+        memmove(&list->items[index], &list->items[index + 1],
+                (size_t)(list->count - index - 1) * sizeof list->items[0]);
+    }
+    list->count--;
+    return true;
+}
+
+bool mcode_image_list_append_from(mcode_image_list *dst, const char *const *paths, int count) {
+    if (!dst) return false;
+    if (!paths || count <= 0) return true;
+    bool all_ok = true;
+    for (int i = 0; i < count; ++i) {
+        if (paths[i] && paths[i][0]) {
+            if (!mcode_image_list_add(dst, paths[i])) all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
+bool mcode_image_list_copy(mcode_image_list *dst, const mcode_image_list *src) {
+    if (!dst) return false;
+    if (dst == src) return true;
+    mcode_image_list_clear(dst);
+    if (!src || src->count <= 0) return true;
+    return mcode_image_list_append_from(dst, (const char *const *)src->items, src->count);
+}
+
 double mcode_now_mono(void) {
 #ifdef __APPLE__
     static mach_timebase_info_data_t tb = { 0, 0 };
@@ -130,6 +211,7 @@ mcode_turn *mcode_thread_add_turn(mcode_thread *thread, const char *prompt) {
     mcode_turn *t = &thread->turns[thread->turn_count++];
     memset(t, 0, sizeof *t);
     mcode_str_init(&t->prompt);
+    mcode_image_list_init(&t->prompt_images);
     mcode_str_set(&t->prompt, prompt ? prompt : "");
     t->created_at = mcode_now_epoch();
     thread->turns_dirty = true;
@@ -151,6 +233,7 @@ mcode_block *mcode_turn_add_block(mcode_turn *turn, mcode_block_kind kind) {
     mcode_str_init(&b->text);
     mcode_str_init(&b->input);
     mcode_str_init(&b->output);
+    mcode_image_list_init(&b->images);
     b->started_mono = mcode_now_mono();
     return b;
 }
@@ -169,10 +252,12 @@ mcode_block *mcode_turn_find_tool(mcode_turn *turn, const char *tool_id) {
 void mcode_turn_free(mcode_turn *turn) {
     if (!turn) return;
     mcode_str_free(&turn->prompt);
+    mcode_image_list_free(&turn->prompt_images);
     for (int i = 0; i < turn->block_count; ++i) {
         mcode_str_free(&turn->blocks[i].text);
         mcode_str_free(&turn->blocks[i].input);
         mcode_str_free(&turn->blocks[i].output);
+        mcode_image_list_free(&turn->blocks[i].images);
     }
     free(turn->blocks);
     turn->blocks = NULL;
@@ -195,6 +280,8 @@ void mcode_thread_free_runtime(mcode_thread *thread) {
     thread->diff_new_text = NULL;
     thread->diff_loaded_path[0] = '\0';
     mcode_str_free(&thread->pending_steer);
+    mcode_image_list_free(&thread->pending_steer_images);
+    mcode_image_list_free(&thread->composer_images);
     thread->steer_pending = false;
     thread->stop_requested = false;
 }
@@ -223,23 +310,38 @@ static bool queue_ensure_cap(mcode_thread *thread) {
     return true;
 }
 
-mcode_queued_msg *mcode_thread_queue_push(mcode_thread *thread, const char *text) {
-    if (!thread || !text || !text[0]) return NULL;
+mcode_queued_msg *mcode_thread_queue_push_ex(mcode_thread *thread, const char *text,
+                                             const char *const *images, int image_count) {
+    bool has_text = (text && text[0]);
+    bool has_imgs = (images && image_count > 0);
+    if (!thread || (!has_text && !has_imgs)) return NULL;
     if (!queue_ensure_cap(thread)) return NULL;
     mcode_queued_msg *m = &thread->queued_msgs[thread->queued_count++];
     memset(m, 0, sizeof *m);
     mcode_gen_id(m->id, sizeof m->id, "qmsg");
     mcode_str_init(&m->text);
-    if (!mcode_str_set(&m->text, text)) {
+    mcode_image_list_init(&m->images);
+    if (!mcode_str_set(&m->text, text ? text : "")) {
+        mcode_str_free(&m->text);
         thread->queued_count--;
         return NULL;
+    }
+    if (has_imgs) {
+        (void)mcode_image_list_append_from(&m->images, images, image_count);
     }
     m->created_at = mcode_now_epoch();
     return m;
 }
 
-mcode_queued_msg *mcode_thread_queue_push_front(mcode_thread *thread, const char *text) {
-    if (!thread || !text || !text[0]) return NULL;
+mcode_queued_msg *mcode_thread_queue_push(mcode_thread *thread, const char *text) {
+    return mcode_thread_queue_push_ex(thread, text, NULL, 0);
+}
+
+mcode_queued_msg *mcode_thread_queue_push_front_ex(mcode_thread *thread, const char *text,
+                                                   const char *const *images, int image_count) {
+    bool has_text = (text && text[0]);
+    bool has_imgs = (images && image_count > 0);
+    if (!thread || (!has_text && !has_imgs)) return NULL;
     if (!queue_ensure_cap(thread)) return NULL;
     if (thread->queued_count > 0) {
         memmove(&thread->queued_msgs[1], &thread->queued_msgs[0],
@@ -250,7 +352,9 @@ mcode_queued_msg *mcode_thread_queue_push_front(mcode_thread *thread, const char
     memset(m, 0, sizeof *m);
     mcode_gen_id(m->id, sizeof m->id, "qmsg");
     mcode_str_init(&m->text);
-    if (!mcode_str_set(&m->text, text)) {
+    mcode_image_list_init(&m->images);
+    if (!mcode_str_set(&m->text, text ? text : "")) {
+        mcode_str_free(&m->text);
         if (thread->queued_count > 1) {
             memmove(&thread->queued_msgs[0], &thread->queued_msgs[1],
                     (size_t)(thread->queued_count - 1) * sizeof thread->queued_msgs[0]);
@@ -258,16 +362,28 @@ mcode_queued_msg *mcode_thread_queue_push_front(mcode_thread *thread, const char
         thread->queued_count--;
         return NULL;
     }
+    if (has_imgs) {
+        (void)mcode_image_list_append_from(&m->images, images, image_count);
+    }
     m->created_at = mcode_now_epoch();
     return m;
 }
 
-bool mcode_thread_queue_pop_front(mcode_thread *thread, mcode_str *out_text) {
+mcode_queued_msg *mcode_thread_queue_push_front(mcode_thread *thread, const char *text) {
+    return mcode_thread_queue_push_front_ex(thread, text, NULL, 0);
+}
+
+bool mcode_thread_queue_pop_front_ex(mcode_thread *thread, mcode_str *out_text,
+                                     mcode_image_list *out_images) {
     if (!thread || thread->queued_count <= 0) return false;
     if (out_text) {
         mcode_str_set(out_text, mcode_str_cstr(&thread->queued_msgs[0].text));
     }
+    if (out_images) {
+        mcode_image_list_copy(out_images, &thread->queued_msgs[0].images);
+    }
     mcode_str_free(&thread->queued_msgs[0].text);
+    mcode_image_list_free(&thread->queued_msgs[0].images);
     if (thread->queued_count > 1) {
         memmove(&thread->queued_msgs[0], &thread->queued_msgs[1],
                 (size_t)(thread->queued_count - 1) * sizeof thread->queued_msgs[0]);
@@ -276,9 +392,14 @@ bool mcode_thread_queue_pop_front(mcode_thread *thread, mcode_str *out_text) {
     return true;
 }
 
+bool mcode_thread_queue_pop_front(mcode_thread *thread, mcode_str *out_text) {
+    return mcode_thread_queue_pop_front_ex(thread, out_text, NULL);
+}
+
 bool mcode_thread_queue_remove(mcode_thread *thread, int index) {
     if (!thread || index < 0 || index >= thread->queued_count) return false;
     mcode_str_free(&thread->queued_msgs[index].text);
+    mcode_image_list_free(&thread->queued_msgs[index].images);
     if (index + 1 < thread->queued_count) {
         memmove(&thread->queued_msgs[index], &thread->queued_msgs[index + 1],
                 (size_t)(thread->queued_count - index - 1) * sizeof thread->queued_msgs[0]);
@@ -309,6 +430,7 @@ void mcode_thread_queue_clear(mcode_thread *thread) {
     if (!thread) return;
     for (int i = 0; i < thread->queued_count; ++i) {
         mcode_str_free(&thread->queued_msgs[i].text);
+        mcode_image_list_free(&thread->queued_msgs[i].images);
     }
     free(thread->queued_msgs);
     thread->queued_msgs = NULL;

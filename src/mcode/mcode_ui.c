@@ -1262,9 +1262,14 @@ static bool prompt_is_blank(const char *s) {
 }
 
 static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
-                              const char *prompt, bool is_steer) {
-    if (!app || !thread || prompt_is_blank(prompt)) return false;
+                              const char *prompt,
+                              const char *const *images, int image_count,
+                              bool is_steer) {
+    bool blank_text = prompt_is_blank(prompt);
+    bool has_imgs = (images && image_count > 0);
+    if (!app || !thread || (blank_text && !has_imgs)) return false;
     if (thread->active_run) return false;
+    if (!prompt) prompt = "";
 
     bool should_auto_title = (thread->turn_count == 0 &&
         (strcmp(thread->title, "New thread") == 0 || thread->title[0] == '\0'));
@@ -1287,7 +1292,8 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     char err[256] = "";
     const app_settings *settings = app_chrome_settings(app->chrome);
     const mcode_project *proj_cfg = mcode_store_find_project(&app->store, thread->project_id);
-    if (!mcode_agent_start_ex(thread, settings, proj_cfg, prompt, err, sizeof err)) {
+    if (!mcode_agent_start_ex(thread, settings, proj_cfg, prompt, images, image_count,
+                              err, sizeof err)) {
         if (ui) app_chrome_notify(app->chrome, ui, err[0] ? err : "Could not start agent.", CUI_TONE_DANGER);
         return false;
     }
@@ -1320,6 +1326,13 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
         if (n > 0) {
             snprintf(thread->title, sizeof thread->title, "%.*s%s",
                      (int)n, p, (p[n] != '\0') ? "..." : "");
+        } else if (has_imgs) {
+            if (image_count == 1) {
+                const char *lbl = mcode_image_display_label(images[0], NULL);
+                snprintf(thread->title, sizeof thread->title, "%s", lbl && lbl[0] ? lbl : "Image");
+            } else {
+                snprintf(thread->title, sizeof thread->title, "%d images", image_count);
+            }
         }
         snprintf(thread->title_auto_fallback, sizeof thread->title_auto_fallback,
                  "%s", thread->title);
@@ -1328,12 +1341,14 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
             thread->title_run = NULL;
         }
         thread->title_pending = false;
-        if (thread->agent == APP_AGENT_AGY) {
-            /* Defer agy title generation until the turn completes so two concurrent
-             * `agy -p` processes do not race on agy's local trajectory database. */
-            thread->title_pending = true;
-        } else {
-            thread->title_run = mcode_agent_start_title(thread, settings, prompt);
+        if (!blank_text) {
+            if (thread->agent == APP_AGENT_AGY) {
+                /* Defer agy title generation until the turn completes so two concurrent
+                 * `agy -p` processes do not race on agy's local trajectory database. */
+                thread->title_pending = true;
+            } else {
+                thread->title_run = mcode_agent_start_title(thread, settings, prompt);
+            }
         }
     }
     mcode_ui_promote_project(app, thread->project_id);
@@ -1341,17 +1356,25 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     return true;
 }
 
-void mcode_ui_send_prompt(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt) {
-    (void)start_thread_turn(app, ui, thread, prompt, false);
+void mcode_ui_send_prompt_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                             const char *prompt, const char *const *images, int image_count) {
+    (void)start_thread_turn(app, ui, thread, prompt, images, image_count, false);
 }
 
-void mcode_ui_queue_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt) {
-    if (!app || !thread || prompt_is_blank(prompt)) return;
+void mcode_ui_send_prompt(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt) {
+    mcode_ui_send_prompt_ex(app, ui, thread, prompt, NULL, 0);
+}
+
+void mcode_ui_queue_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                               const char *prompt, const char *const *images, int image_count) {
+    bool blank_text = prompt_is_blank(prompt);
+    bool has_imgs = (images && image_count > 0);
+    if (!app || !thread || (blank_text && !has_imgs)) return;
     if (!thread->active_run && !thread->queue_paused && thread->queued_count == 0) {
-        mcode_ui_send_prompt(app, ui, thread, prompt);
+        mcode_ui_send_prompt_ex(app, ui, thread, prompt, images, image_count);
         return;
     }
-    if (mcode_thread_queue_push(thread, prompt)) {
+    if (mcode_thread_queue_push_ex(thread, prompt ? prompt : "", images, image_count)) {
         if (thread->active_run) {
             thread->queue_paused = false;
         }
@@ -1360,19 +1383,30 @@ void mcode_ui_queue_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, c
     }
 }
 
-void mcode_ui_steer_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt) {
-    if (!app || !thread || prompt_is_blank(prompt)) return;
+void mcode_ui_queue_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt) {
+    mcode_ui_queue_message_ex(app, ui, thread, prompt, NULL, 0);
+}
+
+void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                               const char *prompt, const char *const *images, int image_count) {
+    bool blank_text = prompt_is_blank(prompt);
+    bool has_imgs = (images && image_count > 0);
+    if (!app || !thread || (blank_text && !has_imgs)) return;
+    if (!prompt) prompt = "";
     if (!thread->active_run) {
-        mcode_ui_send_prompt(app, ui, thread, prompt);
+        mcode_ui_send_prompt_ex(app, ui, thread, prompt, images, image_count);
         return;
     }
 
-    mcode_steer_result res = mcode_agent_steer(thread->active_run, thread, prompt);
+    mcode_steer_result res = mcode_agent_steer(thread->active_run, thread, prompt, images, image_count);
     if (res == MCODE_STEER_INJECTED) {
         if (thread->turn_count > 0) {
             mcode_block *b = mcode_turn_add_block(&thread->turns[thread->turn_count - 1],
                                                   MCODE_BLOCK_STEER);
-            if (b) mcode_str_set(&b->text, prompt);
+            if (b) {
+                mcode_str_set(&b->text, prompt);
+                if (has_imgs) mcode_image_list_append_from(&b->images, images, image_count);
+            }
         }
         snprintf(thread->status_text, sizeof thread->status_text, "Steering...");
         thread->queue_paused = false;
@@ -1381,13 +1415,19 @@ void mcode_ui_steer_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, c
         thread->updated_at = mcode_now_epoch();
         mcode_ui_mark_dirty(app);
     } else if (res == MCODE_STEER_INTERRUPTING) {
-        if (thread->steer_pending && thread->pending_steer.len > 0) {
-            mcode_str_append_cstr(&thread->pending_steer, "\n\n");
-            mcode_str_append_cstr(&thread->pending_steer, prompt);
-        } else {
-            mcode_str_set(&thread->pending_steer, prompt);
-            thread->steer_pending = true;
+        if (!blank_text) {
+            if (thread->steer_pending && thread->pending_steer.len > 0) {
+                mcode_str_append_cstr(&thread->pending_steer, "\n\n");
+                mcode_str_append_cstr(&thread->pending_steer, prompt);
+            } else {
+                mcode_str_set(&thread->pending_steer, prompt);
+            }
         }
+        if (has_imgs) {
+            if (!thread->steer_pending) mcode_image_list_clear(&thread->pending_steer_images);
+            mcode_image_list_append_from(&thread->pending_steer_images, images, image_count);
+        }
+        thread->steer_pending = true;
         snprintf(thread->status_text, sizeof thread->status_text, "Steering — redirecting...");
         thread->queue_paused = false;
         thread->stop_requested = false;
@@ -1395,7 +1435,7 @@ void mcode_ui_steer_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, c
         thread->updated_at = mcode_now_epoch();
         mcode_ui_mark_dirty(app);
     } else {
-        mcode_thread_queue_push_front(thread, prompt);
+        mcode_thread_queue_push_front_ex(thread, prompt, images, image_count);
         thread->queue_paused = false;
         mcode_ui_mark_dirty(app);
         if (ui) {
@@ -1406,47 +1446,67 @@ void mcode_ui_steer_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, c
     }
 }
 
+void mcode_ui_steer_message(mcode_app *app, cui_ctx *ui, mcode_thread *thread, const char *prompt) {
+    mcode_ui_steer_message_ex(app, ui, thread, prompt, NULL, 0);
+}
+
 void mcode_ui_steer_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int index) {
     if (!app || !thread || index < 0 || index >= thread->queued_count) return;
     char *copy = strdup(mcode_str_cstr(&thread->queued_msgs[index].text));
     if (!copy) return;
+    mcode_image_list imgs;
+    mcode_image_list_init(&imgs);
+    mcode_image_list_copy(&imgs, &thread->queued_msgs[index].images);
     mcode_thread_queue_remove(thread, index);
     mcode_ui_mark_dirty(app);
     if (thread->active_run) {
-        mcode_ui_steer_message(app, ui, thread, copy);
+        mcode_ui_steer_message_ex(app, ui, thread, copy,
+                                  (const char *const *)imgs.items, imgs.count);
     } else {
-        mcode_ui_send_prompt(app, ui, thread, copy);
+        mcode_ui_send_prompt_ex(app, ui, thread, copy,
+                                (const char *const *)imgs.items, imgs.count);
     }
+    mcode_image_list_free(&imgs);
     free(copy);
 }
 
 void mcode_ui_send_next_queued(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     if (!app || !thread || thread->active_run || thread->queued_count <= 0) return;
     mcode_str next;
+    mcode_image_list next_imgs;
     mcode_str_init(&next);
-    if (mcode_thread_queue_pop_front(thread, &next) && !prompt_is_blank(mcode_str_cstr(&next))) {
-        if (!start_thread_turn(app, ui, thread, mcode_str_cstr(&next), false)) {
+    mcode_image_list_init(&next_imgs);
+    if (mcode_thread_queue_pop_front_ex(thread, &next, &next_imgs) &&
+        (!prompt_is_blank(mcode_str_cstr(&next)) || next_imgs.count > 0)) {
+        if (!start_thread_turn(app, ui, thread, mcode_str_cstr(&next),
+                               (const char *const *)next_imgs.items, next_imgs.count, false)) {
             /* Put it back at the front if the CLI failed to launch */
-            mcode_thread_queue_push_front(thread, mcode_str_cstr(&next));
+            mcode_thread_queue_push_front_ex(thread, mcode_str_cstr(&next),
+                                             (const char *const *)next_imgs.items, next_imgs.count);
             thread->queue_paused = true;
         }
     }
     mcode_str_free(&next);
+    mcode_image_list_free(&next_imgs);
     mcode_ui_mark_dirty(app);
 }
 
 void mcode_ui_cancel_pending_steer(mcode_app *app, mcode_thread *thread) {
     if (!app || !thread || !thread->steer_pending) return;
-    if (thread->pending_steer.len > 0) {
-        if (!thread->composer_draft[0]) {
+    if (thread->pending_steer.len > 0 || thread->pending_steer_images.count > 0) {
+        if (!thread->composer_draft[0] && thread->composer_images.count == 0) {
             snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s",
                      mcode_str_cstr(&thread->pending_steer));
+            mcode_image_list_copy(&thread->composer_images, &thread->pending_steer_images);
         } else {
-            mcode_thread_queue_push_front(thread, mcode_str_cstr(&thread->pending_steer));
+            mcode_thread_queue_push_front_ex(thread, mcode_str_cstr(&thread->pending_steer),
+                                             (const char *const *)thread->pending_steer_images.items,
+                                             thread->pending_steer_images.count);
         }
     }
     thread->steer_pending = false;
     mcode_str_clear(&thread->pending_steer);
+    mcode_image_list_clear(&thread->pending_steer_images);
     mcode_ui_mark_dirty(app);
 }
 
@@ -1454,11 +1514,14 @@ void mcode_ui_stop_thread(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     if (!thread || !thread->active_run) return;
     thread->stop_requested = true;
     if (thread->steer_pending) {
-        if (thread->pending_steer.len > 0) {
-            mcode_thread_queue_push_front(thread, mcode_str_cstr(&thread->pending_steer));
+        if (thread->pending_steer.len > 0 || thread->pending_steer_images.count > 0) {
+            mcode_thread_queue_push_front_ex(thread, mcode_str_cstr(&thread->pending_steer),
+                                             (const char *const *)thread->pending_steer_images.items,
+                                             thread->pending_steer_images.count);
         }
         thread->steer_pending = false;
         mcode_str_clear(&thread->pending_steer);
+        mcode_image_list_clear(&thread->pending_steer_images);
     }
     if (thread->queued_count > 0) {
         thread->queue_paused = true;
@@ -1813,29 +1876,47 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
             }
 
             /* Dispatch pending steer redirect immediately (ahead of queued messages). */
-            if (!was_stopped && t->steer_pending && !prompt_is_blank(mcode_str_cstr(&t->pending_steer))) {
+            if (!was_stopped && t->steer_pending &&
+                (!prompt_is_blank(mcode_str_cstr(&t->pending_steer)) ||
+                 t->pending_steer_images.count > 0)) {
                 char *steer_prompt = strdup(mcode_str_cstr(&t->pending_steer));
+                mcode_image_list steer_imgs;
+                mcode_image_list_init(&steer_imgs);
+                mcode_image_list_copy(&steer_imgs, &t->pending_steer_images);
                 t->steer_pending = false;
                 mcode_str_clear(&t->pending_steer);
+                mcode_image_list_clear(&t->pending_steer_images);
                 if (steer_prompt) {
-                    if (!start_thread_turn(app, ui, t, steer_prompt, true)) {
-                        mcode_thread_queue_push_front(t, steer_prompt);
+                    if (!start_thread_turn(app, ui, t, steer_prompt,
+                                           (const char *const *)steer_imgs.items,
+                                           steer_imgs.count, true)) {
+                        mcode_thread_queue_push_front_ex(t, steer_prompt,
+                                                         (const char *const *)steer_imgs.items,
+                                                         steer_imgs.count);
                         t->queue_paused = true;
                     }
                     free(steer_prompt);
                 }
+                mcode_image_list_free(&steer_imgs);
             } else if (!was_stopped && !last_failed && !t->queue_paused && t->queued_count > 0) {
                 /* Auto-drain the next queued follow-up message on clean completion. */
                 mcode_str next_msg;
+                mcode_image_list next_imgs;
                 mcode_str_init(&next_msg);
-                if (mcode_thread_queue_pop_front(t, &next_msg) &&
-                    !prompt_is_blank(mcode_str_cstr(&next_msg))) {
-                    if (!start_thread_turn(app, ui, t, mcode_str_cstr(&next_msg), false)) {
-                        mcode_thread_queue_push_front(t, mcode_str_cstr(&next_msg));
+                mcode_image_list_init(&next_imgs);
+                if (mcode_thread_queue_pop_front_ex(t, &next_msg, &next_imgs) &&
+                    (!prompt_is_blank(mcode_str_cstr(&next_msg)) || next_imgs.count > 0)) {
+                    if (!start_thread_turn(app, ui, t, mcode_str_cstr(&next_msg),
+                                           (const char *const *)next_imgs.items,
+                                           next_imgs.count, false)) {
+                        mcode_thread_queue_push_front_ex(t, mcode_str_cstr(&next_msg),
+                                                         (const char *const *)next_imgs.items,
+                                                         next_imgs.count);
                         t->queue_paused = true;
                     }
                 }
                 mcode_str_free(&next_msg);
+                mcode_image_list_free(&next_imgs);
             } else if ((was_stopped || last_failed) && t->queued_count > 0) {
                 /* Pause remaining queue on Stop or error so user can review before continuing. */
                 t->queue_paused = true;
@@ -3130,6 +3211,9 @@ void mcode_ui_rewind_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     char saved_prompt[MCODE_COMPOSER_MAX], ckpt[64];
     snprintf(saved_prompt, sizeof saved_prompt, "%s", mcode_str_cstr(&thread->turns[turn_idx].prompt));
     snprintf(ckpt, sizeof ckpt, "%s", thread->turns[turn_idx].checkpoint_tree);
+    mcode_image_list saved_imgs;
+    mcode_image_list_init(&saved_imgs);
+    mcode_image_list_copy(&saved_imgs, &thread->turns[turn_idx].prompt_images);
 
     bool restored = false;
     if (restore_checkpoint && ckpt[0] && thread->workdir[0]) {
@@ -3140,6 +3224,8 @@ void mcode_ui_rewind_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
 
     mcode_store_truncate_turns(thread, turn_idx);
     snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", saved_prompt);
+    mcode_image_list_copy(&thread->composer_images, &saved_imgs);
+    mcode_image_list_free(&saved_imgs);
     app->composer_cursor_to_end = true;
     if (restored && thread->workdir[0]) {
         for (int t = app->tab_count - 1; t >= 0; --t) {

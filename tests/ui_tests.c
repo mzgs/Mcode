@@ -13,6 +13,7 @@
 #include "mcode_ui_internal.h"
 #include "platform.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -722,13 +723,15 @@ int main(int argc, char **argv) {
           forked != NULL && strcmp(forked->id, orig_tid) != 0 &&
           forked->turn_count == 5 && forked->session_id[0] == '\0');
 
-    /* TEST 11: Copy image file from Desktop -> Cmd+V paste into chat composer */
+    /* TEST 11: Image paste / select / @-pick / remove / rewind without showing paths in chat */
     {
-        char desktop_dir[MCODE_PATH_MAX], desktop_img[MCODE_PATH_MAX];
+        char desktop_dir[MCODE_PATH_MAX], desktop_img[MCODE_PATH_MAX], desktop_img2[MCODE_PATH_MAX];
         snprintf(desktop_dir, sizeof desktop_dir, "%s/Desktop", tmp_base);
         make_dir_p(desktop_dir);
         snprintf(desktop_img, sizeof desktop_img, "%s/my image(1).jpg", desktop_dir);
         write_test_png(desktop_img, 215, 75, 120, 250, 225, 110);
+        snprintf(desktop_img2, sizeof desktop_img2, "%s/diagram.png", desktop_dir);
+        write_test_png(desktop_img2, 55, 155, 225, 240, 245, 255);
 
 #ifdef __APPLE__
         char resolved_pb[MCODE_PATH_MAX] = "";
@@ -746,16 +749,44 @@ int main(int argc, char **argv) {
         mcode_thread *ct = mcode_store_selected_thread(&h.mcode.store);
         CHECK(ct != NULL);
         if (ct) {
+            /* Add a completed turn with an attached image and clean prompt text ("explain")
+             * so we verify the sent user message bubble displays the thumbnail + clean text
+             * with no raw image path shown. */
+            mcode_turn *img_turn = mcode_thread_add_turn(ct, "explain");
+            CHECK(img_turn != NULL);
+            if (img_turn) {
+                CHECK(mcode_image_list_add(&img_turn->prompt_images, desktop_img));
+                mcode_block *tb = mcode_turn_add_block(img_turn, MCODE_BLOCK_TEXT);
+                if (tb) mcode_str_set(&tb->text, "This image shows a bright yellow square centered on a striped pink background.");
+                img_turn->duration_sec = 1.1f;
+            }
+            ct->scroll_to_bottom_frames = 3;
+            step_frames(&h, 4);
+
+            /* 1. Paste copied image file from Desktop via Cmd+V: draft stays empty, image attaches! */
             focus_composer_and_type(&h, ct, NULL);
             press_key(&h, CUI_KEY_V, CUI_MOD_PRIMARY);
             step_frames(&h, 3);
-            CHECK(strcmp(ct->composer_draft, "my image(1).jpg") != 0);
-            char expected_tok[MCODE_PATH_MAX + 16];
-            snprintf(expected_tok, sizeof expected_tok, "@\"%s\" ", desktop_img);
-            CHECK_STR(ct->composer_draft, expected_tok);
-            type_text(&h, "describe this image");
-            CHECK(strstr(ct->composer_draft, "describe this image") != NULL &&
-                  strstr(ct->composer_draft, expected_tok) == ct->composer_draft);
+            CHECK_STR(ct->composer_draft, "");
+            CHECK(ct->composer_images.count == 1);
+            CHECK_STR(ct->composer_images.items[0], desktop_img);
+
+            /* Image-only composer renders the active overlaid Send button (cmp-img-send)
+             * aligned directly over cui_chat_composer's disabled send slot. */
+            cui_rect send_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-img-send"));
+            cui_id comp_id = cui_make_id(h.ui, "thread-composer");
+            cui_rect orig_send_r = cui_get_rect(h.ui, comp_id ^ 0x5E7Du);
+            CHECK(send_r.w >= 30.0f && send_r.h >= 30.0f);
+            CHECK(orig_send_r.w >= 30.0f &&
+                  fabsf(send_r.x - orig_send_r.x) < 1.5f &&
+                  fabsf(send_r.y - orig_send_r.y) < 1.5f);
+
+            /* 2. Type clean prompt text: draft has ONLY "explain", never "@.../my image(1).jpg"! */
+            type_text(&h, "explain");
+            CHECK_STR(ct->composer_draft, "explain");
+            CHECK(strstr(ct->composer_draft, "@") == NULL &&
+                  strstr(ct->composer_draft, "my image(1).jpg") == NULL &&
+                  strstr(ct->composer_draft, desktop_dir) == NULL);
 
             step_frames(&h, 4);
             cui_rect thumb_r = cui_get_rect(h.ui, cui_make_id(h.ui, "draft-img-0"));
@@ -764,7 +795,75 @@ int main(int argc, char **argv) {
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
             step_frames(&h, 4);
             save_screenshot(&h, "09_pasted_desktop_image_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
 
+            /* 3. Clicking the thumbnail body opens the lightbox; Escape closes it. */
+            cui_rect card_click = { thumb_r.x + 8.0f, thumb_r.y + thumb_r.h - 24.0f, 16.0f, 16.0f };
+            click_rect_center(&h, card_click);
+            CHECK(h.mcode.image_lightbox_open);
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            CHECK(!h.mcode.image_lightbox_open);
+
+            /* 4. Clicking the top-right × remove button detaches the image without opening lightbox. */
+            cui_push_id(h.ui, "draft-img-0");
+            cui_rect rm_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rm"));
+            cui_pop_id(h.ui);
+            CHECK(rm_r.w >= 16.0f && rm_r.h >= 16.0f);
+            if (rm_r.w > 0.0f) {
+                click_rect_center(&h, rm_r);
+                step_frames(&h, 2);
+                CHECK(ct->composer_images.count == 0);
+                CHECK(!h.mcode.image_lightbox_open);
+                CHECK_STR(ct->composer_draft, "explain");
+            }
+
+            /* 5. Selecting an image via file picker / drag-drop helper attaches without path text,
+             * while selecting a non-image code file still appends @path. */
+            bool was_img = false;
+            CHECK(mcode_ui_attach_composer_path(&h.mcode, h.ui, ct, desktop_img2, &was_img));
+            CHECK(was_img && ct->composer_images.count == 1);
+            CHECK_STR(ct->composer_draft, "explain");
+
+            char code_file[MCODE_PATH_MAX];
+            snprintf(code_file, sizeof code_file, "%s/src/main.c", repo_dir);
+            CHECK(mcode_ui_attach_composer_path(&h.mcode, h.ui, ct, code_file, &was_img));
+            CHECK(!was_img && strstr(ct->composer_draft, "@src/main.c ") != NULL);
+
+            /* 6. @ autocomplete picking an image (assets/logo.png) attaches image and strips @token. */
+            mcode_image_list_clear(&ct->composer_images);
+            focus_composer_and_type(&h, ct, "@logo");
+            CHECK(h.mcode.chat_autocomplete_open);
+            press_key(&h, CUI_KEY_ENTER, 0);
+            CHECK(!h.mcode.chat_autocomplete_open);
+            CHECK_STR(ct->composer_draft, "");
+            CHECK(ct->composer_images.count == 1 &&
+                  strstr(ct->composer_images.items[0], "assets/logo.png") != NULL);
+
+            /* 7. Multi-image paste attaches both images cleanly with no paths in draft. */
+            mcode_image_list_clear(&ct->composer_images);
+            focus_composer_and_type(&h, ct, "compare");
+            const char *two_imgs[] = { desktop_img, desktop_img2 };
+            mcode_ui_set_test_clipboard_files(two_imgs, 2);
+            press_key(&h, CUI_KEY_V, CUI_MOD_PRIMARY);
+            step_frames(&h, 3);
+            CHECK_STR(ct->composer_draft, "compare");
+            CHECK(ct->composer_images.count == 2);
+            CHECK_STR(ct->composer_images.items[0], desktop_img);
+            CHECK_STR(ct->composer_images.items[1], desktop_img2);
+            cui_rect thumb1_r = cui_get_rect(h.ui, cui_make_id(h.ui, "draft-img-1"));
+            CHECK(thumb1_r.w > 40.0f && thumb1_r.h > 40.0f);
+
+            /* 8. Rewinding the image turn restores clean prompt + attached image (still no path in draft). */
+            int img_turn_idx = ct->turn_count - 1;
+            mcode_ui_rewind_turn(&h.mcode, h.ui, ct, img_turn_idx, false);
+            step_frames(&h, 2);
+            CHECK_STR(ct->composer_draft, "explain");
+            CHECK(ct->composer_images.count == 1);
+            CHECK_STR(ct->composer_images.items[0], desktop_img);
+            mcode_image_list_clear(&ct->composer_images);
+
+            /* 9. Plain text paste still works when clipboard has no files. */
             const char *no_files[] = { NULL };
             mcode_ui_set_test_clipboard_files(no_files, 0);
             s_fake_clip_text = "plain pasted text";

@@ -704,11 +704,23 @@ const mcode_image_cache_entry *mcode_ui_image_get(mcode_app *app, cui_ctx *ui,
     return (!e->failed && e->tex != 0 && e->width > 0 && e->height > 0) ? e : NULL;
 }
 
+const char *mcode_image_display_label(const char *abs_path, const char *caption) {
+    if (caption && caption[0]) return caption;
+    if (abs_path && abs_path[0]) {
+        if (strstr(abs_path, "/pasted_images/paste_") != NULL ||
+            strstr(abs_path, "\\pasted_images\\paste_") != NULL) {
+            return "Pasted image";
+        }
+        const char *base = path_basename(abs_path);
+        if (base && base[0]) return base;
+    }
+    return "Image";
+}
+
 void mcode_ui_open_image_lightbox(mcode_app *app, const char *abs_path, const char *title) {
     if (!app || !abs_path || !abs_path[0]) return;
     snprintf(app->image_lightbox_path, sizeof app->image_lightbox_path, "%s", abs_path);
-    const char *base = path_basename(abs_path);
-    const char *lbl = (title && title[0]) ? title : base;
+    const char *lbl = mcode_image_display_label(abs_path, title);
     if (!lbl || !lbl[0]) lbl = "Image Preview";
     size_t llen = strlen(lbl);
     if (llen > 72) {
@@ -720,9 +732,11 @@ void mcode_ui_open_image_lightbox(mcode_app *app, const char *abs_path, const ch
     app->image_lightbox_open = true;
 }
 
-bool mcode_ui_draw_image_preview_card(mcode_app *app, cui_ctx *ui, const char *id,
-                                      const char *abs_path, const char *caption,
-                                      float max_w, float max_h, bool compact) {
+bool mcode_ui_draw_image_preview_card_ex(mcode_app *app, cui_ctx *ui, const char *id,
+                                         const char *abs_path, const char *caption,
+                                         float max_w, float max_h, bool compact,
+                                         bool *out_removed) {
+    if (out_removed) *out_removed = false;
     const mcode_image_cache_entry *img = mcode_ui_image_get(app, ui, abs_path);
     if (!img) return false;
 
@@ -739,15 +753,14 @@ bool mcode_ui_draw_image_preview_card(mcode_app *app, cui_ctx *ui, const char *i
     if (disp_w < 1.0f) disp_w = 1.0f;
     if (disp_h < 1.0f) disp_h = 1.0f;
 
-    const char *base = path_basename(abs_path);
-    const char *label = (caption && caption[0]) ? caption : base;
-    if (!label || !label[0]) label = "Image";
+    const char *label = mcode_image_display_label(abs_path, caption);
 
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
     cui_color surface = cui_color_of(ui, CUI_COLOR_SURFACE);
 
-    cui_id cid = cui_make_id(ui, id ? id : "img-preview");
+    const char *card_id_str = id ? id : "img-preview";
+    cui_id cid = cui_make_id(ui, card_id_str);
     cui_rect r = cui_get_rect(ui, cid);
     cui_vec2 mp = cui_mouse_pos(ui);
     bool hovered = r.w > 0.0f && mp.x >= r.x && mp.x <= r.x + r.w &&
@@ -770,8 +783,19 @@ bool mcode_ui_draw_image_preview_card(mcode_app *app, cui_ctx *ui, const char *i
         if (footer_w > max_w) footer_w = max_w;
     }
 
-    bool clicked = cui_card_begin(ui, &(cui_card_opts){
-        .id = id ? id : "img-preview",
+    bool clicked = false;
+    bool removed = false;
+
+    if (out_removed) {
+        cui_box_begin(ui, &(cui_box){
+            .dir = CUI_STACK,
+            .align = CUI_ALIGN_END,
+            .justify = CUI_JUSTIFY_START,
+        });
+    }
+
+    clicked = cui_card_begin(ui, &(cui_card_opts){
+        .id = card_id_str,
         .dir = CUI_COLUMN,
         .align = CUI_ALIGN_CENTER,
         .width = CUI_PX(footer_w + 2.0f * pad),
@@ -815,11 +839,59 @@ bool mcode_ui_draw_image_preview_card(mcode_app *app, cui_ctx *ui, const char *i
 
     char tip[320];
     snprintf(tip, sizeof tip, "Click to inspect · %s (%d×%d)",
-             base[0] ? base : label, img->width, img->height);
+             label, img->width, img->height);
     cui_tooltip(ui, tip);
 
-    if (clicked) {
+    if (out_removed) {
+        cui_push_id(ui, card_id_str);
+        cui_id rm_id = cui_make_id(ui, "rm");
+        cui_rect rm_r = cui_get_rect(ui, rm_id);
+        bool rm_hov = rm_r.w > 0.0f && mp.x >= rm_r.x && mp.x <= rm_r.x + rm_r.w &&
+                      mp.y >= rm_r.y && mp.y <= rm_r.y + rm_r.h;
+        cui_color rm_bg = dark
+            ? cui_alpha(cui_color_of(ui, CUI_COLOR_BACKGROUND), rm_hov ? 0.96f : 0.86f)
+            : cui_alpha(surface, rm_hov ? 0.98f : 0.92f);
+        cui_color rm_bdr = rm_hov
+            ? cui_color_of(ui, CUI_COLOR_DANGER)
+            : cui_color_of(ui, CUI_COLOR_BORDER_STRONG);
+        cui_color rm_fg = rm_hov ? cui_color_of(ui, CUI_COLOR_DANGER) : fg;
+        cui_box(ui, .pad_top = 4.0f, .pad_right = 4.0f) {
+            removed = cui_card_begin(ui, &(cui_card_opts){
+                .id = "rm",
+                .dir = CUI_ROW,
+                .align = CUI_ALIGN_CENTER,
+                .width = CUI_PX(20.0f),
+                .height = CUI_PX(20.0f),
+                .pad_x = 1.0f,
+                .pad_y = 1.0f,
+                .hoverable = true,
+                .border = 1.0f,
+                .border_color = rm_bdr,
+                .radius = 10.0f,
+                .bg = rm_bg,
+            });
+            cui_box(ui, .dir = CUI_STACK, .width = CUI_FILL, .height = CUI_FILL,
+                    .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                cui_icon(ui, CUI_ICON_X, 11.0f, rm_fg);
+            }
+            cui_card_end(ui);
+            cui_tooltip(ui, "Remove image");
+        }
+        cui_pop_id(ui);
+        cui_box_end(ui);
+    }
+
+    if (removed) {
+        if (out_removed) *out_removed = true;
+    } else if (clicked) {
         mcode_ui_open_image_lightbox(app, abs_path, label);
     }
     return true;
+}
+
+bool mcode_ui_draw_image_preview_card(mcode_app *app, cui_ctx *ui, const char *id,
+                                      const char *abs_path, const char *caption,
+                                      float max_w, float max_h, bool compact) {
+    return mcode_ui_draw_image_preview_card_ex(app, ui, id, abs_path, caption,
+                                               max_w, max_h, compact, NULL);
 }

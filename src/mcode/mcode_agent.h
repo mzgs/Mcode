@@ -164,7 +164,9 @@ mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *set
                                    const char *prompt, char *err, size_t err_cap);
 mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *settings,
                                       const mcode_project *project,
-                                      const char *prompt, char *err, size_t err_cap);
+                                      const char *prompt,
+                                      const char *const *images, int image_count,
+                                      char *err, size_t err_cap);
 
 /* Poll queued streaming events from `run` into `thread` on the UI thread.
  * Returns true if any new state arrived (or the run completed).
@@ -189,7 +191,8 @@ typedef enum {
  *   into the active turn without canceling (falling back to next turn if rejected,
  *   unstarted before exit, or blocked on an approval prompt). */
 mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
-                                     const char *message);
+                                     const char *message,
+                                     const char *const *images, int image_count);
 
 /* True if `run` supports injecting steer messages live into the current turn without interrupting. */
 bool mcode_agent_supports_live_steer(const mcode_agent_run *run);

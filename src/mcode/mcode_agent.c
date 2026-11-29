@@ -94,12 +94,19 @@ typedef struct agent_ev {
     mcode_provider_quota *quota; /* non-NULL only for EV_RATE_LIMIT */
     mcode_plan_step *plan_steps; /* non-NULL only for EV_PLAN_UPDATE */
     mcode_pending_question *question; /* non-NULL only for EV_QUESTION_REQUEST */
+    mcode_image_list images; /* non-empty only for EV_STEER_REJECTED with attachments */
     struct agent_ev *next;
 } agent_ev;
+
+typedef struct agent_steer_payload {
+    char *text;
+    mcode_image_list images;
+} agent_steer_payload;
 
 typedef struct claude_live_steer {
     char uuid[40];
     char *text;
+    mcode_image_list images;
     bool started;
     bool completed;
 } claude_live_steer;
@@ -111,6 +118,7 @@ struct mcode_agent_run {
 
     /* Bidirectional RPC handshake / turn state */
     char *init_prompt;
+    mcode_image_list init_images;
     char init_cwd[MCODE_PATH_MAX];
     char init_model[APP_MODEL_NAME_MAX];
     char resolved_model[APP_MODEL_NAME_MAX];
@@ -145,11 +153,11 @@ struct mcode_agent_run {
     int claude_steer_cap;
 
     /* Codex & Antigravity ACP live-steer tracking (protected by mu) */
-    char **pending_live_steers;
+    agent_steer_payload *pending_live_steers;
     int pending_live_steer_count;
     int pending_live_steer_cap;
     int64_t inflight_steer_ids[16];
-    char *inflight_steer_texts[16];
+    agent_steer_payload inflight_steers[16];
     int inflight_steer_count;
     int64_t agy_open_prompts[16];
     int agy_open_prompt_count;
@@ -192,7 +200,15 @@ static void ev_free(agent_ev *ev) {
     free(ev->quota);
     free(ev->plan_steps);
     free(ev->question);
+    mcode_image_list_free(&ev->images);
     free(ev);
+}
+
+static void steer_payload_free(agent_steer_payload *p) {
+    if (!p) return;
+    free(p->text);
+    p->text = NULL;
+    mcode_image_list_free(&p->images);
 }
 
 static char *dup_or_null(const char *s) {
@@ -214,6 +230,21 @@ static void emit_simple(mcode_agent_run *run, agent_ev_kind kind, const char *te
     if (!ev) return;
     ev->kind = kind;
     ev->text = dup_or_null(text);
+    push_ev(run, ev);
+}
+
+static void emit_steer_rejected(mcode_agent_run *run, const char *text,
+                                const mcode_image_list *images) {
+    bool has_text = (text && text[0]);
+    bool has_imgs = (images && images->count > 0);
+    if (!run || (!has_text && !has_imgs)) return;
+    agent_ev *ev = calloc(1, sizeof *ev);
+    if (!ev) return;
+    ev->kind = EV_STEER_REJECTED;
+    ev->text = dup_or_null(text ? text : "");
+    if (has_imgs) {
+        mcode_image_list_copy(&ev->images, images);
+    }
     push_ev(run, ev);
 }
 
@@ -595,8 +626,15 @@ static bool ag_has_image_ext(const char *path) {
     }
     if (!dot) return false;
     size_t elen = (size_t)((path + len) - (dot + 1));
-    if (elen == 3) return ag_starts_with_icase(dot + 1, "png") || ag_starts_with_icase(dot + 1, "jpg");
-    if (elen == 4) return ag_starts_with_icase(dot + 1, "jpeg");
+    if (elen == 3) {
+        return ag_starts_with_icase(dot + 1, "png") ||
+               ag_starts_with_icase(dot + 1, "jpg") ||
+               ag_starts_with_icase(dot + 1, "gif");
+    }
+    if (elen == 4) {
+        return ag_starts_with_icase(dot + 1, "jpeg") ||
+               ag_starts_with_icase(dot + 1, "webp");
+    }
     return false;
 }
 
@@ -609,7 +647,7 @@ static bool ag_probe_image_file(const char *path, const char **out_mime) {
     }
     FILE *f = fopen(path, "rb");
     if (!f) return false;
-    unsigned char hdr[8] = { 0 };
+    unsigned char hdr[12] = { 0 };
     size_t nr = fread(hdr, 1, sizeof hdr, f);
     fclose(f);
     if (nr < 4) return false;
@@ -621,7 +659,42 @@ static bool ag_probe_image_file(const char *path, const char **out_mime) {
         if (out_mime) *out_mime = "image/jpeg";
         return true;
     }
+    if (nr >= 6 && hdr[0] == 'G' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == '8' &&
+        (hdr[4] == '7' || hdr[4] == '9') && hdr[5] == 'a') {
+        if (out_mime) *out_mime = "image/gif";
+        return true;
+    }
+    if (nr >= 12 && hdr[0] == 'R' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == 'F' &&
+        hdr[8] == 'W' && hdr[9] == 'E' && hdr[10] == 'B' && hdr[11] == 'P') {
+        if (out_mime) *out_mime = "image/webp";
+        return true;
+    }
     return false;
+}
+
+static void ag_expand_local_path(const char *buf, const char *workdir,
+                                 char *out_path, size_t out_cap) {
+    if (buf[0] == '~' && (buf[1] == '/' || buf[1] == '\\')) {
+        const char *home = getenv("HOME");
+#ifdef _WIN32
+        if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
+        if (home && home[0]) snprintf(out_path, out_cap, "%s%s", home, buf + 1);
+        else snprintf(out_path, out_cap, "%s", buf);
+    } else {
+        bool is_abs = (buf[0] == '/' || buf[0] == '\\' ||
+                       (isalpha((unsigned char)buf[0]) && buf[1] == ':' &&
+                        (buf[2] == '/' || buf[2] == '\\')));
+        if (!is_abs && workdir && workdir[0]) {
+            size_t wlen = strlen(workdir);
+            while (wlen > 1 && (workdir[wlen - 1] == '/' || workdir[wlen - 1] == '\\')) --wlen;
+            const char *rel = buf;
+            if (rel[0] == '.' && (rel[1] == '/' || rel[1] == '\\')) rel += 2;
+            snprintf(out_path, out_cap, "%.*s/%s", (int)wlen, workdir, rel);
+        } else {
+            snprintf(out_path, out_cap, "%s", buf);
+        }
+    }
 }
 
 static bool ag_resolve_image_candidate(const char *raw, const char *workdir,
@@ -663,31 +736,7 @@ static bool ag_resolve_image_candidate(const char *raw, const char *workdir,
         snprintf(buf, sizeof buf, "%s", raw);
     }
     if (!buf[0]) return false;
-
-    if (buf[0] == '~' && (buf[1] == '/' || buf[1] == '\\')) {
-        const char *home = getenv("HOME");
-#ifdef _WIN32
-        if (!home || !home[0]) home = getenv("USERPROFILE");
-#endif
-        if (home && home[0]) {
-            snprintf(out_path, out_cap, "%s%s", home, buf + 1);
-        } else {
-            snprintf(out_path, out_cap, "%s", buf);
-        }
-    } else {
-        bool is_abs = (buf[0] == '/' || buf[0] == '\\' ||
-                       (isalpha((unsigned char)buf[0]) && buf[1] == ':' &&
-                        (buf[2] == '/' || buf[2] == '\\')));
-        if (!is_abs && workdir && workdir[0]) {
-            size_t wlen = strlen(workdir);
-            while (wlen > 1 && (workdir[wlen - 1] == '/' || workdir[wlen - 1] == '\\')) --wlen;
-            const char *rel = buf;
-            if (rel[0] == '.' && (rel[1] == '/' || rel[1] == '\\')) rel += 2;
-            snprintf(out_path, out_cap, "%.*s/%s", (int)wlen, workdir, rel);
-        } else {
-            snprintf(out_path, out_cap, "%s", buf);
-        }
-    }
+    ag_expand_local_path(buf, workdir, out_path, out_cap);
     return ag_probe_image_file(out_path, NULL);
 }
 
@@ -707,7 +756,7 @@ static bool ag_is_tok_delim(unsigned char c) {
 }
 
 static size_t ag_find_spaced_img_end(const char *s, size_t len, size_t start) {
-    static const char *const k_exts[] = { ".png", ".jpg", ".jpeg" };
+    static const char *const k_exts[] = { ".png", ".jpg", ".jpeg", ".gif", ".webp" };
     size_t line_end = start;
     while (line_end < len && s[line_end] != '\n' && s[line_end] != '\r') ++line_end;
     if (line_end - start >= MCODE_PATH_MAX) line_end = start + MCODE_PATH_MAX - 1;
@@ -723,6 +772,21 @@ static size_t ag_find_spaced_img_end(const char *s, size_t len, size_t start) {
     }
     return 0;
 }
+
+static bool ag_resolve_explicit_image_path(const char *raw, const char *workdir,
+                                           char *out_path, size_t out_cap) {
+    if (!raw || !raw[0] || !out_path || out_cap == 0) return false;
+    out_path[0] = '\0';
+    while (*raw == ' ' || *raw == '\t') ++raw;
+    if (!raw[0]) return false;
+    ag_expand_local_path(raw, workdir, out_path, out_cap);
+    return file_exists_nonempty(out_path);
+}
+
+static int collect_prompt_local_images(const char *s,
+                                       const char *const *extra_images, int extra_count,
+                                       const char *workdir,
+                                       char out[][MCODE_PATH_MAX], int max_imgs);
 
 static int extract_prompt_local_images(const char *s, const char *workdir,
                                        char out[][MCODE_PATH_MAX], int max_imgs) {
@@ -804,6 +868,41 @@ static int extract_prompt_local_images(const char *s, const char *workdir,
             }
         }
         ++i;
+    }
+    return count;
+}
+
+static int collect_prompt_local_images(const char *s,
+                                       const char *const *extra_images, int extra_count,
+                                       const char *workdir,
+                                       char out[][MCODE_PATH_MAX], int max_imgs) {
+    int count = 0;
+    if (max_imgs <= 0) return 0;
+    for (int i = 0; extra_images && i < extra_count && count < max_imgs; ++i) {
+        char resolved[MCODE_PATH_MAX] = "";
+        if (!ag_resolve_explicit_image_path(extra_images[i], workdir, resolved, sizeof resolved)) {
+            continue;
+        }
+        bool dup = false;
+        for (int j = 0; j < count; ++j) {
+            if (strcmp(out[j], resolved) == 0) { dup = true; break; }
+        }
+        if (!dup) {
+            snprintf(out[count++], MCODE_PATH_MAX, "%s", resolved);
+        }
+    }
+    if (s && s[0] && count < max_imgs) {
+        char inline_paths[MCODE_PROMPT_IMAGE_MAX][MCODE_PATH_MAX];
+        int n_inline = extract_prompt_local_images(s, workdir, inline_paths, MCODE_PROMPT_IMAGE_MAX);
+        for (int i = 0; i < n_inline && count < max_imgs; ++i) {
+            bool dup = false;
+            for (int j = 0; j < count; ++j) {
+                if (strcmp(out[j], inline_paths[i]) == 0) { dup = true; break; }
+            }
+            if (!dup) {
+                snprintf(out[count++], MCODE_PATH_MAX, "%s", inline_paths[i]);
+            }
+        }
     }
     return count;
 }
@@ -1234,8 +1333,11 @@ static void claude_make_uuid_locked(mcode_agent_run *run, char out[40]) {
 }
 
 static bool claude_ctl_send_user_msg(mcode_agent_run *run, const char *uuid,
-                                     const char *priority, const char *text) {
-    if (!run || !run->proc || !text || !text[0]) return false;
+                                     const char *priority, const char *text,
+                                     const char *const *images, int image_count) {
+    bool has_text = (text && text[0]);
+    bool has_imgs = (images && image_count > 0);
+    if (!run || !run->proc || (!has_text && !has_imgs)) return false;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) return false;
     yyjson_mut_val *root = yyjson_mut_obj(doc);
@@ -1251,7 +1353,16 @@ static bool claude_ctl_send_user_msg(mcode_agent_run *run, const char *uuid,
     yyjson_mut_obj_add_str(doc, msg, "role", "user");
 
     char img_paths[MCODE_PROMPT_IMAGE_MAX][MCODE_PATH_MAX];
-    int img_count = extract_prompt_local_images(text, run->init_cwd, img_paths, MCODE_PROMPT_IMAGE_MAX);
+    int img_count = collect_prompt_local_images(text, images, image_count, run->init_cwd,
+                                                img_paths, MCODE_PROMPT_IMAGE_MAX);
+    if (!has_text && img_count == 0) {
+        yyjson_mut_doc_free(doc);
+        return false;
+    }
+    mcode_str wire_text;
+    mcode_str_init(&wire_text);
+    if (has_text) mcode_str_append_cstr(&wire_text, text);
+
     if (img_count > 0) {
         yyjson_mut_val *carr = yyjson_mut_arr(doc);
         int added = 0;
@@ -1269,20 +1380,28 @@ static bool claude_ctl_send_user_msg(mcode_agent_run *run, const char *uuid,
                 yyjson_mut_arr_append(carr, im);
                 free(b64);
                 ++added;
+            } else {
+                if (wire_text.len > 0) mcode_str_append_cstr(&wire_text, "\n");
+                mcode_str_append_cstr(&wire_text, "[Attached image file: ");
+                mcode_str_append_cstr(&wire_text, img_paths[ii]);
+                mcode_str_append_cstr(&wire_text, "]");
             }
         }
         if (added > 0) {
-            yyjson_mut_val *tp = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_str(doc, tp, "type", "text");
-            yyjson_mut_obj_add_strcpy(doc, tp, "text", text);
-            yyjson_mut_arr_append(carr, tp);
+            if (wire_text.len > 0) {
+                yyjson_mut_val *tp = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_str(doc, tp, "type", "text");
+                yyjson_mut_obj_add_strcpy(doc, tp, "text", mcode_str_cstr(&wire_text));
+                yyjson_mut_arr_append(carr, tp);
+            }
             yyjson_mut_obj_add_val(doc, msg, "content", carr);
         } else {
-            yyjson_mut_obj_add_strcpy(doc, msg, "content", text);
+            yyjson_mut_obj_add_strcpy(doc, msg, "content", mcode_str_cstr(&wire_text));
         }
     } else {
-        yyjson_mut_obj_add_strcpy(doc, msg, "content", text);
+        yyjson_mut_obj_add_strcpy(doc, msg, "content", mcode_str_cstr(&wire_text));
     }
+    mcode_str_free(&wire_text);
     yyjson_mut_obj_add_val(doc, root, "message", msg);
     bool ok = send_json_doc(run->proc, doc);
     yyjson_mut_doc_free(doc);
@@ -1306,11 +1425,14 @@ static void claude_mark_steer_started(mcode_agent_run *run, const char *uuid) {
 static void claude_reject_steer_uuid(mcode_agent_run *run, const char *uuid) {
     if (!run || !uuid || !uuid[0]) return;
     char *rejected_text = NULL;
+    mcode_image_list rejected_imgs;
+    mcode_image_list_init(&rejected_imgs);
     bool close_now = false;
     mcode_mutex_lock(&run->mu);
     for (int i = 0; i < run->claude_steer_count; ++i) {
         if (strcmp(run->claude_steers[i].uuid, uuid) == 0 && !run->claude_steers[i].started) {
             rejected_text = run->claude_steers[i].text;
+            rejected_imgs = run->claude_steers[i].images;
             for (int j = i + 1; j < run->claude_steer_count; ++j) {
                 run->claude_steers[j - 1] = run->claude_steers[j];
             }
@@ -1333,10 +1455,11 @@ static void claude_reject_steer_uuid(mcode_agent_run *run, const char *uuid) {
     }
     mcode_mutex_unlock(&run->mu);
 
-    if (rejected_text && rejected_text[0]) {
-        emit_simple(run, EV_STEER_REJECTED, rejected_text);
+    if ((rejected_text && rejected_text[0]) || rejected_imgs.count > 0) {
+        emit_steer_rejected(run, rejected_text, &rejected_imgs);
     }
     free(rejected_text);
+    mcode_image_list_free(&rejected_imgs);
     if (close_now && run->proc) {
         mcode_proc_close_stdin(run->proc);
     }
@@ -2883,19 +3006,24 @@ static const char *codex_approval_policy(mcode_permission_mode mode) {
 }
 
 static void codex_append_prompt_inputs(yyjson_mut_doc *doc, yyjson_mut_val *inp,
-                                       const char *text, const char *workdir) {
+                                       const char *text,
+                                       const char *const *images, int image_count,
+                                       const char *workdir) {
     char img_paths[MCODE_PROMPT_IMAGE_MAX][MCODE_PATH_MAX];
-    int img_count = extract_prompt_local_images(text, workdir, img_paths, MCODE_PROMPT_IMAGE_MAX);
+    int img_count = collect_prompt_local_images(text, images, image_count, workdir,
+                                                img_paths, MCODE_PROMPT_IMAGE_MAX);
     for (int i = 0; i < img_count; ++i) {
         yyjson_mut_val *im = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_str(doc, im, "type", "localImage");
         yyjson_mut_obj_add_strcpy(doc, im, "path", img_paths[i]);
         yyjson_mut_arr_append(inp, im);
     }
-    yyjson_mut_val *part = yyjson_mut_obj(doc);
-    yyjson_mut_obj_add_str(doc, part, "type", "text");
-    yyjson_mut_obj_add_strcpy(doc, part, "text", text ? text : "");
-    yyjson_mut_arr_append(inp, part);
+    if ((text && text[0]) || img_count == 0) {
+        yyjson_mut_val *part = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, part, "type", "text");
+        yyjson_mut_obj_add_strcpy(doc, part, "text", text ? text : "");
+        yyjson_mut_arr_append(inp, part);
+    }
 }
 
 static void codex_rpc_send_thread_open(mcode_agent_run *run, bool resume, int rpc_id) {
@@ -2942,7 +3070,9 @@ static void codex_rpc_send_turn_start(mcode_agent_run *run) {
     yyjson_mut_val *params = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->active_session_id);
     yyjson_mut_val *inp = yyjson_mut_arr(doc);
-    codex_append_prompt_inputs(doc, inp, run->init_prompt ? run->init_prompt : "", run->init_cwd);
+    codex_append_prompt_inputs(doc, inp, run->init_prompt ? run->init_prompt : "",
+                               (const char *const *)run->init_images.items,
+                               run->init_images.count, run->init_cwd);
     yyjson_mut_obj_add_val(doc, params, "input", inp);
     if (run->init_cwd[0]) {
         yyjson_mut_obj_add_strcpy(doc, params, "cwd", run->init_cwd);
@@ -2993,9 +3123,12 @@ static void codex_rpc_send_turn_start(mcode_agent_run *run) {
 }
 
 static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_id,
-                                      const char *turn_id, const char *message) {
+                                      const char *turn_id, const char *message,
+                                      const char *const *images, int image_count) {
+    bool has_text = (message && message[0]);
+    bool has_imgs = (images && image_count > 0);
     if (!run || !run->proc || !session_id || !session_id[0] ||
-        !turn_id || !turn_id[0] || !message || !message[0]) {
+        !turn_id || !turn_id[0] || (!has_text && !has_imgs)) {
         return false;
     }
 
@@ -3005,11 +3138,15 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
     if (run->next_rpc_id < 100) run->next_rpc_id = 100;
     rpc_id = run->next_rpc_id++;
     if (run->inflight_steer_count < 16) {
-        char *copy = strdup(message);
+        char *copy = strdup(message ? message : "");
         if (copy) {
             int idx = run->inflight_steer_count++;
             run->inflight_steer_ids[idx] = rpc_id;
-            run->inflight_steer_texts[idx] = copy;
+            run->inflight_steers[idx].text = copy;
+            mcode_image_list_init(&run->inflight_steers[idx].images);
+            if (has_imgs) {
+                mcode_image_list_append_from(&run->inflight_steers[idx].images, images, image_count);
+            }
             tracked = true;
         }
     }
@@ -3021,10 +3158,10 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
             mcode_mutex_lock(&run->mu);
             for (int i = 0; i < run->inflight_steer_count; ++i) {
                 if (run->inflight_steer_ids[i] == rpc_id) {
-                    free(run->inflight_steer_texts[i]);
+                    steer_payload_free(&run->inflight_steers[i]);
                     for (int j = i + 1; j < run->inflight_steer_count; ++j) {
                         run->inflight_steer_ids[j - 1] = run->inflight_steer_ids[j];
-                        run->inflight_steer_texts[j - 1] = run->inflight_steer_texts[j];
+                        run->inflight_steers[j - 1] = run->inflight_steers[j];
                     }
                     run->inflight_steer_count--;
                     break;
@@ -3044,7 +3181,7 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
     yyjson_mut_obj_add_strcpy(doc, params, "threadId", session_id);
     yyjson_mut_obj_add_strcpy(doc, params, "expectedTurnId", turn_id);
     yyjson_mut_val *inp = yyjson_mut_arr(doc);
-    codex_append_prompt_inputs(doc, inp, message, run->init_cwd);
+    codex_append_prompt_inputs(doc, inp, message ? message : "", images, image_count, run->init_cwd);
     yyjson_mut_obj_add_val(doc, params, "input", inp);
     yyjson_mut_obj_add_val(doc, root, "params", params);
     bool ok = send_json_doc(run->proc, doc);
@@ -3054,10 +3191,10 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
         mcode_mutex_lock(&run->mu);
         for (int i = 0; i < run->inflight_steer_count; ++i) {
             if (run->inflight_steer_ids[i] == rpc_id) {
-                free(run->inflight_steer_texts[i]);
+                steer_payload_free(&run->inflight_steers[i]);
                 for (int j = i + 1; j < run->inflight_steer_count; ++j) {
                     run->inflight_steer_ids[j - 1] = run->inflight_steer_ids[j];
-                    run->inflight_steer_texts[j - 1] = run->inflight_steer_texts[j];
+                    run->inflight_steers[j - 1] = run->inflight_steers[j];
                 }
                 run->inflight_steer_count--;
                 break;
@@ -3100,7 +3237,7 @@ static bool codex_rpc_send_turn_interrupt(mcode_agent_run *run) {
 static void codex_rpc_set_active_turn(mcode_agent_run *run, const char *turn_id) {
     if (!run || !turn_id || !turn_id[0]) return;
     char sid[MCODE_SESSION_MAX] = "";
-    char **queued = NULL;
+    agent_steer_payload *queued = NULL;
     int queued_n = 0;
     bool want_interrupt = false;
 
@@ -3122,21 +3259,24 @@ static void codex_rpc_set_active_turn(mcode_agent_run *run, const char *turn_id)
         codex_rpc_send_turn_interrupt(run);
     }
     for (int i = 0; i < queued_n; ++i) {
-        if (queued[i] && queued[i][0]) {
-            if (want_interrupt || !codex_rpc_send_turn_steer(run, sid, turn_id, queued[i])) {
-                emit_simple(run, EV_STEER_REJECTED, queued[i]);
+        if ((queued[i].text && queued[i].text[0]) || queued[i].images.count > 0) {
+            if (want_interrupt ||
+                !codex_rpc_send_turn_steer(run, sid, turn_id, queued[i].text,
+                                           (const char *const *)queued[i].images.items,
+                                           queued[i].images.count)) {
+                emit_steer_rejected(run, queued[i].text, &queued[i].images);
             }
         }
-        free(queued[i]);
+        steer_payload_free(&queued[i]);
     }
     free(queued);
 }
 
 static void flush_unsent_live_steers(mcode_agent_run *run) {
     if (!run) return;
-    char **queued = NULL;
+    agent_steer_payload *queued = NULL;
     int queued_n = 0;
-    char *unacked[16];
+    agent_steer_payload unacked[16];
     int unacked_n = 0;
     claude_live_steer *cl_steers = NULL;
     int cl_n = 0;
@@ -3153,8 +3293,8 @@ static void flush_unsent_live_steers(mcode_agent_run *run) {
         run->pending_live_steer_cap = 0;
     }
     for (int i = 0; i < run->inflight_steer_count && unacked_n < 16; ++i) {
-        unacked[unacked_n++] = run->inflight_steer_texts[i];
-        run->inflight_steer_texts[i] = NULL;
+        unacked[unacked_n++] = run->inflight_steers[i];
+        memset(&run->inflight_steers[i], 0, sizeof run->inflight_steers[i]);
     }
     run->inflight_steer_count = 0;
     if (run->claude_steer_count > 0) {
@@ -3168,25 +3308,26 @@ static void flush_unsent_live_steers(mcode_agent_run *run) {
     mcode_mutex_unlock(&run->mu);
 
     for (int i = 0; i < unacked_n; ++i) {
-        if (!user_stopped && unacked[i] && unacked[i][0]) {
-            emit_simple(run, EV_STEER_REJECTED, unacked[i]);
+        if (!user_stopped && ((unacked[i].text && unacked[i].text[0]) || unacked[i].images.count > 0)) {
+            emit_steer_rejected(run, unacked[i].text, &unacked[i].images);
         }
-        free(unacked[i]);
+        steer_payload_free(&unacked[i]);
     }
     for (int i = 0; i < queued_n; ++i) {
-        if (!user_stopped && queued[i] && queued[i][0]) {
-            emit_simple(run, EV_STEER_REJECTED, queued[i]);
+        if (!user_stopped && ((queued[i].text && queued[i].text[0]) || queued[i].images.count > 0)) {
+            emit_steer_rejected(run, queued[i].text, &queued[i].images);
         }
-        free(queued[i]);
+        steer_payload_free(&queued[i]);
     }
     free(queued);
     for (int i = 0; i < cl_n; ++i) {
         if (!user_stopped && cl_can_reject &&
             !cl_steers[i].started && !cl_steers[i].completed &&
-            cl_steers[i].text && cl_steers[i].text[0]) {
-            emit_simple(run, EV_STEER_REJECTED, cl_steers[i].text);
+            ((cl_steers[i].text && cl_steers[i].text[0]) || cl_steers[i].images.count > 0)) {
+            emit_steer_rejected(run, cl_steers[i].text, &cl_steers[i].images);
         }
         free(cl_steers[i].text);
+        mcode_image_list_free(&cl_steers[i].images);
     }
     free(cl_steers);
 }
@@ -3287,16 +3428,16 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
         }
 
         /* Check if this response matches an in-flight `turn/steer` request */
-        char *steer_text = NULL;
+        agent_steer_payload steer_pay = { 0 };
         bool matched_steer = false;
         mcode_mutex_lock(&run->mu);
         for (int i = 0; i < run->inflight_steer_count; ++i) {
             if (run->inflight_steer_ids[i] == rid) {
                 matched_steer = true;
-                steer_text = run->inflight_steer_texts[i];
+                steer_pay = run->inflight_steers[i];
                 for (int j = i + 1; j < run->inflight_steer_count; ++j) {
                     run->inflight_steer_ids[j - 1] = run->inflight_steer_ids[j];
-                    run->inflight_steer_texts[j - 1] = run->inflight_steer_texts[j];
+                    run->inflight_steers[j - 1] = run->inflight_steers[j];
                 }
                 run->inflight_steer_count--;
                 break;
@@ -3308,13 +3449,13 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
                 const char *emsg = jstr(err_v, "message");
                 app_log_warn("Codex turn/steer rejected (%s); falling back to next turn",
                              emsg ? emsg : "unknown error");
-                if (steer_text && steer_text[0]) {
-                    emit_simple(run, EV_STEER_REJECTED, steer_text);
+                if ((steer_pay.text && steer_pay.text[0]) || steer_pay.images.count > 0) {
+                    emit_steer_rejected(run, steer_pay.text, &steer_pay.images);
                 }
             } else {
                 emit_simple(run, EV_STATUS, "Steered — continuing...");
             }
-            free(steer_text);
+            steer_payload_free(&steer_pay);
         }
         return;
     }
@@ -4047,9 +4188,16 @@ static bool agy_acp_send_cancel(mcode_agent_run *run) {
 }
 
 static void agy_append_prompt_parts(yyjson_mut_doc *doc, yyjson_mut_val *prompt_arr,
-                                    const char *text, const char *workdir) {
+                                    const char *text,
+                                    const char *const *images, int image_count,
+                                    const char *workdir) {
     char img_paths[MCODE_PROMPT_IMAGE_MAX][MCODE_PATH_MAX];
-    int img_count = extract_prompt_local_images(text, workdir, img_paths, MCODE_PROMPT_IMAGE_MAX);
+    int img_count = collect_prompt_local_images(text, images, image_count, workdir,
+                                                img_paths, MCODE_PROMPT_IMAGE_MAX);
+    mcode_str wire_text;
+    mcode_str_init(&wire_text);
+    if (text && text[0]) mcode_str_append_cstr(&wire_text, text);
+    int added = 0;
     for (int i = 0; i < img_count; ++i) {
         const char *mime = NULL;
         char *b64 = NULL;
@@ -4060,17 +4208,29 @@ static void agy_append_prompt_parts(yyjson_mut_doc *doc, yyjson_mut_val *prompt_
             yyjson_mut_obj_add_strcpy(doc, im, "data", b64);
             yyjson_mut_arr_append(prompt_arr, im);
             free(b64);
+            ++added;
+        } else {
+            if (wire_text.len > 0) mcode_str_append_cstr(&wire_text, "\n");
+            mcode_str_append_cstr(&wire_text, "[Attached image file: ");
+            mcode_str_append_cstr(&wire_text, img_paths[i]);
+            mcode_str_append_cstr(&wire_text, "]");
         }
     }
-    yyjson_mut_val *part = yyjson_mut_obj(doc);
-    yyjson_mut_obj_add_str(doc, part, "type", "text");
-    yyjson_mut_obj_add_strcpy(doc, part, "text", text ? text : "");
-    yyjson_mut_arr_append(prompt_arr, part);
+    if (wire_text.len > 0 || added == 0) {
+        yyjson_mut_val *part = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, part, "type", "text");
+        yyjson_mut_obj_add_strcpy(doc, part, "text", mcode_str_cstr(&wire_text));
+        yyjson_mut_arr_append(prompt_arr, part);
+    }
+    mcode_str_free(&wire_text);
 }
 
 static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_id,
-                                      const char *message) {
-    if (!run || !run->proc || !session_id || !session_id[0] || !message || !message[0]) {
+                                      const char *message,
+                                      const char *const *images, int image_count) {
+    bool has_text = (message && message[0]);
+    bool has_imgs = (images && image_count > 0);
+    if (!run || !run->proc || !session_id || !session_id[0] || (!has_text && !has_imgs)) {
         return false;
     }
 
@@ -4085,11 +4245,15 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
         tracked_open = true;
     }
     if (run->inflight_steer_count < 16) {
-        char *copy = strdup(message);
+        char *copy = strdup(message ? message : "");
         if (copy) {
             int idx = run->inflight_steer_count++;
             run->inflight_steer_ids[idx] = rpc_id;
-            run->inflight_steer_texts[idx] = copy;
+            run->inflight_steers[idx].text = copy;
+            mcode_image_list_init(&run->inflight_steers[idx].images);
+            if (has_imgs) {
+                mcode_image_list_append_from(&run->inflight_steers[idx].images, images, image_count);
+            }
             tracked_steer = true;
         }
     }
@@ -4112,10 +4276,10 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
         if (tracked_steer) {
             for (int i = 0; i < run->inflight_steer_count; ++i) {
                 if (run->inflight_steer_ids[i] == rpc_id) {
-                    free(run->inflight_steer_texts[i]);
+                    steer_payload_free(&run->inflight_steers[i]);
                     for (int j = i + 1; j < run->inflight_steer_count; ++j) {
                         run->inflight_steer_ids[j - 1] = run->inflight_steer_ids[j];
-                        run->inflight_steer_texts[j - 1] = run->inflight_steer_texts[j];
+                        run->inflight_steers[j - 1] = run->inflight_steers[j];
                     }
                     run->inflight_steer_count--;
                     break;
@@ -4134,7 +4298,7 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
     yyjson_mut_val *params = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_strcpy(doc, params, "sessionId", session_id);
     yyjson_mut_val *prompt_arr = yyjson_mut_arr(doc);
-    agy_append_prompt_parts(doc, prompt_arr, message, run->init_cwd);
+    agy_append_prompt_parts(doc, prompt_arr, message ? message : "", images, image_count, run->init_cwd);
     yyjson_mut_obj_add_val(doc, params, "prompt", prompt_arr);
     yyjson_mut_obj_add_val(doc, root, "params", params);
     bool ok = send_json_doc(run->proc, doc);
@@ -4156,10 +4320,10 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
         if (tracked_steer) {
             for (int i = 0; i < run->inflight_steer_count; ++i) {
                 if (run->inflight_steer_ids[i] == rpc_id) {
-                    free(run->inflight_steer_texts[i]);
+                    steer_payload_free(&run->inflight_steers[i]);
                     for (int j = i + 1; j < run->inflight_steer_count; ++j) {
                         run->inflight_steer_ids[j - 1] = run->inflight_steer_ids[j];
-                        run->inflight_steer_texts[j - 1] = run->inflight_steer_texts[j];
+                        run->inflight_steers[j - 1] = run->inflight_steers[j];
                     }
                     run->inflight_steer_count--;
                     break;
@@ -4221,7 +4385,7 @@ static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
     }
     /* 3. Send the initial prompt and flush any early buffered live steers */
     char sid[MCODE_SESSION_MAX] = "";
-    char **queued = NULL;
+    agent_steer_payload *queued = NULL;
     int queued_n = 0;
     {
         yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -4235,7 +4399,9 @@ static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
             yyjson_mut_obj_add_strcpy(doc, params, "sessionId", run->active_session_id);
             yyjson_mut_val *prompt_arr = yyjson_mut_arr(doc);
             agy_append_prompt_parts(doc, prompt_arr,
-                                    run->init_prompt ? run->init_prompt : "", run->init_cwd);
+                                    run->init_prompt ? run->init_prompt : "",
+                                    (const char *const *)run->init_images.items,
+                                    run->init_images.count, run->init_cwd);
             yyjson_mut_obj_add_val(doc, params, "prompt", prompt_arr);
             yyjson_mut_obj_add_val(doc, root, "params", params);
             mcode_mutex_lock(&run->mu);
@@ -4256,12 +4422,14 @@ static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
         }
     }
     for (int i = 0; i < queued_n; ++i) {
-        if (queued[i] && queued[i][0]) {
-            if (!agy_acp_send_steer_prompt(run, sid, queued[i])) {
-                emit_simple(run, EV_STEER_REJECTED, queued[i]);
+        if ((queued[i].text && queued[i].text[0]) || queued[i].images.count > 0) {
+            if (!agy_acp_send_steer_prompt(run, sid, queued[i].text,
+                                           (const char *const *)queued[i].images.items,
+                                           queued[i].images.count)) {
+                emit_steer_rejected(run, queued[i].text, &queued[i].images);
             }
         }
-        free(queued[i]);
+        steer_payload_free(&queued[i]);
     }
     free(queued);
 }
@@ -4389,7 +4557,7 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
         bool all_prompts_closed = false;
         bool matched_steer = false;
         bool steer_int = false;
-        char *steer_text = NULL;
+        agent_steer_payload steer_pay = { 0 };
         mcode_mutex_lock(&run->mu);
         steer_int = run->steer_interrupting;
         for (int i = 0; i < run->agy_open_prompt_count; ++i) {
@@ -4409,10 +4577,10 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
         for (int i = 0; i < run->inflight_steer_count; ++i) {
             if (run->inflight_steer_ids[i] == rid) {
                 matched_steer = true;
-                steer_text = run->inflight_steer_texts[i];
+                steer_pay = run->inflight_steers[i];
                 for (int j = i + 1; j < run->inflight_steer_count; ++j) {
                     run->inflight_steer_ids[j - 1] = run->inflight_steer_ids[j];
-                    run->inflight_steer_texts[j - 1] = run->inflight_steer_texts[j];
+                    run->inflight_steers[j - 1] = run->inflight_steers[j];
                 }
                 run->inflight_steer_count--;
                 break;
@@ -4423,10 +4591,11 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
         if (matched_prompt) {
             if (err_v) {
                 const char *emsg = jstr(err_v, "message");
-                if (matched_steer && !steer_int && steer_text && steer_text[0]) {
+                if (matched_steer && !steer_int &&
+                    ((steer_pay.text && steer_pay.text[0]) || steer_pay.images.count > 0)) {
                     app_log_warn("Antigravity ACP live steer rejected (%s); falling back to next turn",
                                  emsg ? emsg : "unknown error");
-                    emit_simple(run, EV_STEER_REJECTED, steer_text);
+                    emit_steer_rejected(run, steer_pay.text, &steer_pay.images);
                 } else if (!steer_int) {
                     emit_simple(run, EV_ERROR, emsg ? emsg : "Antigravity ACP prompt failed.");
                 }
@@ -4446,13 +4615,11 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
                     emit_simple(run, EV_STATUS, "Steered — continuing...");
                 }
             }
-            free(steer_text);
             if (all_prompts_closed) {
                 agy_acp_finish_turn(run);
             }
-        } else {
-            free(steer_text);
         }
+        steer_payload_free(&steer_pay);
         return;
     }
 
@@ -5147,25 +5314,35 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
         }
         break;
     case EV_STEER_REJECTED:
-        if (ev->text && ev->text[0]) {
+        if ((ev->text && ev->text[0]) || ev->images.count > 0) {
+            const char *ev_txt = ev->text ? ev->text : "";
             /* Remove optimistic inline steer block if it is still the trailing block */
             if (turn->block_count > 0) {
                 mcode_block *last = &turn->blocks[turn->block_count - 1];
                 if (last->kind == MCODE_BLOCK_STEER &&
-                    strcmp(mcode_str_cstr(&last->text), ev->text) == 0) {
+                    strcmp(mcode_str_cstr(&last->text), ev_txt) == 0 &&
+                    last->images.count == ev->images.count) {
                     mcode_str_free(&last->text);
                     mcode_str_free(&last->input);
                     mcode_str_free(&last->output);
+                    mcode_image_list_free(&last->images);
                     turn->block_count--;
                 }
             }
-            if (thread->steer_pending && thread->pending_steer.len > 0) {
-                mcode_str_append_cstr(&thread->pending_steer, "\n\n");
-                mcode_str_append_cstr(&thread->pending_steer, ev->text);
-            } else {
-                mcode_str_set(&thread->pending_steer, ev->text);
-                thread->steer_pending = true;
+            if (ev_txt[0]) {
+                if (thread->steer_pending && thread->pending_steer.len > 0) {
+                    mcode_str_append_cstr(&thread->pending_steer, "\n\n");
+                    mcode_str_append_cstr(&thread->pending_steer, ev_txt);
+                } else {
+                    mcode_str_set(&thread->pending_steer, ev_txt);
+                }
             }
+            if (ev->images.count > 0) {
+                if (!thread->steer_pending) mcode_image_list_clear(&thread->pending_steer_images);
+                mcode_image_list_append_from(&thread->pending_steer_images,
+                                             (const char *const *)ev->images.items, ev->images.count);
+            }
+            thread->steer_pending = true;
             snprintf(thread->status_text, sizeof thread->status_text, "Steer queued next...");
         }
         break;
@@ -7245,9 +7422,14 @@ static void parse_env_block(const char *block, char **out_items, int *count_p, i
 
 mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *settings,
                                       const mcode_project *project,
-                                      const char *prompt, char *err, size_t err_cap) {
+                                      const char *prompt,
+                                      const char *const *images, int image_count,
+                                      char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
-    if (!thread || !prompt || !prompt[0]) return NULL;
+    bool has_text = (prompt && prompt[0]);
+    bool has_imgs = (images && image_count > 0);
+    if (!thread || (!has_text && !has_imgs)) return NULL;
+    if (!prompt) prompt = "";
 
     mcode_cli_status status;
     mcode_agent_detect_clis(settings, &status);
@@ -7389,6 +7571,10 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     run->next_rpc_id = 100;
     run->init_prompt = dup_or_null(mcode_str_cstr(&effective_prompt));
     mcode_str_free(&effective_prompt);
+    mcode_image_list_init(&run->init_images);
+    if (has_imgs) {
+        mcode_image_list_append_from(&run->init_images, images, image_count);
+    }
     if (thread->workdir[0]) snprintf(run->init_cwd, sizeof run->init_cwd, "%s", thread->workdir);
     if (model[0]) snprintf(run->init_model, sizeof run->init_model, "%s", model);
     if (thread->reasoning_effort[0]) {
@@ -7407,11 +7593,15 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     mcode_turn *turn = mcode_thread_add_turn(thread, prompt);
     if (!turn) {
         free(run->init_prompt);
+        mcode_image_list_free(&run->init_images);
         mcode_mutex_destroy(&run->mu);
         free(run);
         mcode_str_free(&merged_inst);
         for (int i = 0; i < env_count; ++i) free(env_owned[i]);
         return NULL;
+    }
+    if (run->init_images.count > 0) {
+        mcode_image_list_copy(&turn->prompt_images, &run->init_images);
     }
     turn->running = true;
     turn->started_mono = mcode_now_mono();
@@ -7441,6 +7631,7 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
         snprintf(thread->status_text, sizeof thread->status_text, "Launch failed");
         if (err && err_cap) snprintf(err, err_cap, "Failed to spawn %s.", bin);
         free(run->init_prompt);
+        mcode_image_list_free(&run->init_images);
         mcode_mutex_destroy(&run->mu);
         free(run);
         return NULL;
@@ -7451,7 +7642,9 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
         claude_make_uuid_locked(run, run->claude_init_uuid);
         run->rpc_prompt_sent = true;
         mcode_mutex_unlock(&run->mu);
-        claude_ctl_send_user_msg(run, run->claude_init_uuid, NULL, prompt);
+        claude_ctl_send_user_msg(run, run->claude_init_uuid, NULL, prompt,
+                                 (const char *const *)run->init_images.items,
+                                 run->init_images.count);
     } else if (proto == AGENT_PROTO_CODEX_RPC) {
         codex_rpc_send_initialize(run);
     } else if (proto == AGENT_PROTO_AGY_ACP) {
@@ -7465,7 +7658,7 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
 
 mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *settings,
                                    const char *prompt, char *err, size_t err_cap) {
-    return mcode_agent_start_ex(thread, settings, NULL, prompt, err, err_cap);
+    return mcode_agent_start_ex(thread, settings, NULL, prompt, NULL, 0, err, err_cap);
 }
 
 static bool claude_ctl_send_interrupt(mcode_agent_run *run) {
@@ -7565,9 +7758,31 @@ bool mcode_agent_supports_live_steer(const mcode_agent_run *run) {
             run->proto == AGENT_PROTO_CLAUDE_CTL);
 }
 
+static bool buffer_live_steer_locked(mcode_agent_run *run, const char *message,
+                                     const char *const *images, int image_count) {
+    if (run->pending_live_steer_count >= run->pending_live_steer_cap) {
+        int nc = run->pending_live_steer_cap ? run->pending_live_steer_cap * 2 : 4;
+        agent_steer_payload *grown = realloc(run->pending_live_steers, (size_t)nc * sizeof *grown);
+        if (!grown) return false;
+        run->pending_live_steers = grown;
+        run->pending_live_steer_cap = nc;
+    }
+    char *dup = strdup(message ? message : "");
+    if (!dup) return false;
+    agent_steer_payload *sp = &run->pending_live_steers[run->pending_live_steer_count++];
+    sp->text = dup;
+    mcode_image_list_init(&sp->images);
+    if (images && image_count > 0) mcode_image_list_append_from(&sp->images, images, image_count);
+    return true;
+}
+
 mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
-                                     const char *message) {
-    if (!run || !run->proc || !message || !message[0]) return MCODE_STEER_FAILED;
+                                     const char *message,
+                                     const char *const *images, int image_count) {
+    bool has_text = (message && message[0]);
+    bool has_imgs = (images && image_count > 0);
+    if (!run || !run->proc || (!has_text && !has_imgs)) return MCODE_STEER_FAILED;
+    if (!message) message = "";
 
     bool has_approval = false;
     bool has_question = false;
@@ -7621,31 +7836,14 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
         snprintf(sid, sizeof sid, "%s", run->active_session_id);
         snprintf(tid, sizeof tid, "%s", run->active_turn_id);
         if (!tid[0]) {
-            if (run->pending_live_steer_count >= run->pending_live_steer_cap) {
-                int nc = run->pending_live_steer_cap ? run->pending_live_steer_cap * 2 : 4;
-                char **grown = realloc(run->pending_live_steers, (size_t)nc * sizeof *grown);
-                if (grown) {
-                    run->pending_live_steers = grown;
-                    run->pending_live_steer_cap = nc;
-                } else {
-                    buf_oom = true;
-                }
-            }
-            if (!buf_oom) {
-                char *dup = strdup(message);
-                if (dup) {
-                    run->pending_live_steers[run->pending_live_steer_count++] = dup;
-                    buffered = true;
-                } else {
-                    buf_oom = true;
-                }
-            }
+            if (buffer_live_steer_locked(run, message, images, image_count)) buffered = true;
+            else buf_oom = true;
         }
         mcode_mutex_unlock(&run->mu);
 
         if (buffered) return MCODE_STEER_INJECTED;
         if (buf_oom) return MCODE_STEER_FAILED;
-        if (codex_rpc_send_turn_steer(run, sid, tid, message)) {
+        if (codex_rpc_send_turn_steer(run, sid, tid, message, images, image_count)) {
             return MCODE_STEER_INJECTED;
         }
         return MCODE_STEER_INTERRUPTING;
@@ -7677,6 +7875,8 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
                 claude_live_steer *s = &run->claude_steers[run->claude_steer_count++];
                 snprintf(s->uuid, sizeof s->uuid, "%s", steer_uuid);
                 s->text = dup;
+                mcode_image_list_init(&s->images);
+                if (has_imgs) mcode_image_list_append_from(&s->images, images, image_count);
                 s->started = false;
                 s->completed = false;
             } else {
@@ -7686,13 +7886,14 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
         mcode_mutex_unlock(&run->mu);
 
         if (oom) return MCODE_STEER_FAILED;
-        if (claude_ctl_send_user_msg(run, steer_uuid, "next", message)) {
+        if (claude_ctl_send_user_msg(run, steer_uuid, "next", message, images, image_count)) {
             return MCODE_STEER_INJECTED;
         }
         mcode_mutex_lock(&run->mu);
         for (int i = 0; i < run->claude_steer_count; ++i) {
             if (strcmp(run->claude_steers[i].uuid, steer_uuid) == 0) {
                 free(run->claude_steers[i].text);
+                mcode_image_list_free(&run->claude_steers[i].images);
                 for (int j = i + 1; j < run->claude_steer_count; ++j) {
                     run->claude_steers[j - 1] = run->claude_steers[j];
                 }
@@ -7718,31 +7919,14 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
         prompt_sent = run->rpc_prompt_sent;
         snprintf(sid, sizeof sid, "%s", run->active_session_id);
         if (!prompt_sent || !sid[0]) {
-            if (run->pending_live_steer_count >= run->pending_live_steer_cap) {
-                int nc = run->pending_live_steer_cap ? run->pending_live_steer_cap * 2 : 4;
-                char **grown = realloc(run->pending_live_steers, (size_t)nc * sizeof *grown);
-                if (grown) {
-                    run->pending_live_steers = grown;
-                    run->pending_live_steer_cap = nc;
-                } else {
-                    buf_oom = true;
-                }
-            }
-            if (!buf_oom) {
-                char *dup = strdup(message);
-                if (dup) {
-                    run->pending_live_steers[run->pending_live_steer_count++] = dup;
-                    buffered = true;
-                } else {
-                    buf_oom = true;
-                }
-            }
+            if (buffer_live_steer_locked(run, message, images, image_count)) buffered = true;
+            else buf_oom = true;
         }
         mcode_mutex_unlock(&run->mu);
 
         if (buffered) return MCODE_STEER_INJECTED;
         if (buf_oom) return MCODE_STEER_FAILED;
-        if (agy_acp_send_steer_prompt(run, sid, message)) {
+        if (agy_acp_send_steer_prompt(run, sid, message, images, image_count)) {
             return MCODE_STEER_INJECTED;
         }
         return MCODE_STEER_INTERRUPTING;
@@ -8104,19 +8288,19 @@ void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms) {
     free(run->question_payload_json);
     run->question_payload_json = NULL;
     for (int i = 0; i < run->pending_live_steer_count; ++i) {
-        free(run->pending_live_steers[i]);
+        steer_payload_free(&run->pending_live_steers[i]);
     }
     free(run->pending_live_steers);
     run->pending_live_steers = NULL;
     run->pending_live_steer_count = 0;
     run->pending_live_steer_cap = 0;
     for (int i = 0; i < run->inflight_steer_count; ++i) {
-        free(run->inflight_steer_texts[i]);
-        run->inflight_steer_texts[i] = NULL;
+        steer_payload_free(&run->inflight_steers[i]);
     }
     run->inflight_steer_count = 0;
     for (int i = 0; i < run->claude_steer_count; ++i) {
         free(run->claude_steers[i].text);
+        mcode_image_list_free(&run->claude_steers[i].images);
     }
     free(run->claude_steers);
     run->claude_steers = NULL;
@@ -8129,6 +8313,7 @@ void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms) {
         cur = next;
     }
     free(run->init_prompt);
+    mcode_image_list_free(&run->init_images);
     mcode_str_free(&run->out_line);
     mcode_str_free(&run->err_line);
     mcode_str_free(&run->stderr_tail);

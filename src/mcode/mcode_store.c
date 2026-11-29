@@ -426,6 +426,28 @@ static bool build_thread_file_path(const char *state_path, const char *thread_id
     return n > 0 && (size_t)n < cap;
 }
 
+static void load_image_list_from_json(mcode_image_list *dst, yyjson_val *arr) {
+    if (!dst || !yyjson_is_arr(arr)) return;
+    size_t ii, imax;
+    yyjson_val *iv;
+    yyjson_arr_foreach(arr, ii, imax, iv) {
+        if (yyjson_is_str(iv)) {
+            const char *p = yyjson_get_str(iv);
+            if (p && p[0]) mcode_image_list_add(dst, p);
+        }
+    }
+}
+
+static yyjson_mut_val *serialize_image_list_json(yyjson_mut_doc *doc, const mcode_image_list *list) {
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    for (int i = 0; i < list->count; ++i) {
+        if (list->items[i] && list->items[i][0]) {
+            yyjson_mut_arr_add_str(doc, arr, list->items[i]);
+        }
+    }
+    return arr;
+}
+
 static void load_turns_from_arr(mcode_thread *t, yyjson_val *turns) {
     if (!t || !yyjson_is_arr(turns)) return;
     size_t ti, tmax;
@@ -434,6 +456,7 @@ static void load_turns_from_arr(mcode_thread *t, yyjson_val *turns) {
         if (!yyjson_is_obj(trv)) continue;
         mcode_turn *turn = mcode_thread_add_turn(t, jstr_or(trv, "prompt", ""));
         if (!turn) break;
+        load_image_list_from_json(&turn->prompt_images, yyjson_obj_get(trv, "prompt_images"));
         turn->created_at = (int64_t)jnum_or(trv, "created_at", 0);
         turn->duration_sec = (float)jnum_or(trv, "duration_sec", 0.0);
         turn->failed = jbool_or(trv, "failed", false);
@@ -462,6 +485,7 @@ static void load_turns_from_arr(mcode_thread *t, yyjson_val *turns) {
                 snprintf(b->tool_name, sizeof b->tool_name, "%s", jstr_or(bv, "tool_name", ""));
                 snprintf(b->tool_detail, sizeof b->tool_detail, "%s", jstr_or(bv, "tool_detail", ""));
                 snprintf(b->image_path, sizeof b->image_path, "%s", jstr_or(bv, "image_path", ""));
+                load_image_list_from_json(&b->images, yyjson_obj_get(bv, "images"));
                 b->notice_tone = tone_from_json(bv, "notice_tone", CUI_TONE_NEUTRAL);
                 mcode_str_set(&b->input, jstr_or(bv, "input", ""));
                 mcode_str_set(&b->output, jstr_or(bv, "output", ""));
@@ -518,6 +542,10 @@ static yyjson_mut_val *serialize_turns_arr(yyjson_mut_doc *doc, const mcode_thre
         const mcode_turn *tr = &t->turns[ti];
         yyjson_mut_val *tro = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_str(doc, tro, "prompt", mcode_str_cstr(&tr->prompt));
+        if (tr->prompt_images.count > 0) {
+            yyjson_mut_obj_add_val(doc, tro, "prompt_images",
+                                   serialize_image_list_json(doc, &tr->prompt_images));
+        }
         yyjson_mut_obj_add_sint(doc, tro, "created_at", tr->created_at);
         yyjson_mut_obj_add_real(doc, tro, "duration_sec", tr->duration_sec);
         yyjson_mut_obj_add_bool(doc, tro, "failed", tr->failed);
@@ -547,6 +575,8 @@ static yyjson_mut_val *serialize_turns_arr(yyjson_mut_doc *doc, const mcode_thre
                 yyjson_mut_obj_add_int(doc, bo, "status", (int)b->status);
             } else if (b->kind == MCODE_BLOCK_IMAGE && b->image_path[0]) {
                 yyjson_mut_obj_add_str(doc, bo, "image_path", b->image_path);
+            } else if (b->kind == MCODE_BLOCK_STEER && b->images.count > 0) {
+                yyjson_mut_obj_add_val(doc, bo, "images", serialize_image_list_json(doc, &b->images));
             } else if (b->kind == MCODE_BLOCK_NOTICE) {
                 yyjson_mut_obj_add_str(doc, bo, "notice_tone", tone_to_str(b->notice_tone));
             }
@@ -788,8 +818,16 @@ bool mcode_store_load(mcode_store *store, const char *path) {
                 yyjson_arr_foreach(qmsgs, qi, qmax, qv) {
                     if (!yyjson_is_obj(qv)) continue;
                     const char *qtxt = jstr_or(qv, "text", "");
-                    if (!qtxt[0]) continue;
-                    mcode_queued_msg *qm = mcode_thread_queue_push(t, qtxt);
+                    mcode_image_list qimgs;
+                    mcode_image_list_init(&qimgs);
+                    load_image_list_from_json(&qimgs, yyjson_obj_get(qv, "images"));
+                    if (!qtxt[0] && qimgs.count == 0) {
+                        mcode_image_list_free(&qimgs);
+                        continue;
+                    }
+                    mcode_queued_msg *qm = mcode_thread_queue_push_ex(
+                        t, qtxt, (const char *const *)qimgs.items, qimgs.count);
+                    mcode_image_list_free(&qimgs);
                     if (!qm) break;
                     const char *qid = jstr_or(qv, "id", "");
                     if (qid[0]) snprintf(qm->id, sizeof qm->id, "%s", qid);
@@ -952,6 +990,9 @@ bool mcode_store_save(mcode_store *store, const char *path) {
                 yyjson_mut_val *qo = yyjson_mut_obj(doc);
                 yyjson_mut_obj_add_str(doc, qo, "id", qm->id);
                 yyjson_mut_obj_add_str(doc, qo, "text", mcode_str_cstr(&qm->text));
+                if (qm->images.count > 0) {
+                    yyjson_mut_obj_add_val(doc, qo, "images", serialize_image_list_json(doc, &qm->images));
+                }
                 yyjson_mut_obj_add_sint(doc, qo, "created_at", qm->created_at);
                 yyjson_mut_arr_append(qarr, qo);
             }
@@ -997,6 +1038,7 @@ mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *sr
             const mcode_turn *st = &re_src->turns[ti];
             mcode_turn *dt = mcode_thread_add_turn(dst, mcode_str_cstr(&st->prompt));
             if (!dt) break;
+            mcode_image_list_copy(&dt->prompt_images, &st->prompt_images);
             dt->created_at = st->created_at;
             dt->duration_sec = st->duration_sec;
             dt->failed = st->failed;
@@ -1029,6 +1071,7 @@ mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *sr
                 mcode_str_set(&db->output, mcode_str_cstr(&sb->output));
                 db->status = sb->status;
                 snprintf(db->image_path, sizeof db->image_path, "%s", sb->image_path);
+                mcode_image_list_copy(&db->images, &sb->images);
                 db->notice_tone = sb->notice_tone;
                 db->duration_sec = sb->duration_sec;
             }
@@ -1048,6 +1091,21 @@ bool mcode_store_truncate_turns(mcode_thread *thread, int keep_turns) {
     return true;
 }
 
+static void append_md_images(mcode_str *md, const mcode_image_list *imgs) {
+    if (!md || !imgs) return;
+    for (int ii = 0; ii < imgs->count; ++ii) {
+        const char *ip = imgs->items[ii];
+        if (!ip || !ip[0]) continue;
+        const char *slash = strrchr(ip, '/');
+        const char *bslash = strrchr(ip, '\\');
+        const char *sep = (bslash && (!slash || bslash > slash)) ? bslash : slash;
+        const char *base = (sep && sep[1]) ? sep + 1 : ip;
+        char iline[MCODE_PATH_MAX + 256];
+        snprintf(iline, sizeof iline, "![%s](%s)\n\n", base, ip);
+        mcode_str_append_cstr(md, iline);
+    }
+}
+
 char *mcode_store_export_thread_markdown(const mcode_thread *thread, const mcode_project *proj) {
     if (!thread) return NULL;
     mcode_str md;
@@ -1064,6 +1122,7 @@ char *mcode_store_export_thread_markdown(const mcode_thread *thread, const mcode
     for (int ti = 0; ti < thread->turn_count; ++ti) {
         const mcode_turn *tr = &thread->turns[ti];
         mcode_str_append_cstr(&md, "## User\n\n");
+        append_md_images(&md, &tr->prompt_images);
         mcode_str_append_cstr(&md, mcode_str_cstr(&tr->prompt));
         mcode_str_append_cstr(&md, "\n\n## Assistant\n\n");
 
@@ -1083,6 +1142,7 @@ char *mcode_store_export_thread_markdown(const mcode_thread *thread, const mcode
                          b->tool_detail[0] ? ": " : "", b->tool_detail);
                 mcode_str_append_cstr(&md, tline);
             } else if (b->kind == MCODE_BLOCK_ERROR || b->kind == MCODE_BLOCK_STEER) {
+                if (b->kind == MCODE_BLOCK_STEER) append_md_images(&md, &b->images);
                 mcode_str_append_cstr(&md, b->kind == MCODE_BLOCK_ERROR ? "> **Error:** " : "> **Steered:** ");
                 mcode_str_append_cstr(&md, mcode_str_cstr(&b->text));
                 mcode_str_append_cstr(&md, "\n\n");
