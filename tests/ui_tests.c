@@ -1238,6 +1238,128 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
     }
 
+    /* TEST 15: Busy composer omits Queue/Steer buttons; Enter queues and queue dock allows steering */
+    {
+        char mock_cli[MCODE_PATH_MAX];
+#ifdef _WIN32
+        snprintf(mock_cli, sizeof mock_cli, "%s/mock-claude.cmd", tmp_base);
+        write_text_file(mock_cli, "@more >nul\r\n");
+#else
+        snprintf(mock_cli, sizeof mock_cli, "%s/mock-claude.sh", tmp_base);
+        write_text_file(mock_cli, "#!/bin/sh\nwhile IFS= read -r _; do :; done\n");
+        (void)chmod(mock_cli, 0755);
+#endif
+        char prev_claude_bin[sizeof h.chrome.settings.mcode.claude_bin];
+        snprintf(prev_claude_bin, sizeof prev_claude_bin, "%s", h.chrome.settings.mcode.claude_bin);
+        snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
+                 "%s", mock_cli);
+        h.chrome.settings.mcode.busy_submit_mode = APP_BUSY_SUBMIT_QUEUE;
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+
+        mcode_project *p0 = mcode_store_find_project(&h.mcode.store, h.mcode.store.selected_project_id);
+        mcode_thread *bt = p0 ? mcode_store_add_thread(&h.mcode.store, p0, "Busy composer test",
+                                                       APP_AGENT_CLAUDE, "", false, p0->path, "main") : NULL;
+        CHECK(bt != NULL);
+        if (bt) {
+            snprintf(h.mcode.store.selected_thread_id, sizeof h.mcode.store.selected_thread_id, "%s", bt->id);
+            h.mcode.store.show_diff_panel = false;
+            h.mcode.store.show_terminal_panel = false;
+            step_frames(&h, 3);
+
+            mcode_ui_send_prompt_ex(&h.mcode, h.ui, bt, "Investigate build failure", NULL, 0);
+            step_frames(&h, 4);
+            CHECK(bt->active_run != NULL);
+
+            /* Busy composer must NOT show Queue or Steer buttons, while keeping Stop button */
+            cui_rect qbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-queue-btn"));
+            cui_rect sbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-steer-btn"));
+            cui_id comp_id = cui_make_id(h.ui, "thread-composer");
+            cui_rect stop_r = cui_get_rect(h.ui, comp_id ^ 0x5E7Du);
+            CHECK(qbtn_r.w == 0.0f && qbtn_r.h == 0.0f);
+            CHECK(sbtn_r.w == 0.0f && sbtn_r.h == 0.0f);
+            CHECK(stop_r.w >= 30.0f && stop_r.h >= 30.0f);
+
+            /* Typing text while busy still shows no Queue/Steer buttons; Enter queues the message */
+            focus_composer_and_type(&h, bt, "Follow-up queued message");
+            qbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-queue-btn"));
+            sbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-steer-btn"));
+            CHECK(qbtn_r.w == 0.0f && qbtn_r.h == 0.0f);
+            CHECK(sbtn_r.w == 0.0f && sbtn_r.h == 0.0f);
+
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 3);
+            CHECK_STR(bt->composer_draft, "");
+            CHECK(bt->queued_count == 1);
+            if (bt->queued_count == 1) {
+                CHECK_STR(mcode_str_cstr(&bt->queued_msgs[0].text), "Follow-up queued message");
+            }
+            cui_rect dock_r = cui_get_rect(h.ui, cui_make_id(h.ui, "msg-queue-dock"));
+            CHECK(dock_r.w > 100.0f && dock_r.h > 40.0f);
+
+            /* Let any prior test toasts expire so the composer right edge is unobstructed */
+            for (int ti = 0; ti < 10; ++ti) {
+                cui_begin_frame(h.ui, 1.0f);
+                app_chrome_begin_frame(&h.chrome, h.ui);
+                mcode_app_frame(&h.mcode, h.ui);
+                app_chrome_end_frame(&h.chrome, h.ui);
+                cui_end_frame(h.ui);
+            }
+
+            /* Usage ring must sit cleanly to the left of Stop with no overlap */
+            cui_rect ring_r = cui_get_rect(h.ui, cui_make_id(h.ui, "composer-ctx-ring"));
+            stop_r = cui_get_rect(h.ui, comp_id ^ 0x5E7Du);
+            CHECK(ring_r.w > 0.0f && ring_r.x + ring_r.w <= stop_r.x);
+
+            /* Visual inspection in dark & light modes */
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "18_busy_composer_queued_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "19_busy_composer_queued_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Clicking "Steer now" on the queued item steers the active turn */
+            if (bt->queued_count == 1) {
+                cui_push_id(h.ui, bt->queued_msgs[0].id);
+                cui_rect qrow_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qrow"));
+                cui_pop_id(h.ui);
+                CHECK(qrow_r.w > 100.0f && qrow_r.h >= 24.0f);
+                /* Right-side action buttons: pad_right=8, X(24), gap=2, Pencil(24), gap=2, Steer(24) */
+                cui_rect steer_icon_r = {
+                    qrow_r.x + qrow_r.w - 8.0f - 24.0f - 2.0f - 24.0f - 2.0f - 24.0f,
+                    qrow_r.y, 24.0f, qrow_r.h
+                };
+                click_rect_center(&h, steer_icon_r);
+                step_frames(&h, 3);
+                CHECK(bt->queued_count == 0);
+                bool found_steer_block = false;
+                if (bt->turn_count > 0) {
+                    const mcode_turn *last_turn = &bt->turns[bt->turn_count - 1];
+                    for (int bi = 0; bi < last_turn->block_count; ++bi) {
+                        if (last_turn->blocks[bi].kind == MCODE_BLOCK_STEER &&
+                            strcmp(mcode_str_cstr(&last_turn->blocks[bi].text),
+                                   "Follow-up queued message") == 0) {
+                            found_steer_block = true;
+                            break;
+                        }
+                    }
+                }
+                CHECK(found_steer_block);
+            }
+
+            if (bt->active_run) {
+                mcode_agent_destroy(bt->active_run);
+                bt->active_run = NULL;
+            }
+        }
+        snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
+                 "%s", prev_claude_bin);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+        step_frames(&h, 2);
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

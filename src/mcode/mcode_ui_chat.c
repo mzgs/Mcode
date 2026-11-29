@@ -2707,75 +2707,6 @@ static void format_single_line_preview(const char *src, char *out, size_t cap) {
     out[w] = '\0';
 }
 
-static bool draw_composer_action_pill(cui_ctx *ui, const char *id, const char *icon,
-                                      const char *label, bool compact, bool primary,
-                                      bool enabled, const char *tooltip) {
-    cui_id cid = cui_make_id(ui, id);
-    cui_rect r = cui_get_rect(ui, cid);
-    cui_vec2 mp = cui_mouse_pos(ui);
-    bool hov = enabled && r.w > 0.0f &&
-               mp.x >= r.x && mp.x <= r.x + r.w &&
-               mp.y >= r.y && mp.y <= r.y + r.h;
-
-    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
-    bool has_accent = app_theme_has_accent(ui);
-    cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
-    cui_color acc = has_accent ? cui_color_of(ui, CUI_COLOR_ACCENT) : fg;
-
-    cui_color bg;
-    cui_color bdr;
-    cui_color txt_col;
-    if (!enabled) {
-        bg = CUI_RGBA(0x00000001u);
-        bdr = cui_alpha(fg, dark ? 0.10f : 0.10f);
-        txt_col = CUI_COLOR_TEXT_MUTED;
-    } else if (primary) {
-        bg = cui_alpha(acc, hov ? (dark ? 0.28f : 0.18f) : (dark ? 0.18f : 0.12f));
-        bdr = cui_alpha(acc, dark ? 0.42f : 0.30f);
-        txt_col = has_accent ? CUI_COLOR_ACCENT : CUI_COLOR_FOREGROUND;
-    } else {
-        bg = hov ? cui_alpha(fg, dark ? 0.11f : 0.08f) : cui_alpha(fg, dark ? 0.05f : 0.035f);
-        bdr = cui_alpha(fg, hov ? (dark ? 0.22f : 0.18f) : (dark ? 0.13f : 0.12f));
-        txt_col = hov ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY;
-    }
-
-    bool clicked = cui_card_begin(ui, &(cui_card_opts){
-        .id = id,
-        .dir = CUI_ROW,
-        .align = CUI_ALIGN_CENTER,
-        .width = compact ? CUI_PX(28) : CUI_FIT,
-        .height = CUI_PX(28),
-        .pad_x = compact ? 1 : 9,
-        .pad_y = 1,
-        .gap = compact ? 0 : 5,
-        .hoverable = enabled,
-        .border = 1.0f,
-        .border_color = bdr,
-        .radius = 8,
-        .bg = bg,
-    });
-    if (compact) {
-        cui_row(ui, .width = CUI_FILL, .justify = CUI_JUSTIFY_CENTER, .align = CUI_ALIGN_CENTER) {
-            if (icon && icon[0]) {
-                cui_icon(ui, icon, 13.0f, txt_col);
-            }
-        }
-    } else {
-        if (icon && icon[0]) {
-            cui_icon(ui, icon, 13.0f, txt_col);
-        }
-        if (label && label[0]) {
-            cui_text(ui, label, .font = CUI_FONT_MEDIUM, .size = 12.0f,
-                     .color = txt_col, .nowrap = true);
-        }
-    }
-    cui_card_end(ui);
-    if (tooltip && tooltip[0]) {
-        cui_tooltip(ui, tooltip);
-    }
-    return enabled && clicked;
-}
-
 static void draw_queued_item_row(cui_ctx *ui, const mcode_queued_msg *qm, int idx, bool busy,
                                  int *act_steer, int *act_up, int *act_edit, int *act_remove) {
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
@@ -3649,9 +3580,6 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
     int ev = 0;
     float toolbar_left = 10.0f + cui_theme_get(ui)->control_sm + 6.0f;
     cui_placement pop_place = centered ? CUI_PLACE_BOTTOM_START : CUI_PLACE_TOP_START;
-    float comp_w = cui_get_rect(ui, composer_id).w;
-    bool compact_actions = (comp_w > 0.0f && comp_w < 500.0f);
-    bool live_steer = busy && mcode_agent_supports_live_steer(thread->active_run);
 
     cui_box(ui, .dir = CUI_STACK, .width = CUI_FILL,
             .align = CUI_ALIGN_START, .justify = CUI_JUSTIFY_END) {
@@ -3671,25 +3599,6 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
             mcode_ui_draw_composer_usage_ring(
                 app, ui, thread,
                 centered ? CUI_PLACE_BOTTOM_END : CUI_PLACE_TOP_END);
-
-            if (busy) {
-                bool can_submit = !mcode_ui_str_is_blank(thread->composer_draft) || has_images;
-                char qtip[128];
-                snprintf(qtip, sizeof qtip, "Queue for next turn (%s)",
-                         steer_default ? alt_key : "Enter");
-                char stip[160];
-                snprintf(stip, sizeof stip, "%s (%s)",
-                         live_steer ? "Steer active turn live" : "Redirect active turn now",
-                         steer_default ? "Enter" : alt_key);
-                if (draw_composer_action_pill(ui, "cmp-queue-btn", CUI_ICON_LIST, "Queue",
-                                              compact_actions, !steer_default, can_submit, qtip)) {
-                    want_queue = true;
-                }
-                if (draw_composer_action_pill(ui, "cmp-steer-btn", CUI_ICON_ARROW_RIGHT, "Steer",
-                                              compact_actions, steer_default, can_submit, stip)) {
-                    want_steer = true;
-                }
-            }
         }
 
         if (!busy && mcode_ui_str_is_blank(thread->composer_draft) && has_images) {
