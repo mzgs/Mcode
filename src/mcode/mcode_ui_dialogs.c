@@ -16,6 +16,7 @@ static void dlg_focus_last(cui_ctx *ui, bool *want_focus) {
     cui_id id = cui_last_id(ui);
     if (*want_focus && id != 0) {
         cui_set_focus(ui, id);
+        cui_request_redraw(ui);
         *want_focus = false;
     }
 }
@@ -59,6 +60,7 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
     cui_dialog(ui, "Add Project", &app->project_dialog_open,
                .description = "Open an existing folder, create a new project, or clone from Git.",
                .width = 520) {
+        dlg_handle_escape(ui, &app->project_dialog_open);
         static const char *const mode_labels[3] = {
             "Open Folder", "New Project", "Clone URL"
         };
@@ -76,6 +78,8 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
                 } else {
                     mcode_ui_set_project_dialog_parent(
                         app, (mcode_project_dialog_mode)app->project_dialog_mode);
+                    app->project_dialog_want_focus =
+                        (app->project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
                 }
             }
         }
@@ -186,6 +190,7 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
                                .label = "Project name",
                                .placeholder = "e.g. my-app",
                                .width = CUI_FILL);
+            dlg_focus_last(ui, &app->project_dialog_want_focus);
             if (nf & CUI_CHANGED) app->project_dialog_err[0] = '\0';
 
             cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_END) {

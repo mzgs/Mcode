@@ -226,6 +226,7 @@ typedef struct {
 
     /* Add / Create / Clone Project dialog state */
     bool project_dialog_open;
+    bool project_dialog_want_focus;
     int project_dialog_mode;
     char new_proj_name[MCODE_NAME_MAX];
     char new_proj_parent[MCODE_PATH_MAX];
@@ -428,6 +429,7 @@ void mcode_app_palette_provider(app_palette_builder *builder, void *user);
 
 /* Top-level menu / shortcut actions */
 void mcode_app_action_add_project(cui_ctx *ui, void *user);
+void mcode_app_action_create_project(cui_ctx *ui, void *user);
 void mcode_app_action_new_thread(cui_ctx *ui, void *user);
 void mcode_app_action_toggle_sidebar(cui_ctx *ui, void *user);
 void mcode_app_action_toggle_diff(cui_ctx *ui, void *user);

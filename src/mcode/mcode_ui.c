@@ -1150,6 +1150,7 @@ void mcode_ui_open_project_dialog(mcode_app *app, mcode_project_dialog_mode mode
     if (mode == MCODE_PROJ_DIALOG_OPEN) {
         mcode_ui_refresh_discovered_repos(app);
     }
+    app->project_dialog_want_focus = (mode == MCODE_PROJ_DIALOG_CREATE);
     app->project_dialog_open = true;
 }
 
@@ -3252,10 +3253,17 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
 /* ---- Actions & Command Palette ---- */
 
 void mcode_app_action_add_project(cui_ctx *ui, void *user) {
-    (void)ui;
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
     mcode_ui_open_project_dialog(app, MCODE_PROJ_DIALOG_OPEN);
+    if (ui) cui_request_redraw(ui);
+}
+
+void mcode_app_action_create_project(cui_ctx *ui, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app) return;
+    mcode_ui_open_project_dialog(app, MCODE_PROJ_DIALOG_CREATE);
+    if (ui) cui_request_redraw(ui);
 }
 
 void mcode_app_action_new_thread(cui_ctx *ui, void *user) {
@@ -3663,12 +3671,6 @@ static void on_palette_new_thread_in_project(cui_ctx *ui, void *user) {
     mcode_ui_quick_new_thread(pt->app, ui, &pt->app->store.projects[pt->index]);
 }
 
-static void on_palette_create_project(cui_ctx *ui, void *user) {
-    (void)ui;
-    mcode_app *app = (mcode_app *)user;
-    if (app) mcode_ui_open_project_dialog(app, MCODE_PROJ_DIALOG_CREATE);
-}
-
 static void on_palette_clone_project(cui_ctx *ui, void *user) {
     (void)ui;
     mcode_app *app = (mcode_app *)user;
@@ -3963,13 +3965,6 @@ void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
         });
     }
 
-    app_palette_add(builder, &(app_palette_command){
-        .title = "Create New Project...",
-        .icon = CUI_ICON_PLUS,
-        .group = "Projects",
-        .on_trigger = on_palette_create_project,
-        .user = app,
-    });
     app_palette_add(builder, &(app_palette_command){
         .title = "Clone Git Repository...",
         .icon = CUI_ICON_DOWNLOAD,

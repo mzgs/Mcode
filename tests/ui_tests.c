@@ -305,6 +305,8 @@ static void register_all_actions(app_chrome *chrome, mcode_app *mcode) {
           .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_N }, .on_trigger = mcode_app_action_new_thread },
         { .id = "add_project", .title = "Add or Create Project...", .icon = CUI_ICON_FOLDER_OPEN, .group = "Projects",
           .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_O }, .on_trigger = mcode_app_action_add_project },
+        { .id = "create_project", .title = "Create New Project...", .icon = CUI_ICON_PLUS, .group = "Projects",
+          .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_N }, .on_trigger = mcode_app_action_create_project },
         { .id = "open_folder", .title = "Open Folder", .icon = CUI_ICON_FOLDER_OPEN, .group = "Projects",
           .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_F }, .on_trigger = mcode_app_action_open_folder },
         { .id = "project_actions", .title = "Project Quick Actions...", .icon = CUI_ICON_SLIDERS_HORIZONTAL, .group = "Projects",
@@ -2225,14 +2227,15 @@ int main(int argc, char **argv) {
             CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
             CHECK_STR(h.mcode.new_proj_parent, expected_dir);
 
-            /* Type project name and create project inside .mcode/projects */
+            /* Switching to New Project auto-focuses Project name so typing works immediately */
             cui_push_id_int(h.ui, (int)dlg_id);
-            cui_rect name_r = cui_get_rect(h.ui, cui_make_id(h.ui, "new-proj-name"));
+            cui_id name_id = cui_make_id(h.ui, "new-proj-name");
+            cui_rect name_r = cui_get_rect(h.ui, name_id);
             cui_rect create_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Create Project"));
             cui_pop_id(h.ui);
             CHECK(name_r.w > 100.0f && create_r.w > 60.0f);
+            CHECK(cui_is_focused(h.ui, name_id));
             if (name_r.w > 100.0f && create_r.w > 60.0f) {
-                click_rect_center(&h, name_r);
                 type_text(&h, "sandbox-app");
                 step_frames(&h, 1);
                 CHECK_STR(h.mcode.new_proj_name, "sandbox-app");
@@ -2256,6 +2259,87 @@ int main(int argc, char **argv) {
         press_key(&h, CUI_KEY_ESCAPE, 0);
         step_frames(&h, 2);
         CHECK(!h.mcode.project_dialog_open);
+
+        /* Settings -> Keybindings: "Create New Project..." default shortcut and interactive rebind */
+        {
+            int kb_idx = app_settings_find_keybinding(&h.chrome.settings, "create_project");
+            CHECK(kb_idx >= 0);
+            if (kb_idx >= 0) {
+                CHECK(h.chrome.settings.keybindings[kb_idx].combo.mods == (CUI_MOD_PRIMARY | CUI_MOD_SHIFT));
+                CHECK(h.chrome.settings.keybindings[kb_idx].combo.key == CUI_KEY_N);
+                CHECK(app_keybinding_conflict(&h.chrome.settings, kb_idx) == APP_CONFLICT_NONE);
+
+                /* Default shortcut opens New Project mode directly with Project name focused */
+                press_key(&h, CUI_KEY_N, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+                step_frames(&h, 3);
+                CHECK(h.mcode.project_dialog_open && h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
+                CHECK_STR(h.mcode.new_proj_parent, expected_dir);
+                cui_push_id_int(h.ui, (int)dlg_id);
+                cui_id direct_name_id = cui_make_id(h.ui, "new-proj-name");
+                cui_pop_id(h.ui);
+                CHECK(cui_is_focused(h.ui, direct_name_id));
+                type_text(&h, "shortcut-proj");
+                step_frames(&h, 1);
+                CHECK_STR(h.mcode.new_proj_name, "shortcut-proj");
+                press_key(&h, CUI_KEY_ESCAPE, 0);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.project_dialog_open);
+
+                /* Open Settings -> Keybindings and capture dark/light screenshots */
+                h.chrome.settings_open = true;
+                h.chrome.settings_section = SETTINGS_SECTION_KEYBINDINGS;
+                h.chrome.keybinding_filter[0] = '\0';
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 3);
+                save_screenshot(&h, "40_settings_keybindings_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "41_settings_keybindings_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Rebind Create New Project shortcut interactively in Settings -> Keybindings */
+                cui_id set_dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+                cui_push_id_int(h.ui, (int)set_dlg_id);
+                cui_push_id(h.ui, "keybindings");
+                cui_push_id_int(h.ui, kb_idx);
+                cui_rect rec_r = cui_get_rect(h.ui, cui_make_id(h.ui, "create_project"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(rec_r.w > 60.0f && rec_r.h > 16.0f);
+                if (rec_r.w > 60.0f && rec_r.h > 16.0f) {
+                    click_rect_center(&h, rec_r);
+                    step_frames(&h, 1);
+                    press_key(&h, CUI_KEY_L, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+                    step_frames(&h, 2);
+                    CHECK(h.chrome.settings.keybindings[kb_idx].combo.mods == (CUI_MOD_PRIMARY | CUI_MOD_SHIFT));
+                    CHECK(h.chrome.settings.keybindings[kb_idx].combo.key == CUI_KEY_L);
+                    CHECK(app_keybinding_conflict(&h.chrome.settings, kb_idx) == APP_CONFLICT_NONE);
+                    check_file_contains(settings_dir, "settings.json", "\"create_project\"");
+                }
+
+                h.chrome.settings_open = false;
+                step_frames(&h, 2);
+
+                /* Old shortcut no longer opens it; rebound shortcut opens New Project mode */
+                press_key(&h, CUI_KEY_N, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.project_dialog_open);
+
+                press_key(&h, CUI_KEY_L, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+                step_frames(&h, 2);
+                CHECK(h.mcode.project_dialog_open && h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
+                press_key(&h, CUI_KEY_ESCAPE, 0);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.project_dialog_open);
+
+                /* Restore default keybinding cleanly */
+                app_settings_reset_keybindings(&h.chrome.settings);
+                CHECK(h.chrome.settings.keybindings[kb_idx].combo.mods == (CUI_MOD_PRIMARY | CUI_MOD_SHIFT));
+                CHECK(h.chrome.settings.keybindings[kb_idx].combo.key == CUI_KEY_N);
+            }
+        }
 
 #ifdef _WIN32
         SetEnvironmentVariableA("USERPROFILE", had_home ? saved_home : NULL);

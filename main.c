@@ -1,5 +1,6 @@
 #include <cui/cui_app.h>
 #include <cui/cui.h>
+#include <string.h>
 #include "app_chrome.h"
 #include "mcode_ui.h"
 #include "platform.h"
@@ -36,6 +37,15 @@ int main(int argc, char **argv) {
             .menu = APP_MENU_FILE,
             .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_O },
             .on_trigger = mcode_app_action_add_project,
+        },
+        {
+            .id = "create_project",
+            .title = "Create New Project...",
+            .icon = CUI_ICON_PLUS,
+            .group = "Projects",
+            .menu = APP_MENU_FILE,
+            .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_N },
+            .on_trigger = mcode_app_action_create_project,
         },
         {
             .id = "open_folder",
@@ -178,7 +188,12 @@ int main(int argc, char **argv) {
     if (!app_chrome_init(&app.chrome, argc, argv, &exit_code))
         return exit_code;
 
-    actions[2].title = app_open_folder_label();
+    for (size_t i = 0; i < sizeof actions / sizeof actions[0]; ++i) {
+        if (strcmp(actions[i].id, "open_folder") == 0) {
+            actions[i].title = app_open_folder_label();
+            break;
+        }
+    }
     mcode_app_init(&app.mcode, &app.chrome);
     app_chrome_register_actions(&app.chrome, actions,
                                 sizeof actions / sizeof actions[0], &app.mcode);
