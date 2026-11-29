@@ -214,6 +214,7 @@ mcode_turn *mcode_thread_add_turn(mcode_thread *thread, const char *prompt) {
     mcode_image_list_init(&t->prompt_images);
     mcode_str_set(&t->prompt, prompt ? prompt : "");
     t->created_at = mcode_now_epoch();
+    thread->turns_loaded = true;
     thread->turns_dirty = true;
     return t;
 }

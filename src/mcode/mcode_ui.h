@@ -184,8 +184,20 @@ typedef struct {
     char image_lightbox_title[256];
     cui_image_view image_lightbox_view;
 
-    /* Sidebar search & filter */
+    /* Sidebar search & filter (backed by SQLite FTS5 cache) */
     char thread_search[128];
+    char thread_search_cached_query[128];
+    uint64_t thread_search_cached_rev;
+    char (*thread_search_hits)[MCODE_ID_MAX];
+    int thread_search_hit_count;
+    int thread_search_hit_cap;
+
+    /* Cached SQLite usage activity totals */
+    mcode_usage_totals usage_totals_cache;
+    uint64_t usage_totals_rev;
+    int64_t usage_totals_day;
+    double usage_totals_mono;
+    bool usage_totals_valid;
 
     /* Thread navigation history (top bar Back / Forward) */
     char nav_history[MCODE_NAV_HISTORY_MAX][MCODE_ID_MAX];

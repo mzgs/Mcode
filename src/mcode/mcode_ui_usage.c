@@ -57,45 +57,45 @@ static void add_turn_to_bucket(usage_bucket *b, const mcode_turn *tr) {
     b->turns += 1;
 }
 
-static void compute_usage_snapshot(const mcode_app *app, const mcode_thread *active,
+static void copy_usage_row(usage_bucket *dst, const mcode_usage_row *src) {
+    dst->input_tokens = src->input_tokens;
+    dst->output_tokens = src->output_tokens;
+    dst->cached_tokens = src->cached_tokens;
+    dst->cost_usd = src->cost_usd;
+    dst->duration_sec = (float)src->duration_sec;
+    dst->turns = src->turns;
+    dst->threads = src->threads;
+}
+
+static void compute_usage_snapshot(mcode_app *app, const mcode_thread *active,
                                    int64_t now_epoch, usage_snapshot *out) {
     memset(out, 0, sizeof *out);
     if (!app) return;
 
     int64_t today_start = local_day_start_epoch(now_epoch);
     int64_t week_start = today_start - (int64_t)6 * 86400;
+    double now_mono = mcode_now_mono();
 
-    for (int i = 0; i < app->store.thread_count; ++i) {
-        const mcode_thread *t = &app->store.threads[i];
-        int ag = (int)t->agent;
-        if (ag < 0 || ag >= APP_AGENT_COUNT) ag = 0;
-
-        bool thread_in_scope[3] = { false, false, false };
-
-        for (int ti = 0; ti < t->turn_count; ++ti) {
-            const mcode_turn *tr = &t->turns[ti];
-            int64_t ts = tr->created_at > 0 ? tr->created_at : t->updated_at;
-
-            add_turn_to_bucket(&out->scopes[2].total, tr);
-            add_turn_to_bucket(&out->scopes[2].by_agent[ag], tr);
-            thread_in_scope[2] = true;
-
-            if (ts >= week_start) {
-                add_turn_to_bucket(&out->scopes[1].total, tr);
-                add_turn_to_bucket(&out->scopes[1].by_agent[ag], tr);
-                thread_in_scope[1] = true;
-            }
-            if (ts >= today_start) {
-                add_turn_to_bucket(&out->scopes[0].total, tr);
-                add_turn_to_bucket(&out->scopes[0].by_agent[ag], tr);
-                thread_in_scope[0] = true;
-            }
+    bool cache_stale = !app->usage_totals_valid ||
+                       app->usage_totals_rev != app->store.revision ||
+                       app->usage_totals_day != today_start ||
+                       (now_mono - app->usage_totals_mono) >= 0.5;
+    if (cache_stale) {
+        if (mcode_store_query_usage_totals(&app->store, today_start, week_start,
+                                           &app->usage_totals_cache)) {
+            app->usage_totals_rev = app->store.revision;
+            app->usage_totals_day = today_start;
+            app->usage_totals_mono = now_mono;
+            app->usage_totals_valid = true;
         }
+    }
 
+    if (app->usage_totals_valid) {
         for (int s = 0; s < 3; ++s) {
-            if (thread_in_scope[s]) {
-                out->scopes[s].total.threads += 1;
-                out->scopes[s].by_agent[ag].threads += 1;
+            copy_usage_row(&out->scopes[s].total, &app->usage_totals_cache.scopes[s].total);
+            for (int ag = 0; ag < APP_AGENT_COUNT; ++ag) {
+                copy_usage_row(&out->scopes[s].by_agent[ag],
+                               &app->usage_totals_cache.scopes[s].by_agent[ag]);
             }
         }
     }

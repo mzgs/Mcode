@@ -2,6 +2,7 @@
 #include "platform.h"
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static bool rect_contains(cui_rect r, cui_vec2 p) {
@@ -10,25 +11,39 @@ static bool rect_contains(cui_rect r, cui_vec2 p) {
            p.y >= r.y && p.y <= r.y + r.h;
 }
 
+static void sync_sidebar_search_cache(mcode_app *app) {
+    if (!app) return;
+    if (!app->thread_search[0]) {
+        app->thread_search_cached_query[0] = '\0';
+        app->thread_search_hit_count = 0;
+        return;
+    }
+    if (strcmp(app->thread_search, app->thread_search_cached_query) == 0 &&
+        app->thread_search_cached_rev == app->store.revision) {
+        return;
+    }
+    if (!app->thread_search_hits || app->thread_search_hit_cap < MCODE_SEARCH_THREAD_MAX) {
+        char (*buf)[MCODE_ID_MAX] = realloc(app->thread_search_hits,
+                                            (size_t)MCODE_SEARCH_THREAD_MAX * sizeof *buf);
+        if (!buf) return;
+        app->thread_search_hits = buf;
+        app->thread_search_hit_cap = MCODE_SEARCH_THREAD_MAX;
+    }
+    app->thread_search_hit_count = mcode_store_search_threads(
+        &app->store, app->thread_search, app->thread_search_hits, app->thread_search_hit_cap);
+    snprintf(app->thread_search_cached_query, sizeof app->thread_search_cached_query,
+             "%s", app->thread_search);
+    app->thread_search_cached_rev = app->store.revision;
+}
+
 static bool thread_matches_query(mcode_app *app, const mcode_thread *t, const mcode_project *p) {
     if (!app->thread_search[0]) return true;
+    for (int i = 0; i < app->thread_search_hit_count; ++i) {
+        if (strcmp(app->thread_search_hits[i], t->id) == 0) return true;
+    }
     if (mcode_ui_contains_icase(t->title, app->thread_search)) return true;
     if (t->branch[0] && mcode_ui_contains_icase(t->branch, app->thread_search)) return true;
     if (p && mcode_ui_contains_icase(p->name, app->thread_search)) return true;
-    /* Full-text match across turn prompts and assistant text blocks */
-    for (int i = 0; i < t->turn_count; ++i) {
-        const mcode_turn *turn = &t->turns[i];
-        if (turn->prompt.len > 0 && mcode_ui_contains_icase(mcode_str_cstr(&turn->prompt), app->thread_search)) {
-            return true;
-        }
-        for (int b = 0; b < turn->block_count; ++b) {
-            if (turn->blocks[b].kind == MCODE_BLOCK_TEXT &&
-                turn->blocks[b].text.len > 0 &&
-                mcode_ui_contains_icase(mcode_str_cstr(&turn->blocks[b].text), app->thread_search)) {
-                return true;
-            }
-        }
-    }
     return false;
 }
 
@@ -66,7 +81,7 @@ static void draw_thread_status_glyph(cui_ctx *ui, const mcode_thread *t,
         } else if (t->has_unread && !is_selected) {
             cui_box(ui, .width = CUI_PX(6), .height = CUI_PX(6), .radius = 3.0f,
                     .bg = CUI_COLOR_SUCCESS) {}
-        } else if (t->turn_count > 0) {
+        } else if (mcode_thread_turn_count(t) > 0) {
             cui_box(ui, .width = CUI_PX(5), .height = CUI_PX(5), .radius = 2.5f,
                     .bg = cui_alpha(fg, is_selected ? (dark ? 0.45f : 0.40f)
                                                     : (dark ? 0.24f : 0.22f))) {}
@@ -88,7 +103,7 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
     bool is_selected = strcmp(app->store.selected_thread_id, t->id) == 0;
     bool running = (t->active_run != NULL);
     bool needs_review = (running && t->pending_approval.active);
-    bool last_failed = (t->turn_count > 0 && t->turns[t->turn_count - 1].failed);
+    bool last_failed = mcode_thread_last_failed(t);
     bool muted_state = (t->state == MCODE_THREAD_SNOOZED || t->state == MCODE_THREAD_SETTLED);
 
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
@@ -267,6 +282,44 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
     }
     cui_pop_id(ui);
     return !deleted;
+}
+
+static bool draw_load_more_row(cui_ctx *ui, const char *id, int remaining) {
+    if (remaining <= 0) return false;
+    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    cui_id lid = cui_make_id(ui, id);
+    bool lhov = rect_contains(cui_get_rect(ui, lid), cui_mouse_pos(ui));
+    int batch = remaining < MCODE_THREADS_PAGE_SIZE ? remaining : MCODE_THREADS_PAGE_SIZE;
+    char lbl[64];
+    if (remaining > batch) {
+        snprintf(lbl, sizeof lbl, "Load %d more (%d left)", batch, remaining);
+    } else {
+        snprintf(lbl, sizeof lbl, "Load %d more", remaining);
+    }
+    bool clk = cui_card_begin(ui, &(cui_card_opts){
+        .id = id,
+        .dir = CUI_ROW,
+        .align = CUI_ALIGN_CENTER,
+        .width = CUI_FILL,
+        .pad_x = 7,
+        .pad_y = 5,
+        .gap = 7,
+        .hoverable = true,
+        .border = -1.0f,
+        .radius = 7.0f,
+        .bg = lhov ? sidebar_hover_bg(ui, dark ? 0.06f : 0.045f)
+                   : CUI_RGBA(0x00000001u),
+    });
+    cui_box(ui, .width = CUI_PX(14), .height = CUI_PX(14),
+            .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+        cui_icon(ui, CUI_ICON_CHEVRON_DOWN, 12.5f,
+                 lhov ? CUI_COLOR_TEXT_SECONDARY : CUI_COLOR_TEXT_MUTED);
+    }
+    cui_text(ui, lbl, .size = 12.5f,
+             .color = lhov ? CUI_COLOR_TEXT_SECONDARY : CUI_COLOR_TEXT_MUTED,
+             .width = CUI_FILL, .nowrap = true);
+    cui_card_end(ui);
+    return clk;
 }
 
 /* Draws one collapsible project section and its non-settled threads.
@@ -476,7 +529,17 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                         (void)draw_thread_row(app, ui, i, false);
                         if (i > app->store.thread_count) i = app->store.thread_count;
                     }
-                    if (drawn == 0 && !searching) {
+                    if (!searching) {
+                        int remaining_open = mcode_store_project_unloaded_open_count(&app->store, proj_id);
+                        if (remaining_open > 0 && draw_load_more_row(ui, "load-more-proj", remaining_open)) {
+                            if (mcode_store_load_more_project_threads(&app->store, proj_id,
+                                                                      MCODE_THREADS_PAGE_SIZE) > 0) {
+                                cui_request_redraw(ui);
+                            }
+                        }
+                    }
+                    if (drawn == 0 && !searching &&
+                        mcode_store_project_unloaded_open_count(&app->store, proj_id) == 0) {
                         cui_id nid = cui_make_id(ui, "empty-new-thr");
                         bool nhov = rect_contains(cui_get_rect(ui, nid), cui_mouse_pos(ui));
                         bool nclk = cui_card_begin(ui, &(cui_card_opts){
@@ -564,6 +627,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                        .bg = search_bg,
                        .border_color = search_bdr,
                        .radius = 8.0f);
+            sync_sidebar_search_cache(app);
 
             cui_id aid = cui_make_id(ui, "add-project-btn");
             bool ahov = rect_contains(cui_get_rect(ui, aid), cui_mouse_pos(ui));
@@ -648,7 +712,9 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                 const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
                 if (thread_matches_query(app, t, p)) ++settled_count;
             }
-            if (settled_count > 0) {
+            int unloaded_settled = searching ? 0 : mcode_store_unloaded_settled_count(&app->store);
+            int total_settled_display = settled_count + unloaded_settled;
+            if (total_settled_display > 0) {
                 any_visible = true;
                 cui_column(ui, .width = CUI_FILL, .pad_top = 4, .gap = 4) {
                     cui_box(ui, .width = CUI_FILL, .height = CUI_PX(1),
@@ -679,7 +745,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                              .color = shov ? CUI_COLOR_TEXT_SECONDARY : CUI_COLOR_TEXT_MUTED,
                              .width = CUI_FILL, .nowrap = true);
                     char cnt[16];
-                    snprintf(cnt, sizeof cnt, "%d", settled_count);
+                    snprintf(cnt, sizeof cnt, "%d", total_settled_display);
                     cui_text(ui, cnt, .font = CUI_FONT_MONO, .size = 12.0f,
                              .color = CUI_COLOR_TEXT_MUTED, .tabular = true);
                     cui_card_end(ui);
@@ -703,6 +769,15 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                                     if (!thread_matches_query(app, t, p)) continue;
                                     (void)draw_thread_row(app, ui, i, true);
                                     if (i > app->store.thread_count) i = app->store.thread_count;
+                                }
+                                if (!searching) {
+                                    int rem_s = mcode_store_unloaded_settled_count(&app->store);
+                                    if (rem_s > 0 && draw_load_more_row(ui, "load-more-settled", rem_s)) {
+                                        if (mcode_store_load_more_settled_threads(
+                                                &app->store, MCODE_THREADS_PAGE_SIZE) > 0) {
+                                            cui_request_redraw(ui);
+                                        }
+                                    }
                                 }
                             }
                         }

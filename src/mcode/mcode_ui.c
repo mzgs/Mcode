@@ -37,6 +37,7 @@ void mcode_ui_mark_dirty(mcode_app *app) {
     if (!app) return;
     app->state_dirty = true;
     app->state_dirty_since = mcode_now_mono();
+    app->store.revision++;
 }
 
 void mcode_ui_focus_composer(mcode_app *app, cui_ctx *ui) {
@@ -830,8 +831,9 @@ static void nav_history_jump(mcode_app *app, cui_ctx *ui, int target_idx) {
         return;
     }
     discard_draft_threads(app, target_id);
-    mcode_thread *t = mcode_store_find_thread(&app->store, target_id);
+    mcode_thread *t = mcode_store_find_or_load_thread(&app->store, target_id);
     if (!t) return;
+    (void)mcode_store_ensure_turns_loaded(&app->store, t);
     app->nav_index = target_idx;
     t->has_unread = false;
     mcode_ui_focus_composer(app, ui);
@@ -859,8 +861,9 @@ void mcode_ui_select_thread(mcode_app *app, const char *thread_id) {
         return;
     }
     discard_draft_threads(app, target_id);
-    mcode_thread *t = mcode_store_find_thread(&app->store, target_id);
+    mcode_thread *t = mcode_store_find_or_load_thread(&app->store, target_id);
     if (!t) return;
+    (void)mcode_store_ensure_turns_loaded(&app->store, t);
     t->has_unread = false;
     mcode_ui_focus_composer(app, NULL);
     if (!t->is_draft) nav_history_push(app, t->id);
@@ -1475,6 +1478,7 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     if (!app || !thread || (blank_text && !has_imgs)) return false;
     if (thread->active_run) return false;
     if (!prompt) prompt = "";
+    (void)mcode_store_ensure_turns_loaded(&app->store, thread);
 
     bool should_auto_title = (thread->turn_count == 0 &&
         (strcmp(thread->title, "New thread") == 0 || thread->title[0] == '\0'));
@@ -1603,6 +1607,7 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
             if (b) {
                 mcode_str_set(&b->text, prompt);
                 if (has_imgs) mcode_image_list_append_from(&b->images, images, image_count);
+                thread->turns_dirty = true;
             }
         }
         snprintf(thread->status_text, sizeof thread->status_text, "Steering...");
@@ -1744,7 +1749,6 @@ void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id) 
         char werr[256] = "";
         wt_removed = mcode_git_worktree_remove(t->worktree_base, t->workdir, false, werr, sizeof werr);
     }
-    mcode_store_delete_thread_file(app->state_path, thread_id);
     mcode_store_remove_thread(&app->store, thread_id);
     if (was_selected) {
         close_clean_inspector_tabs(app);
@@ -1777,7 +1781,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
 
     char dir[MCODE_PATH_MAX] = "";
     if (chrome && app_settings_dir(dir, sizeof dir, chrome->cli.settings_path, true)) {
-        snprintf(app->state_path, sizeof app->state_path, "%s/mcode-state.json", dir);
+        snprintf(app->state_path, sizeof app->state_path, "%s/mcode.db", dir);
         if (mcode_store_load(&app->store, app->state_path)) {
             mcode_thread *sel = mcode_store_selected_thread(&app->store);
             if (sel) {
@@ -1886,6 +1890,10 @@ void mcode_app_shutdown(mcode_app *app) {
         }
     }
     mcode_store_free(&app->store);
+    free(app->thread_search_hits);
+    app->thread_search_hits = NULL;
+    app->thread_search_hit_count = 0;
+    app->thread_search_hit_cap = 0;
     mcode_file_tree_free(&app->file_tree);
     mcode_ui_close_inspector(app);
     mcode_ui_invalidate_project_file_cache(app);
@@ -3392,8 +3400,9 @@ void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui) {
 
 void mcode_ui_fork_thread(mcode_app *app, cui_ctx *ui, const char *thread_id, int up_to_turn) {
     if (!app || !thread_id || !thread_id[0]) return;
-    const mcode_thread *src = mcode_store_find_thread(&app->store, thread_id);
+    mcode_thread *src = mcode_store_find_or_load_thread(&app->store, thread_id);
     if (!src) return;
+    (void)mcode_store_ensure_turns_loaded(&app->store, src);
     mcode_thread *forked = mcode_store_fork_thread(
         &app->store, src, (up_to_turn >= 0) ? (up_to_turn + 1) : -1, NULL);
     if (!forked) {
@@ -3468,8 +3477,10 @@ void mcode_ui_export_thread_markdown(mcode_app *app, cui_ctx *ui, const mcode_th
         .kind = CUI_FILE_SAVE, .title = "Export Thread as Markdown", .default_name = default_name,
     };
     if (!cui_app_file_dialog(NULL, &opts, out_path, sizeof out_path) || !out_path[0]) return;
+    mcode_thread *mut_thr = mcode_store_find_thread(&app->store, thread->id);
+    if (mut_thr) (void)mcode_store_ensure_turns_loaded(&app->store, mut_thr);
     const mcode_project *proj = mcode_store_find_project(&app->store, thread->project_id);
-    char *md = mcode_store_export_thread_markdown(thread, proj);
+    char *md = mcode_store_export_thread_markdown(mut_thr ? mut_thr : thread, proj);
     bool ok = false;
     if (md) {
         FILE *f = fopen(out_path, "wb");
@@ -3860,12 +3871,12 @@ void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
         });
     }
 
-    int max_threads = app->store.thread_count < 64 ? app->store.thread_count : 64;
-    for (int i = 0; i < max_threads; ++i) {
+    int added_threads = 0;
+    for (int i = app->store.thread_count - 1; i >= 0 && added_threads < 64; --i) {
         const mcode_thread *t = &app->store.threads[i];
         if (t->is_draft) continue;
         const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
-        s_thread_targets[i] = (palette_target){ app, i };
+        s_thread_targets[added_threads] = (palette_target){ app, i };
         char title[240];
         snprintf(title, sizeof title, "%s  ·  %s (%s)",
                  t->title, p ? p->name : "Project", mcode_agent_short_label(t->agent));
@@ -3874,8 +3885,9 @@ void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
             .icon = mcode_agent_icon(t->agent),
             .group = "Threads",
             .on_trigger = on_palette_select_thread,
-            .user = &s_thread_targets[i],
+            .user = &s_thread_targets[added_threads],
         });
+        ++added_threads;
     }
 
     mcode_thread *sel = mcode_store_selected_thread(&app->store);

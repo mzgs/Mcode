@@ -340,32 +340,6 @@ static void populate_thread_turns(mcode_thread *t, const char *repo_dir) {
     }
 }
 
-static void test_store_v1_migration(const char *tmp_base) {
-    char dir[MCODE_PATH_MAX], state_path[MCODE_PATH_MAX];
-    snprintf(dir, sizeof dir, "%s/mig-v1", tmp_base);
-    make_dir_p(dir);
-    snprintf(state_path, sizeof state_path, "%s/mcode-state.json", dir);
-    write_text_file(state_path,
-        "{\"version\":1,\"selected_project_id\":\"p_mig\",\"selected_thread_id\":\"t_mig\","
-        "\"projects\":[{\"id\":\"p_mig\",\"name\":\"Legacy\",\"path\":\"/tmp\",\"is_git_repo\":false}],"
-        "\"threads\":[{\"id\":\"t_mig\",\"project_id\":\"p_mig\",\"title\":\"Legacy Thread\","
-        "\"agent\":\"claude\",\"workdir\":\"/tmp\",\"state\":\"active\","
-        "\"turns\":[{\"prompt\":\"hello from v1\",\"completed\":true,"
-        "\"blocks\":[{\"kind\":\"text\",\"text\":\"reply from v1\"}]}]}]}\n");
-
-    mcode_store s;
-    mcode_store_init(&s);
-    CHECK(mcode_store_load(&s, state_path) && s.project_count == 1 && s.thread_count == 1);
-    if (s.thread_count == 1 && s.threads[0].turn_count == 1) {
-        CHECK_STR(mcode_str_cstr(&s.threads[0].turns[0].prompt), "hello from v1");
-    } else {
-        CHECK(false);
-    }
-    CHECK(mcode_store_save(&s, state_path));
-    check_file_contains(dir, "threads/t_mig.json", "hello from v1");
-    mcode_store_free(&s);
-}
-
 int main(int argc, char **argv) {
     const char *screenshot_dir = NULL;
     for (int i = 1; i < argc; ++i) {
@@ -382,7 +356,6 @@ int main(int argc, char **argv) {
     make_dir_p(settings_dir);
 
     setup_test_repo(repo_dir);
-    test_store_v1_migration(tmp_base);
 
     ui_harness h = { .width = 1280, .height = 800, .screenshot_dir = screenshot_dir };
     h.pixels = calloc((size_t)h.width * (size_t)h.height, 4);
@@ -1360,11 +1333,116 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
     }
 
+    /* Interactive SQLite pagination ("Load more") + FTS5 sidebar search test */
+    {
+        mcode_project *p0 = h.mcode.store.project_count > 0 ? &h.mcode.store.projects[0] : NULL;
+        CHECK(p0 != NULL);
+        if (p0) {
+            char proj_id[MCODE_ID_MAX];
+            snprintf(proj_id, sizeof proj_id, "%s", p0->id);
+            char archive_tid[MCODE_ID_MAX] = "";
+            /* Add enough threads to exceed MCODE_THREADS_PAGE_SIZE (50) */
+            for (int i = 0; i < 62; ++i) {
+                char title[64];
+                snprintf(title, sizeof title, "Paged Thread %02d", i);
+                mcode_project *cur_p = mcode_store_find_project(&h.mcode.store, proj_id);
+                mcode_thread *pt = mcode_store_add_thread(&h.mcode.store, cur_p, title,
+                                                          APP_AGENT_CLAUDE, "", false,
+                                                          cur_p->path, "main");
+                if (pt && i == 0) {
+                    snprintf(archive_tid, sizeof archive_tid, "%s", pt->id);
+                    mcode_turn *tr = mcode_thread_add_turn(pt, "Searchable FTS5_ARCHIVE_NEEDLE_99 prompt");
+                    mcode_block *b = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+                    mcode_str_set(&b->text, "Archive assistant reply body");
+                }
+            }
+            /* Save to SQLite and reload so only page 1 (50) is in memory */
+            CHECK(mcode_store_save(&h.mcode.store, h.mcode.state_path));
+            CHECK(mcode_store_load(&h.mcode.store, h.mcode.state_path));
+            int rem_before = mcode_store_project_unloaded_open_count(&h.mcode.store, proj_id);
+            CHECK(rem_before >= 12);
+            CHECK(mcode_store_find_thread(&h.mcode.store, archive_tid) == NULL);
+
+            h.mcode.store.show_sidebar = true;
+            mcode_project *cur_p = mcode_store_find_project(&h.mcode.store, proj_id);
+            if (cur_p) cur_p->collapsed = false;
+            step_frames(&h, 3);
+
+            /* Scroll sidebar to bottom so the "Load more" row is visible & clickable */
+            cui_rect sb_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sidebar-threads"));
+            CHECK(sb_r.w > 100.0f && sb_r.h > 200.0f);
+            for (int sc = 0; sc < 20; ++sc) {
+                cui_input_mouse_move(h.ui, sb_r.x + sb_r.w * 0.5f, sb_r.y + sb_r.h * 0.5f);
+                cui_input_scroll(h.ui, 0.0f, -240.0f);
+                step_frames(&h, 1);
+            }
+            step_frames(&h, 2);
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            save_screenshot(&h, "20_sidebar_pagination_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "21_sidebar_pagination_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Click the "Load more" row for this project */
+            cui_push_id(h.ui, proj_id);
+            cui_rect lm_r = cui_get_rect(h.ui, cui_make_id(h.ui, "load-more-proj"));
+            cui_pop_id(h.ui);
+            CHECK(lm_r.w > 60.0f && lm_r.h >= 20.0f);
+            int before_cnt = h.mcode.store.thread_count;
+            click_rect_center(&h, lm_r);
+            step_frames(&h, 3);
+            CHECK(h.mcode.store.thread_count > before_cnt);
+            CHECK(mcode_store_project_unloaded_open_count(&h.mcode.store, proj_id) < rem_before);
+
+            /* Reload again so archive_tid is unloaded, then find it via FTS5 sidebar filter */
+            CHECK(mcode_store_load(&h.mcode.store, h.mcode.state_path));
+            CHECK(mcode_store_find_thread(&h.mcode.store, archive_tid) == NULL);
+            snprintf(h.mcode.thread_search, sizeof h.mcode.thread_search, "FTS5_ARCHIVE_NEEDLE_99");
+            step_frames(&h, 3);
+            mcode_thread *found = mcode_store_find_thread(&h.mcode.store, archive_tid);
+            CHECK(found != NULL && !found->turns_loaded);
+            CHECK(h.mcode.thread_search_hit_count == 1 &&
+                  strcmp(h.mcode.thread_search_hits[0], archive_tid) == 0);
+            /* Selecting the FTS5 match lazily hydrates its turns */
+            mcode_ui_select_thread(&h.mcode, archive_tid);
+            step_frames(&h, 2);
+            found = mcode_store_find_thread(&h.mcode.store, archive_tid);
+            CHECK(found != NULL && found->turns_loaded && found->turn_count == 1);
+            CHECK(strstr(mcode_str_cstr(&found->turns[0].prompt), "FTS5_ARCHIVE_NEEDLE_99") != NULL);
+            h.mcode.thread_search[0] = '\0';
+            step_frames(&h, 2);
+        }
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);
     app_chrome_shutdown(&h.chrome);
     free(h.pixels);
+
+    /* Verify Mcode workspace state persisted to SQLite while settings stayed JSON */
+    {
+        char db_path[MCODE_PATH_MAX];
+        snprintf(db_path, sizeof db_path, "%s/mcode.db", settings_dir);
+        FILE *dbf = fopen(db_path, "rb");
+        CHECK(dbf != NULL);
+        if (dbf) {
+            char hdr[16] = "";
+            CHECK(fread(hdr, 1, sizeof hdr, dbf) == sizeof hdr &&
+                  memcmp(hdr, "SQLite format 3\0", 16) == 0);
+            fclose(dbf);
+        }
+        check_file_contains(settings_dir, "settings.json", "{");
+        mcode_store reloaded;
+        mcode_store_init(&reloaded);
+        CHECK(mcode_store_load(&reloaded, db_path));
+        CHECK(reloaded.project_count >= 1 && reloaded.thread_count >= 1);
+        mcode_store_free(&reloaded);
+    }
 
     if (g_failures > 0) {
         fprintf(stderr, "ui_tests: %d failure(s)\n", g_failures);

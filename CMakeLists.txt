@@ -42,6 +42,10 @@ endfunction()
 
 find_package(Threads REQUIRED)
 
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+
 include(FetchContent)
 FetchContent_Declare(cui
     GIT_REPOSITORY https://github.com/mzgs/Better-C-UI.git
@@ -52,7 +56,28 @@ FetchContent_Declare(yyjson
 FetchContent_Declare(libvterm
     GIT_REPOSITORY https://github.com/neovim/libvterm.git
     GIT_TAG 934bc2fbf21800ac3458a499df8820ca5fb45fd3)
-FetchContent_MakeAvailable(yyjson libvterm)
+FetchContent_Declare(sqlite3
+    URL https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
+    URL_HASH SHA3_256=92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30)
+FetchContent_MakeAvailable(yyjson libvterm sqlite3)
+add_library(sqlite3 STATIC "${sqlite3_SOURCE_DIR}/sqlite3.c")
+target_include_directories(sqlite3 PUBLIC "${sqlite3_SOURCE_DIR}")
+target_compile_definitions(sqlite3 PUBLIC
+    SQLITE_ENABLE_FTS5
+    SQLITE_THREADSAFE=1
+    SQLITE_DEFAULT_FOREIGN_KEYS=1
+    SQLITE_OMIT_LOAD_EXTENSION
+    SQLITE_DQS=0)
+if(MSVC)
+    target_compile_options(sqlite3 PRIVATE /w)
+else()
+    target_compile_options(sqlite3 PRIVATE -w)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(sqlite3 PUBLIC Threads::Threads m)
+else()
+    target_link_libraries(sqlite3 PUBLIC Threads::Threads)
+endif()
 add_library(vterm STATIC
     "${libvterm_SOURCE_DIR}/src/encoding.c"
     "${libvterm_SOURCE_DIR}/src/keyboard.c"
@@ -157,7 +182,7 @@ add_library(app_mcode STATIC
     src/mcode/mcode_ui_updates.c
     src/mcode/mcode_ui_dialogs.c)
 target_include_directories(app_mcode PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/mcode")
-target_link_libraries(app_mcode PUBLIC app_chrome cui::vterm PRIVATE app_common yyjson Threads::Threads)
+target_link_libraries(app_mcode PUBLIC app_chrome cui::vterm PRIVATE app_common yyjson sqlite3 Threads::Threads)
 
 add_executable(mcode MACOSX_BUNDLE main.c)
 target_link_libraries(mcode PRIVATE app_mcode app_chrome app_common)

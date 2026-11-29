@@ -65,6 +65,11 @@ typedef struct {
     char custom_instructions[2048];
     char env_vars[2048];
     char mcp_config_path[MCODE_PATH_MAX];
+
+    /* SQLite pagination tracking (not persisted) */
+    int total_open_threads;
+    int64_t open_cursor_pos;
+    bool open_cursor_exhausted;
 } mcode_project;
 
 typedef enum {
@@ -305,6 +310,15 @@ typedef struct {
     int turn_count;
     int turn_cap;
     bool turns_dirty;
+    bool turns_loaded;
+    int stored_turn_count;
+    bool last_turn_failed;
+
+    /* SQLite ordering & lazy hydration bookkeeping (runtime) */
+    int64_t position;
+    bool in_db;
+    mcode_thread_state db_state;
+    uint64_t last_turn_access_seq;
 
     /* Queued follow-up messages (FIFO, persisted) */
     mcode_queued_msg *queued_msgs;
@@ -366,6 +380,17 @@ mcode_block *mcode_turn_find_tool(mcode_turn *turn, const char *tool_id);
 void mcode_turn_free(mcode_turn *turn);
 void mcode_thread_free_runtime(mcode_thread *thread);
 void mcode_thread_free(mcode_thread *thread);
+
+static inline int mcode_thread_turn_count(const mcode_thread *t) {
+    if (!t) return 0;
+    return t->turns_loaded ? t->turn_count : t->stored_turn_count;
+}
+
+static inline bool mcode_thread_last_failed(const mcode_thread *t) {
+    if (!t) return false;
+    if (t->turns_loaded) return t->turn_count > 0 && t->turns[t->turn_count - 1].failed;
+    return t->last_turn_failed;
+}
 
 /* Per-thread follow-up message queue helpers (FIFO). */
 mcode_queued_msg *mcode_thread_queue_push_ex(mcode_thread *thread, const char *text,

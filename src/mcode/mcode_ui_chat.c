@@ -3729,6 +3729,7 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
         draw_empty_workspace(app, ui);
         return;
     }
+    (void)mcode_store_ensure_turns_loaded(&app->store, thread);
 
     /* Accept drag-and-dropped files/images onto the chat view directly into the composer. */
     if (!mcode_ui_any_modal_open(app)) {

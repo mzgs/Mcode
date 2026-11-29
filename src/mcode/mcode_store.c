@@ -6,9 +6,12 @@
 #include "mcode_agent.h"
 #include "mcode_git.h"
 #include "app_log.h"
+#include <sqlite3.h>
 #include <yyjson.h>
 
+#include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +24,50 @@
 #include <direct.h>
 #include <sys/stat.h>
 #include <windows.h>
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
 #endif
+#endif
+
+enum {
+    MCODE_STORE_SCHEMA_VERSION = 1,
+};
+
+static bool contains_icase(const char *haystack, const char *needle) {
+    if (!needle || !needle[0]) return true;
+    if (!haystack || !haystack[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static bool id_list_contains(char (*arr)[MCODE_ID_MAX], int count, const char *id) {
+    if (!arr || count <= 0 || !id || !id[0]) return false;
+    for (int i = 0; i < count; ++i) {
+        if (strcmp(arr[i], id) == 0) return true;
+    }
+    return false;
+}
+
+static void id_list_add(char (**arr)[MCODE_ID_MAX], int *count, int *cap, const char *id) {
+    if (!arr || !count || !cap || !id || !id[0]) return;
+    if (id_list_contains(*arr, *count, id)) return;
+    if (*count >= *cap) {
+        int nc = *cap ? *cap * 2 : 16;
+        char (*grown)[MCODE_ID_MAX] = realloc(*arr, (size_t)nc * sizeof *grown);
+        if (!grown) return;
+        *arr = grown;
+        *cap = nc;
+    }
+    snprintf((*arr)[(*count)++], MCODE_ID_MAX, "%s", id);
+}
 
 void mcode_store_init(mcode_store *store) {
     if (!store) return;
@@ -37,19 +83,36 @@ void mcode_store_init(mcode_store *store) {
     store->settled_expanded = false;
     store->changes_expanded = true;
     store->files_expanded = true;
+    store->settled_cursor_pos = INT64_MAX;
+    store->settled_cursor_exhausted = true;
+    store->revision = 1;
 }
 
 void mcode_store_free(mcode_store *store) {
     if (!store) return;
+    if (store->db) {
+        sqlite3_close(store->db);
+        store->db = NULL;
+    }
     for (int i = 0; i < store->thread_count; ++i) {
         mcode_thread_free(&store->threads[i]);
     }
     free(store->threads);
     free(store->projects);
+    free(store->deleted_thread_ids);
+    free(store->deleted_project_ids);
     memset(store, 0, sizeof *store);
 }
 
 mcode_project *mcode_store_find_project(mcode_store *store, const char *id) {
+    if (!store || !id || !id[0]) return NULL;
+    for (int i = 0; i < store->project_count; ++i) {
+        if (strcmp(store->projects[i].id, id) == 0) return &store->projects[i];
+    }
+    return NULL;
+}
+
+static const mcode_project *find_project_const(const mcode_store *store, const char *id) {
     if (!store || !id || !id[0]) return NULL;
     for (int i = 0; i < store->project_count; ++i) {
         if (strcmp(store->projects[i].id, id) == 0) return &store->projects[i];
@@ -152,6 +215,7 @@ mcode_project *mcode_store_move_project_to_top(mcode_store *store, const char *i
         memmove(&store->projects[1], &store->projects[0],
                 (size_t)idx * sizeof store->projects[0]);
         store->projects[0] = tmp;
+        store->revision++;
     }
     return &store->projects[0];
 }
@@ -191,10 +255,13 @@ mcode_project *mcode_store_add_project(mcode_store *store, const char *path, con
     } else {
         derive_folder_name(norm_path, p->name, sizeof p->name);
     }
+    p->open_cursor_pos = INT64_MAX;
+    p->open_cursor_exhausted = true;
     mcode_git_inspect_repo(p->path, &p->is_git_repo,
                            p->default_branch, sizeof p->default_branch,
                            p->remote_url, sizeof p->remote_url);
     add_default_quick_actions(p);
+    store->revision++;
     return p;
 }
 
@@ -205,12 +272,15 @@ bool mcode_store_remove_project(mcode_store *store, const char *id) {
         if (strcmp(store->projects[i].id, id) == 0) { idx = i; break; }
     }
     if (idx < 0) return false;
+    id_list_add(&store->deleted_project_ids, &store->deleted_project_count,
+                &store->deleted_project_cap, id);
     if (idx + 1 < store->project_count) {
         memmove(&store->projects[idx], &store->projects[idx + 1],
                 (size_t)(store->project_count - idx - 1) * sizeof store->projects[0]);
     }
     store->project_count--;
     if (strcmp(store->selected_project_id, id) == 0) store->selected_project_id[0] = '\0';
+    store->revision++;
     return true;
 }
 
@@ -254,10 +324,16 @@ mcode_thread *mcode_store_add_thread(mcode_store *store, const mcode_project *pr
     if (branch && branch[0]) snprintf(t->branch, sizeof t->branch, "%s", branch);
     else if (proj) snprintf(t->branch, sizeof t->branch, "%s", proj->default_branch);
     t->state = MCODE_THREAD_ACTIVE;
+    t->db_state = MCODE_THREAD_ACTIVE;
     t->created_at = mcode_now_epoch();
     t->updated_at = t->created_at;
+    t->position = store->next_thread_pos++;
+    t->in_db = false;
+    t->turns_loaded = true;
+    t->last_turn_access_seq = ++store->turn_access_seq;
     t->selected_diff_file = -1;
     snprintf(store->selected_thread_id, sizeof store->selected_thread_id, "%s", t->id);
+    store->revision++;
     return t;
 }
 
@@ -268,7 +344,18 @@ bool mcode_store_remove_thread(mcode_store *store, const char *id) {
         if (strcmp(store->threads[i].id, id) == 0) { idx = i; break; }
     }
     if (idx < 0) return false;
-    mcode_thread_free(&store->threads[idx]);
+    mcode_thread *victim = &store->threads[idx];
+    if (victim->in_db) {
+        id_list_add(&store->deleted_thread_ids, &store->deleted_thread_count,
+                    &store->deleted_thread_cap, id);
+        if (victim->db_state == MCODE_THREAD_SETTLED) {
+            if (store->total_settled_threads > 0) store->total_settled_threads--;
+        } else {
+            mcode_project *p = mcode_store_find_project(store, victim->project_id);
+            if (p && p->total_open_threads > 0) p->total_open_threads--;
+        }
+    }
+    mcode_thread_free(victim);
     if (idx + 1 < store->thread_count) {
         memmove(&store->threads[idx], &store->threads[idx + 1],
                 (size_t)(store->thread_count - idx - 1) * sizeof store->threads[0]);
@@ -283,17 +370,13 @@ bool mcode_store_remove_thread(mcode_store *store, const char *id) {
             store->selected_thread_id[0] = '\0';
         }
     }
+    store->revision++;
     return true;
 }
 
 static const char *jstr_or(yyjson_val *obj, const char *key, const char *fallback) {
     yyjson_val *v = yyjson_is_obj(obj) ? yyjson_obj_get(obj, key) : NULL;
     return yyjson_is_str(v) ? yyjson_get_str(v) : fallback;
-}
-
-static bool jbool_or(yyjson_val *obj, const char *key, bool fallback) {
-    yyjson_val *v = yyjson_is_obj(obj) ? yyjson_obj_get(obj, key) : NULL;
-    return yyjson_is_bool(v) ? yyjson_get_bool(v) : fallback;
 }
 
 static int jint_or(yyjson_val *obj, const char *key, int fallback) {
@@ -347,83 +430,43 @@ static cui_tone tone_from_json(yyjson_val *obj, const char *key, cui_tone fallba
     return fallback;
 }
 
-static bool write_json_atomic(const char *path, yyjson_mut_doc *doc) {
-    if (!path || !path[0] || !doc) return false;
-    bool ok = false;
-#ifdef _WIN32
-    char tmp[MCODE_PATH_MAX + 64];
-    int n = snprintf(tmp, sizeof tmp, "%s.tmp.%lu", path, (unsigned long)GetCurrentProcessId());
-    if (n > 0 && (size_t)n < sizeof tmp) {
-        FILE *f = fopen(tmp, "wb");
-        if (f) {
-            ok = yyjson_mut_write_fp(f, doc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL, NULL);
-            if (fclose(f) != 0) ok = false;
-            if (ok && !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                ok = false;
-            }
-            if (!ok) (void)remove(tmp);
-        }
-    }
-#else
-    char tmp[MCODE_PATH_MAX + 32];
-    int n = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
-    if (n > 0 && (size_t)n < sizeof tmp) {
-        int fd = mkstemp(tmp);
-        if (fd >= 0) {
-            FILE *f = fdopen(fd, "wb");
-            if (!f) {
-                close(fd);
-                unlink(tmp);
-            } else {
-                ok = yyjson_mut_write_fp(f, doc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL, NULL);
-                if (fclose(f) != 0) ok = false;
-                if (ok && rename(tmp, path) != 0) {
-                    ok = false;
-                    unlink(tmp);
-                } else if (!ok) {
-                    unlink(tmp);
-                }
-            }
-        }
-    }
-#endif
-    return ok;
+static const char *speed_mode_to_str(mcode_speed_mode mode) {
+    if (mode == MCODE_SPEED_FAST) return "fast";
+    if (mode == MCODE_SPEED_STANDARD) return "standard";
+    return "";
 }
 
-static bool build_threads_dir(const char *state_path, bool create, char *out, size_t cap) {
-    if (!state_path || !state_path[0] || !out || cap == 0) return false;
-    out[0] = '\0';
-    const char *slash = strrchr(state_path, '/');
-    const char *bslash = strrchr(state_path, '\\');
-    const char *sep = (bslash && (!slash || bslash > slash)) ? bslash : slash;
-    int n = 0;
-    if (sep && sep > state_path) {
-        n = snprintf(out, cap, "%.*s/threads", (int)(sep - state_path), state_path);
+static mcode_speed_mode parse_speed_mode(const char *spd) {
+    if (!spd) return MCODE_SPEED_DEFAULT;
+    if (strcmp(spd, "fast") == 0) return MCODE_SPEED_FAST;
+    if (strcmp(spd, "standard") == 0) return MCODE_SPEED_STANDARD;
+    return MCODE_SPEED_DEFAULT;
+}
+
+static const char *permission_mode_to_str(mcode_permission_mode mode) {
+    if (mode == MCODE_PERM_SUPERVISED) return "supervised";
+    if (mode == MCODE_PERM_FULL_ACCESS) return "full_access";
+    if (mode == MCODE_PERM_PLAN) return "plan";
+    return "accept_edits";
+}
+
+static void apply_permission_mode(mcode_thread *t, const char *pm, bool auto_approve) {
+    t->auto_approve = auto_approve;
+    if (pm && strcmp(pm, "supervised") == 0) {
+        t->perm_mode = MCODE_PERM_SUPERVISED;
+        t->auto_approve = false;
+    } else if (pm && strcmp(pm, "accept_edits") == 0) {
+        t->perm_mode = MCODE_PERM_ACCEPT_EDITS;
+        t->auto_approve = false;
+    } else if (pm && strcmp(pm, "full_access") == 0) {
+        t->perm_mode = MCODE_PERM_FULL_ACCESS;
+        t->auto_approve = true;
+    } else if (pm && strcmp(pm, "plan") == 0) {
+        t->perm_mode = MCODE_PERM_PLAN;
+        t->auto_approve = false;
     } else {
-        n = snprintf(out, cap, "threads");
+        t->perm_mode = t->auto_approve ? MCODE_PERM_FULL_ACCESS : MCODE_PERM_ACCEPT_EDITS;
     }
-    if (n <= 0 || (size_t)n >= cap) return false;
-    if (create) {
-#ifdef _WIN32
-        (void)_mkdir(out);
-#else
-        (void)mkdir(out, 0700);
-#endif
-    }
-    return true;
-}
-
-static bool build_thread_file_path(const char *state_path, const char *thread_id,
-                                   bool create_dir, char *out, size_t cap) {
-    if (!thread_id || !thread_id[0] || !out || cap == 0) return false;
-    /* Reject path separators in thread_id */
-    for (const char *p = thread_id; *p; ++p) {
-        if (*p == '/' || *p == '\\' || *p == '.') return false;
-    }
-    char dir[MCODE_PATH_MAX];
-    if (!build_threads_dir(state_path, create_dir, dir, sizeof dir)) return false;
-    int n = snprintf(out, cap, "%s/%s.json", dir, thread_id);
-    return n > 0 && (size_t)n < cap;
 }
 
 static void load_image_list_from_json(mcode_image_list *dst, yyjson_val *arr) {
@@ -448,410 +491,1505 @@ static yyjson_mut_val *serialize_image_list_json(yyjson_mut_doc *doc, const mcod
     return arr;
 }
 
-static void load_turns_from_arr(mcode_thread *t, yyjson_val *turns) {
-    if (!t || !yyjson_is_arr(turns)) return;
-    size_t ti, tmax;
-    yyjson_val *trv;
-    yyjson_arr_foreach(turns, ti, tmax, trv) {
-        if (!yyjson_is_obj(trv)) continue;
-        mcode_turn *turn = mcode_thread_add_turn(t, jstr_or(trv, "prompt", ""));
-        if (!turn) break;
-        load_image_list_from_json(&turn->prompt_images, yyjson_obj_get(trv, "prompt_images"));
-        turn->created_at = (int64_t)jnum_or(trv, "created_at", 0);
-        turn->duration_sec = (float)jnum_or(trv, "duration_sec", 0.0);
-        turn->failed = jbool_or(trv, "failed", false);
-        turn->steered = jbool_or(trv, "steered", false);
-        turn->input_tokens = (int64_t)jnum_or(trv, "input_tokens", 0.0);
-        turn->output_tokens = (int64_t)jnum_or(trv, "output_tokens", 0.0);
-        turn->cached_tokens = (int64_t)jnum_or(trv, "cached_tokens", 0.0);
-        turn->context_tokens = (int64_t)jnum_or(trv, "context_tokens", 0.0);
-        turn->context_window = (int64_t)jnum_or(trv, "context_window", 0.0);
-        turn->cost_usd = jnum_or(trv, "cost_usd", 0.0);
-        snprintf(turn->checkpoint_tree, sizeof turn->checkpoint_tree, "%s",
-                 jstr_or(trv, "checkpoint_tree", ""));
-
-        yyjson_val *blocks = yyjson_obj_get(trv, "blocks");
-        if (yyjson_is_arr(blocks)) {
-            size_t bi, bmax;
-            yyjson_val *bv;
-            yyjson_arr_foreach(blocks, bi, bmax, bv) {
-                if (!yyjson_is_obj(bv)) continue;
-                int bk = jint_or(bv, "kind", MCODE_BLOCK_TEXT);
-                if (bk < MCODE_BLOCK_TEXT || bk > MCODE_BLOCK_NOTICE) bk = MCODE_BLOCK_TEXT;
-                mcode_block *b = mcode_turn_add_block(turn, (mcode_block_kind)bk);
-                if (!b) break;
-                mcode_str_set(&b->text, jstr_or(bv, "text", ""));
-                snprintf(b->tool_id, sizeof b->tool_id, "%s", jstr_or(bv, "tool_id", ""));
-                snprintf(b->tool_name, sizeof b->tool_name, "%s", jstr_or(bv, "tool_name", ""));
-                snprintf(b->tool_detail, sizeof b->tool_detail, "%s", jstr_or(bv, "tool_detail", ""));
-                snprintf(b->image_path, sizeof b->image_path, "%s", jstr_or(bv, "image_path", ""));
-                load_image_list_from_json(&b->images, yyjson_obj_get(bv, "images"));
-                b->notice_tone = tone_from_json(bv, "notice_tone", CUI_TONE_NEUTRAL);
-                mcode_str_set(&b->input, jstr_or(bv, "input", ""));
-                mcode_str_set(&b->output, jstr_or(bv, "output", ""));
-                int bs = jint_or(bv, "status", CUI_TASK_DONE);
-                if (bs < CUI_TASK_PENDING || bs > CUI_TASK_SKIPPED) bs = CUI_TASK_DONE;
-                b->status = (cui_task_status)bs;
-                if (b->kind == MCODE_BLOCK_TOOL && b->status == CUI_TASK_FAILED &&
-                    mcode_tool_is_benign_probe_failure(b->tool_name,
-                                                       mcode_str_cstr(&b->input),
-                                                       mcode_str_cstr(&b->output),
-                                                       -1)) {
-                    b->status = CUI_TASK_DONE;
-                }
-                b->duration_sec = (float)jnum_or(bv, "duration_sec", 0.0);
-            }
-        }
-
-        snprintf(turn->plan_title, sizeof turn->plan_title, "%s",
-                 jstr_or(trv, "plan_title", ""));
-        yyjson_val *psteps = yyjson_obj_get(trv, "plan_steps");
-        if (yyjson_is_arr(psteps)) {
-            size_t pn = yyjson_arr_size(psteps);
-            if (pn > MCODE_MAX_PLAN_STEPS) pn = MCODE_MAX_PLAN_STEPS;
-            if (pn > 0) {
-                turn->plan_steps = calloc(pn, sizeof *turn->plan_steps);
-                if (turn->plan_steps) {
-                    size_t pi, pmax;
-                    yyjson_val *pv;
-                    int cnt = 0;
-                    yyjson_arr_foreach(psteps, pi, pmax, pv) {
-                        if (cnt >= (int)pn || !yyjson_is_obj(pv)) continue;
-                        const char *stitle = jstr_or(pv, "title", "");
-                        if (!stitle[0]) continue;
-                        snprintf(turn->plan_steps[cnt].title,
-                                 sizeof turn->plan_steps[cnt].title, "%s", stitle);
-                        snprintf(turn->plan_steps[cnt].detail,
-                                 sizeof turn->plan_steps[cnt].detail, "%s",
-                                 jstr_or(pv, "detail", ""));
-                        int ps = jint_or(pv, "status", CUI_TASK_PENDING);
-                        if (ps < CUI_TASK_PENDING || ps > CUI_TASK_SKIPPED) ps = CUI_TASK_PENDING;
-                        turn->plan_steps[cnt].status = (cui_task_status)ps;
-                        ++cnt;
-                    }
-                    turn->plan_step_count = cnt;
-                }
-            }
-        }
+static void load_actions_from_arr(mcode_project *p, yyjson_val *acts) {
+    if (!p || !yyjson_is_arr(acts)) return;
+    size_t j, jmax;
+    yyjson_val *av;
+    yyjson_arr_foreach(acts, j, jmax, av) {
+        if (p->action_count >= MCODE_MAX_QUICK_ACTIONS || !yyjson_is_obj(av)) break;
+        mcode_quick_action *a = &p->actions[p->action_count++];
+        snprintf(a->name, sizeof a->name, "%s", jstr_or(av, "name", "Action"));
+        snprintf(a->command, sizeof a->command, "%s", jstr_or(av, "command", ""));
     }
 }
 
-static yyjson_mut_val *serialize_turns_arr(yyjson_mut_doc *doc, const mcode_thread *t) {
-    yyjson_mut_val *turns = yyjson_mut_arr(doc);
-    for (int ti = 0; ti < t->turn_count; ++ti) {
-        const mcode_turn *tr = &t->turns[ti];
-        yyjson_mut_val *tro = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, tro, "prompt", mcode_str_cstr(&tr->prompt));
-        if (tr->prompt_images.count > 0) {
-            yyjson_mut_obj_add_val(doc, tro, "prompt_images",
-                                   serialize_image_list_json(doc, &tr->prompt_images));
+static void load_queued_msgs_from_arr(mcode_thread *t, yyjson_val *qmsgs) {
+    if (!t || !yyjson_is_arr(qmsgs)) return;
+    size_t qi, qmax;
+    yyjson_val *qv;
+    yyjson_arr_foreach(qmsgs, qi, qmax, qv) {
+        if (!yyjson_is_obj(qv)) continue;
+        const char *qtxt = jstr_or(qv, "text", "");
+        mcode_image_list qimgs;
+        mcode_image_list_init(&qimgs);
+        load_image_list_from_json(&qimgs, yyjson_obj_get(qv, "images"));
+        if (!qtxt[0] && qimgs.count == 0) {
+            mcode_image_list_free(&qimgs);
+            continue;
         }
-        yyjson_mut_obj_add_sint(doc, tro, "created_at", tr->created_at);
-        yyjson_mut_obj_add_real(doc, tro, "duration_sec", tr->duration_sec);
-        yyjson_mut_obj_add_bool(doc, tro, "failed", tr->failed);
-        if (tr->steered) yyjson_mut_obj_add_bool(doc, tro, "steered", true);
-        yyjson_mut_obj_add_sint(doc, tro, "input_tokens", tr->input_tokens);
-        yyjson_mut_obj_add_sint(doc, tro, "output_tokens", tr->output_tokens);
-        if (tr->cached_tokens > 0) yyjson_mut_obj_add_sint(doc, tro, "cached_tokens", tr->cached_tokens);
-        if (tr->context_tokens > 0) yyjson_mut_obj_add_sint(doc, tro, "context_tokens", tr->context_tokens);
-        if (tr->context_window > 0) yyjson_mut_obj_add_sint(doc, tro, "context_window", tr->context_window);
-        yyjson_mut_obj_add_real(doc, tro, "cost_usd", tr->cost_usd);
-        if (tr->checkpoint_tree[0]) {
-            yyjson_mut_obj_add_str(doc, tro, "checkpoint_tree", tr->checkpoint_tree);
-        }
-
-        yyjson_mut_val *blocks = yyjson_mut_arr(doc);
-        for (int bi = 0; bi < tr->block_count; ++bi) {
-            const mcode_block *b = &tr->blocks[bi];
-            yyjson_mut_val *bo = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_int(doc, bo, "kind", (int)b->kind);
-            yyjson_mut_obj_add_str(doc, bo, "text", mcode_str_cstr(&b->text));
-            if (b->kind == MCODE_BLOCK_TOOL) {
-                yyjson_mut_obj_add_str(doc, bo, "tool_id", b->tool_id);
-                yyjson_mut_obj_add_str(doc, bo, "tool_name", b->tool_name);
-                yyjson_mut_obj_add_str(doc, bo, "tool_detail", b->tool_detail);
-                yyjson_mut_obj_add_str(doc, bo, "input", mcode_str_cstr(&b->input));
-                yyjson_mut_obj_add_str(doc, bo, "output", mcode_str_cstr(&b->output));
-                yyjson_mut_obj_add_int(doc, bo, "status", (int)b->status);
-            } else if (b->kind == MCODE_BLOCK_IMAGE && b->image_path[0]) {
-                yyjson_mut_obj_add_str(doc, bo, "image_path", b->image_path);
-            } else if (b->kind == MCODE_BLOCK_STEER && b->images.count > 0) {
-                yyjson_mut_obj_add_val(doc, bo, "images", serialize_image_list_json(doc, &b->images));
-            } else if (b->kind == MCODE_BLOCK_NOTICE) {
-                yyjson_mut_obj_add_str(doc, bo, "notice_tone", tone_to_str(b->notice_tone));
-            }
-            yyjson_mut_obj_add_real(doc, bo, "duration_sec", b->duration_sec);
-            yyjson_mut_arr_append(blocks, bo);
-        }
-        yyjson_mut_obj_add_val(doc, tro, "blocks", blocks);
-        if (tr->plan_step_count > 0 && tr->plan_steps) {
-            if (tr->plan_title[0]) {
-                yyjson_mut_obj_add_str(doc, tro, "plan_title", tr->plan_title);
-            }
-            yyjson_mut_val *parr = yyjson_mut_arr(doc);
-            for (int pi = 0; pi < tr->plan_step_count; ++pi) {
-                yyjson_mut_val *po = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_str(doc, po, "title", tr->plan_steps[pi].title);
-                if (tr->plan_steps[pi].detail[0]) {
-                    yyjson_mut_obj_add_str(doc, po, "detail", tr->plan_steps[pi].detail);
-                }
-                yyjson_mut_obj_add_int(doc, po, "status", (int)tr->plan_steps[pi].status);
-                yyjson_mut_arr_append(parr, po);
-            }
-            yyjson_mut_obj_add_val(doc, tro, "plan_steps", parr);
-        }
-        yyjson_mut_arr_append(turns, tro);
+        mcode_queued_msg *qm = mcode_thread_queue_push_ex(
+            t, qtxt, (const char *const *)qimgs.items, qimgs.count);
+        mcode_image_list_free(&qimgs);
+        if (!qm) break;
+        const char *qid = jstr_or(qv, "id", "");
+        if (qid[0]) snprintf(qm->id, sizeof qm->id, "%s", qid);
+        int64_t qts = (int64_t)jnum_or(qv, "created_at", 0);
+        if (qts > 0) qm->created_at = qts;
     }
-    return turns;
+    if (t->queued_count > 0) {
+        /* Persisted queued messages stay paused until the user resumes or sends. */
+        t->queue_paused = true;
+    }
 }
 
-static bool save_thread_turns_file(const char *state_path, const mcode_thread *t) {
-    char tpath[MCODE_PATH_MAX];
-    if (!build_thread_file_path(state_path, t->id, true, tpath, sizeof tpath)) return false;
+static void load_blocks_from_arr(mcode_turn *turn, yyjson_val *blocks) {
+    if (!turn || !yyjson_is_arr(blocks)) return;
+    size_t bi, bmax;
+    yyjson_val *bv;
+    yyjson_arr_foreach(blocks, bi, bmax, bv) {
+        if (!yyjson_is_obj(bv)) continue;
+        int bk = jint_or(bv, "kind", MCODE_BLOCK_TEXT);
+        if (bk < MCODE_BLOCK_TEXT || bk > MCODE_BLOCK_NOTICE) bk = MCODE_BLOCK_TEXT;
+        mcode_block *b = mcode_turn_add_block(turn, (mcode_block_kind)bk);
+        if (!b) break;
+        mcode_str_set(&b->text, jstr_or(bv, "text", ""));
+        snprintf(b->tool_id, sizeof b->tool_id, "%s", jstr_or(bv, "tool_id", ""));
+        snprintf(b->tool_name, sizeof b->tool_name, "%s", jstr_or(bv, "tool_name", ""));
+        snprintf(b->tool_detail, sizeof b->tool_detail, "%s", jstr_or(bv, "tool_detail", ""));
+        snprintf(b->image_path, sizeof b->image_path, "%s", jstr_or(bv, "image_path", ""));
+        load_image_list_from_json(&b->images, yyjson_obj_get(bv, "images"));
+        b->notice_tone = tone_from_json(bv, "notice_tone", CUI_TONE_NEUTRAL);
+        mcode_str_set(&b->input, jstr_or(bv, "input", ""));
+        mcode_str_set(&b->output, jstr_or(bv, "output", ""));
+        int bs = jint_or(bv, "status", CUI_TASK_DONE);
+        if (bs < CUI_TASK_PENDING || bs > CUI_TASK_SKIPPED) bs = CUI_TASK_DONE;
+        b->status = (cui_task_status)bs;
+        if (b->kind == MCODE_BLOCK_TOOL && b->status == CUI_TASK_FAILED &&
+            mcode_tool_is_benign_probe_failure(b->tool_name,
+                                               mcode_str_cstr(&b->input),
+                                               mcode_str_cstr(&b->output),
+                                               -1)) {
+            b->status = CUI_TASK_DONE;
+        }
+        b->duration_sec = (float)jnum_or(bv, "duration_sec", 0.0);
+    }
+}
+
+static void load_plan_steps_from_arr(mcode_turn *turn, yyjson_val *psteps) {
+    if (!turn || !yyjson_is_arr(psteps)) return;
+    size_t pn = yyjson_arr_size(psteps);
+    if (pn > MCODE_MAX_PLAN_STEPS) pn = MCODE_MAX_PLAN_STEPS;
+    if (pn == 0) return;
+    turn->plan_steps = calloc(pn, sizeof *turn->plan_steps);
+    if (!turn->plan_steps) return;
+    size_t pi, pmax;
+    yyjson_val *pv;
+    int cnt = 0;
+    yyjson_arr_foreach(psteps, pi, pmax, pv) {
+        if (cnt >= (int)pn || !yyjson_is_obj(pv)) continue;
+        const char *stitle = jstr_or(pv, "title", "");
+        if (!stitle[0]) continue;
+        snprintf(turn->plan_steps[cnt].title,
+                 sizeof turn->plan_steps[cnt].title, "%s", stitle);
+        snprintf(turn->plan_steps[cnt].detail,
+                 sizeof turn->plan_steps[cnt].detail, "%s",
+                 jstr_or(pv, "detail", ""));
+        int ps = jint_or(pv, "status", CUI_TASK_PENDING);
+        if (ps < CUI_TASK_PENDING || ps > CUI_TASK_SKIPPED) ps = CUI_TASK_PENDING;
+        turn->plan_steps[cnt].status = (cui_task_status)ps;
+        ++cnt;
+    }
+    turn->plan_step_count = cnt;
+}
+
+static yyjson_val *parse_json_str_arr(const char *json, yyjson_doc **out_doc) {
+    *out_doc = NULL;
+    if (!json || !json[0] || strcmp(json, "[]") == 0) return NULL;
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    if (!doc) return NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_arr(root)) {
+        yyjson_doc_free(doc);
+        return NULL;
+    }
+    *out_doc = doc;
+    return root;
+}
+
+static char *serialize_actions_json_str(const mcode_project *p) {
+    if (!p || p->action_count <= 0) return strdup("[]");
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    if (!doc) return false;
-    yyjson_mut_val *root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
-    yyjson_mut_obj_add_int(doc, root, "version", 1);
-    yyjson_mut_obj_add_str(doc, root, "id", t->id);
-    yyjson_mut_obj_add_val(doc, root, "turns", serialize_turns_arr(doc, t));
-    bool ok = write_json_atomic(tpath, doc);
+    if (!doc) return NULL;
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, arr);
+    for (int j = 0; j < p->action_count; ++j) {
+        yyjson_mut_val *ao = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, ao, "name", p->actions[j].name);
+        yyjson_mut_obj_add_str(doc, ao, "command", p->actions[j].command);
+        yyjson_mut_arr_append(arr, ao);
+    }
+    char *out = yyjson_mut_write(doc, 0, NULL);
     yyjson_mut_doc_free(doc);
+    return out;
+}
+
+static char *serialize_queued_msgs_json_str(const mcode_thread *t) {
+    if (!t || t->queued_count <= 0) return strdup("[]");
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return NULL;
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, arr);
+    for (int qi = 0; qi < t->queued_count; ++qi) {
+        const mcode_queued_msg *qm = &t->queued_msgs[qi];
+        yyjson_mut_val *qo = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, qo, "id", qm->id);
+        yyjson_mut_obj_add_str(doc, qo, "text", mcode_str_cstr(&qm->text));
+        if (qm->images.count > 0) {
+            yyjson_mut_obj_add_val(doc, qo, "images", serialize_image_list_json(doc, &qm->images));
+        }
+        yyjson_mut_obj_add_sint(doc, qo, "created_at", qm->created_at);
+        yyjson_mut_arr_append(arr, qo);
+    }
+    char *out = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+static char *serialize_image_list_json_str(const mcode_image_list *list) {
+    if (!list || list->count <= 0) return strdup("[]");
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return NULL;
+    yyjson_mut_val *arr = serialize_image_list_json(doc, list);
+    yyjson_mut_doc_set_root(doc, arr);
+    char *out = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+static char *serialize_blocks_json_str(const mcode_turn *tr) {
+    if (!tr || tr->block_count <= 0) return strdup("[]");
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return NULL;
+    yyjson_mut_val *blocks = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, blocks);
+    for (int bi = 0; bi < tr->block_count; ++bi) {
+        const mcode_block *b = &tr->blocks[bi];
+        yyjson_mut_val *bo = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_int(doc, bo, "kind", (int)b->kind);
+        yyjson_mut_obj_add_str(doc, bo, "text", mcode_str_cstr(&b->text));
+        if (b->kind == MCODE_BLOCK_TOOL) {
+            yyjson_mut_obj_add_str(doc, bo, "tool_id", b->tool_id);
+            yyjson_mut_obj_add_str(doc, bo, "tool_name", b->tool_name);
+            yyjson_mut_obj_add_str(doc, bo, "tool_detail", b->tool_detail);
+            yyjson_mut_obj_add_str(doc, bo, "input", mcode_str_cstr(&b->input));
+            yyjson_mut_obj_add_str(doc, bo, "output", mcode_str_cstr(&b->output));
+            yyjson_mut_obj_add_int(doc, bo, "status", (int)b->status);
+        } else if (b->kind == MCODE_BLOCK_IMAGE && b->image_path[0]) {
+            yyjson_mut_obj_add_str(doc, bo, "image_path", b->image_path);
+        } else if (b->kind == MCODE_BLOCK_STEER && b->images.count > 0) {
+            yyjson_mut_obj_add_val(doc, bo, "images", serialize_image_list_json(doc, &b->images));
+        } else if (b->kind == MCODE_BLOCK_NOTICE) {
+            yyjson_mut_obj_add_str(doc, bo, "notice_tone", tone_to_str(b->notice_tone));
+        }
+        yyjson_mut_obj_add_real(doc, bo, "duration_sec", b->duration_sec);
+        yyjson_mut_arr_append(blocks, bo);
+    }
+    char *out = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+static char *serialize_plan_steps_json_str(const mcode_turn *tr) {
+    if (!tr || tr->plan_step_count <= 0 || !tr->plan_steps) return strdup("[]");
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return NULL;
+    yyjson_mut_val *parr = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, parr);
+    for (int pi = 0; pi < tr->plan_step_count; ++pi) {
+        yyjson_mut_val *po = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, po, "title", tr->plan_steps[pi].title);
+        if (tr->plan_steps[pi].detail[0]) {
+            yyjson_mut_obj_add_str(doc, po, "detail", tr->plan_steps[pi].detail);
+        }
+        yyjson_mut_obj_add_int(doc, po, "status", (int)tr->plan_steps[pi].status);
+        yyjson_mut_arr_append(parr, po);
+    }
+    char *out = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+/* ── SQLite persistence (WAL mode, FTS5, pagination) ─────────────────────── */
+
+static const char *col_text_or(sqlite3_stmt *st, int col, const char *fallback) {
+    const unsigned char *s = sqlite3_column_text(st, col);
+    return s ? (const char *)s : fallback;
+}
+
+static bool exec_sql(sqlite3 *db, const char *sql) {
+    char *err = NULL;
+    int rc = sqlite3_exec(db, sql, NULL, NULL, &err);
+    if (rc != SQLITE_OK) {
+        app_log_error("SQLite error (%d): %s", rc, err ? err : sqlite3_errmsg(db));
+        sqlite3_free(err);
+        return false;
+    }
+    return true;
+}
+
+static bool read_user_version(sqlite3 *db, int *out_ver) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &st, NULL) != SQLITE_OK) {
+        return false;
+    }
+    bool ok = (sqlite3_step(st) == SQLITE_ROW);
+    if (ok && out_ver) *out_ver = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
     return ok;
 }
 
-static void load_thread_turns_file(const char *state_path, mcode_thread *t) {
-    char tpath[MCODE_PATH_MAX];
-    if (!build_thread_file_path(state_path, t->id, false, tpath, sizeof tpath)) return;
-    FILE *f = fopen(tpath, "rb");
-    if (!f) return;
-    yyjson_doc *doc = yyjson_read_fp(f, YYJSON_READ_ALLOW_BOM, NULL, NULL);
-    fclose(f);
-    if (!doc) return;
-    yyjson_val *root = yyjson_doc_get_root(doc);
-    if (yyjson_is_obj(root)) {
-        load_turns_from_arr(t, yyjson_obj_get(root, "turns"));
-    }
-    yyjson_doc_free(doc);
+static void path_stat_info(const char *path, bool *out_exists, bool *out_is_dir, int64_t *out_size) {
+    if (out_exists) *out_exists = false;
+    if (out_is_dir) *out_is_dir = false;
+    if (out_size) *out_size = 0;
+    if (!path || !path[0]) return;
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    if (out_exists) *out_exists = true;
+    if (out_is_dir) *out_is_dir = S_ISDIR(st.st_mode);
+    if (out_size) *out_size = (int64_t)st.st_size;
 }
 
-void mcode_store_delete_thread_file(const char *state_path, const char *thread_id) {
-    char tpath[MCODE_PATH_MAX];
-    if (build_thread_file_path(state_path, thread_id, false, tpath, sizeof tpath)) {
-        (void)remove(tpath);
+static bool is_sqlite_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char hdr[16];
+    size_t n = fread(hdr, 1, sizeof hdr, f);
+    fclose(f);
+    return n == sizeof hdr && memcmp(hdr, "SQLite format 3\0", 16) == 0;
+}
+
+static const char *MCODE_STORE_SCHEMA_SQL =
+    "CREATE TABLE IF NOT EXISTS app_state ("
+    "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+    "  selected_project_id TEXT NOT NULL DEFAULT '',"
+    "  selected_thread_id TEXT NOT NULL DEFAULT '',"
+    "  default_project_dir TEXT NOT NULL DEFAULT '',"
+    "  sidebar_ratio REAL NOT NULL DEFAULT 0.21,"
+    "  diff_ratio REAL NOT NULL DEFAULT 0.74,"
+    "  right_split_ratio REAL NOT NULL DEFAULT 0.30,"
+    "  terminal_ratio REAL NOT NULL DEFAULT 0.72,"
+    "  show_sidebar INTEGER NOT NULL DEFAULT 1,"
+    "  show_diff_panel INTEGER NOT NULL DEFAULT 1,"
+    "  show_terminal_panel INTEGER NOT NULL DEFAULT 0,"
+    "  diff_inline_mode INTEGER NOT NULL DEFAULT 0,"
+    "  settled_expanded INTEGER NOT NULL DEFAULT 0,"
+    "  changes_expanded INTEGER NOT NULL DEFAULT 1,"
+    "  files_expanded INTEGER NOT NULL DEFAULT 1"
+    ");"
+    "CREATE TABLE IF NOT EXISTS projects ("
+    "  id TEXT PRIMARY KEY,"
+    "  position INTEGER NOT NULL DEFAULT 0,"
+    "  name TEXT NOT NULL DEFAULT '',"
+    "  path TEXT NOT NULL DEFAULT '',"
+    "  default_branch TEXT NOT NULL DEFAULT '',"
+    "  remote_url TEXT NOT NULL DEFAULT '',"
+    "  is_git_repo INTEGER NOT NULL DEFAULT 0,"
+    "  collapsed INTEGER NOT NULL DEFAULT 0,"
+    "  custom_instructions TEXT NOT NULL DEFAULT '',"
+    "  env_vars TEXT NOT NULL DEFAULT '',"
+    "  mcp_config_path TEXT NOT NULL DEFAULT '',"
+    "  actions_json TEXT NOT NULL DEFAULT '[]'"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_projects_position ON projects(position);"
+    "CREATE TABLE IF NOT EXISTS threads ("
+    "  id TEXT PRIMARY KEY,"
+    "  position INTEGER NOT NULL DEFAULT 0,"
+    "  project_id TEXT NOT NULL DEFAULT '',"
+    "  title TEXT NOT NULL DEFAULT '',"
+    "  agent INTEGER NOT NULL DEFAULT 0,"
+    "  model TEXT NOT NULL DEFAULT '',"
+    "  reasoning_effort TEXT NOT NULL DEFAULT '',"
+    "  speed_mode TEXT NOT NULL DEFAULT '',"
+    "  permission_mode TEXT NOT NULL DEFAULT 'accept_edits',"
+    "  auto_approve INTEGER NOT NULL DEFAULT 0,"
+    "  workdir TEXT NOT NULL DEFAULT '',"
+    "  branch TEXT NOT NULL DEFAULT '',"
+    "  is_worktree INTEGER NOT NULL DEFAULT 0,"
+    "  worktree_base TEXT NOT NULL DEFAULT '',"
+    "  session_id TEXT NOT NULL DEFAULT '',"
+    "  state INTEGER NOT NULL DEFAULT 0,"
+    "  created_at INTEGER NOT NULL DEFAULT 0,"
+    "  updated_at INTEGER NOT NULL DEFAULT 0,"
+    "  scroll_y REAL,"
+    "  scroll_at_bottom INTEGER NOT NULL DEFAULT 0,"
+    "  queued_messages_json TEXT NOT NULL DEFAULT '[]',"
+    "  turn_count INTEGER NOT NULL DEFAULT 0,"
+    "  last_turn_failed INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_threads_position ON threads(position);"
+    "CREATE INDEX IF NOT EXISTS idx_threads_proj_state_pos ON threads(project_id, state, position DESC);"
+    "CREATE INDEX IF NOT EXISTS idx_threads_state_pos ON threads(state, position DESC);"
+    "CREATE TABLE IF NOT EXISTS turns ("
+    "  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,"
+    "  turn_index INTEGER NOT NULL,"
+    "  prompt TEXT NOT NULL DEFAULT '',"
+    "  prompt_images_json TEXT NOT NULL DEFAULT '[]',"
+    "  created_at INTEGER NOT NULL DEFAULT 0,"
+    "  duration_sec REAL NOT NULL DEFAULT 0,"
+    "  failed INTEGER NOT NULL DEFAULT 0,"
+    "  steered INTEGER NOT NULL DEFAULT 0,"
+    "  input_tokens INTEGER NOT NULL DEFAULT 0,"
+    "  output_tokens INTEGER NOT NULL DEFAULT 0,"
+    "  cached_tokens INTEGER NOT NULL DEFAULT 0,"
+    "  context_tokens INTEGER NOT NULL DEFAULT 0,"
+    "  context_window INTEGER NOT NULL DEFAULT 0,"
+    "  cost_usd REAL NOT NULL DEFAULT 0,"
+    "  checkpoint_tree TEXT NOT NULL DEFAULT '',"
+    "  plan_title TEXT NOT NULL DEFAULT '',"
+    "  plan_steps_json TEXT NOT NULL DEFAULT '[]',"
+    "  blocks_json TEXT NOT NULL DEFAULT '[]',"
+    "  PRIMARY KEY (thread_id, turn_index)"
+    ");"
+    "CREATE INDEX IF NOT EXISTS idx_turns_created ON turns(created_at);"
+    "CREATE VIRTUAL TABLE IF NOT EXISTS thread_fts USING fts5("
+    "  thread_id UNINDEXED,"
+    "  title,"
+    "  branch,"
+    "  project_name,"
+    "  body,"
+    "  tokenize = 'unicode61'"
+    ");"
+    "CREATE TRIGGER IF NOT EXISTS trg_threads_ad AFTER DELETE ON threads BEGIN"
+    "  DELETE FROM thread_fts WHERE thread_id = old.id;"
+    "END;";
+
+static void append_text_blocks_from_json(mcode_str *body, const char *blocks_json) {
+    yyjson_doc *bdoc = NULL;
+    yyjson_val *barr = parse_json_str_arr(blocks_json, &bdoc);
+    if (barr) {
+        size_t bi, bmax;
+        yyjson_val *bv;
+        yyjson_arr_foreach(barr, bi, bmax, bv) {
+            if (!yyjson_is_obj(bv)) continue;
+            if (jint_or(bv, "kind", MCODE_BLOCK_TEXT) != MCODE_BLOCK_TEXT) continue;
+            const char *txt = jstr_or(bv, "text", "");
+            if (txt[0]) {
+                if (body->len > 0) mcode_str_append_cstr(body, "\n");
+                mcode_str_append_cstr(body, txt);
+            }
+        }
     }
+    if (bdoc) yyjson_doc_free(bdoc);
+}
+
+static void build_thread_body_from_memory(const mcode_thread *t, mcode_str *out) {
+    if (!t || !out) return;
+    for (int ti = 0; ti < t->turn_count; ++ti) {
+        const mcode_turn *tr = &t->turns[ti];
+        const char *pr = mcode_str_cstr(&tr->prompt);
+        if (pr[0]) {
+            if (out->len > 0) mcode_str_append_cstr(out, "\n");
+            mcode_str_append_cstr(out, pr);
+        }
+        for (int bi = 0; bi < tr->block_count; ++bi) {
+            if (tr->blocks[bi].kind != MCODE_BLOCK_TEXT) continue;
+            const char *txt = mcode_str_cstr(&tr->blocks[bi].text);
+            if (txt[0]) {
+                if (out->len > 0) mcode_str_append_cstr(out, "\n");
+                mcode_str_append_cstr(out, txt);
+            }
+        }
+    }
+}
+
+static void build_thread_body_from_db(sqlite3 *db, const char *thread_id, mcode_str *out) {
+    if (!db || !thread_id || !thread_id[0] || !out) return;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT prompt, blocks_json FROM turns WHERE thread_id = ?1 ORDER BY turn_index ASC;",
+            -1, &st, NULL) != SQLITE_OK) {
+        return;
+    }
+    sqlite3_bind_text(st, 1, thread_id, -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *pr = col_text_or(st, 0, "");
+        if (pr[0]) {
+            if (out->len > 0) mcode_str_append_cstr(out, "\n");
+            mcode_str_append_cstr(out, pr);
+        }
+        append_text_blocks_from_json(out, col_text_or(st, 1, "[]"));
+    }
+    sqlite3_finalize(st);
+}
+
+static bool write_thread_fts_row(sqlite3 *db, const char *thread_id, const char *title,
+                                 const char *branch, const char *project_name, const char *body) {
+    sqlite3_stmt *st_del = NULL;
+    sqlite3_stmt *st_ins = NULL;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, "DELETE FROM thread_fts WHERE thread_id = ?1;",
+                           -1, &st_del, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(
+            db,
+            "INSERT INTO thread_fts (thread_id, title, branch, project_name, body)"
+            " VALUES (?1, ?2, ?3, ?4, ?5);",
+            -1, &st_ins, NULL) != SQLITE_OK) {
+        goto cleanup;
+    }
+    sqlite3_bind_text(st_del, 1, thread_id, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st_del) != SQLITE_DONE) goto cleanup;
+
+    sqlite3_bind_text(st_ins, 1, thread_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st_ins, 2, title ? title : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st_ins, 3, branch ? branch : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st_ins, 4, project_name ? project_name : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st_ins, 5, body ? body : "", -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st_ins) != SQLITE_DONE) goto cleanup;
+    ok = true;
+
+cleanup:
+    sqlite3_finalize(st_del);
+    sqlite3_finalize(st_ins);
+    return ok;
+}
+
+static bool sync_thread_fts(sqlite3 *db, const mcode_store *store, const mcode_thread *t,
+                            bool turns_changed, bool existed) {
+    const mcode_project *p = find_project_const(store, t->project_id);
+    const char *proj_name = p ? p->name : "";
+
+    if (!turns_changed && existed) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT title, branch, project_name, body FROM thread_fts WHERE thread_id = ?1;",
+                -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, t->id, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                const char *ft = col_text_or(st, 0, "");
+                const char *fb = col_text_or(st, 1, "");
+                const char *fp = col_text_or(st, 2, "");
+                if (strcmp(ft, t->title) == 0 && strcmp(fb, t->branch) == 0 &&
+                    strcmp(fp, proj_name) == 0) {
+                    sqlite3_finalize(st);
+                    return true;
+                }
+                char *body_copy = strdup(col_text_or(st, 3, ""));
+                sqlite3_finalize(st);
+                if (!body_copy) return false;
+                bool ok = write_thread_fts_row(db, t->id, t->title, t->branch, proj_name, body_copy);
+                free(body_copy);
+                return ok;
+            }
+            sqlite3_finalize(st);
+        }
+    }
+
+    mcode_str body;
+    mcode_str_init(&body);
+    if (t->turns_loaded) {
+        build_thread_body_from_memory(t, &body);
+    } else {
+        build_thread_body_from_db(db, t->id, &body);
+    }
+    bool ok = write_thread_fts_row(db, t->id, t->title, t->branch, proj_name, mcode_str_cstr(&body));
+    mcode_str_free(&body);
+    return ok;
+}
+
+static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out_readonly) {
+    if (out_readonly) *out_readonly = false;
+    if (!path || !path[0]) return NULL;
+
+    bool exists = false, is_dir = false;
+    int64_t size = 0;
+    path_stat_info(path, &exists, &is_dir, &size);
+    if (is_dir) {
+        app_log_error("Mcode state path is a directory: %s", path);
+        return NULL;
+    }
+    if (exists && size > 0 && !is_sqlite_file(path)) {
+        app_log_error("Mcode state path is not a valid SQLite database: %s", path);
+        return NULL;
+    }
+
+    sqlite3 *db = NULL;
+    bool readonly = false;
+    int flags = create_if_needed ? (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) : SQLITE_OPEN_READWRITE;
+    int rc = sqlite3_open_v2(path, &db, flags, NULL);
+    if (rc != SQLITE_OK && !create_if_needed) {
+        if (db) { sqlite3_close(db); db = NULL; }
+        rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL);
+        readonly = true;
+    }
+    if (rc != SQLITE_OK || !db) {
+        app_log_error("Could not open SQLite state DB %s: %s",
+                      path, db ? sqlite3_errmsg(db) : "out of memory");
+        if (db) sqlite3_close(db);
+        return NULL;
+    }
+
+    sqlite3_busy_timeout(db, 5000);
+    if (!exec_sql(db, "PRAGMA foreign_keys = ON;")) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    if (!readonly) {
+        if (!exec_sql(db, "PRAGMA journal_mode = WAL;") ||
+            !exec_sql(db, "PRAGMA synchronous = NORMAL;")) {
+            sqlite3_close(db);
+            return NULL;
+        }
+    }
+
+    int ver = 0;
+    if (!read_user_version(db, &ver)) {
+        app_log_error("Could not read SQLite schema version from %s", path);
+        sqlite3_close(db);
+        return NULL;
+    }
+    if (ver > MCODE_STORE_SCHEMA_VERSION) {
+        app_log_error("Unsupported Mcode SQLite schema version %d (expected <= %d)",
+                      ver, MCODE_STORE_SCHEMA_VERSION);
+        sqlite3_close(db);
+        return NULL;
+    }
+    if (ver == 0) {
+        if (!create_if_needed || readonly) {
+            sqlite3_close(db);
+            return NULL;
+        }
+        if (!exec_sql(db, "BEGIN IMMEDIATE;") ||
+            !exec_sql(db, MCODE_STORE_SCHEMA_SQL) ||
+            !exec_sql(db, "PRAGMA user_version = 1;") ||
+            !exec_sql(db, "COMMIT;")) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            sqlite3_close(db);
+            return NULL;
+        }
+    }
+
+    if (out_readonly) *out_readonly = readonly;
+    return db;
+}
+
+#define THREAD_HEADER_SELECT_COLS \
+    "SELECT id, position, project_id, title, agent, model, reasoning_effort," \
+    " speed_mode, permission_mode, auto_approve, workdir, branch," \
+    " is_worktree, worktree_base, session_id, state, created_at," \
+    " updated_at, scroll_y, scroll_at_bottom, queued_messages_json," \
+    " turn_count, last_turn_failed FROM threads"
+
+static void unpack_thread_header_stmt(sqlite3_stmt *st, mcode_thread *t) {
+    memset(t, 0, sizeof *t);
+    snprintf(t->id, sizeof t->id, "%s", col_text_or(st, 0, ""));
+    if (!t->id[0]) mcode_gen_id(t->id, sizeof t->id, "thr");
+    t->position = (int64_t)sqlite3_column_int64(st, 1);
+    snprintf(t->project_id, sizeof t->project_id, "%s", col_text_or(st, 2, ""));
+    snprintf(t->title, sizeof t->title, "%s", col_text_or(st, 3, "Thread"));
+    int ag = sqlite3_column_int(st, 4);
+    if (ag < 0 || ag >= APP_AGENT_COUNT) ag = APP_AGENT_CLAUDE;
+    t->agent = (app_agent_kind)ag;
+    snprintf(t->model, sizeof t->model, "%s", col_text_or(st, 5, ""));
+    snprintf(t->reasoning_effort, sizeof t->reasoning_effort, "%s", col_text_or(st, 6, ""));
+    t->speed_mode = parse_speed_mode(col_text_or(st, 7, ""));
+    apply_permission_mode(t, col_text_or(st, 8, ""), sqlite3_column_int(st, 9) != 0);
+    mcode_normalize_path(t->workdir, sizeof t->workdir, col_text_or(st, 10, ""));
+    snprintf(t->branch, sizeof t->branch, "%s", col_text_or(st, 11, ""));
+    t->is_worktree = (sqlite3_column_int(st, 12) != 0);
+    mcode_normalize_path(t->worktree_base, sizeof t->worktree_base, col_text_or(st, 13, ""));
+    snprintf(t->session_id, sizeof t->session_id, "%s", col_text_or(st, 14, ""));
+    int st_val = sqlite3_column_int(st, 15);
+    if (st_val < MCODE_THREAD_ACTIVE || st_val > MCODE_THREAD_SETTLED) st_val = MCODE_THREAD_ACTIVE;
+    t->state = (mcode_thread_state)st_val;
+    t->db_state = t->state;
+    t->created_at = (int64_t)sqlite3_column_int64(st, 16);
+    t->updated_at = (int64_t)sqlite3_column_int64(st, 17);
+    t->selected_diff_file = -1;
+    if (sqlite3_column_type(st, 18) != SQLITE_NULL) {
+        double sy = sqlite3_column_double(st, 18);
+        if (isfinite(sy) && sy >= 0.0) {
+            t->scroll_y = (float)sy;
+            t->has_scroll_y = true;
+        }
+    }
+    t->scroll_at_bottom = (sqlite3_column_int(st, 19) != 0);
+    if (t->scroll_at_bottom) t->has_scroll_y = true;
+    yyjson_doc *qdoc = NULL;
+    yyjson_val *qarr = parse_json_str_arr(col_text_or(st, 20, "[]"), &qdoc);
+    if (qarr) load_queued_msgs_from_arr(t, qarr);
+    if (qdoc) yyjson_doc_free(qdoc);
+    t->stored_turn_count = sqlite3_column_int(st, 21);
+    if (t->stored_turn_count < 0) t->stored_turn_count = 0;
+    t->last_turn_failed = (sqlite3_column_int(st, 22) != 0);
+    t->in_db = true;
+    t->turns_loaded = false;
+    t->turns_dirty = false;
+}
+
+static mcode_thread *insert_thread_sorted(mcode_store *store, const mcode_thread *row) {
+    if (!store || !row) return NULL;
+    if (store->thread_count >= store->thread_cap) {
+        int nc = store->thread_cap ? store->thread_cap * 2 : 16;
+        mcode_thread *grown = realloc(store->threads, (size_t)nc * sizeof *grown);
+        if (!grown) return NULL;
+        store->threads = grown;
+        store->thread_cap = nc;
+    }
+    int lo = 0, hi = store->thread_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (store->threads[mid].position <= row->position) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < store->thread_count) {
+        memmove(&store->threads[lo + 1], &store->threads[lo],
+                (size_t)(store->thread_count - lo) * sizeof store->threads[0]);
+    }
+    store->threads[lo] = *row;
+    store->thread_count++;
+    return &store->threads[lo];
+}
+
+static bool hydrate_thread_turns_from_db(sqlite3 *db, mcode_thread *thread) {
+    if (!db || !thread) return false;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT prompt, prompt_images_json, created_at, duration_sec,"
+            " failed, steered, input_tokens, output_tokens, cached_tokens,"
+            " context_tokens, context_window, cost_usd, checkpoint_tree,"
+            " plan_title, plan_steps_json, blocks_json"
+            " FROM turns WHERE thread_id = ?1 ORDER BY turn_index ASC;",
+            -1, &st, NULL) != SQLITE_OK) {
+        app_log_error("SQLite prepare turns for %s failed: %s", thread->id, sqlite3_errmsg(db));
+        return false;
+    }
+    sqlite3_bind_text(st, 1, thread->id, -1, SQLITE_TRANSIENT);
+
+    for (int i = 0; i < thread->turn_count; ++i) mcode_turn_free(&thread->turns[i]);
+    free(thread->turns);
+    thread->turns = NULL;
+    thread->turn_count = 0;
+    thread->turn_cap = 0;
+
+    int rc;
+    bool ok = true;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        mcode_turn *turn = mcode_thread_add_turn(thread, col_text_or(st, 0, ""));
+        if (!turn) { ok = false; break; }
+
+        yyjson_doc *idoc = NULL;
+        yyjson_val *iarr = parse_json_str_arr(col_text_or(st, 1, "[]"), &idoc);
+        if (iarr) load_image_list_from_json(&turn->prompt_images, iarr);
+        if (idoc) yyjson_doc_free(idoc);
+
+        turn->created_at = (int64_t)sqlite3_column_int64(st, 2);
+        turn->duration_sec = (float)sqlite3_column_double(st, 3);
+        turn->failed = (sqlite3_column_int(st, 4) != 0);
+        turn->steered = (sqlite3_column_int(st, 5) != 0);
+        turn->input_tokens = (int64_t)sqlite3_column_int64(st, 6);
+        turn->output_tokens = (int64_t)sqlite3_column_int64(st, 7);
+        turn->cached_tokens = (int64_t)sqlite3_column_int64(st, 8);
+        turn->context_tokens = (int64_t)sqlite3_column_int64(st, 9);
+        turn->context_window = (int64_t)sqlite3_column_int64(st, 10);
+        turn->cost_usd = sqlite3_column_double(st, 11);
+        snprintf(turn->checkpoint_tree, sizeof turn->checkpoint_tree, "%s", col_text_or(st, 12, ""));
+        snprintf(turn->plan_title, sizeof turn->plan_title, "%s", col_text_or(st, 13, ""));
+
+        yyjson_doc *pdoc = NULL;
+        yyjson_val *parr = parse_json_str_arr(col_text_or(st, 14, "[]"), &pdoc);
+        if (parr) load_plan_steps_from_arr(turn, parr);
+        if (pdoc) yyjson_doc_free(pdoc);
+
+        yyjson_doc *bdoc = NULL;
+        yyjson_val *barr = parse_json_str_arr(col_text_or(st, 15, "[]"), &bdoc);
+        if (barr) load_blocks_from_arr(turn, barr);
+        if (bdoc) yyjson_doc_free(bdoc);
+    }
+    if (rc != SQLITE_DONE) {
+        app_log_error("SQLite read turns for %s failed: %s", thread->id, sqlite3_errmsg(db));
+        ok = false;
+    }
+    sqlite3_finalize(st);
+    if (!ok) return false;
+
+    thread->turns_loaded = true;
+    thread->turns_dirty = false;
+    thread->stored_turn_count = thread->turn_count;
+    thread->last_turn_failed = (thread->turn_count > 0 && thread->turns[thread->turn_count - 1].failed);
+    return true;
+}
+
+static void evict_cold_turns(mcode_store *store, const mcode_thread *keep) {
+    if (!store || !store->db) return;
+    for (;;) {
+        int loaded_count = 0;
+        int victim_idx = -1;
+        uint64_t oldest_seq = UINT64_MAX;
+        for (int i = 0; i < store->thread_count; ++i) {
+            const mcode_thread *t = &store->threads[i];
+            if (!t->turns_loaded) continue;
+            ++loaded_count;
+            if (t == keep) continue;
+            if (!t->in_db || t->turns_dirty || t->active_run || t->title_run) continue;
+            if (strcmp(t->id, store->selected_thread_id) == 0) continue;
+            if (t->last_turn_access_seq < oldest_seq) {
+                oldest_seq = t->last_turn_access_seq;
+                victim_idx = i;
+            }
+        }
+        if (loaded_count <= MCODE_MAX_LOADED_TURN_THREADS || victim_idx < 0) break;
+        mcode_thread *v = &store->threads[victim_idx];
+        v->stored_turn_count = v->turn_count;
+        v->last_turn_failed = (v->turn_count > 0 && v->turns[v->turn_count - 1].failed);
+        for (int ti = 0; ti < v->turn_count; ++ti) mcode_turn_free(&v->turns[ti]);
+        free(v->turns);
+        v->turns = NULL;
+        v->turn_count = 0;
+        v->turn_cap = 0;
+        v->turns_loaded = false;
+    }
+}
+
+bool mcode_store_ensure_turns_loaded(mcode_store *store, mcode_thread *thread) {
+    if (!thread) return false;
+    if (thread->turns_loaded) {
+        if (store) thread->last_turn_access_seq = ++store->turn_access_seq;
+        return true;
+    }
+    if (!store || !store->db || !thread->in_db) {
+        thread->turns_loaded = true;
+        return true;
+    }
+    if (!hydrate_thread_turns_from_db(store->db, thread)) return false;
+    thread->last_turn_access_seq = ++store->turn_access_seq;
+    evict_cold_turns(store, thread);
+    return true;
+}
+
+static bool refresh_db_counts(mcode_store *store, sqlite3 *db) {
+    if (!store || !db) return false;
+    for (int i = 0; i < store->project_count; ++i) {
+        store->projects[i].total_open_threads = 0;
+    }
+    store->total_settled_threads = 0;
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT project_id, state, COUNT(*) FROM threads GROUP BY project_id, state;",
+            -1, &st, NULL) != SQLITE_OK) {
+        return false;
+    }
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *pid = col_text_or(st, 0, "");
+        int state = sqlite3_column_int(st, 1);
+        int cnt = sqlite3_column_int(st, 2);
+        if (id_list_contains(store->deleted_project_ids, store->deleted_project_count, pid)) continue;
+        if (state == MCODE_THREAD_SETTLED) {
+            store->total_settled_threads += cnt;
+        } else {
+            mcode_project *p = mcode_store_find_project(store, pid);
+            if (p) p->total_open_threads += cnt;
+        }
+    }
+    sqlite3_finalize(st);
+    return true;
+}
+
+mcode_thread *mcode_store_find_or_load_thread(mcode_store *store, const char *id) {
+    if (!store || !id || !id[0]) return NULL;
+    mcode_thread *existing = mcode_store_find_thread(store, id);
+    if (existing) return existing;
+    if (!store->db) return NULL;
+    if (id_list_contains(store->deleted_thread_ids, store->deleted_thread_count, id)) return NULL;
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(store->db, THREAD_HEADER_SELECT_COLS " WHERE id = ?1;",
+                           -1, &st, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    sqlite3_bind_text(st, 1, id, -1, SQLITE_TRANSIENT);
+    mcode_thread *inserted = NULL;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        mcode_thread row;
+        unpack_thread_header_stmt(st, &row);
+        if (id_list_contains(store->deleted_project_ids, store->deleted_project_count, row.project_id)) {
+            mcode_thread_free(&row);
+        } else {
+            inserted = insert_thread_sorted(store, &row);
+            if (!inserted) mcode_thread_free(&row);
+        }
+    }
+    sqlite3_finalize(st);
+    return inserted;
+}
+
+int mcode_store_project_unloaded_open_count(const mcode_store *store, const char *project_id) {
+    if (!store || !project_id || !project_id[0]) return 0;
+    const mcode_project *p = find_project_const(store, project_id);
+    if (!p || p->total_open_threads <= 0) return 0;
+    int loaded_persisted = 0;
+    for (int i = 0; i < store->thread_count; ++i) {
+        const mcode_thread *t = &store->threads[i];
+        if (t->is_draft || !t->in_db) continue;
+        if (t->db_state == MCODE_THREAD_SETTLED) continue;
+        if (strcmp(t->project_id, project_id) == 0) ++loaded_persisted;
+    }
+    int rem = p->total_open_threads - loaded_persisted;
+    return rem > 0 ? rem : 0;
+}
+
+int mcode_store_unloaded_settled_count(const mcode_store *store) {
+    if (!store || store->total_settled_threads <= 0) return 0;
+    int loaded_persisted = 0;
+    for (int i = 0; i < store->thread_count; ++i) {
+        const mcode_thread *t = &store->threads[i];
+        if (t->is_draft || !t->in_db) continue;
+        if (t->db_state == MCODE_THREAD_SETTLED) ++loaded_persisted;
+    }
+    int rem = store->total_settled_threads - loaded_persisted;
+    return rem > 0 ? rem : 0;
+}
+
+int mcode_store_load_more_project_threads(mcode_store *store, const char *project_id, int page_size) {
+    if (!store || !store->db || !project_id || !project_id[0]) return 0;
+    if (page_size <= 0) page_size = MCODE_THREADS_PAGE_SIZE;
+    mcode_project *p = mcode_store_find_project(store, project_id);
+    if (!p || p->open_cursor_exhausted) return 0;
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(
+            store->db,
+            THREAD_HEADER_SELECT_COLS
+            " WHERE project_id = ?1 AND state != 2 AND position < ?2"
+            " ORDER BY position DESC LIMIT ?3;",
+            -1, &st, NULL) != SQLITE_OK) {
+        return 0;
+    }
+
+    int added = 0;
+    while (added < page_size && !p->open_cursor_exhausted) {
+        int batch_limit = page_size - added;
+        if (batch_limit < 16) batch_limit = 16;
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+        sqlite3_bind_text(st, 1, project_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 2, (sqlite3_int64)p->open_cursor_pos);
+        sqlite3_bind_int(st, 3, batch_limit);
+
+        int fetched = 0;
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            ++fetched;
+            int64_t pos = (int64_t)sqlite3_column_int64(st, 1);
+            if (pos < p->open_cursor_pos) p->open_cursor_pos = pos;
+            const char *tid = col_text_or(st, 0, "");
+            if (!tid[0] || mcode_store_find_thread(store, tid) ||
+                id_list_contains(store->deleted_thread_ids, store->deleted_thread_count, tid)) {
+                continue;
+            }
+            mcode_thread row;
+            unpack_thread_header_stmt(st, &row);
+            if (insert_thread_sorted(store, &row)) {
+                ++added;
+            } else {
+                mcode_thread_free(&row);
+                p->open_cursor_exhausted = true;
+                break;
+            }
+        }
+        if (fetched < batch_limit) p->open_cursor_exhausted = true;
+    }
+    sqlite3_finalize(st);
+    if (added > 0) store->revision++;
+    return added;
+}
+
+int mcode_store_load_more_settled_threads(mcode_store *store, int page_size) {
+    if (!store || !store->db || store->settled_cursor_exhausted) return 0;
+    if (page_size <= 0) page_size = MCODE_THREADS_PAGE_SIZE;
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(
+            store->db,
+            THREAD_HEADER_SELECT_COLS
+            " WHERE state = 2 AND position < ?1"
+            " ORDER BY position DESC LIMIT ?2;",
+            -1, &st, NULL) != SQLITE_OK) {
+        return 0;
+    }
+
+    int added = 0;
+    while (added < page_size && !store->settled_cursor_exhausted) {
+        int batch_limit = page_size - added;
+        if (batch_limit < 16) batch_limit = 16;
+        sqlite3_reset(st);
+        sqlite3_clear_bindings(st);
+        sqlite3_bind_int64(st, 1, (sqlite3_int64)store->settled_cursor_pos);
+        sqlite3_bind_int(st, 2, batch_limit);
+
+        int fetched = 0;
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            ++fetched;
+            int64_t pos = (int64_t)sqlite3_column_int64(st, 1);
+            if (pos < store->settled_cursor_pos) store->settled_cursor_pos = pos;
+            const char *tid = col_text_or(st, 0, "");
+            const char *pid = col_text_or(st, 2, "");
+            if (!tid[0] || mcode_store_find_thread(store, tid) ||
+                id_list_contains(store->deleted_thread_ids, store->deleted_thread_count, tid) ||
+                id_list_contains(store->deleted_project_ids, store->deleted_project_count, pid)) {
+                continue;
+            }
+            mcode_thread row;
+            unpack_thread_header_stmt(st, &row);
+            if (insert_thread_sorted(store, &row)) {
+                ++added;
+            } else {
+                mcode_thread_free(&row);
+                store->settled_cursor_exhausted = true;
+                break;
+            }
+        }
+        if (fetched < batch_limit) store->settled_cursor_exhausted = true;
+    }
+    sqlite3_finalize(st);
+    if (added > 0) store->revision++;
+    return added;
+}
+
+static bool build_fts5_query(const char *raw, mcode_str *out) {
+    if (!raw || !out) return false;
+    mcode_str_clear(out);
+    const char *p = raw;
+    int tokens = 0;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (!*p) break;
+        const char *start = p;
+        bool has_word_char = false;
+        while (*p && !isspace((unsigned char)*p)) {
+            unsigned char c = (unsigned char)*p;
+            if (isalnum(c) || c >= 0x80) has_word_char = true;
+            ++p;
+        }
+        if (!has_word_char) continue;
+        if (tokens > 0) mcode_str_append_cstr(out, " ");
+        mcode_str_append_cstr(out, "\"");
+        for (const char *q = start; q < p; ++q) {
+            unsigned char c = (unsigned char)*q;
+            if (c < 0x20) continue;
+            if (c == '"') mcode_str_append_cstr(out, "\"\"");
+            else mcode_str_append(out, q, 1);
+        }
+        mcode_str_append_cstr(out, "\"*");
+        ++tokens;
+    }
+    return tokens > 0;
+}
+
+int mcode_store_search_threads(mcode_store *store, const char *query,
+                               char (*out_ids)[MCODE_ID_MAX], int max_out) {
+    if (!store || !query || !query[0] || !out_ids || max_out <= 0) return 0;
+    int count = 0;
+
+    if (store->db) {
+        mcode_str fts_q;
+        mcode_str_init(&fts_q);
+        if (build_fts5_query(query, &fts_q)) {
+            sqlite3_stmt *st = NULL;
+            if (sqlite3_prepare_v2(
+                    store->db,
+                    "SELECT t.id, t.project_id"
+                    " FROM thread_fts f"
+                    " JOIN threads t ON t.id = f.thread_id"
+                    " WHERE thread_fts MATCH ?1"
+                    " ORDER BY t.position DESC"
+                    " LIMIT ?2;",
+                    -1, &st, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(st, 1, mcode_str_cstr(&fts_q), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(st, 2, max_out);
+                while (count < max_out && sqlite3_step(st) == SQLITE_ROW) {
+                    const char *tid = col_text_or(st, 0, "");
+                    const char *pid = col_text_or(st, 1, "");
+                    if (!tid[0]) continue;
+                    if (id_list_contains(store->deleted_thread_ids, store->deleted_thread_count, tid)) continue;
+                    if (id_list_contains(store->deleted_project_ids, store->deleted_project_count, pid)) continue;
+                    if (id_list_contains(out_ids, count, tid)) continue;
+                    if (mcode_store_find_or_load_thread(store, tid)) {
+                        snprintf(out_ids[count++], MCODE_ID_MAX, "%s", tid);
+                    }
+                }
+                sqlite3_finalize(st);
+            }
+        }
+        mcode_str_free(&fts_q);
+    }
+
+    /* Supplement with unsaved/dirty in-memory threads and mid-word metadata matches. */
+    for (int i = store->thread_count - 1; i >= 0 && count < max_out; --i) {
+        const mcode_thread *t = &store->threads[i];
+        if (t->is_draft) continue;
+        if (id_list_contains(out_ids, count, t->id)) continue;
+        const mcode_project *p = find_project_const(store, t->project_id);
+        bool matched = contains_icase(t->title, query) ||
+                       (t->branch[0] && contains_icase(t->branch, query)) ||
+                       (p && contains_icase(p->name, query));
+        if (!matched && (!t->in_db || t->turns_dirty) && t->turns_loaded) {
+            for (int ti = 0; ti < t->turn_count && !matched; ++ti) {
+                const mcode_turn *tr = &t->turns[ti];
+                if (tr->prompt.len > 0 && contains_icase(mcode_str_cstr(&tr->prompt), query)) {
+                    matched = true;
+                    break;
+                }
+                for (int bi = 0; bi < tr->block_count; ++bi) {
+                    if (tr->blocks[bi].kind == MCODE_BLOCK_TEXT &&
+                        tr->blocks[bi].text.len > 0 &&
+                        contains_icase(mcode_str_cstr(&tr->blocks[bi].text), query)) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (matched) {
+            snprintf(out_ids[count++], MCODE_ID_MAX, "%s", t->id);
+        }
+    }
+    return count;
+}
+
+static void add_usage_row(mcode_usage_row *dst, int64_t in_tok, int64_t out_tok,
+                          int64_t cached_tok, double cost, double dur, int turns, int threads) {
+    dst->input_tokens += in_tok;
+    dst->output_tokens += out_tok;
+    dst->cached_tokens += cached_tok;
+    dst->cost_usd += cost;
+    if (dur > 0.0) dst->duration_sec += dur;
+    dst->turns += turns;
+    dst->threads += threads;
+}
+
+bool mcode_store_query_usage_totals(mcode_store *store, int64_t today_start,
+                                    int64_t week_start, mcode_usage_totals *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (!store) return false;
+
+    if (store->db) {
+        sqlite3 *db = store->db;
+        sqlite3_stmt *st_skip = NULL;
+        sqlite3_stmt *st_skip_proj = NULL;
+        sqlite3_stmt *st_agg = NULL;
+        if (exec_sql(db, "CREATE TEMP TABLE IF NOT EXISTS _skip_usage_threads (id TEXT PRIMARY KEY);"
+                         "DELETE FROM _skip_usage_threads;") &&
+            sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO _skip_usage_threads (id) VALUES (?1);",
+                               -1, &st_skip, NULL) == SQLITE_OK &&
+            sqlite3_prepare_v2(
+                db,
+                "INSERT OR IGNORE INTO _skip_usage_threads (id)"
+                " SELECT id FROM threads WHERE project_id = ?1;",
+                -1, &st_skip_proj, NULL) == SQLITE_OK) {
+            for (int i = 0; i < store->deleted_thread_count; ++i) {
+                sqlite3_reset(st_skip);
+                sqlite3_bind_text(st_skip, 1, store->deleted_thread_ids[i], -1, SQLITE_TRANSIENT);
+                (void)sqlite3_step(st_skip);
+            }
+            for (int i = 0; i < store->deleted_project_count; ++i) {
+                sqlite3_reset(st_skip_proj);
+                sqlite3_bind_text(st_skip_proj, 1, store->deleted_project_ids[i], -1, SQLITE_TRANSIENT);
+                (void)sqlite3_step(st_skip_proj);
+            }
+            for (int i = 0; i < store->thread_count; ++i) {
+                const mcode_thread *t = &store->threads[i];
+                if (t->in_db && t->turns_dirty) {
+                    sqlite3_reset(st_skip);
+                    sqlite3_bind_text(st_skip, 1, t->id, -1, SQLITE_TRANSIENT);
+                    (void)sqlite3_step(st_skip);
+                }
+            }
+
+            const char *agg_sql =
+                "SELECT th.agent,"
+                " COALESCE(SUM(tr.input_tokens), 0),"
+                " COALESCE(SUM(tr.output_tokens), 0),"
+                " COALESCE(SUM(tr.cached_tokens), 0),"
+                " COALESCE(SUM(tr.cost_usd), 0.0),"
+                " COALESCE(SUM(CASE WHEN tr.duration_sec > 0 THEN tr.duration_sec ELSE 0 END), 0.0),"
+                " COUNT(*),"
+                " COUNT(DISTINCT tr.thread_id),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?2 THEN tr.input_tokens ELSE 0 END), 0),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?2 THEN tr.output_tokens ELSE 0 END), 0),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?2 THEN tr.cached_tokens ELSE 0 END), 0),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?2 THEN tr.cost_usd ELSE 0.0 END), 0.0),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?2 AND tr.duration_sec > 0 THEN tr.duration_sec ELSE 0 END), 0.0),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?2 THEN 1 ELSE 0 END), 0),"
+                " COUNT(DISTINCT CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?2 THEN tr.thread_id END),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?1 THEN tr.input_tokens ELSE 0 END), 0),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?1 THEN tr.output_tokens ELSE 0 END), 0),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?1 THEN tr.cached_tokens ELSE 0 END), 0),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?1 THEN tr.cost_usd ELSE 0.0 END), 0.0),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?1 AND tr.duration_sec > 0 THEN tr.duration_sec ELSE 0 END), 0.0),"
+                " COALESCE(SUM(CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?1 THEN 1 ELSE 0 END), 0),"
+                " COUNT(DISTINCT CASE WHEN (CASE WHEN tr.created_at > 0 THEN tr.created_at ELSE th.updated_at END) >= ?1 THEN tr.thread_id END)"
+                " FROM turns tr"
+                " JOIN threads th ON th.id = tr.thread_id"
+                " WHERE tr.thread_id NOT IN (SELECT id FROM _skip_usage_threads)"
+                " GROUP BY th.agent;";
+
+            if (sqlite3_prepare_v2(db, agg_sql, -1, &st_agg, NULL) == SQLITE_OK) {
+                sqlite3_bind_int64(st_agg, 1, (sqlite3_int64)today_start);
+                sqlite3_bind_int64(st_agg, 2, (sqlite3_int64)week_start);
+                while (sqlite3_step(st_agg) == SQLITE_ROW) {
+                    int ag = sqlite3_column_int(st_agg, 0);
+                    if (ag < 0 || ag >= APP_AGENT_COUNT) ag = 0;
+                    static const int scope_order[3] = { 2, 1, 0 }; /* All, 7d, Today */
+                    for (int k = 0; k < 3; ++k) {
+                        int base = 1 + k * 7;
+                        int s = scope_order[k];
+                        int64_t in_t = (int64_t)sqlite3_column_int64(st_agg, base + 0);
+                        int64_t out_t = (int64_t)sqlite3_column_int64(st_agg, base + 1);
+                        int64_t c_t = (int64_t)sqlite3_column_int64(st_agg, base + 2);
+                        double cost = sqlite3_column_double(st_agg, base + 3);
+                        double dur = sqlite3_column_double(st_agg, base + 4);
+                        int turns = sqlite3_column_int(st_agg, base + 5);
+                        int thrs = sqlite3_column_int(st_agg, base + 6);
+                        add_usage_row(&out->scopes[s].total, in_t, out_t, c_t, cost, dur, turns, thrs);
+                        add_usage_row(&out->scopes[s].by_agent[ag], in_t, out_t, c_t, cost, dur, turns, thrs);
+                    }
+                }
+            }
+        }
+        sqlite3_finalize(st_agg);
+        sqlite3_finalize(st_skip_proj);
+        sqlite3_finalize(st_skip);
+        (void)sqlite3_exec(db, "DELETE FROM _skip_usage_threads;", NULL, NULL, NULL);
+    }
+
+    /* Include unsaved / live-dirty in-memory threads */
+    for (int i = 0; i < store->thread_count; ++i) {
+        const mcode_thread *t = &store->threads[i];
+        if (store->db && t->in_db && !t->turns_dirty) continue;
+        if (!t->turns_loaded) continue;
+        int ag = (int)t->agent;
+        if (ag < 0 || ag >= APP_AGENT_COUNT) ag = 0;
+        bool in_scope[3] = { false, false, false };
+        for (int ti = 0; ti < t->turn_count; ++ti) {
+            const mcode_turn *tr = &t->turns[ti];
+            int64_t ts = tr->created_at > 0 ? tr->created_at : t->updated_at;
+            add_usage_row(&out->scopes[2].total, tr->input_tokens, tr->output_tokens,
+                          tr->cached_tokens, tr->cost_usd, tr->duration_sec, 1, 0);
+            add_usage_row(&out->scopes[2].by_agent[ag], tr->input_tokens, tr->output_tokens,
+                          tr->cached_tokens, tr->cost_usd, tr->duration_sec, 1, 0);
+            in_scope[2] = true;
+            if (ts >= week_start) {
+                add_usage_row(&out->scopes[1].total, tr->input_tokens, tr->output_tokens,
+                              tr->cached_tokens, tr->cost_usd, tr->duration_sec, 1, 0);
+                add_usage_row(&out->scopes[1].by_agent[ag], tr->input_tokens, tr->output_tokens,
+                              tr->cached_tokens, tr->cost_usd, tr->duration_sec, 1, 0);
+                in_scope[1] = true;
+            }
+            if (ts >= today_start) {
+                add_usage_row(&out->scopes[0].total, tr->input_tokens, tr->output_tokens,
+                              tr->cached_tokens, tr->cost_usd, tr->duration_sec, 1, 0);
+                add_usage_row(&out->scopes[0].by_agent[ag], tr->input_tokens, tr->output_tokens,
+                              tr->cached_tokens, tr->cost_usd, tr->duration_sec, 1, 0);
+                in_scope[0] = true;
+            }
+        }
+        for (int s = 0; s < 3; ++s) {
+            if (in_scope[s]) {
+                out->scopes[s].total.threads += 1;
+                out->scopes[s].by_agent[ag].threads += 1;
+            }
+        }
+    }
+    return true;
+}
+
+static bool load_store_from_db(mcode_store *store, const char *path) {
+    bool readonly = false;
+    sqlite3 *db = open_store_db(path, false, &readonly);
+    if (!db) return false;
+
+    mcode_store tmp;
+    mcode_store_init(&tmp);
+
+    sqlite3_stmt *st_app = NULL;
+    sqlite3_stmt *st_proj = NULL;
+    sqlite3_stmt *st_max = NULL;
+    sqlite3_stmt *st_proj_thr = NULL;
+    sqlite3_stmt *st_settled = NULL;
+    sqlite3_stmt *st_orphan = NULL;
+    sqlite3_stmt *st_sel = NULL;
+    bool in_tx = false;
+    bool ok = false;
+
+    if (!exec_sql(db, "BEGIN DEFERRED;")) goto cleanup;
+    in_tx = true;
+
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT selected_project_id, selected_thread_id, default_project_dir,"
+            " sidebar_ratio, diff_ratio, right_split_ratio, terminal_ratio,"
+            " show_sidebar, show_diff_panel, show_terminal_panel,"
+            " diff_inline_mode, settled_expanded, changes_expanded, files_expanded"
+            " FROM app_state WHERE id = 1;",
+            -1, &st_app, NULL) != SQLITE_OK) {
+        app_log_error("SQLite prepare app_state failed: %s", sqlite3_errmsg(db));
+        goto cleanup;
+    }
+    int rc = sqlite3_step(st_app);
+    if (rc == SQLITE_ROW) {
+        snprintf(tmp.selected_project_id, sizeof tmp.selected_project_id, "%s",
+                 col_text_or(st_app, 0, ""));
+        snprintf(tmp.selected_thread_id, sizeof tmp.selected_thread_id, "%s",
+                 col_text_or(st_app, 1, ""));
+        mcode_normalize_path(tmp.default_project_dir, sizeof tmp.default_project_dir,
+                             col_text_or(st_app, 2, ""));
+        float sr = (float)sqlite3_column_double(st_app, 3);
+        float dr = (float)sqlite3_column_double(st_app, 4);
+        float rsr = (float)sqlite3_column_double(st_app, 5);
+        float tr = (float)sqlite3_column_double(st_app, 6);
+        if (sr >= 0.10f && sr <= 0.45f) tmp.sidebar_ratio = sr;
+        if (dr >= 0.30f && dr <= 0.88f) tmp.diff_ratio = dr;
+        if (rsr >= 0.12f && rsr <= 0.88f) tmp.right_split_ratio = rsr;
+        if (tr >= 0.35f && tr <= 0.88f) tmp.terminal_ratio = tr;
+        tmp.show_sidebar = (sqlite3_column_int(st_app, 7) != 0);
+        tmp.show_diff_panel = (sqlite3_column_int(st_app, 8) != 0);
+        tmp.show_terminal_panel = (sqlite3_column_int(st_app, 9) != 0);
+        tmp.diff_inline_mode = (sqlite3_column_int(st_app, 10) != 0);
+        tmp.settled_expanded = (sqlite3_column_int(st_app, 11) != 0);
+        tmp.changes_expanded = (sqlite3_column_int(st_app, 12) != 0);
+        tmp.files_expanded = (sqlite3_column_int(st_app, 13) != 0);
+    } else if (rc != SQLITE_DONE) {
+        app_log_error("SQLite read app_state failed: %s", sqlite3_errmsg(db));
+        goto cleanup;
+    }
+
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT id, name, path, default_branch, remote_url, is_git_repo,"
+            " collapsed, custom_instructions, env_vars, mcp_config_path, actions_json"
+            " FROM projects ORDER BY position ASC;",
+            -1, &st_proj, NULL) != SQLITE_OK) {
+        app_log_error("SQLite prepare projects failed: %s", sqlite3_errmsg(db));
+        goto cleanup;
+    }
+    while ((rc = sqlite3_step(st_proj)) == SQLITE_ROW) {
+        const char *ppath = col_text_or(st_proj, 2, "");
+        if (!ppath[0]) continue;
+        if (tmp.project_count >= tmp.project_cap) {
+            int nc = tmp.project_cap ? tmp.project_cap * 2 : 8;
+            mcode_project *grown = realloc(tmp.projects, (size_t)nc * sizeof *grown);
+            if (!grown) goto cleanup;
+            tmp.projects = grown;
+            tmp.project_cap = nc;
+        }
+        mcode_project *p = &tmp.projects[tmp.project_count++];
+        memset(p, 0, sizeof *p);
+        snprintf(p->id, sizeof p->id, "%s", col_text_or(st_proj, 0, ""));
+        if (!p->id[0]) mcode_gen_id(p->id, sizeof p->id, "proj");
+        snprintf(p->name, sizeof p->name, "%s", col_text_or(st_proj, 1, "Project"));
+        mcode_normalize_path(p->path, sizeof p->path, ppath);
+        snprintf(p->default_branch, sizeof p->default_branch, "%s", col_text_or(st_proj, 3, ""));
+        snprintf(p->remote_url, sizeof p->remote_url, "%s", col_text_or(st_proj, 4, ""));
+        p->is_git_repo = (sqlite3_column_int(st_proj, 5) != 0);
+        p->collapsed = (sqlite3_column_int(st_proj, 6) != 0);
+        snprintf(p->custom_instructions, sizeof p->custom_instructions, "%s",
+                 col_text_or(st_proj, 7, ""));
+        snprintf(p->env_vars, sizeof p->env_vars, "%s", col_text_or(st_proj, 8, ""));
+        snprintf(p->mcp_config_path, sizeof p->mcp_config_path, "%s",
+                 col_text_or(st_proj, 9, ""));
+        p->open_cursor_pos = INT64_MAX;
+        p->open_cursor_exhausted = true;
+        yyjson_doc *adoc = NULL;
+        yyjson_val *aarr = parse_json_str_arr(col_text_or(st_proj, 10, "[]"), &adoc);
+        if (aarr) load_actions_from_arr(p, aarr);
+        if (adoc) yyjson_doc_free(adoc);
+    }
+    if (rc != SQLITE_DONE) {
+        app_log_error("SQLite read projects failed: %s", sqlite3_errmsg(db));
+        goto cleanup;
+    }
+
+    if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(position), -1) + 1 FROM threads;",
+                           -1, &st_max, NULL) != SQLITE_OK) {
+        goto cleanup;
+    }
+    if (sqlite3_step(st_max) == SQLITE_ROW) {
+        tmp.next_thread_pos = (int64_t)sqlite3_column_int64(st_max, 0);
+    }
+
+    if (!refresh_db_counts(&tmp, db)) goto cleanup;
+
+    /* Load only page 1 of open thread headers per project */
+    if (sqlite3_prepare_v2(
+            db,
+            THREAD_HEADER_SELECT_COLS
+            " WHERE project_id = ?1 AND state != 2 ORDER BY position DESC LIMIT ?2;",
+            -1, &st_proj_thr, NULL) != SQLITE_OK) {
+        goto cleanup;
+    }
+    for (int pi = 0; pi < tmp.project_count; ++pi) {
+        mcode_project *p = &tmp.projects[pi];
+        sqlite3_reset(st_proj_thr);
+        sqlite3_clear_bindings(st_proj_thr);
+        sqlite3_bind_text(st_proj_thr, 1, p->id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st_proj_thr, 2, MCODE_THREADS_PAGE_SIZE);
+        int fetched = 0;
+        int64_t oldest_pos = INT64_MAX;
+        while ((rc = sqlite3_step(st_proj_thr)) == SQLITE_ROW) {
+            ++fetched;
+            mcode_thread row;
+            unpack_thread_header_stmt(st_proj_thr, &row);
+            if (row.position < oldest_pos) oldest_pos = row.position;
+            if (!mcode_store_find_thread(&tmp, row.id)) {
+                if (!insert_thread_sorted(&tmp, &row)) {
+                    mcode_thread_free(&row);
+                    goto cleanup;
+                }
+            } else {
+                mcode_thread_free(&row);
+            }
+        }
+        if (rc != SQLITE_DONE) goto cleanup;
+        p->open_cursor_pos = oldest_pos;
+        p->open_cursor_exhausted = (fetched < MCODE_THREADS_PAGE_SIZE);
+    }
+
+    /* Load only page 1 of settled thread headers */
+    if (sqlite3_prepare_v2(
+            db,
+            THREAD_HEADER_SELECT_COLS
+            " WHERE state = 2 ORDER BY position DESC LIMIT ?1;",
+            -1, &st_settled, NULL) != SQLITE_OK) {
+        goto cleanup;
+    }
+    sqlite3_bind_int(st_settled, 1, MCODE_THREADS_PAGE_SIZE);
+    {
+        int fetched = 0;
+        int64_t oldest_pos = INT64_MAX;
+        while ((rc = sqlite3_step(st_settled)) == SQLITE_ROW) {
+            ++fetched;
+            mcode_thread row;
+            unpack_thread_header_stmt(st_settled, &row);
+            if (row.position < oldest_pos) oldest_pos = row.position;
+            if (!mcode_store_find_thread(&tmp, row.id)) {
+                if (!insert_thread_sorted(&tmp, &row)) {
+                    mcode_thread_free(&row);
+                    goto cleanup;
+                }
+            } else {
+                mcode_thread_free(&row);
+            }
+        }
+        if (rc != SQLITE_DONE) goto cleanup;
+        tmp.settled_cursor_pos = oldest_pos;
+        tmp.settled_cursor_exhausted = (fetched < MCODE_THREADS_PAGE_SIZE);
+    }
+
+    /* Load page 1 of orphan non-settled threads (defensive fallback) */
+    if (sqlite3_prepare_v2(
+            db,
+            THREAD_HEADER_SELECT_COLS
+            " WHERE state != 2 AND project_id NOT IN (SELECT id FROM projects)"
+            " ORDER BY position DESC LIMIT ?1;",
+            -1, &st_orphan, NULL) != SQLITE_OK) {
+        goto cleanup;
+    }
+    sqlite3_bind_int(st_orphan, 1, MCODE_THREADS_PAGE_SIZE);
+    while ((rc = sqlite3_step(st_orphan)) == SQLITE_ROW) {
+        mcode_thread row;
+        unpack_thread_header_stmt(st_orphan, &row);
+        if (!mcode_store_find_thread(&tmp, row.id)) {
+            if (!insert_thread_sorted(&tmp, &row)) {
+                mcode_thread_free(&row);
+                goto cleanup;
+            }
+        } else {
+            mcode_thread_free(&row);
+        }
+    }
+    if (rc != SQLITE_DONE) goto cleanup;
+
+    /* Ensure the currently selected thread header is loaded even if outside page 1 */
+    if (tmp.selected_thread_id[0] && !mcode_store_find_thread(&tmp, tmp.selected_thread_id)) {
+        if (sqlite3_prepare_v2(db, THREAD_HEADER_SELECT_COLS " WHERE id = ?1;",
+                               -1, &st_sel, NULL) != SQLITE_OK) {
+            goto cleanup;
+        }
+        sqlite3_bind_text(st_sel, 1, tmp.selected_thread_id, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st_sel) == SQLITE_ROW) {
+            mcode_thread row;
+            unpack_thread_header_stmt(st_sel, &row);
+            if (!insert_thread_sorted(&tmp, &row)) {
+                mcode_thread_free(&row);
+                goto cleanup;
+            }
+        }
+    }
+
+    /* Hydrate turns eagerly ONLY for the selected thread so startup is O(1) */
+    mcode_thread *sel = mcode_store_find_thread(&tmp, tmp.selected_thread_id);
+    if (sel) {
+        if (!hydrate_thread_turns_from_db(db, sel)) goto cleanup;
+        sel->last_turn_access_seq = ++tmp.turn_access_seq;
+    }
+
+    if (!exec_sql(db, "COMMIT;")) goto cleanup;
+    in_tx = false;
+    ok = true;
+
+cleanup:
+    sqlite3_finalize(st_app);
+    sqlite3_finalize(st_proj);
+    sqlite3_finalize(st_max);
+    sqlite3_finalize(st_proj_thr);
+    sqlite3_finalize(st_settled);
+    sqlite3_finalize(st_orphan);
+    sqlite3_finalize(st_sel);
+    if (in_tx) (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    if (ok) {
+        mcode_store_free(store);
+        *store = tmp;
+        if (!readonly) {
+            store->db = db;
+            snprintf(store->db_path, sizeof store->db_path, "%s", path);
+        } else {
+            sqlite3_close(db);
+        }
+        store->revision++;
+    } else {
+        mcode_store_free(&tmp);
+        sqlite3_close(db);
+    }
+    return ok;
 }
 
 bool mcode_store_load(mcode_store *store, const char *path) {
     if (!store || !path || !path[0]) return false;
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    yyjson_doc *doc = yyjson_read_fp(f, YYJSON_READ_ALLOW_BOM, NULL, NULL);
-    fclose(f);
-    if (!doc) return false;
 
-    yyjson_val *root = yyjson_doc_get_root(doc);
-    if (!yyjson_is_obj(root)) {
-        yyjson_doc_free(doc);
+    bool exists = false, is_dir = false;
+    int64_t size = 0;
+    path_stat_info(path, &exists, &is_dir, &size);
+    if (is_dir) {
+        app_log_error("Mcode state path is a directory: %s", path);
         return false;
     }
-
-    mcode_store_free(store);
-    mcode_store_init(store);
-
-    snprintf(store->selected_project_id, sizeof store->selected_project_id, "%s",
-             jstr_or(root, "selected_project_id", ""));
-    snprintf(store->selected_thread_id, sizeof store->selected_thread_id, "%s",
-             jstr_or(root, "selected_thread_id", ""));
-    mcode_normalize_path(store->default_project_dir, sizeof store->default_project_dir,
-                         jstr_or(root, "default_project_dir", ""));
-
-    yyjson_val *layout = yyjson_obj_get(root, "layout");
-    if (yyjson_is_obj(layout)) {
-        float sr = (float)jnum_or(layout, "sidebar_ratio", store->sidebar_ratio);
-        float dr = (float)jnum_or(layout, "diff_ratio", store->diff_ratio);
-        float rsr = (float)jnum_or(layout, "right_split_ratio", store->right_split_ratio);
-        float tr = (float)jnum_or(layout, "terminal_ratio", store->terminal_ratio);
-        if (sr >= 0.10f && sr <= 0.45f) store->sidebar_ratio = sr;
-        if (dr >= 0.30f && dr <= 0.88f) store->diff_ratio = dr;
-        if (rsr >= 0.12f && rsr <= 0.88f) store->right_split_ratio = rsr;
-        if (tr >= 0.35f && tr <= 0.88f) store->terminal_ratio = tr;
-        store->show_sidebar = jbool_or(layout, "show_sidebar", store->show_sidebar);
-        store->show_diff_panel = jbool_or(layout, "show_diff_panel", store->show_diff_panel);
-        store->show_terminal_panel = jbool_or(layout, "show_terminal_panel", store->show_terminal_panel);
-        store->diff_inline_mode = jbool_or(layout, "diff_inline_mode", store->diff_inline_mode);
-        store->settled_expanded = jbool_or(layout, "settled_expanded", store->settled_expanded);
-        store->changes_expanded = jbool_or(layout, "changes_expanded", store->changes_expanded);
-        store->files_expanded = jbool_or(layout, "files_expanded", store->files_expanded);
-    }
-
-    yyjson_val *projects = yyjson_obj_get(root, "projects");
-    if (yyjson_is_arr(projects)) {
-        size_t i, max;
-        yyjson_val *pv;
-        yyjson_arr_foreach(projects, i, max, pv) {
-            if (!yyjson_is_obj(pv)) continue;
-            const char *ppath = jstr_or(pv, "path", "");
-            if (!ppath[0]) continue;
-            if (store->project_count >= store->project_cap) {
-                int nc = store->project_cap ? store->project_cap * 2 : 8;
-                mcode_project *grown = realloc(store->projects, (size_t)nc * sizeof *grown);
-                if (!grown) break;
-                store->projects = grown;
-                store->project_cap = nc;
-            }
-            mcode_project *p = &store->projects[store->project_count++];
-            memset(p, 0, sizeof *p);
-            snprintf(p->id, sizeof p->id, "%s", jstr_or(pv, "id", ""));
-            if (!p->id[0]) mcode_gen_id(p->id, sizeof p->id, "proj");
-            snprintf(p->name, sizeof p->name, "%s", jstr_or(pv, "name", "Project"));
-            mcode_normalize_path(p->path, sizeof p->path, ppath);
-            snprintf(p->default_branch, sizeof p->default_branch, "%s", jstr_or(pv, "default_branch", ""));
-            snprintf(p->remote_url, sizeof p->remote_url, "%s", jstr_or(pv, "remote_url", ""));
-            p->is_git_repo = jbool_or(pv, "is_git_repo", false);
-            p->collapsed = jbool_or(pv, "collapsed", false);
-            snprintf(p->custom_instructions, sizeof p->custom_instructions, "%s",
-                     jstr_or(pv, "custom_instructions", ""));
-            snprintf(p->env_vars, sizeof p->env_vars, "%s", jstr_or(pv, "env_vars", ""));
-            snprintf(p->mcp_config_path, sizeof p->mcp_config_path, "%s",
-                     jstr_or(pv, "mcp_config_path", ""));
-
-            yyjson_val *acts = yyjson_obj_get(pv, "actions");
-            if (yyjson_is_arr(acts)) {
-                size_t j, jmax;
-                yyjson_val *av;
-                yyjson_arr_foreach(acts, j, jmax, av) {
-                    if (p->action_count >= MCODE_MAX_QUICK_ACTIONS || !yyjson_is_obj(av)) break;
-                    mcode_quick_action *a = &p->actions[p->action_count++];
-                    snprintf(a->name, sizeof a->name, "%s", jstr_or(av, "name", "Action"));
-                    snprintf(a->command, sizeof a->command, "%s", jstr_or(av, "command", ""));
-                }
-            }
-        }
-    }
-
-    yyjson_val *threads = yyjson_obj_get(root, "threads");
-    if (yyjson_is_arr(threads)) {
-        size_t i, max;
-        yyjson_val *tv;
-        yyjson_arr_foreach(threads, i, max, tv) {
-            if (!yyjson_is_obj(tv)) continue;
-            if (store->thread_count >= store->thread_cap) {
-                int nc = store->thread_cap ? store->thread_cap * 2 : 16;
-                mcode_thread *grown = realloc(store->threads, (size_t)nc * sizeof *grown);
-                if (!grown) break;
-                store->threads = grown;
-                store->thread_cap = nc;
-            }
-            mcode_thread *t = &store->threads[store->thread_count++];
-            memset(t, 0, sizeof *t);
-            snprintf(t->id, sizeof t->id, "%s", jstr_or(tv, "id", ""));
-            if (!t->id[0]) mcode_gen_id(t->id, sizeof t->id, "thr");
-            snprintf(t->project_id, sizeof t->project_id, "%s", jstr_or(tv, "project_id", ""));
-            snprintf(t->title, sizeof t->title, "%s", jstr_or(tv, "title", "Thread"));
-            int ag = jint_or(tv, "agent", APP_AGENT_CLAUDE);
-            if (ag < 0 || ag >= APP_AGENT_COUNT) ag = APP_AGENT_CLAUDE;
-            t->agent = (app_agent_kind)ag;
-            snprintf(t->model, sizeof t->model, "%s", jstr_or(tv, "model", ""));
-            snprintf(t->reasoning_effort, sizeof t->reasoning_effort, "%s",
-                     jstr_or(tv, "reasoning_effort", ""));
-            const char *spd = jstr_or(tv, "speed_mode", "");
-            if (strcmp(spd, "fast") == 0) t->speed_mode = MCODE_SPEED_FAST;
-            else if (strcmp(spd, "standard") == 0) t->speed_mode = MCODE_SPEED_STANDARD;
-            else t->speed_mode = MCODE_SPEED_DEFAULT;
-            t->auto_approve = jbool_or(tv, "auto_approve", false);
-            const char *pm = jstr_or(tv, "permission_mode", "");
-            if (strcmp(pm, "supervised") == 0) {
-                t->perm_mode = MCODE_PERM_SUPERVISED;
-                t->auto_approve = false;
-            } else if (strcmp(pm, "accept_edits") == 0) {
-                t->perm_mode = MCODE_PERM_ACCEPT_EDITS;
-                t->auto_approve = false;
-            } else if (strcmp(pm, "full_access") == 0) {
-                t->perm_mode = MCODE_PERM_FULL_ACCESS;
-                t->auto_approve = true;
-            } else if (strcmp(pm, "plan") == 0) {
-                t->perm_mode = MCODE_PERM_PLAN;
-                t->auto_approve = false;
-            } else {
-                t->perm_mode = t->auto_approve ? MCODE_PERM_FULL_ACCESS : MCODE_PERM_ACCEPT_EDITS;
-            }
-            mcode_normalize_path(t->workdir, sizeof t->workdir, jstr_or(tv, "workdir", ""));
-            snprintf(t->branch, sizeof t->branch, "%s", jstr_or(tv, "branch", ""));
-            t->is_worktree = jbool_or(tv, "is_worktree", false);
-            mcode_normalize_path(t->worktree_base, sizeof t->worktree_base,
-                                 jstr_or(tv, "worktree_base", ""));
-            snprintf(t->session_id, sizeof t->session_id, "%s", jstr_or(tv, "session_id", ""));
-            int st = jint_or(tv, "state", MCODE_THREAD_ACTIVE);
-            if (st < MCODE_THREAD_ACTIVE || st > MCODE_THREAD_SETTLED) st = MCODE_THREAD_ACTIVE;
-            t->state = (mcode_thread_state)st;
-            t->created_at = (int64_t)jnum_or(tv, "created_at", 0);
-            t->updated_at = (int64_t)jnum_or(tv, "updated_at", 0);
-            t->selected_diff_file = -1;
-            yyjson_val *sy_val = yyjson_obj_get(tv, "scroll_y");
-            if (yyjson_is_num(sy_val)) {
-                double sy = yyjson_get_num(sy_val);
-                if (isfinite(sy) && sy >= 0.0) {
-                    t->scroll_y = (float)sy;
-                    t->has_scroll_y = true;
-                }
-            }
-            t->scroll_at_bottom = jbool_or(tv, "scroll_at_bottom", false);
-            if (t->scroll_at_bottom) {
-                t->has_scroll_y = true;
-            }
-
-            yyjson_val *turns = yyjson_obj_get(tv, "turns");
-            if (yyjson_is_arr(turns)) {
-                /* Legacy v1 inline turns: load and mark dirty to migrate to per-thread file. */
-                load_turns_from_arr(t, turns);
-                t->turns_dirty = true;
-            } else {
-                load_thread_turns_file(path, t);
-                t->turns_dirty = false;
-            }
-
-            yyjson_val *qmsgs = yyjson_obj_get(tv, "queued_messages");
-            if (yyjson_is_arr(qmsgs)) {
-                size_t qi, qmax;
-                yyjson_val *qv;
-                yyjson_arr_foreach(qmsgs, qi, qmax, qv) {
-                    if (!yyjson_is_obj(qv)) continue;
-                    const char *qtxt = jstr_or(qv, "text", "");
-                    mcode_image_list qimgs;
-                    mcode_image_list_init(&qimgs);
-                    load_image_list_from_json(&qimgs, yyjson_obj_get(qv, "images"));
-                    if (!qtxt[0] && qimgs.count == 0) {
-                        mcode_image_list_free(&qimgs);
-                        continue;
-                    }
-                    mcode_queued_msg *qm = mcode_thread_queue_push_ex(
-                        t, qtxt, (const char *const *)qimgs.items, qimgs.count);
-                    mcode_image_list_free(&qimgs);
-                    if (!qm) break;
-                    const char *qid = jstr_or(qv, "id", "");
-                    if (qid[0]) snprintf(qm->id, sizeof qm->id, "%s", qid);
-                    int64_t qts = (int64_t)jnum_or(qv, "created_at", 0);
-                    if (qts > 0) qm->created_at = qts;
-                }
-                if (t->queued_count > 0) {
-                    /* Persisted queued messages stay paused until the user resumes or sends. */
-                    t->queue_paused = true;
-                }
-            }
-        }
-    }
-
-    yyjson_doc_free(doc);
-    return true;
+    if (!exists || size <= 0) return false;
+    return load_store_from_db(store, path);
 }
 
 bool mcode_store_save(mcode_store *store, const char *path) {
     if (!store || !path || !path[0]) return false;
-    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    if (!doc) return false;
-    yyjson_mut_val *root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
+
+    sqlite3 *db = NULL;
+    if (store->db && strcmp(store->db_path, path) == 0) {
+        db = store->db;
+    } else {
+        bool readonly = false;
+        db = open_store_db(path, true, &readonly);
+        if (!db || readonly) {
+            if (db) sqlite3_close(db);
+            return false;
+        }
+        if (store->db) sqlite3_close(store->db);
+        store->db = db;
+        snprintf(store->db_path, sizeof store->db_path, "%s", path);
+    }
 
     const char *saved_sel_id = store->selected_thread_id;
     for (int i = 0; i < store->thread_count; ++i) {
@@ -870,143 +2008,314 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         }
     }
 
-    yyjson_mut_obj_add_int(doc, root, "version", 2);
-    yyjson_mut_obj_add_str(doc, root, "selected_project_id", store->selected_project_id);
-    yyjson_mut_obj_add_str(doc, root, "selected_thread_id", saved_sel_id);
-    if (store->default_project_dir[0]) {
-        yyjson_mut_obj_add_str(doc, root, "default_project_dir", store->default_project_dir);
+    sqlite3_stmt *st_app = NULL;
+    sqlite3_stmt *st_proj = NULL;
+    sqlite3_stmt *st_del_proj_thr = NULL;
+    sqlite3_stmt *st_del_thr = NULL;
+    sqlite3_stmt *st_exists = NULL;
+    sqlite3_stmt *st_thr = NULL;
+    sqlite3_stmt *st_del_turns = NULL;
+    sqlite3_stmt *st_ins_turn = NULL;
+    bool in_tx = false;
+    bool ok = false;
+
+    if (!exec_sql(db, "BEGIN IMMEDIATE;")) goto cleanup;
+    in_tx = true;
+
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT INTO app_state ("
+            "  id, selected_project_id, selected_thread_id, default_project_dir,"
+            "  sidebar_ratio, diff_ratio, right_split_ratio, terminal_ratio,"
+            "  show_sidebar, show_diff_panel, show_terminal_panel,"
+            "  diff_inline_mode, settled_expanded, changes_expanded, files_expanded"
+            ") VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+            " ON CONFLICT(id) DO UPDATE SET"
+            "  selected_project_id=excluded.selected_project_id,"
+            "  selected_thread_id=excluded.selected_thread_id,"
+            "  default_project_dir=excluded.default_project_dir,"
+            "  sidebar_ratio=excluded.sidebar_ratio,"
+            "  diff_ratio=excluded.diff_ratio,"
+            "  right_split_ratio=excluded.right_split_ratio,"
+            "  terminal_ratio=excluded.terminal_ratio,"
+            "  show_sidebar=excluded.show_sidebar,"
+            "  show_diff_panel=excluded.show_diff_panel,"
+            "  show_terminal_panel=excluded.show_terminal_panel,"
+            "  diff_inline_mode=excluded.diff_inline_mode,"
+            "  settled_expanded=excluded.settled_expanded,"
+            "  changes_expanded=excluded.changes_expanded,"
+            "  files_expanded=excluded.files_expanded;",
+            -1, &st_app, NULL) != SQLITE_OK) {
+        app_log_error("SQLite prepare save app_state failed: %s", sqlite3_errmsg(db));
+        goto cleanup;
+    }
+    sqlite3_bind_text(st_app, 1, store->selected_project_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st_app, 2, saved_sel_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st_app, 3, store->default_project_dir, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_double(st_app, 4, (double)store->sidebar_ratio);
+    sqlite3_bind_double(st_app, 5, (double)store->diff_ratio);
+    sqlite3_bind_double(st_app, 6, (double)store->right_split_ratio);
+    sqlite3_bind_double(st_app, 7, (double)store->terminal_ratio);
+    sqlite3_bind_int(st_app, 8, store->show_sidebar ? 1 : 0);
+    sqlite3_bind_int(st_app, 9, store->show_diff_panel ? 1 : 0);
+    sqlite3_bind_int(st_app, 10, store->show_terminal_panel ? 1 : 0);
+    sqlite3_bind_int(st_app, 11, store->diff_inline_mode ? 1 : 0);
+    sqlite3_bind_int(st_app, 12, store->settled_expanded ? 1 : 0);
+    sqlite3_bind_int(st_app, 13, store->changes_expanded ? 1 : 0);
+    sqlite3_bind_int(st_app, 14, store->files_expanded ? 1 : 0);
+    if (sqlite3_step(st_app) != SQLITE_DONE) {
+        app_log_error("SQLite save app_state failed: %s", sqlite3_errmsg(db));
+        goto cleanup;
     }
 
-    yyjson_mut_val *layout = yyjson_mut_obj(doc);
-    yyjson_mut_obj_add_real(doc, layout, "sidebar_ratio", store->sidebar_ratio);
-    yyjson_mut_obj_add_real(doc, layout, "diff_ratio", store->diff_ratio);
-    yyjson_mut_obj_add_real(doc, layout, "right_split_ratio", store->right_split_ratio);
-    yyjson_mut_obj_add_real(doc, layout, "terminal_ratio", store->terminal_ratio);
-    yyjson_mut_obj_add_bool(doc, layout, "show_sidebar", store->show_sidebar);
-    yyjson_mut_obj_add_bool(doc, layout, "show_diff_panel", store->show_diff_panel);
-    yyjson_mut_obj_add_bool(doc, layout, "show_terminal_panel", store->show_terminal_panel);
-    yyjson_mut_obj_add_bool(doc, layout, "diff_inline_mode", store->diff_inline_mode);
-    yyjson_mut_obj_add_bool(doc, layout, "settled_expanded", store->settled_expanded);
-    yyjson_mut_obj_add_bool(doc, layout, "changes_expanded", store->changes_expanded);
-    yyjson_mut_obj_add_bool(doc, layout, "files_expanded", store->files_expanded);
-    yyjson_mut_obj_add_val(doc, root, "layout", layout);
-
-    yyjson_mut_val *projects = yyjson_mut_arr(doc);
+    if (!exec_sql(db, "DELETE FROM projects;")) goto cleanup;
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT INTO projects ("
+            "  id, position, name, path, default_branch, remote_url, is_git_repo,"
+            "  collapsed, custom_instructions, env_vars, mcp_config_path, actions_json"
+            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);",
+            -1, &st_proj, NULL) != SQLITE_OK) {
+        app_log_error("SQLite prepare save projects failed: %s", sqlite3_errmsg(db));
+        goto cleanup;
+    }
     for (int i = 0; i < store->project_count; ++i) {
         const mcode_project *p = &store->projects[i];
-        yyjson_mut_val *po = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, po, "id", p->id);
-        yyjson_mut_obj_add_str(doc, po, "name", p->name);
-        yyjson_mut_obj_add_str(doc, po, "path", p->path);
-        yyjson_mut_obj_add_str(doc, po, "default_branch", p->default_branch);
-        yyjson_mut_obj_add_str(doc, po, "remote_url", p->remote_url);
-        yyjson_mut_obj_add_bool(doc, po, "is_git_repo", p->is_git_repo);
-        yyjson_mut_obj_add_bool(doc, po, "collapsed", p->collapsed);
-        if (p->custom_instructions[0]) {
-            yyjson_mut_obj_add_str(doc, po, "custom_instructions", p->custom_instructions);
-        }
-        if (p->env_vars[0]) {
-            yyjson_mut_obj_add_str(doc, po, "env_vars", p->env_vars);
-        }
-        if (p->mcp_config_path[0]) {
-            yyjson_mut_obj_add_str(doc, po, "mcp_config_path", p->mcp_config_path);
-        }
+        char *actions_json = serialize_actions_json_str(p);
+        if (!actions_json) goto cleanup;
 
-        yyjson_mut_val *acts = yyjson_mut_arr(doc);
-        for (int j = 0; j < p->action_count; ++j) {
-            yyjson_mut_val *ao = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_str(doc, ao, "name", p->actions[j].name);
-            yyjson_mut_obj_add_str(doc, ao, "command", p->actions[j].command);
-            yyjson_mut_arr_append(acts, ao);
+        sqlite3_reset(st_proj);
+        sqlite3_clear_bindings(st_proj);
+        sqlite3_bind_text(st_proj, 1, p->id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st_proj, 2, i);
+        sqlite3_bind_text(st_proj, 3, p->name, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_proj, 4, p->path, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_proj, 5, p->default_branch, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_proj, 6, p->remote_url, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st_proj, 7, p->is_git_repo ? 1 : 0);
+        sqlite3_bind_int(st_proj, 8, p->collapsed ? 1 : 0);
+        sqlite3_bind_text(st_proj, 9, p->custom_instructions, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_proj, 10, p->env_vars, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_proj, 11, p->mcp_config_path, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_proj, 12, actions_json, -1, SQLITE_TRANSIENT);
+        free(actions_json);
+
+        if (sqlite3_step(st_proj) != SQLITE_DONE) {
+            app_log_error("SQLite save project %s failed: %s", p->id, sqlite3_errmsg(db));
+            goto cleanup;
         }
-        yyjson_mut_obj_add_val(doc, po, "actions", acts);
-        yyjson_mut_arr_append(projects, po);
     }
-    yyjson_mut_obj_add_val(doc, root, "projects", projects);
 
-    yyjson_mut_val *threads = yyjson_mut_arr(doc);
+    /* Apply explicit tombstones so unloaded paginated threads in SQLite stay intact */
+    if (sqlite3_prepare_v2(db, "DELETE FROM threads WHERE project_id = ?1;",
+                           -1, &st_del_proj_thr, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "DELETE FROM threads WHERE id = ?1;",
+                           -1, &st_del_thr, NULL) != SQLITE_OK) {
+        goto cleanup;
+    }
+    for (int i = 0; i < store->deleted_project_count; ++i) {
+        sqlite3_reset(st_del_proj_thr);
+        sqlite3_clear_bindings(st_del_proj_thr);
+        sqlite3_bind_text(st_del_proj_thr, 1, store->deleted_project_ids[i], -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st_del_proj_thr) != SQLITE_DONE) goto cleanup;
+    }
+    for (int i = 0; i < store->deleted_thread_count; ++i) {
+        sqlite3_reset(st_del_thr);
+        sqlite3_clear_bindings(st_del_thr);
+        sqlite3_bind_text(st_del_thr, 1, store->deleted_thread_ids[i], -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st_del_thr) != SQLITE_DONE) goto cleanup;
+    }
+
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM threads WHERE id = ?1;",
+                           -1, &st_exists, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(
+            db,
+            "INSERT INTO threads ("
+            "  id, position, project_id, title, agent, model, reasoning_effort,"
+            "  speed_mode, permission_mode, auto_approve, workdir, branch,"
+            "  is_worktree, worktree_base, session_id, state, created_at,"
+            "  updated_at, scroll_y, scroll_at_bottom, queued_messages_json,"
+            "  turn_count, last_turn_failed"
+            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,"
+            "          ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"
+            " ON CONFLICT(id) DO UPDATE SET"
+            "  position=excluded.position,"
+            "  project_id=excluded.project_id,"
+            "  title=excluded.title,"
+            "  agent=excluded.agent,"
+            "  model=excluded.model,"
+            "  reasoning_effort=excluded.reasoning_effort,"
+            "  speed_mode=excluded.speed_mode,"
+            "  permission_mode=excluded.permission_mode,"
+            "  auto_approve=excluded.auto_approve,"
+            "  workdir=excluded.workdir,"
+            "  branch=excluded.branch,"
+            "  is_worktree=excluded.is_worktree,"
+            "  worktree_base=excluded.worktree_base,"
+            "  session_id=excluded.session_id,"
+            "  state=excluded.state,"
+            "  created_at=excluded.created_at,"
+            "  updated_at=excluded.updated_at,"
+            "  scroll_y=excluded.scroll_y,"
+            "  scroll_at_bottom=excluded.scroll_at_bottom,"
+            "  queued_messages_json=excluded.queued_messages_json,"
+            "  turn_count=excluded.turn_count,"
+            "  last_turn_failed=excluded.last_turn_failed;",
+            -1, &st_thr, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "DELETE FROM turns WHERE thread_id = ?1;",
+                           -1, &st_del_turns, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(
+            db,
+            "INSERT INTO turns ("
+            "  thread_id, turn_index, prompt, prompt_images_json, created_at,"
+            "  duration_sec, failed, steered, input_tokens, output_tokens,"
+            "  cached_tokens, context_tokens, context_window, cost_usd,"
+            "  checkpoint_tree, plan_title, plan_steps_json, blocks_json"
+            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,"
+            "          ?13, ?14, ?15, ?16, ?17, ?18);",
+            -1, &st_ins_turn, NULL) != SQLITE_OK) {
+        app_log_error("SQLite prepare save threads/turns failed: %s", sqlite3_errmsg(db));
+        goto cleanup;
+    }
+
     for (int i = 0; i < store->thread_count; ++i) {
         mcode_thread *t = &store->threads[i];
         if (t->is_draft) continue;
 
-        /* Persist turns into per-thread file only when dirty or missing on disk. */
-        bool need_thread_file = t->turns_dirty;
-        if (!need_thread_file && t->turn_count > 0) {
-            char tpath[MCODE_PATH_MAX];
-            struct stat st;
-            if (build_thread_file_path(path, t->id, false, tpath, sizeof tpath) &&
-                stat(tpath, &st) != 0) {
-                need_thread_file = true;
-            }
-        }
-        if (need_thread_file) {
-            if (!save_thread_turns_file(path, t)) {
-                app_log_error("Could not save turns for thread %s; aborting state save", t->id);
-                yyjson_mut_doc_free(doc);
-                return false;
-            }
-            t->turns_dirty = false;
-        }
+        sqlite3_reset(st_exists);
+        sqlite3_clear_bindings(st_exists);
+        sqlite3_bind_text(st_exists, 1, t->id, -1, SQLITE_TRANSIENT);
+        int ex_rc = sqlite3_step(st_exists);
+        if (ex_rc != SQLITE_ROW && ex_rc != SQLITE_DONE) goto cleanup;
+        bool existed = (ex_rc == SQLITE_ROW);
 
-        yyjson_mut_val *to = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, to, "id", t->id);
-        yyjson_mut_obj_add_str(doc, to, "project_id", t->project_id);
-        yyjson_mut_obj_add_str(doc, to, "title", t->title);
-        yyjson_mut_obj_add_int(doc, to, "agent", (int)t->agent);
-        yyjson_mut_obj_add_str(doc, to, "model", t->model);
-        if (t->reasoning_effort[0]) {
-            yyjson_mut_obj_add_str(doc, to, "reasoning_effort", t->reasoning_effort);
-        }
-        if (t->speed_mode == MCODE_SPEED_FAST) {
-            yyjson_mut_obj_add_str(doc, to, "speed_mode", "fast");
-        } else if (t->speed_mode == MCODE_SPEED_STANDARD) {
-            yyjson_mut_obj_add_str(doc, to, "speed_mode", "standard");
-        }
-        yyjson_mut_obj_add_bool(doc, to, "auto_approve", t->perm_mode == MCODE_PERM_FULL_ACCESS);
-        const char *pm_str = (t->perm_mode == MCODE_PERM_SUPERVISED) ? "supervised"
-                           : (t->perm_mode == MCODE_PERM_FULL_ACCESS) ? "full_access"
-                           : (t->perm_mode == MCODE_PERM_PLAN) ? "plan"
-                           : "accept_edits";
-        yyjson_mut_obj_add_str(doc, to, "permission_mode", pm_str);
-        yyjson_mut_obj_add_str(doc, to, "workdir", t->workdir);
-        yyjson_mut_obj_add_str(doc, to, "branch", t->branch);
-        if (t->is_worktree) {
-            yyjson_mut_obj_add_bool(doc, to, "is_worktree", true);
-            if (t->worktree_base[0]) {
-                yyjson_mut_obj_add_str(doc, to, "worktree_base", t->worktree_base);
-            }
-        }
-        yyjson_mut_obj_add_str(doc, to, "session_id", t->session_id);
-        yyjson_mut_obj_add_int(doc, to, "state", (int)t->state);
-        yyjson_mut_obj_add_sint(doc, to, "created_at", t->created_at);
-        yyjson_mut_obj_add_sint(doc, to, "updated_at", t->updated_at);
+        char *queued_json = serialize_queued_msgs_json_str(t);
+        if (!queued_json) goto cleanup;
+
+        int save_turn_count = mcode_thread_turn_count(t);
+        int save_last_failed = mcode_thread_last_failed(t) ? 1 : 0;
+
+        sqlite3_reset(st_thr);
+        sqlite3_clear_bindings(st_thr);
+        sqlite3_bind_text(st_thr, 1, t->id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st_thr, 2, (sqlite3_int64)t->position);
+        sqlite3_bind_text(st_thr, 3, t->project_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_thr, 4, t->title, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st_thr, 5, (int)t->agent);
+        sqlite3_bind_text(st_thr, 6, t->model, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_thr, 7, t->reasoning_effort, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_thr, 8, speed_mode_to_str(t->speed_mode), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_thr, 9, permission_mode_to_str(t->perm_mode), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st_thr, 10, t->perm_mode == MCODE_PERM_FULL_ACCESS ? 1 : 0);
+        sqlite3_bind_text(st_thr, 11, t->workdir, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_thr, 12, t->branch, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st_thr, 13, t->is_worktree ? 1 : 0);
+        sqlite3_bind_text(st_thr, 14, t->is_worktree ? t->worktree_base : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_thr, 15, t->session_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st_thr, 16, (int)t->state);
+        sqlite3_bind_int64(st_thr, 17, (sqlite3_int64)t->created_at);
+        sqlite3_bind_int64(st_thr, 18, (sqlite3_int64)t->updated_at);
         if (t->has_scroll_y && isfinite(t->scroll_y) && t->scroll_y >= 0.0f) {
-            yyjson_mut_obj_add_real(doc, to, "scroll_y", (double)t->scroll_y);
-            if (t->scroll_at_bottom) {
-                yyjson_mut_obj_add_bool(doc, to, "scroll_at_bottom", true);
-            }
+            sqlite3_bind_double(st_thr, 19, (double)t->scroll_y);
+            sqlite3_bind_int(st_thr, 20, t->scroll_at_bottom ? 1 : 0);
+        } else {
+            sqlite3_bind_null(st_thr, 19);
+            sqlite3_bind_int(st_thr, 20, 0);
         }
-        if (t->queued_count > 0) {
-            yyjson_mut_val *qarr = yyjson_mut_arr(doc);
-            for (int qi = 0; qi < t->queued_count; ++qi) {
-                const mcode_queued_msg *qm = &t->queued_msgs[qi];
-                yyjson_mut_val *qo = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_str(doc, qo, "id", qm->id);
-                yyjson_mut_obj_add_str(doc, qo, "text", mcode_str_cstr(&qm->text));
-                if (qm->images.count > 0) {
-                    yyjson_mut_obj_add_val(doc, qo, "images", serialize_image_list_json(doc, &qm->images));
-                }
-                yyjson_mut_obj_add_sint(doc, qo, "created_at", qm->created_at);
-                yyjson_mut_arr_append(qarr, qo);
-            }
-            yyjson_mut_obj_add_val(doc, to, "queued_messages", qarr);
-        }
-        yyjson_mut_arr_append(threads, to);
-    }
-    yyjson_mut_obj_add_val(doc, root, "threads", threads);
+        sqlite3_bind_text(st_thr, 21, queued_json, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st_thr, 22, save_turn_count);
+        sqlite3_bind_int(st_thr, 23, save_last_failed);
+        free(queued_json);
 
-    bool ok = write_json_atomic(path, doc);
-    yyjson_mut_doc_free(doc);
+        if (sqlite3_step(st_thr) != SQLITE_DONE) {
+            app_log_error("SQLite save thread %s failed: %s", t->id, sqlite3_errmsg(db));
+            goto cleanup;
+        }
+
+        bool write_turns = t->turns_loaded && (t->turns_dirty || (!existed && t->turn_count > 0));
+        if (write_turns) {
+            sqlite3_reset(st_del_turns);
+            sqlite3_clear_bindings(st_del_turns);
+            sqlite3_bind_text(st_del_turns, 1, t->id, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(st_del_turns) != SQLITE_DONE) goto cleanup;
+
+            for (int ti = 0; ti < t->turn_count; ++ti) {
+                const mcode_turn *tr = &t->turns[ti];
+                char *pimgs_json = serialize_image_list_json_str(&tr->prompt_images);
+                char *psteps_json = serialize_plan_steps_json_str(tr);
+                char *blocks_json = serialize_blocks_json_str(tr);
+                if (!pimgs_json || !psteps_json || !blocks_json) {
+                    free(pimgs_json);
+                    free(psteps_json);
+                    free(blocks_json);
+                    goto cleanup;
+                }
+
+                sqlite3_reset(st_ins_turn);
+                sqlite3_clear_bindings(st_ins_turn);
+                sqlite3_bind_text(st_ins_turn, 1, t->id, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(st_ins_turn, 2, ti);
+                sqlite3_bind_text(st_ins_turn, 3, mcode_str_cstr(&tr->prompt), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st_ins_turn, 4, pimgs_json, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(st_ins_turn, 5, (sqlite3_int64)tr->created_at);
+                sqlite3_bind_double(st_ins_turn, 6, (double)tr->duration_sec);
+                sqlite3_bind_int(st_ins_turn, 7, tr->failed ? 1 : 0);
+                sqlite3_bind_int(st_ins_turn, 8, tr->steered ? 1 : 0);
+                sqlite3_bind_int64(st_ins_turn, 9, (sqlite3_int64)tr->input_tokens);
+                sqlite3_bind_int64(st_ins_turn, 10, (sqlite3_int64)tr->output_tokens);
+                sqlite3_bind_int64(st_ins_turn, 11, (sqlite3_int64)tr->cached_tokens);
+                sqlite3_bind_int64(st_ins_turn, 12, (sqlite3_int64)tr->context_tokens);
+                sqlite3_bind_int64(st_ins_turn, 13, (sqlite3_int64)tr->context_window);
+                sqlite3_bind_double(st_ins_turn, 14, tr->cost_usd);
+                sqlite3_bind_text(st_ins_turn, 15, tr->checkpoint_tree, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st_ins_turn, 16, tr->plan_title, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st_ins_turn, 17, psteps_json, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st_ins_turn, 18, blocks_json, -1, SQLITE_TRANSIENT);
+                free(pimgs_json);
+                free(psteps_json);
+                free(blocks_json);
+
+                if (sqlite3_step(st_ins_turn) != SQLITE_DONE) {
+                    app_log_error("SQLite save turn %d for thread %s failed: %s",
+                                  ti, t->id, sqlite3_errmsg(db));
+                    goto cleanup;
+                }
+            }
+        }
+
+        if (!sync_thread_fts(db, store, t, write_turns, existed)) goto cleanup;
+    }
+
+    if (!exec_sql(db, "COMMIT;")) goto cleanup;
+    in_tx = false;
+
+    store->deleted_thread_count = 0;
+    store->deleted_project_count = 0;
+    for (int i = 0; i < store->thread_count; ++i) {
+        mcode_thread *t = &store->threads[i];
+        if (t->is_draft) continue;
+        t->in_db = true;
+        t->db_state = t->state;
+        if (t->turns_loaded) {
+            t->stored_turn_count = t->turn_count;
+            t->last_turn_failed = (t->turn_count > 0 && t->turns[t->turn_count - 1].failed);
+        }
+        t->turns_dirty = false;
+    }
+    (void)refresh_db_counts(store, db);
+    store->revision++;
+    ok = true;
+
+cleanup:
+    sqlite3_finalize(st_app);
+    sqlite3_finalize(st_proj);
+    sqlite3_finalize(st_del_proj_thr);
+    sqlite3_finalize(st_del_thr);
+    sqlite3_finalize(st_exists);
+    sqlite3_finalize(st_thr);
+    sqlite3_finalize(st_del_turns);
+    sqlite3_finalize(st_ins_turn);
+    if (in_tx) (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
     if (!ok) app_log_error("Could not save Mcode state to %s", path);
     return ok;
 }
@@ -1014,9 +2323,13 @@ bool mcode_store_save(mcode_store *store, const char *path) {
 mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *src,
                                       int max_turns, const char *title_override) {
     if (!store || !src) return NULL;
+    mcode_thread *mut_src = mcode_store_find_thread(store, src->id);
+    if (mut_src) (void)mcode_store_ensure_turns_loaded(store, mut_src);
+    const mcode_thread *src_cur = mut_src ? mut_src : src;
+
     /* Snapshot metadata before mcode_store_add_thread may realloc store->threads. */
-    mcode_thread meta = *src;
-    int copy_turns = src->turn_count;
+    mcode_thread meta = *src_cur;
+    int copy_turns = src_cur->turn_count;
     if (max_turns >= 0 && max_turns < copy_turns) copy_turns = max_turns;
 
     char title[MCODE_NAME_MAX];
@@ -1080,7 +2393,11 @@ mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *sr
             }
         }
     }
+    dst->turns_loaded = true;
     dst->turns_dirty = true;
+    dst->stored_turn_count = dst->turn_count;
+    dst->last_turn_failed = (dst->turn_count > 0 && dst->turns[dst->turn_count - 1].failed);
+    store->revision++;
     return dst;
 }
 
@@ -1089,7 +2406,10 @@ bool mcode_store_truncate_turns(mcode_thread *thread, int keep_turns) {
     for (int i = keep_turns; i < thread->turn_count; ++i) mcode_turn_free(&thread->turns[i]);
     thread->turn_count = keep_turns;
     thread->session_id[0] = '\0'; /* Reset CLI session since transcript diverged */
+    thread->turns_loaded = true;
     thread->turns_dirty = true;
+    thread->stored_turn_count = keep_turns;
+    thread->last_turn_failed = (keep_turns > 0 && thread->turns[keep_turns - 1].failed);
     thread->updated_at = mcode_now_epoch();
     return true;
 }

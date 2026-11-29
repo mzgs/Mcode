@@ -20,7 +20,7 @@ Mcode orchestrates **Claude Code**, **OpenAI Codex**, and **Antigravity CLI** si
   - Thread forking, turn editing/rewinding with automatic non-destructive Git tree checkpoints, and Markdown transcript export.
   - Multi-tab integrated terminal (`cui::vterm`) with project quick actions and scrollback search.
   - Global & per-project custom instructions, environment variables, MCP config paths, provider usage & rate-limit tracking, CLI auto-update checks, and background OS notifications with optional alert sounds.
-- **Native & Lightweight**: Pure C99 desktop app for macOS, Windows, and Linux with split per-thread JSON persistence, LRU texture caching with automatic disk cache eviction, and 12 built-in themes.
+- **Native & Lightweight**: Pure C99 desktop app for macOS, Windows, and Linux with SQLite (WAL + FTS5) paginated/lazy workspace & thread persistence, JSON settings, LRU texture caching with automatic disk cache eviction, and 12 built-in themes.
 
 ## Requirements
 

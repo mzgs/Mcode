@@ -241,15 +241,26 @@ static void test_cli_updates_helpers(void) {
     CHECK(cmd[0] != '\0');
 }
 
-static void test_store_split_v2_and_migration(void) {
+static bool file_has_sqlite_header(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char hdr[16];
+    size_t n = fread(hdr, 1, sizeof hdr, f);
+    fclose(f);
+    return n == sizeof hdr && memcmp(hdr, "SQLite format 3\0", 16) == 0;
+}
+
+static void test_store_sqlite(void) {
     char dir[MCODE_PATH_MAX];
     make_temp_dir(dir, sizeof dir, "store");
     char state_path[MCODE_PATH_MAX];
-    snprintf(state_path, sizeof state_path, "%s/mcode-state.json", dir);
+    snprintf(state_path, sizeof state_path, "%s/mcode.db", dir);
 
-    /* Create store with project + thread + 2 turns, save in v2 split format */
+    /* Create store with project + thread + 2 turns, save to SQLite */
     mcode_store s1;
     mcode_store_init(&s1);
+    s1.sidebar_ratio = 0.25f;
+    s1.show_terminal_panel = true;
     mcode_project *p = mcode_store_add_project(&s1, dir, "DemoProj");
     CHECK(p != NULL);
     snprintf(p->custom_instructions, sizeof p->custom_instructions, "Use C99.");
@@ -259,10 +270,15 @@ static void test_store_split_v2_and_migration(void) {
     mcode_thread *t = mcode_store_add_thread(&s1, p, "Initial Thread",
                                              APP_AGENT_CLAUDE, "sonnet", false, dir, "main");
     CHECK(t != NULL);
+    t->scroll_y = 142.5f;
+    t->has_scroll_y = true;
     mcode_turn *t0 = mcode_thread_add_turn(t, "Explain main.c");
     mcode_block *b0 = mcode_turn_add_block(t0, MCODE_BLOCK_TEXT);
     mcode_str_set(&b0->text, "main.c initializes CUI.");
     snprintf(t0->checkpoint_tree, sizeof t0->checkpoint_tree, "deadbeef1234567890deadbeef1234567890dead");
+    t0->input_tokens = 1200;
+    t0->output_tokens = 350;
+    t0->cost_usd = 0.0125;
 
     mcode_turn *t1 = mcode_thread_add_turn(t, "Add tests");
     mcode_block *b1 = mcode_turn_add_block(t1, MCODE_BLOCK_TEXT);
@@ -270,27 +286,49 @@ static void test_store_split_v2_and_migration(void) {
 
     CHECK(mcode_store_save(&s1, state_path));
     CHECK(!t->turns_dirty);
+    CHECK(file_has_sqlite_header(state_path));
 
-    /* Verify split thread file exists */
+    /* Ensure no legacy split thread JSON file was created */
     char thr_file[MCODE_PATH_MAX];
     snprintf(thr_file, sizeof thr_file, "%s/threads/%s.json", dir, t->id);
     FILE *tf = fopen(thr_file, "rb");
-    CHECK(tf != NULL);
+    CHECK(tf == NULL);
     if (tf) fclose(tf);
 
-    /* Reload into fresh store and verify roundtrip */
+    /* Reload into fresh store (while s1 still holds WAL handle) and verify roundtrip */
     mcode_store s2;
     mcode_store_init(&s2);
     CHECK(mcode_store_load(&s2, state_path));
+    CHECK(s2.show_terminal_panel);
+    CHECK(s2.sidebar_ratio > 0.24f && s2.sidebar_ratio < 0.26f);
     CHECK(s2.project_count == 1);
     CHECK_STR(s2.projects[0].custom_instructions, "Use C99.");
     CHECK_STR(s2.projects[0].env_vars, "FOO=bar");
     CHECK_STR(s2.projects[0].mcp_config_path, "/tmp/mcp.json");
     CHECK(s2.thread_count == 1);
+    CHECK(!s2.threads[0].turns_dirty);
+    CHECK(s2.threads[0].has_scroll_y && s2.threads[0].scroll_y > 142.0f && s2.threads[0].scroll_y < 143.0f);
     CHECK(s2.threads[0].turn_count == 2);
+    CHECK(s2.threads[0].turns[0].input_tokens == 1200);
+    CHECK(s2.threads[0].turns[0].output_tokens == 350);
     CHECK_STR(mcode_str_cstr(&s2.threads[0].turns[0].prompt), "Explain main.c");
     CHECK_STR(s2.threads[0].turns[0].checkpoint_tree, "deadbeef1234567890deadbeef1234567890dead");
     CHECK_STR(mcode_str_cstr(&s2.threads[0].turns[1].blocks[0].text), "Added tests/mcode_tests.c.");
+
+    /* Metadata-only update (turns_dirty == false) must preserve existing turns in SQLite */
+    snprintf(s2.threads[0].title, sizeof s2.threads[0].title, "Renamed Thread");
+    CHECK(!s2.threads[0].turns_dirty);
+    CHECK(mcode_store_save(&s2, state_path));
+    {
+        mcode_store s_check;
+        mcode_store_init(&s_check);
+        CHECK(mcode_store_load(&s_check, state_path));
+        CHECK(s_check.thread_count == 1);
+        CHECK_STR(s_check.threads[0].title, "Renamed Thread");
+        CHECK(s_check.threads[0].turn_count == 2);
+        CHECK_STR(mcode_str_cstr(&s_check.threads[0].turns[1].blocks[0].text), "Added tests/mcode_tests.c.");
+        mcode_store_free(&s_check);
+    }
 
     /* Fork up to first turn only */
     mcode_thread *forked = mcode_store_fork_thread(&s2, &s2.threads[0], 1, "Forked");
@@ -303,67 +341,215 @@ static void test_store_split_v2_and_migration(void) {
     char *md = mcode_store_export_thread_markdown(&s2.threads[0], &s2.projects[0]);
     CHECK(md != NULL);
     if (md) {
-        CHECK(strstr(md, "Initial Thread") != NULL);
+        CHECK(strstr(md, "Renamed Thread") != NULL);
         CHECK(strstr(md, "Explain main.c") != NULL);
         CHECK(strstr(md, "Added tests/mcode_tests.c.") != NULL);
         free(md);
     }
 
-    /* Truncate turns */
+    /* Truncate turns and persist */
     mcode_store_truncate_turns(&s2.threads[0], 1);
     CHECK(s2.threads[0].turn_count == 1);
     CHECK(s2.threads[0].turns_dirty);
+    CHECK(mcode_store_save(&s2, state_path));
 
-    /* Delete thread file */
+    /* Remove original thread and persist -> deleted thread & turns removed in SQLite */
     char tid_copy[MCODE_ID_MAX];
     snprintf(tid_copy, sizeof tid_copy, "%s", s2.threads[0].id);
-    mcode_store_delete_thread_file(state_path, tid_copy);
-    tf = fopen(thr_file, "rb");
-    CHECK(tf == NULL);
-    if (tf) fclose(tf);
+    CHECK(mcode_store_remove_thread(&s2, tid_copy));
+    CHECK(mcode_store_save(&s2, state_path));
+
+    {
+        mcode_store s3;
+        mcode_store_init(&s3);
+        CHECK(mcode_store_load(&s3, state_path));
+        CHECK(s3.thread_count == 1);
+        CHECK_STR(s3.threads[0].title, "Forked");
+        CHECK(s3.threads[0].turn_count == 1);
+        CHECK(mcode_store_find_thread(&s3, tid_copy) == NULL);
+        mcode_store_free(&s3);
+    }
 
     mcode_store_free(&s1);
     mcode_store_free(&s2);
 
-    /* v1 monolithic JSON migration + save failure preservation */
+    /* Non-SQLite file or directory at DB path must fail safely without clobbering */
     {
-        char v1dir[MCODE_PATH_MAX], v1path[MCODE_PATH_MAX];
-        make_temp_dir(v1dir, sizeof v1dir, "storev1");
-        snprintf(v1path, sizeof v1path, "%s/mcode-state.json", v1dir);
-        FILE *f = fopen(v1path, "wb");
-        CHECK(f != NULL);
-        if (f) {
-            const char *v1json =
-                "{\"version\":1,\"projects\":[{\"id\":\"p1\",\"name\":\"V1\",\"path\":\"/tmp\"}],"
-                "\"threads\":[{\"id\":\"t1\",\"project_id\":\"p1\",\"title\":\"Old\","
-                "\"turns\":[{\"prompt\":\"from v1\",\"blocks\":[{\"kind\":0,\"text\":\"ok\"}]}]}]}";
-            fwrite(v1json, 1, strlen(v1json), f);
-            fclose(f);
-        }
-        mcode_store sv;
-        mcode_store_init(&sv);
-        CHECK(mcode_store_load(&sv, v1path));
-        CHECK(sv.thread_count == 1 && sv.threads[0].turn_count == 1);
-        CHECK(sv.threads[0].turns_dirty);
-        CHECK_STR(mcode_str_cstr(&sv.threads[0].turns[0].prompt), "from v1");
+        char bdir[MCODE_PATH_MAX], bad_db[MCODE_PATH_MAX];
+        make_temp_dir(bdir, sizeof bdir, "storebad");
+        snprintf(bad_db, sizeof bad_db, "%s/mcode.db", bdir);
+        FILE *bf = fopen(bad_db, "wb");
+        CHECK(bf != NULL);
+        if (bf) { fputs("not-a-sqlite-db", bf); fclose(bf); }
 
-        /* Block threads/ directory with a regular file -> mcode_store_save must fail safely */
-        char blocker[MCODE_PATH_MAX];
-        snprintf(blocker, sizeof blocker, "%s/threads", v1dir);
-        FILE *bf = fopen(blocker, "wb");
-        if (bf) { fputs("block", bf); fclose(bf); }
-        CHECK(!mcode_store_save(&sv, v1path));
-        (void)remove(blocker);
-
-        /* Removing blocker allows clean save + split file creation */
-        CHECK(mcode_store_save(&sv, v1path));
-        char split_f[MCODE_PATH_MAX];
-        snprintf(split_f, sizeof split_f, "%s/threads/t1.json", v1dir);
-        FILE *sf = fopen(split_f, "rb");
-        CHECK(sf != NULL);
-        if (sf) fclose(sf);
-        mcode_store_free(&sv);
+        mcode_store sb;
+        mcode_store_init(&sb);
+        CHECK(!mcode_store_load(&sb, bad_db));
+        CHECK(!mcode_store_save(&sb, bad_db));
+        CHECK(!mcode_store_load(&sb, bdir));
+        CHECK(!mcode_store_save(&sb, bdir));
+        mcode_store_free(&sb);
     }
+}
+
+static void test_store_pagination_lazy_fts_and_usage(void) {
+    char dir[MCODE_PATH_MAX], db_path[MCODE_PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "store_scale");
+    snprintf(db_path, sizeof db_path, "%s/mcode.db", dir);
+
+    const int N_OPEN = 130;
+    const int N_SETTLED = 65;
+    int64_t now_ep = mcode_now_epoch();
+    int64_t today_start = now_ep - 3600;
+    int64_t week_start = now_ep - 6 * 86400;
+
+    char proj_id[MCODE_ID_MAX] = "";
+    char open_tid_7[MCODE_ID_MAX] = "";
+    char open_tid_10[MCODE_ID_MAX] = "";
+    char open_tid_newest[MCODE_ID_MAX] = "";
+
+    {
+        mcode_store s;
+        mcode_store_init(&s);
+        mcode_project *p = mcode_store_add_project(&s, dir, "ScaleProj");
+        CHECK(p != NULL);
+        if (p) snprintf(proj_id, sizeof proj_id, "%s", p->id);
+
+        for (int i = 0; i < N_OPEN; ++i) {
+            char title[64], prompt[96], reply[96];
+            snprintf(title, sizeof title, "Open Task %03d", i);
+            snprintf(prompt, sizeof prompt, "Investigate UNIQUE_NEEDLE_THREAD_%03d please", i);
+            snprintf(reply, sizeof reply, "Resolved alpha_marker_%03d cleanly", i);
+            mcode_thread *t = mcode_store_add_thread(&s, p, title, APP_AGENT_CLAUDE,
+                                                     "sonnet", false, dir, "main");
+            CHECK(t != NULL);
+            if (!t) break;
+            if (i == 7) snprintf(open_tid_7, sizeof open_tid_7, "%s", t->id);
+            if (i == 10) snprintf(open_tid_10, sizeof open_tid_10, "%s", t->id);
+            if (i == N_OPEN - 1) snprintf(open_tid_newest, sizeof open_tid_newest, "%s", t->id);
+            mcode_turn *tr = mcode_thread_add_turn(t, prompt);
+            tr->created_at = (i < 50) ? (week_start - 86400) : now_ep;
+            tr->input_tokens = 100;
+            tr->output_tokens = 50;
+            tr->cost_usd = 0.01;
+            tr->failed = (i == 10);
+            mcode_block *b = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+            mcode_str_set(&b->text, reply);
+        }
+
+        for (int i = 0; i < N_SETTLED; ++i) {
+            char title[64], prompt[96];
+            snprintf(title, sizeof title, "Settled Task %03d", i);
+            snprintf(prompt, sizeof prompt, "Archived SETTLED_TOKEN_%03d", i);
+            mcode_thread *t = mcode_store_add_thread(&s, p, title, APP_AGENT_CODEX,
+                                                     "gpt-5", false, dir, "main");
+            CHECK(t != NULL);
+            if (!t) break;
+            t->state = MCODE_THREAD_SETTLED;
+            mcode_turn *tr = mcode_thread_add_turn(t, prompt);
+            tr->created_at = now_ep;
+            tr->input_tokens = 200;
+            tr->output_tokens = 100;
+            tr->cost_usd = 0.02;
+            mcode_block *b = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+            mcode_str_set(&b->text, "archived reply");
+        }
+
+        snprintf(s.selected_thread_id, sizeof s.selected_thread_id, "%s", open_tid_newest);
+        CHECK(mcode_store_save(&s, db_path));
+        mcode_store_free(&s);
+    }
+
+    /* 1. Reload verifies only page 1 loaded + lazy turns */
+    mcode_store s;
+    mcode_store_init(&s);
+    CHECK(mcode_store_load(&s, db_path));
+    CHECK(s.thread_count == MCODE_THREADS_PAGE_SIZE * 2);
+    CHECK(mcode_store_project_unloaded_open_count(&s, proj_id) == N_OPEN - MCODE_THREADS_PAGE_SIZE);
+    CHECK(mcode_store_unloaded_settled_count(&s) == N_SETTLED - MCODE_THREADS_PAGE_SIZE);
+    CHECK(mcode_store_find_thread(&s, open_tid_7) == NULL); /* Still unloaded on page 3 */
+
+    mcode_thread *sel = mcode_store_selected_thread(&s);
+    CHECK(sel != NULL && sel->turns_loaded && sel->turn_count == 1);
+    int loaded_turn_threads = 0;
+    for (int i = 0; i < s.thread_count; ++i) {
+        if (s.threads[i].turns_loaded) ++loaded_turn_threads;
+        CHECK(mcode_thread_turn_count(&s.threads[i]) == 1);
+    }
+    CHECK(loaded_turn_threads == 1); /* Only selected thread hydrated on startup */
+
+    /* 2. Save after metadata edit + deleting one loaded thread must preserve all unloaded DB threads */
+    char victim_id[MCODE_ID_MAX] = "";
+    for (int i = 0; i < s.thread_count; ++i) {
+        if (s.threads[i].state != MCODE_THREAD_SETTLED &&
+            strcmp(s.threads[i].id, open_tid_newest) != 0) {
+            snprintf(victim_id, sizeof victim_id, "%s", s.threads[i].id);
+            break;
+        }
+    }
+    CHECK(victim_id[0] != '\0');
+    CHECK(mcode_store_remove_thread(&s, victim_id));
+    snprintf(mcode_store_selected_thread(&s)->title, MCODE_NAME_MAX, "Newest Renamed");
+    CHECK(mcode_store_save(&s, db_path));
+    CHECK(mcode_store_project_unloaded_open_count(&s, proj_id) == N_OPEN - MCODE_THREADS_PAGE_SIZE);
+
+    /* 3. FTS5 search finds unloaded thread #7 on page 3 and hydrates header only */
+    char hits[32][MCODE_ID_MAX];
+    int nhits = mcode_store_search_threads(&s, "UNIQUE_NEEDLE_THREAD_007", hits, 32);
+    CHECK(nhits == 1 && strcmp(hits[0], open_tid_7) == 0);
+    mcode_thread *t7 = mcode_store_find_thread(&s, open_tid_7);
+    CHECK(t7 != NULL && !t7->turns_loaded && mcode_thread_turn_count(t7) == 1);
+    CHECK(mcode_store_ensure_turns_loaded(&s, t7));
+    CHECK(t7->turns_loaded && t7->turn_count == 1);
+    CHECK(strstr(mcode_str_cstr(&t7->turns[0].blocks[0].text), "alpha_marker_007") != NULL);
+
+    /* FTS5 handles punctuation-heavy / malformed user queries safely */
+    CHECK(mcode_store_search_threads(&s, "\"\" --- +++ ()", hits, 32) == 0);
+    CHECK(mcode_store_search_threads(&s, "alpha_marker_010", hits, 32) == 1);
+    mcode_thread *t10 = mcode_store_find_thread(&s, open_tid_10);
+    CHECK(t10 != NULL && mcode_thread_last_failed(t10));
+
+    /* 4. Usage totals via SQLite include ALL unloaded threads + unsaved dirty turns */
+    mcode_turn *extra = mcode_thread_add_turn(mcode_store_selected_thread(&s), "Live dirty turn");
+    extra->created_at = now_ep;
+    extra->input_tokens = 77;
+    extra->output_tokens = 23;
+    extra->cost_usd = 0.05;
+    mcode_usage_totals totals;
+    CHECK(mcode_store_query_usage_totals(&s, today_start, week_start, &totals));
+    int expected_total_turns = (N_OPEN - 1) + N_SETTLED + 1; /* -1 deleted, +1 dirty */
+    CHECK(totals.scopes[2].total.turns == expected_total_turns);
+    CHECK(totals.scopes[2].total.threads == (N_OPEN - 1) + N_SETTLED);
+    CHECK(totals.scopes[2].by_agent[APP_AGENT_CODEX].turns == N_SETTLED);
+    CHECK(totals.scopes[2].by_agent[APP_AGENT_CLAUDE].turns == N_OPEN);
+
+    /* 5. Paginated load_more drains remaining open & settled pages without duplicates */
+    int added1 = mcode_store_load_more_project_threads(&s, proj_id, MCODE_THREADS_PAGE_SIZE);
+    CHECK(added1 == MCODE_THREADS_PAGE_SIZE);
+    int added2 = mcode_store_load_more_project_threads(&s, proj_id, MCODE_THREADS_PAGE_SIZE);
+    CHECK(added2 > 0);
+    CHECK(mcode_store_project_unloaded_open_count(&s, proj_id) == 0);
+    CHECK(mcode_store_load_more_project_threads(&s, proj_id, MCODE_THREADS_PAGE_SIZE) == 0);
+
+    int added_s = mcode_store_load_more_settled_threads(&s, MCODE_THREADS_PAGE_SIZE);
+    CHECK(added_s == N_SETTLED - MCODE_THREADS_PAGE_SIZE);
+    CHECK(mcode_store_unloaded_settled_count(&s) == 0);
+    CHECK(s.thread_count == (N_OPEN - 1) + N_SETTLED);
+
+    /* 6. LRU cold-turn eviction keeps hydrated turn threads bounded */
+    CHECK(mcode_store_save(&s, db_path));
+    for (int i = 0; i < 45 && i < s.thread_count; ++i) {
+        CHECK(mcode_store_ensure_turns_loaded(&s, &s.threads[i]));
+    }
+    int hydrated_after = 0;
+    for (int i = 0; i < s.thread_count; ++i) {
+        if (s.threads[i].turns_loaded) ++hydrated_after;
+    }
+    CHECK(hydrated_after <= MCODE_MAX_LOADED_TURN_THREADS);
+    /* Re-hydrating an evicted thread works seamlessly */
+    CHECK(mcode_store_ensure_turns_loaded(&s, &s.threads[0]));
+    CHECK(s.threads[0].turns_loaded && s.threads[0].turn_count == 1);
+    mcode_store_free(&s);
 }
 
 static void test_files_crud_and_search(void) {
@@ -630,7 +816,7 @@ static void test_image_attachments_and_store(void) {
     /* 2. Store persistence + fork + export for turn prompt_images, steer images & queued images */
     char dir[MCODE_PATH_MAX], state_path[MCODE_PATH_MAX];
     make_temp_dir(dir, sizeof dir, "imgstore");
-    snprintf(state_path, sizeof state_path, "%s/mcode-state.json", dir);
+    snprintf(state_path, sizeof state_path, "%s/mcode.db", dir);
 
     mcode_store s;
     mcode_store_init(&s);
@@ -684,7 +870,8 @@ static void test_image_attachments_and_store(void) {
 int main(void) {
     test_agent_parsers();
     test_cli_updates_helpers();
-    test_store_split_v2_and_migration();
+    test_store_sqlite();
+    test_store_pagination_lazy_fts_and_usage();
     test_files_crud_and_search();
     test_git_workflows();
     test_proc_kill_and_capture();

@@ -4,6 +4,34 @@
 #include "mcode_types.h"
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
+
+struct sqlite3;
+
+enum {
+    MCODE_THREADS_PAGE_SIZE = 50,
+    MCODE_SEARCH_THREAD_MAX = 200,
+    MCODE_MAX_LOADED_TURN_THREADS = 32,
+};
+
+typedef struct {
+    int64_t input_tokens;
+    int64_t output_tokens;
+    int64_t cached_tokens;
+    double cost_usd;
+    double duration_sec;
+    int turns;
+    int threads;
+} mcode_usage_row;
+
+typedef struct {
+    mcode_usage_row total;
+    mcode_usage_row by_agent[APP_AGENT_COUNT];
+} mcode_usage_scope_totals;
+
+typedef struct {
+    mcode_usage_scope_totals scopes[3]; /* 0 = Today, 1 = 7d, 2 = All */
+} mcode_usage_totals;
 
 typedef struct {
     mcode_project *projects;
@@ -30,6 +58,24 @@ typedef struct {
     bool settled_expanded;
     bool changes_expanded;
     bool files_expanded;
+
+    /* Open SQLite handle, pagination state, and deletion tombstones */
+    struct sqlite3 *db;
+    char db_path[MCODE_PATH_MAX];
+    int64_t next_thread_pos;
+    int total_settled_threads;
+    int64_t settled_cursor_pos;
+    bool settled_cursor_exhausted;
+    uint64_t revision;
+    uint64_t turn_access_seq;
+
+    char (*deleted_thread_ids)[MCODE_ID_MAX];
+    int deleted_thread_count;
+    int deleted_thread_cap;
+
+    char (*deleted_project_ids)[MCODE_ID_MAX];
+    int deleted_project_count;
+    int deleted_project_cap;
 } mcode_store;
 
 void mcode_store_init(mcode_store *store);
@@ -43,6 +89,7 @@ mcode_project *mcode_store_move_project_to_top(mcode_store *store, const char *i
 bool mcode_store_remove_project(mcode_store *store, const char *id);
 
 mcode_thread *mcode_store_find_thread(mcode_store *store, const char *id);
+mcode_thread *mcode_store_find_or_load_thread(mcode_store *store, const char *id);
 mcode_thread *mcode_store_selected_thread(mcode_store *store);
 mcode_thread *mcode_store_add_thread(mcode_store *store, const mcode_project *proj,
                                      const char *title, app_agent_kind agent,
@@ -50,11 +97,30 @@ mcode_thread *mcode_store_add_thread(mcode_store *store, const mcode_project *pr
                                      const char *workdir, const char *branch);
 bool mcode_store_remove_thread(mcode_store *store, const char *id);
 
-/* Atomic JSON persistence to <settings_dir>/mcode-state.json + per-thread files
- * under <settings_dir>/threads/<thread_id>.json. */
+/* Lazily load a thread's turns from SQLite if not yet hydrated in memory. */
+bool mcode_store_ensure_turns_loaded(mcode_store *store, mcode_thread *thread);
+
+/* Pagination helpers for sidebar lists backed by SQLite. */
+int mcode_store_project_unloaded_open_count(const mcode_store *store, const char *project_id);
+int mcode_store_unloaded_settled_count(const mcode_store *store);
+int mcode_store_load_more_project_threads(mcode_store *store, const char *project_id, int page_size);
+int mcode_store_load_more_settled_threads(mcode_store *store, int page_size);
+
+/* Full-text thread search via SQLite FTS5 (+ unsaved in-memory fallback).
+ * Hydrates matching thread headers into store->threads[] (without loading turns)
+ * and writes up to `max_out` matching thread IDs into `out_ids`. */
+int mcode_store_search_threads(mcode_store *store, const char *query,
+                               char (*out_ids)[MCODE_ID_MAX], int max_out);
+
+/* Aggregate Today / 7d / All usage stats across SQLite + unsaved dirty threads. */
+bool mcode_store_query_usage_totals(mcode_store *store, int64_t today_start,
+                                    int64_t week_start, mcode_usage_totals *out);
+
+/* SQLite persistence to <settings_dir>/mcode.db (WAL mode).
+ * Loads only the initial page of thread headers per project/settled plus the
+ * selected thread's turns. */
 bool mcode_store_load(mcode_store *store, const char *path);
 bool mcode_store_save(mcode_store *store, const char *path);
-void mcode_store_delete_thread_file(const char *state_path, const char *thread_id);
 
 /* Fork an existing thread (up to `max_turns`, or all turns when < 0). */
 mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *src,

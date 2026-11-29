@@ -16,7 +16,7 @@ or dependencies.
   - `mcode_agent.{h,c}`: Claude Code, Codex, and Antigravity CLI streaming adapters, usage trackers, model catalog, title & commit-msg generators.
   - `mcode_git.{h,c}`: Git status/diff/stage/commit/push/sync/PR, branches, worktrees, stash, log, checkpoints, and binary ref extraction.
   - `mcode_files.{h,c}`: lazy file explorer tree, file CRUD, atomic saves, project file listing, and text search.
-  - `mcode_store.{h,c}`: split per-thread JSON persistence (`mcode-state.json` + `threads/<id>.json`), v1 migration, thread fork/rewind/Markdown export.
+  - `mcode_store.{h,c}`: SQLite persistence (`mcode.db`, WAL mode, FTS5 full-text search, paginated/lazy thread loading, SQL usage aggregation), thread fork/rewind/Markdown export.
   - `mcode_cli_updates.{h,c}`: async CLI version checking and updates.
   - `mcode_ui*.{h,c}`: main layout, sidebar, chat & composer, multi-tab editable inspector & diffs, multi-tab terminal, image cache, usage/updates popovers, and dialogs.
 - `src/log/`: thread-safe, size-capped file logging and crash signal handlers (`app_log.{h,c}`).
