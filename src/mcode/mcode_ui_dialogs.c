@@ -447,8 +447,26 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
                 }
             }
 
-            cui_switch(ui, "Auto-approve permissions", &app->new_thread_auto_approve,
-                       .description = "Skip interactive permission prompts for unattended runs");
+            {
+                static const mcode_permission_mode perm_modes[APP_PERM_COUNT] = {
+                    MCODE_PERM_PLAN, MCODE_PERM_SUPERVISED,
+                    MCODE_PERM_ACCEPT_EDITS, MCODE_PERM_FULL_ACCESS
+                };
+                static const char *const perm_labels[APP_PERM_COUNT] = {
+                    "Plan", "Supervised", "Auto-accept edits", "Full access"
+                };
+                static const char *const perm_icons[APP_PERM_COUNT] = {
+                    CUI_ICON_COMPASS, CUI_ICON_LOCK, CUI_ICON_SQUARE_PEN, CUI_ICON_TRIANGLE_ALERT
+                };
+                int perm_idx = 2;
+                for (int i = 0; i < APP_PERM_COUNT; ++i) {
+                    if (perm_modes[i] == app->new_thread_perm_mode) { perm_idx = i; break; }
+                }
+                if (cui_select(ui, "nt-perm-mode", perm_labels, APP_PERM_COUNT, &perm_idx,
+                               .label = "Permissions", .icons = perm_icons, .width = CUI_FILL)) {
+                    app->new_thread_perm_mode = perm_modes[perm_idx];
+                }
+            }
 
             mcode_project *sel_p = &app->store.projects[app->new_thread_project_idx];
             if (sel_p->is_git_repo) {
@@ -474,11 +492,16 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
                            .icon = CUI_ICON_PLUS, .disabled = app->store.project_count == 0)) {
                 mcode_project *p = &app->store.projects[app->new_thread_project_idx];
                 p->collapsed = false;
+                app_agent_kind ag = (app_agent_kind)app->new_thread_agent;
+                mcode_ui_save_default_model(app, ag,
+                                            app->new_thread_model[0] ? app->new_thread_model : NULL,
+                                            NULL);
+                mcode_ui_save_default_perm_mode(app, app->new_thread_perm_mode);
                 mcode_ui_create_thread_ex(app, ui, p,
                                           app->new_thread_title,
-                                          (app_agent_kind)app->new_thread_agent,
+                                          ag,
                                           app->new_thread_model,
-                                          app->new_thread_auto_approve,
+                                          app->new_thread_perm_mode,
                                           app->new_thread_use_worktree,
                                           app->new_thread_worktree_branch);
                 app->new_thread_open = false;

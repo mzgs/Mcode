@@ -84,6 +84,8 @@ void mcode_model_catalog_free(mcode_model_catalog *cat);
 
 /* Default model configured in settings for `agent` (empty string if none). */
 const char *mcode_agent_default_model(const app_settings *settings, app_agent_kind agent);
+/* Default reasoning effort configured in settings for `agent` (empty string if none). */
+const char *mcode_agent_default_effort(const app_settings *settings, app_agent_kind agent);
 /* Effective model passed to the CLI (thread override, else settings default, else ""). */
 const char *mcode_agent_effective_model(const mcode_thread *thread, const app_settings *settings);
 /* Human-readable display name for `model_id` (falls back to `model_id` or "Default"). */

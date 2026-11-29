@@ -5626,6 +5626,15 @@ const char *mcode_agent_default_model(const app_settings *settings, app_agent_ki
     }
 }
 
+const char *mcode_agent_default_effort(const app_settings *settings, app_agent_kind agent) {
+    if (!settings) return "";
+    switch (agent) {
+    case APP_AGENT_CLAUDE: return settings->mcode.default_claude_effort;
+    case APP_AGENT_CODEX:  return settings->mcode.default_codex_effort;
+    default:               return "";
+    }
+}
+
 const char *mcode_agent_effective_model(const mcode_thread *thread, const app_settings *settings) {
     if (!thread) return "";
     if (thread->model[0]) return thread->model;

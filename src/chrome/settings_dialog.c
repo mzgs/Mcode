@@ -29,11 +29,29 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
     }
     cui_box_end(ui);
 
-    if (cui_switch(ui, "Auto-approve agent permissions",
-                   &chrome->settings.mcode.auto_approve_permissions,
-                   .description = "Skip interactive permission prompts for unattended execution")) {
+    static const app_permission_mode perm_modes[APP_PERM_COUNT] = {
+        APP_PERM_PLAN, APP_PERM_SUPERVISED, APP_PERM_ACCEPT_EDITS, APP_PERM_FULL_ACCESS
+    };
+    static const char *const perm_labels[APP_PERM_COUNT] = {
+        "Plan", "Supervised", "Auto-accept edits", "Full access"
+    };
+    static const char *const perm_icons[APP_PERM_COUNT] = {
+        CUI_ICON_COMPASS, CUI_ICON_LOCK, CUI_ICON_SQUARE_PEN, CUI_ICON_TRIANGLE_ALERT
+    };
+    app_permission_mode cur_perm = app_settings_effective_perm_mode(&chrome->settings);
+    int perm_idx = 2;
+    for (int i = 0; i < APP_PERM_COUNT; ++i) {
+        if (perm_modes[i] == cur_perm) { perm_idx = i; break; }
+    }
+    setting_row_begin(ui, "Default permissions", compact, true);
+    if (cui_select(ui, "default-perm-mode", perm_labels, APP_PERM_COUNT, &perm_idx,
+                   .icons = perm_icons, .width = CUI_FILL)) {
+        chrome->settings.mcode.default_permission_mode = perm_modes[perm_idx];
+        chrome->settings.mcode.auto_approve_permissions =
+            (perm_modes[perm_idx] == APP_PERM_FULL_ACCESS);
         changed = true;
     }
+    cui_box_end(ui);
 
     if (cui_switch(ui, "OS notifications when unfocused",
                    &chrome->settings.mcode.notify_when_unfocused,

@@ -20,6 +20,7 @@ enum {
     APP_KEYBINDING_LABEL_MAX = 96,
     APP_CLI_PATH_MAX = 512,
     APP_MODEL_NAME_MAX = 96,
+    APP_EFFORT_NAME_MAX = 32,
 };
 
 #define FONT_SCALE_MIN 0.85f
@@ -31,6 +32,14 @@ typedef enum {
     APP_AGENT_AGY,
     APP_AGENT_COUNT
 } app_agent_kind;
+
+typedef enum {
+    APP_PERM_SUPERVISED = 0,
+    APP_PERM_ACCEPT_EDITS,
+    APP_PERM_FULL_ACCESS,
+    APP_PERM_PLAN,
+    APP_PERM_COUNT
+} app_permission_mode;
 
 typedef enum {
     APP_BUSY_SUBMIT_QUEUE = 0,
@@ -71,6 +80,7 @@ typedef struct {
     struct {
         app_agent_kind default_agent;
         app_busy_submit_mode busy_submit_mode;
+        app_permission_mode default_permission_mode;
         bool auto_approve_permissions;
         bool notify_when_unfocused;
         bool notify_sound;
@@ -80,6 +90,8 @@ typedef struct {
         char default_claude_model[APP_MODEL_NAME_MAX];
         char default_codex_model[APP_MODEL_NAME_MAX];
         char default_agy_model[APP_MODEL_NAME_MAX];
+        char default_claude_effort[APP_EFFORT_NAME_MAX];
+        char default_codex_effort[APP_EFFORT_NAME_MAX];
         char custom_instructions[2048];
         char env_vars[2048];
         char mcp_config_path[APP_CLI_PATH_MAX];
@@ -123,6 +135,13 @@ typedef struct {
 bool app_settings_load(app_settings *settings, const char *path);
 bool app_settings_save(const app_settings *settings, const char *path);
 bool app_settings_dir(char *out, size_t capacity, const char *path, bool create);
+
+static inline app_permission_mode app_settings_effective_perm_mode(const app_settings *settings) {
+    if (!settings) return APP_PERM_ACCEPT_EDITS;
+    if (settings->mcode.auto_approve_permissions) return APP_PERM_FULL_ACCESS;
+    app_permission_mode mode = settings->mcode.default_permission_mode;
+    return (mode >= 0 && mode < APP_PERM_COUNT) ? mode : APP_PERM_ACCEPT_EDITS;
+}
 
 /* Register a keybinding (reusing any deferred combo loaded from settings.json).
  * Returns its index in settings->keybindings, or -1 on invalid input / full table. */

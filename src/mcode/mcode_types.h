@@ -225,12 +225,11 @@ typedef enum {
     MCODE_SPEED_FAST,
 } mcode_speed_mode;
 
-typedef enum {
-    MCODE_PERM_SUPERVISED = 0,
-    MCODE_PERM_ACCEPT_EDITS,
-    MCODE_PERM_FULL_ACCESS,
-    MCODE_PERM_PLAN,
-} mcode_permission_mode;
+typedef app_permission_mode mcode_permission_mode;
+#define MCODE_PERM_SUPERVISED   APP_PERM_SUPERVISED
+#define MCODE_PERM_ACCEPT_EDITS APP_PERM_ACCEPT_EDITS
+#define MCODE_PERM_FULL_ACCESS  APP_PERM_FULL_ACCESS
+#define MCODE_PERM_PLAN         APP_PERM_PLAN
 
 typedef enum {
     MCODE_APPROVAL_NONE = 0,

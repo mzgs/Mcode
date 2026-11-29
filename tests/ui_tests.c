@@ -184,6 +184,16 @@ static cui_id get_indexed_id(cui_ctx *ui, int idx, const char *name, cui_rect *o
     return id;
 }
 
+static cui_rect get_popover_indexed_rect(cui_ctx *ui, const char *pop_id, int idx, const char *name) {
+    cui_id pid = cui_make_id(ui, pop_id);
+    cui_push_id_int(ui, (int)pid);
+    cui_push_id_int(ui, idx);
+    cui_rect r = cui_get_rect(ui, cui_make_id(ui, name));
+    cui_pop_id(ui);
+    cui_pop_id(ui);
+    return r;
+}
+
 static void check_shortcut_modal_cycle(ui_harness *h, cui_key key, int mods, bool *open_flag) {
     mcode_ui_focus_composer(&h->mcode, h->ui);
     step_frames(h, 2);
@@ -1073,6 +1083,159 @@ int main(int argc, char **argv) {
             cui_end_frame(h.ui);
             step_frames(&h, 2);
         }
+    }
+
+    /* TEST 14: New thread model + effort + permission defaults persist and apply to new threads */
+    {
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        h.mcode.store.show_terminal_panel = false;
+        h.mcode.store.show_diff_panel = false;
+        mcode_ui_close_inspector(&h.mcode);
+        mcode_project *p0 = &h.mcode.store.projects[0];
+
+        /* Open a fresh draft thread via quick new thread */
+        mcode_thread *nt1 = mcode_ui_quick_new_thread(&h.mcode, h.ui, p0);
+        CHECK(nt1 != NULL && nt1->is_draft);
+        step_frames(&h, 3);
+
+        /* Open model picker popover, switch to Codex, pick a model and reasoning effort */
+        cui_rect mbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "model-btn"));
+        CHECK(mbtn_r.w > 20.0f && mbtn_r.h > 20.0f);
+        click_rect_center(&h, mbtn_r);
+        step_frames(&h, 2);
+
+        cui_rect codex_rail = get_popover_indexed_rect(h.ui, "model-picker-pop", (int)APP_AGENT_CODEX, "prail");
+        CHECK(codex_rail.w > 10.0f && codex_rail.h > 10.0f);
+        if (codex_rail.w > 0.0f) {
+            click_rect_center(&h, codex_rail);
+            step_frames(&h, 2);
+        }
+        nt1 = mcode_store_selected_thread(&h.mcode.store);
+        CHECK(nt1 != NULL && nt1->agent == APP_AGENT_CODEX);
+        CHECK(h.chrome.settings.mcode.default_agent == APP_AGENT_CODEX);
+
+        /* Pick model row 0 and effort row 2 ("high") */
+        int pick_model_idx = (h.mcode.models.count[APP_AGENT_CODEX] > 1) ? 1 : 0;
+        const char *want_model = (h.mcode.models.count[APP_AGENT_CODEX] > pick_model_idx)
+            ? h.mcode.models.items[APP_AGENT_CODEX][pick_model_idx].id : "";
+        cui_rect mrow_r = get_popover_indexed_rect(h.ui, "model-picker-pop", pick_model_idx, "mrow");
+        CHECK(mrow_r.w > 20.0f && mrow_r.h > 10.0f);
+        if (mrow_r.w > 0.0f) {
+            click_rect_center(&h, mrow_r);
+            step_frames(&h, 2);
+        }
+        cui_rect erow_r = get_popover_indexed_rect(h.ui, "model-picker-pop", 2, "erow");
+        CHECK(erow_r.w > 20.0f && erow_r.h > 10.0f);
+        if (erow_r.w > 0.0f) {
+            click_rect_center(&h, erow_r);
+            step_frames(&h, 2);
+        }
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 2);
+
+        nt1 = mcode_store_selected_thread(&h.mcode.store);
+        CHECK(nt1 != NULL && want_model[0] && strcmp(nt1->model, want_model) == 0);
+        CHECK_STR(h.chrome.settings.mcode.default_codex_model, want_model);
+        CHECK(nt1 != NULL && nt1->reasoning_effort[0] != '\0');
+        char want_effort[32] = "";
+        if (nt1) snprintf(want_effort, sizeof want_effort, "%s", nt1->reasoning_effort);
+        CHECK_STR(h.chrome.settings.mcode.default_codex_effort, want_effort);
+
+        /* Open permission selector popover, choose Plan then Supervised */
+        cui_rect pbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "perm-mode-btn"));
+        CHECK(pbtn_r.w > 20.0f && pbtn_r.h > 20.0f);
+        click_rect_center(&h, pbtn_r);
+        step_frames(&h, 2);
+        cui_rect plan_row = get_popover_indexed_rect(h.ui, "perm-mode-pop", 0, "pm-row");
+        CHECK(plan_row.w > 40.0f && plan_row.h > 20.0f);
+        if (plan_row.w > 0.0f) {
+            click_rect_center(&h, plan_row);
+            step_frames(&h, 2);
+        }
+        nt1 = mcode_store_selected_thread(&h.mcode.store);
+        CHECK(nt1 != NULL && nt1->perm_mode == MCODE_PERM_PLAN && !nt1->auto_approve);
+        CHECK(h.chrome.settings.mcode.default_permission_mode == APP_PERM_PLAN &&
+              !h.chrome.settings.mcode.auto_approve_permissions);
+
+        click_rect_center(&h, pbtn_r);
+        step_frames(&h, 2);
+        cui_rect sup_row = get_popover_indexed_rect(h.ui, "perm-mode-pop", 1, "pm-row");
+        CHECK(sup_row.w > 40.0f && sup_row.h > 20.0f);
+        if (sup_row.w > 0.0f) {
+            click_rect_center(&h, sup_row);
+            step_frames(&h, 2);
+        }
+        nt1 = mcode_store_selected_thread(&h.mcode.store);
+        CHECK(nt1 != NULL && nt1->perm_mode == MCODE_PERM_SUPERVISED && !nt1->auto_approve);
+        CHECK(h.chrome.settings.mcode.default_permission_mode == APP_PERM_SUPERVISED);
+
+        /* Verify persisted settings.json on disk matches */
+        app_settings reloaded;
+        memset(&reloaded, 0, sizeof reloaded);
+        CHECK(app_settings_load(&reloaded, settings_path));
+        CHECK(reloaded.mcode.default_agent == APP_AGENT_CODEX);
+        CHECK_STR(reloaded.mcode.default_codex_model, want_model);
+        CHECK_STR(reloaded.mcode.default_codex_effort, want_effort);
+        CHECK(reloaded.mcode.default_permission_mode == APP_PERM_SUPERVISED);
+        CHECK(!reloaded.mcode.auto_approve_permissions);
+
+        /* Promote nt1 to non-draft and open a brand-new thread via Cmd+N: must inherit all defaults */
+        if (nt1) nt1->is_draft = false;
+        step_frames(&h, 2);
+        press_key(&h, CUI_KEY_N, CUI_MOD_PRIMARY);
+        step_frames(&h, 3);
+        mcode_thread *nt2 = mcode_store_selected_thread(&h.mcode.store);
+        CHECK(nt2 != NULL && nt2->is_draft);
+        if (nt2) {
+            CHECK(nt2->agent == APP_AGENT_CODEX);
+            CHECK_STR(nt2->model, want_model);
+            CHECK_STR(nt2->reasoning_effort, want_effort);
+            CHECK(nt2->perm_mode == MCODE_PERM_SUPERVISED && !nt2->auto_approve);
+        }
+
+        /* Switching permission via /plan slash command also saves and applies to next new thread */
+        if (nt2) {
+            focus_composer_and_type(&h, nt2, "/plan");
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 2);
+            CHECK(nt2->perm_mode == MCODE_PERM_PLAN);
+            CHECK(h.chrome.settings.mcode.default_permission_mode == APP_PERM_PLAN);
+            nt2->is_draft = false;
+            step_frames(&h, 2);
+            press_key(&h, CUI_KEY_N, CUI_MOD_PRIMARY);
+            step_frames(&h, 3);
+            mcode_thread *nt3 = mcode_store_selected_thread(&h.mcode.store);
+            CHECK(nt3 != NULL && nt3->is_draft && nt3->perm_mode == MCODE_PERM_PLAN && !nt3->auto_approve);
+            if (nt3) {
+                CHECK(nt3->agent == APP_AGENT_CODEX);
+                CHECK_STR(nt3->model, want_model);
+            }
+        }
+
+        /* Visual check: Settings -> General (Default permissions) & New Thread dialog in dark + light */
+        h.chrome.settings_open = true;
+        h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 3);
+        save_screenshot(&h, "14_settings_defaults_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "15_settings_defaults_light.png");
+        h.chrome.settings_open = false;
+        step_frames(&h, 2);
+
+        mcode_ui_open_new_thread_dialog(&h.mcode, p0);
+        CHECK(h.mcode.new_thread_open && h.mcode.new_thread_perm_mode == MCODE_PERM_PLAN &&
+              h.mcode.new_thread_agent == (int)APP_AGENT_CODEX);
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 3);
+        save_screenshot(&h, "16_new_thread_dialog_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "17_new_thread_dialog_light.png");
+        h.mcode.new_thread_open = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
     }
 
     mcode_app_shutdown(&h.mcode);

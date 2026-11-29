@@ -92,13 +92,16 @@ void mcode_ui_cancel_clone(mcode_app *app);
 /* Thread lifecycle */
 mcode_thread *mcode_ui_create_thread(mcode_app *app, cui_ctx *ui, mcode_project *proj,
                                      const char *title, app_agent_kind agent,
-                                     const char *model, bool auto_approve);
+                                     const char *model, mcode_permission_mode perm_mode);
 mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_project *proj,
                                         const char *title, app_agent_kind agent,
-                                        const char *model, bool auto_approve,
+                                        const char *model, mcode_permission_mode perm_mode,
                                         bool use_worktree, const char *wt_branch);
 mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_project *proj);
 void mcode_ui_open_new_thread_dialog(mcode_app *app, const mcode_project *proj);
+void mcode_ui_save_default_model(mcode_app *app, app_agent_kind agent,
+                                 const char *model, const char *effort);
+void mcode_ui_save_default_perm_mode(mcode_app *app, mcode_permission_mode mode);
 
 void mcode_ui_send_prompt_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                              const char *prompt, const char *const *images, int image_count);

@@ -238,7 +238,7 @@ typedef struct {
     char new_thread_title[MCODE_NAME_MAX];
     char new_thread_model[APP_MODEL_NAME_MAX];
     bool new_thread_custom_model;
-    bool new_thread_auto_approve;
+    mcode_permission_mode new_thread_perm_mode;
     bool new_thread_use_worktree;
     char new_thread_worktree_branch[MCODE_BRANCH_MAX];
 

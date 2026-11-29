@@ -1278,12 +1278,71 @@ void mcode_ui_cancel_clone(mcode_app *app) {
     mcode_proc_stop(app->clone_proc);
 }
 
+static bool model_supports_effort(const mcode_model_catalog *cat, app_agent_kind agent,
+                                  const char *model_id, const char *effort) {
+    if (!effort || !effort[0]) return false;
+    const mcode_model_option *opt = mcode_model_find(cat, agent, model_id);
+    if (!opt || opt->effort_count <= 0) return true;
+    for (int i = 0; i < opt->effort_count; ++i) {
+        if (strcmp(opt->efforts[i], effort) == 0) return true;
+    }
+    return false;
+}
+
+void mcode_ui_save_default_model(mcode_app *app, app_agent_kind agent,
+                                 const char *model, const char *effort) {
+    if (!app || !app->chrome) return;
+    if (agent < 0 || agent >= APP_AGENT_COUNT) return;
+    app_settings *s = &app->chrome->settings;
+    bool dirty = false;
+    if (s->mcode.default_agent != agent) {
+        s->mcode.default_agent = agent;
+        dirty = true;
+    }
+    if (model != NULL) {
+        char *dst = (agent == APP_AGENT_CLAUDE) ? s->mcode.default_claude_model
+                  : (agent == APP_AGENT_CODEX)  ? s->mcode.default_codex_model
+                  : s->mcode.default_agy_model;
+        if (strcmp(dst, model) != 0) {
+            snprintf(dst, APP_MODEL_NAME_MAX, "%s", model);
+            dirty = true;
+        }
+    }
+    if (effort != NULL && (agent == APP_AGENT_CLAUDE || agent == APP_AGENT_CODEX)) {
+        char *edst = (agent == APP_AGENT_CLAUDE) ? s->mcode.default_claude_effort
+                                                 : s->mcode.default_codex_effort;
+        if (strcmp(edst, effort) != 0) {
+            snprintf(edst, APP_EFFORT_NAME_MAX, "%s", effort);
+            dirty = true;
+        }
+    }
+    if (dirty) {
+        app_settings_save(s, app->chrome->cli.settings_path);
+    }
+}
+
+void mcode_ui_save_default_perm_mode(mcode_app *app, mcode_permission_mode mode) {
+    if (!app || !app->chrome) return;
+    if (mode < 0 || mode >= APP_PERM_COUNT) return;
+    app_settings *s = &app->chrome->settings;
+    bool auto_ap = (mode == MCODE_PERM_FULL_ACCESS);
+    if (s->mcode.default_permission_mode != mode ||
+        s->mcode.auto_approve_permissions != auto_ap) {
+        s->mcode.default_permission_mode = mode;
+        s->mcode.auto_approve_permissions = auto_ap;
+        app_settings_save(s, app->chrome->cli.settings_path);
+    }
+}
+
 mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_project *proj,
                                         const char *title, app_agent_kind agent,
-                                        const char *model, bool auto_approve,
+                                        const char *model, mcode_permission_mode perm_mode,
                                         bool use_worktree, const char *wt_branch) {
     if (!app || !proj) return NULL;
+    const app_settings *s = app_chrome_settings(app->chrome);
     const char *final_title = (title && title[0]) ? title : "New thread";
+    const char *final_model = (model && model[0]) ? model : mcode_agent_default_model(s, agent);
+    if (perm_mode < 0 || perm_mode >= APP_PERM_COUNT) perm_mode = MCODE_PERM_ACCEPT_EDITS;
 
     /* Discard any prior unsent draft before opening a fresh one. */
     discard_draft_threads(app, NULL);
@@ -1316,9 +1375,18 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
      * opening a new thread never saves empty threads (except worktree threads
      * which own a created worktree). */
     mcode_thread *t = mcode_store_add_thread(&app->store, proj, final_title,
-                                             agent, model, auto_approve,
+                                             agent, final_model,
+                                             perm_mode == MCODE_PERM_FULL_ACCESS,
                                              workdir, branch);
     if (t) {
+        t->perm_mode = perm_mode;
+        t->auto_approve = (perm_mode == MCODE_PERM_FULL_ACCESS);
+        const char *def_effort = mcode_agent_default_effort(s, agent);
+        const char *eff_model = final_model[0] ? final_model
+            : ((agent >= 0 && agent < APP_AGENT_COUNT) ? app->models.cli_default_model[agent] : "");
+        if (model_supports_effort(&app->models, agent, eff_model, def_effort)) {
+            snprintf(t->reasoning_effort, sizeof t->reasoning_effort, "%s", def_effort);
+        }
         t->is_draft = !created_wt;
         t->is_worktree = created_wt;
         if (created_wt) {
@@ -1337,8 +1405,8 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
 
 mcode_thread *mcode_ui_create_thread(mcode_app *app, cui_ctx *ui, mcode_project *proj,
                                      const char *title, app_agent_kind agent,
-                                     const char *model, bool auto_approve) {
-    return mcode_ui_create_thread_ex(app, ui, proj, title, agent, model, auto_approve, false, NULL);
+                                     const char *model, mcode_permission_mode perm_mode) {
+    return mcode_ui_create_thread_ex(app, ui, proj, title, agent, model, perm_mode, false, NULL);
 }
 
 mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_project *proj) {
@@ -1361,9 +1429,9 @@ mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_proje
         return NULL;
     }
     const app_settings *s = app_chrome_settings(app->chrome);
-    bool auto_app = s ? s->mcode.auto_approve_permissions : false;
+    mcode_permission_mode perm_mode = s ? app_settings_effective_perm_mode(s) : MCODE_PERM_ACCEPT_EDITS;
     app_agent_kind ag = s ? s->mcode.default_agent : APP_AGENT_CLAUDE;
-    return mcode_ui_create_thread(app, ui, proj, "", ag, "", auto_app);
+    return mcode_ui_create_thread(app, ui, proj, "", ag, mcode_agent_default_model(s, ag), perm_mode);
 }
 
 void mcode_ui_open_new_thread_dialog(mcode_app *app, const mcode_project *proj) {
@@ -1379,11 +1447,11 @@ void mcode_ui_open_new_thread_dialog(mcode_app *app, const mcode_project *proj) 
             }
         }
     }
-    app->new_thread_agent = (int)s->mcode.default_agent;
+    app->new_thread_agent = s ? (int)s->mcode.default_agent : (int)APP_AGENT_CLAUDE;
     app->new_thread_title[0] = '\0';
     app->new_thread_model[0] = '\0';
     app->new_thread_custom_model = false;
-    app->new_thread_auto_approve = s->mcode.auto_approve_permissions;
+    app->new_thread_perm_mode = s ? app_settings_effective_perm_mode(s) : MCODE_PERM_ACCEPT_EDITS;
     app->new_thread_use_worktree = false;
     app->new_thread_worktree_branch[0] = '\0';
     app->new_thread_open = true;

@@ -312,6 +312,13 @@ static const char *const busy_submit_names[APP_BUSY_SUBMIT_COUNT] = {
     "steer",
 };
 
+static const char *const perm_mode_names[APP_PERM_COUNT] = {
+    "supervised",
+    "accept_edits",
+    "full_access",
+    "plan",
+};
+
 static double json_number(yyjson_val *value) {
     return yyjson_is_num(value) ? yyjson_get_num(value) : NAN;
 }
@@ -359,6 +366,18 @@ static bool parse_busy_submit_mode(yyjson_val *value, app_busy_submit_mode *out)
     for (int i = 0; i < APP_BUSY_SUBMIT_COUNT; ++i) {
         if (str_eq_ignore_case(text, busy_submit_names[i])) {
             *out = (app_busy_submit_mode)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_perm_mode(yyjson_val *value, app_permission_mode *out) {
+    const char *text = json_cstr(value, NULL);
+    if (!text) return false;
+    for (int i = 0; i < APP_PERM_COUNT; ++i) {
+        if (str_eq_ignore_case(text, perm_mode_names[i])) {
+            *out = (app_permission_mode)i;
             return true;
         }
     }
@@ -495,10 +514,22 @@ bool app_settings_load(app_settings *settings, const char *override) {
         if (parse_busy_submit_mode(yyjson_obj_get(mcode, "busy_submit_mode"),
                                    &loaded.mcode.busy_submit_mode))
             applied = true;
+        bool has_auto_approve = false;
         yyjson_val *aa = yyjson_obj_get(mcode, "auto_approve_permissions");
         if (yyjson_is_bool(aa)) {
             loaded.mcode.auto_approve_permissions = yyjson_get_bool(aa);
+            has_auto_approve = true;
             applied = true;
+        }
+        bool has_perm_mode = parse_perm_mode(yyjson_obj_get(mcode, "default_permission_mode"),
+                                             &loaded.mcode.default_permission_mode);
+        if (has_perm_mode) {
+            loaded.mcode.auto_approve_permissions =
+                (loaded.mcode.default_permission_mode == APP_PERM_FULL_ACCESS);
+            applied = true;
+        } else if (has_auto_approve) {
+            loaded.mcode.default_permission_mode = loaded.mcode.auto_approve_permissions
+                ? APP_PERM_FULL_ACCESS : APP_PERM_ACCEPT_EDITS;
         }
         yyjson_val *nu = yyjson_obj_get(mcode, "notify_when_unfocused");
         if (yyjson_is_bool(nu)) {
@@ -539,6 +570,16 @@ bool app_settings_load(app_settings *settings, const char *override) {
         text = json_cstr(yyjson_obj_get(mcode, "default_agy_model"), &len);
         if (text && len < sizeof loaded.mcode.default_agy_model) {
             memcpy(loaded.mcode.default_agy_model, text, len + 1);
+            applied = true;
+        }
+        text = json_cstr(yyjson_obj_get(mcode, "default_claude_effort"), &len);
+        if (text && len < sizeof loaded.mcode.default_claude_effort) {
+            memcpy(loaded.mcode.default_claude_effort, text, len + 1);
+            applied = true;
+        }
+        text = json_cstr(yyjson_obj_get(mcode, "default_codex_effort"), &len);
+        if (text && len < sizeof loaded.mcode.default_codex_effort) {
+            memcpy(loaded.mcode.default_codex_effort, text, len + 1);
             applied = true;
         }
         text = json_cstr(yyjson_obj_get(mcode, "custom_instructions"), &len);
@@ -678,11 +719,13 @@ bool app_settings_save(const app_settings *settings, const char *override) {
     const char *busy_mode_name = (settings->mcode.busy_submit_mode >= 0 &&
                                   settings->mcode.busy_submit_mode < APP_BUSY_SUBMIT_COUNT)
         ? busy_submit_names[settings->mcode.busy_submit_mode] : busy_submit_names[APP_BUSY_SUBMIT_QUEUE];
+    app_permission_mode perm_mode = app_settings_effective_perm_mode(settings);
     yyjson_mut_val *mcode = root ? yyjson_mut_obj(doc) : NULL;
     bool ok = root && mcode &&
         yyjson_mut_obj_add_str(doc, mcode, "default_agent", agent_name) &&
         yyjson_mut_obj_add_str(doc, mcode, "busy_submit_mode", busy_mode_name) &&
-        yyjson_mut_obj_add_bool(doc, mcode, "auto_approve_permissions", settings->mcode.auto_approve_permissions) &&
+        yyjson_mut_obj_add_str(doc, mcode, "default_permission_mode", perm_mode_names[perm_mode]) &&
+        yyjson_mut_obj_add_bool(doc, mcode, "auto_approve_permissions", perm_mode == APP_PERM_FULL_ACCESS) &&
         yyjson_mut_obj_add_bool(doc, mcode, "notify_when_unfocused", settings->mcode.notify_when_unfocused) &&
         yyjson_mut_obj_add_bool(doc, mcode, "notify_sound", settings->mcode.notify_sound) &&
         yyjson_mut_obj_add_str(doc, mcode, "claude_bin", settings->mcode.claude_bin) &&
@@ -691,6 +734,8 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         yyjson_mut_obj_add_str(doc, mcode, "default_claude_model", settings->mcode.default_claude_model) &&
         yyjson_mut_obj_add_str(doc, mcode, "default_codex_model", settings->mcode.default_codex_model) &&
         yyjson_mut_obj_add_str(doc, mcode, "default_agy_model", settings->mcode.default_agy_model) &&
+        yyjson_mut_obj_add_str(doc, mcode, "default_claude_effort", settings->mcode.default_claude_effort) &&
+        yyjson_mut_obj_add_str(doc, mcode, "default_codex_effort", settings->mcode.default_codex_effort) &&
         yyjson_mut_obj_add_str(doc, mcode, "custom_instructions", settings->mcode.custom_instructions) &&
         yyjson_mut_obj_add_str(doc, mcode, "env_vars", settings->mcode.env_vars) &&
         yyjson_mut_obj_add_str(doc, mcode, "mcp_config_path", settings->mcode.mcp_config_path) &&

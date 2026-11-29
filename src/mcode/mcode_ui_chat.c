@@ -2080,10 +2080,28 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
                         if (pclick && !busy && pi != (int)thread->agent) {
                             thread->agent = (app_agent_kind)pi;
                             thread->session_id[0] = '\0';
-                            thread->model[0] = '\0';
-                            thread->reasoning_effort[0] = '\0';
+                            const char *def_model = mcode_agent_default_model(settings, thread->agent);
+                            const char *def_effort = mcode_agent_default_effort(settings, thread->agent);
+                            snprintf(thread->model, sizeof thread->model, "%s", def_model);
+                            const char *eff_check_model = def_model[0] ? def_model
+                                : app->models.cli_default_model[thread->agent];
+                            const mcode_model_option *dopt =
+                                mcode_model_find(&app->models, thread->agent, eff_check_model);
+                            bool eff_ok = (def_effort[0] != '\0');
+                            if (eff_ok && dopt && dopt->effort_count > 0) {
+                                eff_ok = false;
+                                for (int ei = 0; ei < dopt->effort_count; ++ei) {
+                                    if (strcmp(dopt->efforts[ei], def_effort) == 0) {
+                                        eff_ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            snprintf(thread->reasoning_effort, sizeof thread->reasoning_effort,
+                                     "%s", eff_ok ? def_effort : "");
                             thread->speed_mode = MCODE_SPEED_DEFAULT;
                             app->model_search[0] = '\0';
+                            mcode_ui_save_default_model(app, thread->agent, NULL, NULL);
                             mcode_ui_mark_dirty(app);
                             eff_model = mcode_agent_effective_model(thread, settings);
                             cli_def_model = app->models.cli_default_model[thread->agent];
@@ -2260,6 +2278,26 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
                                 }
                             }
                             snprintf(thread->model, sizeof thread->model, "%s", chosen_id);
+                            bool effort_cleared = false;
+                            if (thread->reasoning_effort[0]) {
+                                const mcode_model_option *copt =
+                                    mcode_model_find(&app->models, thread->agent, chosen_id);
+                                if (copt && copt->effort_count > 0) {
+                                    bool ok = false;
+                                    for (int ei = 0; ei < copt->effort_count; ++ei) {
+                                        if (strcmp(copt->efforts[ei], thread->reasoning_effort) == 0) {
+                                            ok = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!ok) {
+                                        thread->reasoning_effort[0] = '\0';
+                                        effort_cleared = true;
+                                    }
+                                }
+                            }
+                            mcode_ui_save_default_model(app, thread->agent, thread->model,
+                                                        effort_cleared ? "" : NULL);
                             mcode_ui_mark_dirty(app);
                         }
                     }
@@ -2285,6 +2323,7 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
                                 if (qlen >= sizeof thread->model) qlen = sizeof thread->model - 1;
                                 memcpy(thread->model, q, qlen);
                                 thread->model[qlen] = '\0';
+                                mcode_ui_save_default_model(app, thread->agent, thread->model, NULL);
                                 mcode_ui_mark_dirty(app);
                                 cui_popover_close(ui, "model-picker-pop");
                             }
@@ -2341,6 +2380,7 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
                                 cui_pop_id(ui);
                                 if (vclick) {
                                     snprintf(thread->model, sizeof thread->model, "%s", vm->id);
+                                    mcode_ui_save_default_model(app, APP_AGENT_AGY, thread->model, NULL);
                                     mcode_ui_mark_dirty(app);
                                 }
                             }
@@ -2384,6 +2424,9 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
                             if (eclick) {
                                 snprintf(thread->reasoning_effort, sizeof thread->reasoning_effort,
                                          "%s", eslug);
+                                mcode_ui_save_default_model(app, thread->agent,
+                                                            thread->model[0] ? thread->model : NULL,
+                                                            thread->reasoning_effort);
                                 mcode_ui_mark_dirty(app);
                             }
                         }
@@ -2599,6 +2642,7 @@ static void draw_thread_permission_selector(mcode_app *app, cui_ctx *ui, mcode_t
                 if (row_click) {
                     thread->perm_mode = k_modes[i].mode;
                     thread->auto_approve = (k_modes[i].mode == MCODE_PERM_FULL_ACCESS);
+                    mcode_ui_save_default_perm_mode(app, k_modes[i].mode);
                     mcode_ui_mark_dirty(app);
                     close_pop = true;
                 }
@@ -3103,6 +3147,7 @@ static bool execute_builtin_slash_command(mcode_app *app, cui_ctx *ui,
     if (idx < 4) {
         thread->perm_mode = k_perms[idx].mode;
         thread->auto_approve = k_perms[idx].auto_ap;
+        mcode_ui_save_default_perm_mode(app, k_perms[idx].mode);
         mcode_ui_mark_dirty(app);
         if (ui) app_chrome_notify(app->chrome, ui, k_perms[idx].msg, k_perms[idx].tone);
         return true;
