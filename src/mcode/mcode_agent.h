@@ -54,6 +54,7 @@ typedef struct {
     mcode_simple_fetch *claude_fetch;
     mcode_claude_scan *claude_scan;
     bool agy_refresh_pending;
+    double agy_launch_after_mono;
     bool codex_reset_done;
     mcode_reset_credit_outcome codex_reset_outcome;
     char codex_reset_error[160];
@@ -116,10 +117,9 @@ int64_t mcode_model_context_window(const mcode_model_catalog *cat, const mcode_t
  * Antigravity `agy -p /usage --output-format json`, Claude `claude auth status` +
  * local session logs, plus real-time rate-limit events from active streams). */
 void mcode_usage_tracker_init(mcode_usage_tracker *tracker);
-void mcode_usage_tracker_refresh(mcode_usage_tracker *tracker, const mcode_cli_status *clis,
-                                 bool agy_busy);
+void mcode_usage_tracker_refresh(mcode_usage_tracker *tracker, const mcode_cli_status *clis);
 void mcode_usage_tracker_refresh_agent(mcode_usage_tracker *tracker, const mcode_cli_status *clis,
-                                       app_agent_kind agent, bool agy_busy);
+                                       app_agent_kind agent);
 bool mcode_usage_tracker_is_loading(const mcode_usage_tracker *tracker);
 bool mcode_usage_tracker_is_resetting_codex(const mcode_usage_tracker *tracker);
 bool mcode_usage_tracker_consume_codex_reset(mcode_usage_tracker *tracker,
@@ -128,8 +128,7 @@ bool mcode_usage_tracker_consume_codex_reset(mcode_usage_tracker *tracker,
 bool mcode_usage_tracker_take_codex_reset_result(mcode_usage_tracker *tracker,
                                                  mcode_reset_credit_outcome *out_outcome,
                                                  char *err_out, size_t err_cap);
-bool mcode_usage_tracker_poll(mcode_usage_tracker *tracker, const mcode_cli_status *clis,
-                              bool agy_busy);
+bool mcode_usage_tracker_poll(mcode_usage_tracker *tracker, const mcode_cli_status *clis);
 void mcode_usage_tracker_begin_shutdown(mcode_usage_tracker *tracker);
 void mcode_usage_tracker_free(mcode_usage_tracker *tracker);
 
@@ -214,6 +213,7 @@ void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms);
  * Returns a handle owned by the caller (stored on `thread->title_run`), or NULL. */
 mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
                                          const app_settings *settings,
+                                         const mcode_model_catalog *models,
                                          const char *prompt);
 
 /* Poll an active title request. Returns true once finished; if a valid title
@@ -240,6 +240,7 @@ mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
                                                    const char *model,
                                                    const char *workdir,
                                                    const app_settings *settings,
+                                                   const mcode_model_catalog *models,
                                                    const char *diff_context);
 bool mcode_agent_poll_commit_msg(mcode_commit_msg_run *run, char *out_msg, size_t cap,
                                  bool *out_ok);
@@ -249,7 +250,16 @@ void mcode_agent_commit_msg_destroy(mcode_commit_msg_run *run);
 app_agent_kind mcode_agent_commit_msg_agent(const mcode_commit_msg_run *run);
 
 /* Pure helpers exposed for unit tests:
- * Extract and sanitize a single-line commit message from provider CLI output. */
+ * Resolve low-effort model/effort parameters for one-shot CLI calls without
+ * triggering provider model/effort conflicts. */
+void mcode_agent_resolve_one_shot_low_effort(const mcode_model_catalog *cat,
+                                             app_agent_kind agent,
+                                             const char *model,
+                                             char *out_model, size_t out_model_cap,
+                                             char *out_effort, size_t out_effort_cap);
+/* Reserve the next staggered launch timestamp for an Antigravity process. */
+double mcode_agent_reserve_agy_launch_slot(double *next_slot, double now, double min_gap_s);
+/* Extract and sanitize a single-line commit message from provider CLI output. */
 bool mcode_agent_sanitize_commit_msg(const char *raw, char *out, size_t cap);
 bool mcode_agent_parse_commit_msg_response(app_agent_kind agent, const char *raw, size_t len,
                                            char *out, size_t cap);

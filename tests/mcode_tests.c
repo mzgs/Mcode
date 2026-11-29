@@ -137,6 +137,99 @@ static void test_agent_parsers(void) {
     CHECK(mcode_agent_sanitize_commit_msg("```\nfeat: add worktree support\n```", cmsg, sizeof cmsg));
     CHECK_STR(cmsg, "feat: add worktree support");
 
+    /* 7b. One-shot low-effort resolution across Claude, Codex, and Antigravity */
+    {
+        mcode_model_catalog cat;
+        mcode_model_catalog_init(&cat);
+        /* Add a medium-only Codex model and non-low AGY models to test safe fallbacks */
+        int ci = cat.count[APP_AGENT_CODEX];
+        if (ci < MCODE_MAX_MODELS_PER_AGENT) {
+            memset(&cat.items[APP_AGENT_CODEX][ci], 0, sizeof cat.items[APP_AGENT_CODEX][ci]);
+            snprintf(cat.items[APP_AGENT_CODEX][ci].id, sizeof cat.items[APP_AGENT_CODEX][ci].id,
+                     "codex-med-only");
+            snprintf(cat.items[APP_AGENT_CODEX][ci].efforts[0], 24, "medium");
+            snprintf(cat.items[APP_AGENT_CODEX][ci].efforts[1], 24, "high");
+            cat.items[APP_AGENT_CODEX][ci].effort_count = 2;
+            cat.count[APP_AGENT_CODEX]++;
+        }
+        int ai = cat.count[APP_AGENT_AGY];
+        if (ai + 2 <= MCODE_MAX_MODELS_PER_AGENT) {
+            memset(&cat.items[APP_AGENT_AGY][ai], 0, sizeof cat.items[APP_AGENT_AGY][ai]);
+            snprintf(cat.items[APP_AGENT_AGY][ai].id, sizeof cat.items[APP_AGENT_AGY][ai].id,
+                     "gpt-oss-120b-medium");
+            snprintf(cat.items[APP_AGENT_AGY][ai].label, sizeof cat.items[APP_AGENT_AGY][ai].label,
+                     "GPT-OSS 120B (Medium)");
+            memset(&cat.items[APP_AGENT_AGY][ai + 1], 0, sizeof cat.items[APP_AGENT_AGY][ai + 1]);
+            snprintf(cat.items[APP_AGENT_AGY][ai + 1].id, sizeof cat.items[APP_AGENT_AGY][ai + 1].id,
+                     "gemini-pro-orchestrator-neon");
+            snprintf(cat.items[APP_AGENT_AGY][ai + 1].label,
+                     sizeof cat.items[APP_AGENT_AGY][ai + 1].label, "Orchestrator (Neon)");
+            cat.count[APP_AGENT_AGY] += 2;
+        }
+
+        char rm[APP_MODEL_NAME_MAX] = "", re[APP_EFFORT_NAME_MAX] = "";
+        /* Claude always keeps model and requests low effort */
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_CLAUDE, "opus", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "opus");
+        CHECK_STR(re, "low");
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_CLAUDE, "", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "");
+        CHECK_STR(re, "low");
+
+        /* Codex uses low effort, or lowest supported effort if low is unsupported */
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_CODEX, "gpt-5.4", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "gpt-5.4");
+        CHECK_STR(re, "low");
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_CODEX, "codex-med-only", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "codex-med-only");
+        CHECK_STR(re, "medium");
+
+        /* AGY downgrades tiered slugs to -low without emitting conflicting --effort */
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_AGY, "gemini-4-neon-high", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "gemini-4-neon-low");
+        CHECK_STR(re, "");
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_AGY, "gemini-4-neon-xhigh", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "gemini-4-neon-low");
+        CHECK_STR(re, "");
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_AGY, "claude-opus-5-5-medium", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "claude-opus-5-5-low");
+        CHECK_STR(re, "");
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_AGY, "gemini-4-neon", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "gemini-4-neon-low");
+        CHECK_STR(re, "");
+        /* AGY models without -low or without effort tiers stay valid with no --effort flag */
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_AGY, "gpt-oss-120b-medium", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "gpt-oss-120b-medium");
+        CHECK_STR(re, "");
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_AGY, "gemini-pro-orchestrator-neon", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "gemini-pro-orchestrator-neon");
+        CHECK_STR(re, "");
+        /* AGY default (empty model) passes --effort low */
+        mcode_agent_resolve_one_shot_low_effort(&cat, APP_AGENT_AGY, "", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "");
+        CHECK_STR(re, "low");
+        /* NULL catalog fallback still downgrades explicit high tier to -low */
+        mcode_agent_resolve_one_shot_low_effort(NULL, APP_AGENT_AGY, "gemini-4-neon-high", rm, sizeof rm, re, sizeof re);
+        CHECK_STR(rm, "gemini-4-neon-low");
+        CHECK_STR(re, "");
+
+        mcode_model_catalog_free(&cat);
+    }
+
+    /* 7c. Antigravity 1-second launch slot stagger */
+    {
+        double next_slot = 0.0;
+        double t1 = mcode_agent_reserve_agy_launch_slot(&next_slot, 10.0, 1.0);
+        double t2 = mcode_agent_reserve_agy_launch_slot(&next_slot, 10.0, 1.0);
+        double t3 = mcode_agent_reserve_agy_launch_slot(&next_slot, 10.3, 1.0);
+        double t4 = mcode_agent_reserve_agy_launch_slot(&next_slot, 15.0, 1.0);
+        CHECK(t1 == 10.0);
+        CHECK(t2 == 11.0);
+        CHECK(t3 == 12.0);
+        CHECK(t4 == 15.0);
+        CHECK(next_slot == 16.0);
+    }
+
     /* 8. Benign probe exit classification */
     CHECK(mcode_command_is_benign_probe_exit("rg foo src/", "", 1));
     CHECK(!mcode_command_is_benign_probe_exit("cmake --build build", "error: syntax", 2));

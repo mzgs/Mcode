@@ -1549,15 +1549,8 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
             mcode_agent_title_destroy(thread->title_run);
             thread->title_run = NULL;
         }
-        thread->title_pending = false;
         if (!blank_text) {
-            if (thread->agent == APP_AGENT_AGY) {
-                /* Defer agy title generation until the turn completes so two concurrent
-                 * `agy -p` processes do not race on agy's local trajectory database. */
-                thread->title_pending = true;
-            } else {
-                thread->title_run = mcode_agent_start_title(thread, settings, prompt);
-            }
+            thread->title_run = mcode_agent_start_title(thread, settings, &app->models, prompt);
         }
     }
     mcode_ui_promote_project(app, thread->project_id);
@@ -1803,7 +1796,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     app->usage_tab = 0;
     app->usage_scope = 2; /* All */
     if (!(chrome && chrome->env_screenshot_mode)) {
-        mcode_usage_tracker_refresh(&app->usage, &app->cli_status, false);
+        mcode_usage_tracker_refresh(&app->usage, &app->cli_status);
         app->usage_checked_at = mcode_now_mono();
         mcode_cli_updates_check_all(&app->cli_updates, &app->cli_status, false);
         app->cli_updates_checked_at = mcode_now_mono();
@@ -1921,20 +1914,6 @@ bool mcode_ui_is_generating_commit_msg(const mcode_app *app, mcode_commit_gen_ta
     return app->commit_gen_target == target;
 }
 
-static bool any_agy_run_active(const mcode_app *app) {
-    if (!app) return false;
-    if (app->commit_gen_run && mcode_agent_commit_msg_agent(app->commit_gen_run) == APP_AGENT_AGY) {
-        return true;
-    }
-    for (int i = 0; i < app->store.thread_count; ++i) {
-        const mcode_thread *t = &app->store.threads[i];
-        if (t->agent == APP_AGENT_AGY && (t->active_run || t->title_run)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *workdir,
                                    bool staged_only, mcode_commit_gen_target target) {
     if (!app || !workdir || !workdir[0]) return;
@@ -1956,7 +1935,6 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
 
     const app_settings *settings = app_chrome_settings(app->chrome);
     const mcode_thread *sel = mcode_store_selected_thread(&app->store);
-    bool agy_busy = any_agy_run_active(app);
 
     app_agent_kind order[APP_AGENT_COUNT];
     int order_count = 0;
@@ -1979,7 +1957,6 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
         for (int i = 0; i < order_count; ++i) {
             app_agent_kind cand = order[i];
             if (!app->cli_status.available[cand]) continue;
-            if (cand == APP_AGENT_AGY && agy_busy) continue;
             chosen = cand;
             break;
         }
@@ -1988,15 +1965,9 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
     if (chosen == APP_AGENT_COUNT) {
         free(ctx);
         if (ui) {
-            if (app->cli_status.available[APP_AGENT_AGY] && agy_busy) {
-                app_chrome_notify(app->chrome, ui,
-                                  "Antigravity CLI is busy — try again when the active turn finishes.",
-                                  CUI_TONE_WARNING);
-            } else {
-                app_chrome_notify(app->chrome, ui,
-                                  "No AI CLI found (Claude, Codex, or Antigravity) to generate a commit message.",
-                                  CUI_TONE_WARNING);
-            }
+            app_chrome_notify(app->chrome, ui,
+                              "No AI CLI found (Claude, Codex, or Antigravity) to generate a commit message.",
+                              CUI_TONE_WARNING);
         }
         return;
     }
@@ -2005,7 +1976,8 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
         ? mcode_agent_effective_model(sel, settings)
         : mcode_agent_default_model(settings, chosen);
 
-    mcode_commit_msg_run *run = mcode_agent_start_commit_msg(chosen, model, workdir, settings, ctx);
+    mcode_commit_msg_run *run = mcode_agent_start_commit_msg(chosen, model, workdir, settings,
+                                                             &app->models, ctx);
     free(ctx);
     if (!run) {
         if (ui) {
@@ -2078,7 +2050,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                 mcode_ui_refresh_thread_diff(t);
             }
             if (!(app->chrome && app->chrome->env_screenshot_mode)) {
-                mcode_usage_tracker_refresh_agent(&app->usage, &app->cli_status, t->agent, false);
+                mcode_usage_tracker_refresh_agent(&app->usage, &app->cli_status, t->agent);
                 app->usage_checked_at = mcode_now_mono();
             }
 
@@ -2190,27 +2162,6 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
         }
     }
 
-    /* Launch at most one deferred Antigravity title request once no `agy` turn/title is active. */
-    bool agy_busy = any_agy_run_active(app);
-    if (!agy_busy) {
-        const app_settings *settings = app_chrome_settings(app->chrome);
-        for (int i = 0; i < app->store.thread_count; ++i) {
-            mcode_thread *t = &app->store.threads[i];
-            if (!t->title_pending || t->active_run || t->title_run) continue;
-            t->title_pending = false;
-            if (t->turn_count > 0 && !t->turns[0].failed &&
-                t->title_auto_fallback[0] &&
-                strcmp(t->title, t->title_auto_fallback) == 0 &&
-                t->turns[0].prompt.len > 0) {
-                t->title_run = mcode_agent_start_title(t, settings, mcode_str_cstr(&t->turns[0].prompt));
-                if (t->title_run) {
-                    ++title_running;
-                    break;
-                }
-            }
-        }
-    }
-
     /* Drain integrated terminal PTY streams */
     bool term_visible_running = false;
     bool term_dirty = mcode_ui_poll_terminals(app, &term_visible_running);
@@ -2290,7 +2241,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     }
 
     bool catalog_updated = mcode_model_catalog_poll(&app->models);
-    bool usage_updated = mcode_usage_tracker_poll(&app->usage, &app->cli_status, agy_busy);
+    bool usage_updated = mcode_usage_tracker_poll(&app->usage, &app->cli_status);
     bool cli_updates_changed = mcode_cli_updates_poll(&app->cli_updates, &app->cli_status);
     bool images_loading = false;
     bool images_updated = mcode_ui_images_poll(app, &images_loading);
@@ -2396,7 +2347,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                 }
             }
             if ((now - app->usage_checked_at) >= 60.0) {
-                mcode_usage_tracker_refresh(&app->usage, &app->cli_status, agy_busy);
+                mcode_usage_tracker_refresh(&app->usage, &app->cli_status);
                 app->usage_checked_at = now;
             }
             /* Re-verify local CLI versions on focus if updates were pending (e.g. upgraded in external shell). */
@@ -2425,7 +2376,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                                             prev_clis.resolved_path[i]) != 0);
                 if (avail && !had) {
                     mcode_usage_tracker_refresh_agent(&app->usage, &app->cli_status,
-                                                      (app_agent_kind)i, agy_busy);
+                                                      (app_agent_kind)i);
                 }
                 if (avail != had || path_changed) {
                     mcode_cli_updates_check_agent(&app->cli_updates, &app->cli_status,
@@ -2438,7 +2389,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     /* Refresh provider usage quotas periodically (every 5 minutes) */
     if (!(app->chrome && app->chrome->env_screenshot_mode) &&
         (now - app->usage_checked_at) >= 300.0) {
-        mcode_usage_tracker_refresh(&app->usage, &app->cli_status, agy_busy);
+        mcode_usage_tracker_refresh(&app->usage, &app->cli_status);
         app->usage_checked_at = now;
     }
 
@@ -2975,7 +2926,6 @@ static void draw_topbar_main_segment(mcode_app *app, cui_ctx *ui, mcode_thread *
                                         .font = CUI_FONT_MEDIUM, .size = 13.0f,
                                         .placeholder = "Untitled thread") & CUI_CHANGED) {
                         thread->title_auto_fallback[0] = '\0';
-                        thread->title_pending = false;
                         if (thread->title_run) {
                             mcode_agent_title_stop(thread->title_run);
                         }
@@ -3589,15 +3539,7 @@ static void on_palette_run_quick_action(cui_ctx *ui, void *user) {
 static void on_palette_refresh_usage(cui_ctx *ui, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
-    bool agy_busy = false;
-    for (int i = 0; i < app->store.thread_count; ++i) {
-        const mcode_thread *t = &app->store.threads[i];
-        if (t->agent == APP_AGENT_AGY && (t->active_run || t->title_run)) {
-            agy_busy = true;
-            break;
-        }
-    }
-    mcode_usage_tracker_refresh(&app->usage, &app->cli_status, agy_busy);
+    mcode_usage_tracker_refresh(&app->usage, &app->cli_status);
     app->usage_checked_at = mcode_now_mono();
     if (ui) app_chrome_notify(app->chrome, ui, "Refreshing usage limits...", CUI_TONE_INFO);
 }

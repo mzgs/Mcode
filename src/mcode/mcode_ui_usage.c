@@ -114,17 +114,6 @@ static void compute_usage_snapshot(mcode_app *app, const mcode_thread *active,
     }
 }
 
-static bool is_agy_busy(const mcode_app *app) {
-    if (!app) return false;
-    for (int i = 0; i < app->store.thread_count; ++i) {
-        const mcode_thread *t = &app->store.threads[i];
-        if (t->agent == APP_AGENT_AGY && (t->active_run || t->title_run)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static void format_tokens_compact(int64_t tokens, char *out, size_t cap) {
     if (!out || cap == 0) return;
     if (tokens < 0) tokens = 0;
@@ -855,7 +844,7 @@ static void draw_usage_popover_body(mcode_app *app, cui_ctx *ui, mcode_thread *t
             if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
                                 .variant = CUI_BUTTON_GHOST, .disabled = any_loading,
                                 .tooltip = "Refresh Claude, Codex, and Antigravity usage")) {
-                mcode_usage_tracker_refresh(&app->usage, &app->cli_status, is_agy_busy(app));
+                mcode_usage_tracker_refresh(&app->usage, &app->cli_status);
                 app->usage_checked_at = mcode_now_mono();
             }
             if (cui_icon_button(ui, CUI_ICON_SETTINGS, .size = CUI_SIZE_SM,
