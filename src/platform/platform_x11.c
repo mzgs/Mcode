@@ -7,6 +7,7 @@
 #include <cui/cui_app.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -32,17 +33,74 @@
 #endif
 #endif
 
+static bool linux_run_process(char *const argv[], char *out, size_t out_cap,
+                              app_updater_abort_fn should_abort, void *abort_user,
+                              const char *cancel_msg, const char *fail_msg,
+                              char *err, size_t err_cap);
+
+static int linux_probe_kde_dark(void) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return -1;
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/.config/kdeglobals", home);
+    if (n <= 0 || (size_t)n >= sizeof path) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    char line[256];
+    int result = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (strncasecmp(line, "ColorScheme=", 12) == 0) {
+            for (const char *p = line + 12; *p; ++p) {
+                if (tolower((unsigned char)p[0]) == 'd' &&
+                    tolower((unsigned char)p[1]) == 'a' &&
+                    tolower((unsigned char)p[2]) == 'r' &&
+                    tolower((unsigned char)p[3]) == 'k') {
+                    result = 1;
+                    break;
+                }
+            }
+            if (result < 0) result = 0;
+            break;
+        }
+    }
+    fclose(f);
+    return result;
+}
+
 int app_system_dark(void) {
     const char *gtk = getenv("GTK_THEME");
-    if (!gtk || !gtk[0]) return -1;
-    for (const char *p = gtk; *p; ++p) {
-        if (tolower((unsigned char)p[0]) == 'd' &&
-            tolower((unsigned char)p[1]) == 'a' &&
-            tolower((unsigned char)p[2]) == 'r' &&
-            tolower((unsigned char)p[3]) == 'k')
-            return 1;
+    if (gtk && gtk[0]) {
+        for (const char *p = gtk; *p; ++p) {
+            if (tolower((unsigned char)p[0]) == 'd' &&
+                tolower((unsigned char)p[1]) == 'a' &&
+                tolower((unsigned char)p[2]) == 'r' &&
+                tolower((unsigned char)p[3]) == 'k')
+                return 1;
+        }
+        return 0;
     }
-    return 0;
+
+    static int cached = -2;
+    static time_t cached_at = 0;
+    time_t now = time(NULL);
+    if (cached != -2 && now >= cached_at && (now - cached_at) < 2) {
+        return cached;
+    }
+    cached_at = now;
+
+    /* Check GNOME / freedesktop gsettings color-scheme */
+    char out[128] = "";
+    char *argv[] = { "gsettings", "get", "org.gnome.desktop.interface", "color-scheme", NULL };
+    if (linux_run_process(argv, out, sizeof out, NULL, NULL, NULL, NULL, NULL, 0) && out[0]) {
+        if (strstr(out, "prefer-dark")) { cached = 1; return 1; }
+        if (strstr(out, "prefer-light") || strstr(out, "default")) { cached = 0; return 0; }
+    }
+
+    int kde = linux_probe_kde_dark();
+    if (kde >= 0) { cached = kde; return kde; }
+
+    cached = -1;
+    return -1;
 }
 
 bool app_os_info(char *out, size_t capacity) {
@@ -253,16 +311,112 @@ void app_window_apply_metadata(void *native_window, const char *backend) {
 #endif
 }
 
+static app_window_hooks g_x11_hooks = { 0 };
+static bool g_x11_has_hooks = false;
+static bool g_x11_last_focused = true;
+static bool g_x11_has_pos = false;
+static int g_x11_last_x = 0;
+static int g_x11_last_y = 0;
+static int g_x11_last_dark = -2;
+static struct timespec g_x11_last_poll = { 0, 0 };
+
+bool app_window_is_focused(void *native_window, const char *backend) {
+    if (!native_window || !backend) return true;
+#ifdef APP_HAVE_X11
+    if (strcmp(backend, "x11") == 0) {
+        Display *dpy = x11_display();
+        if (!dpy) return true;
+        Window target = (Window)(uintptr_t)native_window;
+        Window focused = None;
+        int revert = 0;
+        XGetInputFocus(dpy, &focused, &revert);
+        if (focused == None || focused == PointerRoot) return false;
+        if (focused == target) return true;
+        /* Walk up parent chain to handle reparenting WMs */
+        Window cur = focused;
+        for (int depth = 0; depth < 8 && cur != None; ++depth) {
+            Window root = None, parent = None;
+            Window *children = NULL;
+            unsigned int nchildren = 0;
+            if (!XQueryTree(dpy, cur, &root, &parent, &children, &nchildren)) break;
+            if (children) XFree(children);
+            if (parent == target) return true;
+            if (parent == root || parent == None) break;
+            cur = parent;
+        }
+        return false;
+    }
+#endif
+    return true;
+}
+
 void app_window_set_hooks(void *native_window, const char *backend, const app_window_hooks *hooks) {
     (void)native_window;
     (void)backend;
-    (void)hooks;
+    if (!hooks) {
+        memset(&g_x11_hooks, 0, sizeof g_x11_hooks);
+        g_x11_has_hooks = false;
+        return;
+    }
+    g_x11_hooks = *hooks;
+    g_x11_has_hooks = true;
+    g_x11_last_focused = app_window_is_focused(native_window, backend);
+    g_x11_last_dark = app_system_dark();
+    g_x11_has_pos = app_window_get_pos(native_window, backend, &g_x11_last_x, &g_x11_last_y);
+    clock_gettime(CLOCK_MONOTONIC, &g_x11_last_poll);
+}
+
+void app_window_poll_hooks(void *native_window, const char *backend) {
+    if (!g_x11_has_hooks || !native_window || !backend) return;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double elapsed = (double)(now.tv_sec - g_x11_last_poll.tv_sec) +
+                     (double)(now.tv_nsec - g_x11_last_poll.tv_nsec) * 1e-9;
+    if (elapsed < 0.25) return;
+    g_x11_last_poll = now;
+
+    bool focused = app_window_is_focused(native_window, backend);
+    if (focused && !g_x11_last_focused && g_x11_hooks.on_focused) {
+        g_x11_hooks.on_focused(g_x11_hooks.user);
+    }
+    g_x11_last_focused = focused;
+
+    int x = 0, y = 0;
+    if (app_window_get_pos(native_window, backend, &x, &y)) {
+        if (g_x11_has_pos && (x != g_x11_last_x || y != g_x11_last_y) && g_x11_hooks.on_moved) {
+            g_x11_hooks.on_moved(g_x11_hooks.user);
+        }
+        g_x11_last_x = x;
+        g_x11_last_y = y;
+        g_x11_has_pos = true;
+    }
+
+    int dark = app_system_dark();
+    if (g_x11_last_dark != -2 && dark != g_x11_last_dark && g_x11_hooks.on_theme_changed) {
+        g_x11_hooks.on_theme_changed(g_x11_hooks.user);
+    }
+    g_x11_last_dark = dark;
 }
 
 void app_window_set_dark(void *native_window, const char *backend, bool dark) {
-    (void)native_window;
-    (void)backend;
+    if (!native_window || !backend) return;
+#ifdef APP_HAVE_X11
+    if (strcmp(backend, "x11") == 0) {
+        Display *dpy = x11_display();
+        if (!dpy) return;
+        Window win = (Window)(uintptr_t)native_window;
+        Atom variant = XInternAtom(dpy, "_GTK_THEME_VARIANT", False);
+        Atom utf8 = XInternAtom(dpy, "UTF8_STRING", False);
+        if (variant && utf8) {
+            const char *val = dark ? "dark" : "light";
+            XChangeProperty(dpy, win, variant, utf8, 8, PropModeReplace,
+                            (const unsigned char *)val, (int)strlen(val));
+            XFlush(dpy);
+        }
+    }
+#else
     (void)dark;
+#endif
 }
 
 bool app_window_enable_integrated_titlebar(void *native_window, const char *backend, float height) {
@@ -289,12 +443,20 @@ void app_window_titlebar_double_click(void *native_window, const char *backend) 
 }
 
 void app_platform_flush_window_close(void) {
+    if (g_x11_has_hooks && g_x11_hooks.on_closing) {
+        void (*cb)(void *) = g_x11_hooks.on_closing;
+        void *user = g_x11_hooks.user;
+        g_x11_hooks.on_closing = NULL;
+        cb(user);
+    }
 #ifdef APP_HAVE_X11
     if (g_x11_dpy) XFlush(g_x11_dpy);
 #endif
 }
 
 void app_platform_shutdown(void) {
+    memset(&g_x11_hooks, 0, sizeof g_x11_hooks);
+    g_x11_has_hooks = false;
 #ifdef APP_HAVE_X11
     if (g_x11_dpy) {
         XCloseDisplay(g_x11_dpy);
@@ -566,12 +728,95 @@ bool app_http_download_file(const char *url, const char *dest_path, size_t max_b
     return true;
 }
 
+typedef struct {
+    bool initialized;
+    bool available;
+    void *(*new_from_file_at_scale)(const char *filename, int width, int height,
+                                    int preserve_aspect_ratio, void **error);
+    void *(*new_from_file)(const char *filename, void **error);
+    int (*get_width)(const void *pixbuf);
+    int (*get_height)(const void *pixbuf);
+    int (*get_rowstride)(const void *pixbuf);
+    int (*get_n_channels)(const void *pixbuf);
+    int (*get_has_alpha)(const void *pixbuf);
+    unsigned char *(*get_pixels)(const void *pixbuf);
+    void (*object_unref)(void *object);
+    void (*error_free)(void *err);
+} linux_gdkpixbuf_api;
+
+static linux_gdkpixbuf_api g_pixbuf = { 0 };
+
+static bool linux_load_gdkpixbuf(void) {
+    if (g_pixbuf.initialized) return g_pixbuf.available;
+    g_pixbuf.initialized = true;
+    void *lib = dlopen("libgdk_pixbuf-2.0.so.0", RTLD_LAZY);
+    if (!lib) lib = dlopen("libgdk_pixbuf-2.0.so", RTLD_LAZY);
+    if (!lib) return false;
+    *(void **)&g_pixbuf.new_from_file_at_scale = dlsym(lib, "gdk_pixbuf_new_from_file_at_scale");
+    *(void **)&g_pixbuf.new_from_file = dlsym(lib, "gdk_pixbuf_new_from_file");
+    *(void **)&g_pixbuf.get_width = dlsym(lib, "gdk_pixbuf_get_width");
+    *(void **)&g_pixbuf.get_height = dlsym(lib, "gdk_pixbuf_get_height");
+    *(void **)&g_pixbuf.get_rowstride = dlsym(lib, "gdk_pixbuf_get_rowstride");
+    *(void **)&g_pixbuf.get_n_channels = dlsym(lib, "gdk_pixbuf_get_n_channels");
+    *(void **)&g_pixbuf.get_has_alpha = dlsym(lib, "gdk_pixbuf_get_has_alpha");
+    *(void **)&g_pixbuf.get_pixels = dlsym(lib, "gdk_pixbuf_get_pixels");
+    *(void **)&g_pixbuf.object_unref = dlsym(lib, "g_object_unref");
+    *(void **)&g_pixbuf.error_free = dlsym(lib, "g_error_free");
+    g_pixbuf.available = (g_pixbuf.new_from_file && g_pixbuf.get_width &&
+                          g_pixbuf.get_height && g_pixbuf.get_rowstride &&
+                          g_pixbuf.get_n_channels && g_pixbuf.get_pixels &&
+                          g_pixbuf.object_unref);
+    return g_pixbuf.available;
+}
+
 bool app_image_decode_file_rgba(const char *path, int max_dim,
                                 unsigned char **out_rgba, int *out_w, int *out_h) {
-    (void)path; (void)max_dim;
     if (out_rgba) *out_rgba = NULL;
     if (out_w) *out_w = 0;
     if (out_h) *out_h = 0;
+    if (!path || !path[0] || !out_rgba || !out_w || !out_h) return false;
+
+    if (linux_load_gdkpixbuf()) {
+        void *err = NULL;
+        int limit = max_dim > 0 ? max_dim : 4096;
+        void *pb = g_pixbuf.new_from_file_at_scale
+            ? g_pixbuf.new_from_file_at_scale(path, limit, limit, 1, &err)
+            : g_pixbuf.new_from_file(path, &err);
+        if (err && g_pixbuf.error_free) g_pixbuf.error_free(err);
+        if (pb) {
+            int w = g_pixbuf.get_width(pb);
+            int h = g_pixbuf.get_height(pb);
+            int stride = g_pixbuf.get_rowstride(pb);
+            int ch = g_pixbuf.get_n_channels(pb);
+            unsigned char *src = g_pixbuf.get_pixels(pb);
+            if (w > 0 && h > 0 && w <= 8192 && h <= 8192 &&
+                (uint64_t)w * (uint64_t)h <= 33554432u && src && (ch == 3 || ch == 4)) {
+                unsigned char *rgba = malloc((size_t)w * (size_t)h * 4u);
+                if (rgba) {
+                    for (int y = 0; y < h; ++y) {
+                        const unsigned char *row = src + (size_t)y * (size_t)stride;
+                        unsigned char *dst = rgba + (size_t)y * (size_t)w * 4u;
+                        if (ch == 4) {
+                            memcpy(dst, row, (size_t)w * 4u);
+                        } else {
+                            for (int x = 0; x < w; ++x) {
+                                dst[x * 4 + 0] = row[x * 3 + 0];
+                                dst[x * 4 + 1] = row[x * 3 + 1];
+                                dst[x * 4 + 2] = row[x * 3 + 2];
+                                dst[x * 4 + 3] = 255;
+                            }
+                        }
+                    }
+                    g_pixbuf.object_unref(pb);
+                    *out_rgba = rgba;
+                    *out_w = w;
+                    *out_h = h;
+                    return true;
+                }
+            }
+            g_pixbuf.object_unref(pb);
+        }
+    }
     return false;
 }
 
@@ -712,6 +957,149 @@ bool app_updater_install_release(const char *repo, const char *tag,
 
 const char *app_reveal_in_file_manager_label(void) {
     return "Show in File Manager";
+}
+
+const char *app_open_folder_label(void) {
+    return "Open Folder in File Manager";
+}
+
+static bool linux_file_has_png_sig(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    unsigned char sig[8];
+    size_t n = fread(sig, 1, sizeof sig, f);
+    fclose(f);
+    static const unsigned char k_png[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+    return n == 8 && memcmp(sig, k_png, 8) == 0;
+}
+
+static bool linux_capture_to_file(char *const argv[], const char *dest_path) {
+    int out_fd = open(dest_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out_fd < 0) return false;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_fd);
+        unlink(dest_path);
+        return false;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        dup2(out_fd, STDOUT_FILENO);
+        if (out_fd > STDERR_FILENO) close(out_fd);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(out_fd);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 && linux_file_has_png_sig(dest_path);
+    if (!ok) unlink(dest_path);
+    return ok;
+}
+
+static int linux_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static int linux_parse_uri_list(const char *data, char (*out_paths)[4096], int max_paths) {
+    int count = 0;
+    for (const char *p = data, *eol; p && *p && count < max_paths; p = eol ? eol + 1 : p + strlen(p)) {
+        eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t')) --len;
+        if (len > 7 && strncmp(p, "file://", 7) == 0) {
+            const char *s = p + 7;
+            size_t rem = len - 7;
+            if (rem >= 9 && strncmp(s, "localhost/", 10) == 0) { s += 9; rem -= 9; }
+            char decoded[4096];
+            size_t w = 0;
+            for (size_t i = 0; i < rem && w + 1 < sizeof decoded; ++i) {
+                if (s[i] == '%' && i + 2 < rem) {
+                    int hi = linux_hex_nibble(s[i + 1]), lo = linux_hex_nibble(s[i + 2]);
+                    if (hi >= 0 && lo >= 0) { decoded[w++] = (char)((hi << 4) | lo); i += 2; continue; }
+                }
+                decoded[w++] = s[i];
+            }
+            decoded[w] = '\0';
+            if (decoded[0] == '/' && access(decoded, R_OK) == 0) {
+                memcpy(out_paths[count++], decoded, w + 1);
+            }
+        }
+        if (!eol) break;
+    }
+    return count;
+}
+
+int app_clipboard_get_file_paths(char (*out_paths)[4096], int max_paths) {
+    if (!out_paths || max_paths <= 0) return 0;
+    char buf[16384];
+    const char *wayland = getenv("WAYLAND_DISPLAY");
+    if (wayland && wayland[0]) {
+        char *argv[] = { "wl-paste", "--no-newline", "--type", "text/uri-list", NULL };
+        if (linux_run_process(argv, buf, sizeof buf, NULL, NULL, NULL, NULL, NULL, 0)) {
+            int n = linux_parse_uri_list(buf, out_paths, max_paths);
+            if (n > 0) return n;
+        }
+    }
+    char *xclip_argv[] = { "xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o", NULL };
+    return linux_run_process(xclip_argv, buf, sizeof buf, NULL, NULL, NULL, NULL, NULL, 0)
+        ? linux_parse_uri_list(buf, out_paths, max_paths) : 0;
+}
+
+bool app_clipboard_save_image(const char *dest_png_path) {
+    if (!dest_png_path || !dest_png_path[0]) return false;
+    const char *wayland = getenv("WAYLAND_DISPLAY");
+    if (wayland && wayland[0]) {
+        char *argv[] = { "wl-paste", "--no-newline", "--type", "image/png", NULL };
+        if (linux_capture_to_file(argv, dest_png_path)) return true;
+    }
+    char *xclip_argv[] = { "xclip", "-selection", "clipboard", "-t", "image/png", "-o", NULL };
+    if (linux_capture_to_file(xclip_argv, dest_png_path)) return true;
+    return false;
+}
+
+static void linux_spawn_detached(char *const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        (void)setsid();
+        pid_t grand = fork();
+        if (grand != 0) _exit(0);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+void app_notify_os(const char *title, const char *body, bool play_sound) {
+    if ((title && title[0]) || (body && body[0])) {
+        char *argv[] = {
+            "notify-send", "-a", APP_NAME, "--",
+            (char *)((title && title[0]) ? title : APP_NAME),
+            (char *)((body && body[0]) ? body : ""),
+            NULL,
+        };
+        linux_spawn_detached(argv);
+    }
+    if (play_sound) {
+        char *snd[] = { "canberra-gtk-play", "-i", "complete", NULL };
+        linux_spawn_detached(snd);
+    }
 }
 
 static bool linux_file_uri_encode(const char *path, char *out, size_t cap) {

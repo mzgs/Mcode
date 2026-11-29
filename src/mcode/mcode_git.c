@@ -4,6 +4,7 @@
 
 #include "mcode_git.h"
 #include "mcode_proc.h"
+#include "mcode_thread.h"
 #include "app_log.h"
 
 #include <ctype.h>
@@ -14,7 +15,6 @@
 
 #ifndef _WIN32
 #include <dirent.h>
-#include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -32,14 +32,31 @@ static void trim_trailing(char *s) {
 }
 
 static bool mkdir_p(const char *path) {
-#ifdef _WIN32
-    (void)path;
-    return false;
-#else
     if (!path || !path[0]) return false;
     char buf[MCODE_PATH_MAX];
     int n = snprintf(buf, sizeof buf, "%s", path);
     if (n <= 0 || (size_t)n >= sizeof buf) return false;
+#ifdef _WIN32
+    for (char *p = buf; *p; ++p) {
+        if (*p == '/') *p = '\\';
+    }
+    char *start = buf;
+    if (isalpha((unsigned char)buf[0]) && buf[1] == ':') {
+        start = buf + 2;
+        if (*start == '\\') ++start;
+    } else if (*start == '\\') {
+        ++start;
+    }
+    for (char *p = start; *p; ++p) {
+        if (*p == '\\') {
+            *p = '\0';
+            if (buf[0]) (void)_mkdir(buf);
+            *p = '\\';
+        }
+    }
+    if (_mkdir(buf) == 0 || errno == EEXIST) return true;
+    return false;
+#else
     for (char *p = buf + 1; *p; ++p) {
         if (*p == '/') {
             *p = '\0';
@@ -306,10 +323,6 @@ static int compare_discovered_repos(const void *a, const void *b) {
 
 int mcode_git_discover_repos(const char *extra_dir, mcode_discovered_repo *out, int max_count) {
     if (!out || max_count <= 0) return 0;
-#ifdef _WIN32
-    (void)extra_dir;
-    return 0;
-#else
     char roots[10][MCODE_PATH_MAX];
     int root_count = 0;
 
@@ -318,6 +331,9 @@ int mcode_git_discover_repos(const char *extra_dir, mcode_discovered_repo *out, 
     }
 
     const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
     if (home && home[0]) {
         static const char *const k_dirs[] = {
             "Developer", "Projects", "projects", "Code", "code", "src", "workspace", "repos"
@@ -341,13 +357,26 @@ int mcode_git_discover_repos(const char *extra_dir, mcode_discovered_repo *out, 
 
     int count = 0;
     for (int r = 0; r < root_count; ++r) {
+#ifdef _WIN32
+        char pattern[MCODE_PATH_MAX + 8];
+        snprintf(pattern, sizeof pattern, "%s\\*", roots[r]);
+        WIN32_FIND_DATAA fdata;
+        HANDLE hfind = FindFirstFileA(pattern, &fdata);
+        if (hfind == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (fdata.cFileName[0] == '.') continue;
+            if (!(fdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            const char *ename = fdata.cFileName;
+#else
         DIR *d = opendir(roots[r]);
         if (!d) continue;
         struct dirent *ent;
         while ((ent = readdir(d)) != NULL) {
             if (ent->d_name[0] == '.') continue;
+            const char *ename = ent->d_name;
+#endif
             char full[MCODE_PATH_MAX];
-            int n = snprintf(full, sizeof full, "%s/%s", roots[r], ent->d_name);
+            int n = snprintf(full, sizeof full, "%s/%s", roots[r], ename);
             if (n <= 0 || (size_t)n >= sizeof full) continue;
 
             char git_marker[MCODE_PATH_MAX + 16];
@@ -376,12 +405,17 @@ int mcode_git_discover_repos(const char *extra_dir, mcode_discovered_repo *out, 
                 mtime = (int64_t)dst.st_mtime;
             }
 
-            snprintf(all[count].name, sizeof all[count].name, "%s", ent->d_name);
+            snprintf(all[count].name, sizeof all[count].name, "%s", ename);
             snprintf(all[count].path, sizeof all[count].path, "%s", full);
             all[count].mtime = mtime;
             ++count;
+#ifdef _WIN32
+        } while (FindNextFileA(hfind, &fdata));
+        FindClose(hfind);
+#else
         }
         closedir(d);
+#endif
     }
 
     if (count > 1) {
@@ -393,7 +427,6 @@ int mcode_git_discover_repos(const char *extra_dir, mcode_discovered_repo *out, 
     }
     free(all);
     return ret;
-#endif
 }
 
 static int find_diff_file_staged(mcode_diff_file *files, int count, const char *path, bool staged) {
@@ -413,7 +446,7 @@ static void status_str_from_xy_char(char c, char out[4]) {
 static bool append_diff_entry(mcode_diff_file **files_p, int *count_p, int *cap_p,
                               const char *path, size_t path_len,
                               const char *status, bool untracked,
-                              bool staged, bool unstaged) {
+                              bool staged, bool unstaged, bool conflicted) {
     if (*count_p >= *cap_p) {
         int ncap = (*cap_p) * 2;
         mcode_diff_file *grown = realloc(*files_p, (size_t)ncap * sizeof *grown);
@@ -429,6 +462,7 @@ static bool append_diff_entry(mcode_diff_file **files_p, int *count_p, int *cap_
     df->untracked = untracked;
     df->staged = staged;
     df->unstaged = unstaged;
+    df->conflicted = conflicted;
     (*count_p)++;
     return true;
 }
@@ -537,21 +571,27 @@ bool mcode_git_list_changes(const char *workdir,
                 path_len -= 2;
             }
             if (path_len > 0 && path_len < sizeof(files[0].path)) {
-                if (x == '?' && y == '?') {
+                bool is_conflict = (x == 'U' || y == 'U' ||
+                                    (x == 'A' && y == 'A') ||
+                                    (x == 'D' && y == 'D'));
+                if (is_conflict) {
                     append_diff_entry(&files, &count, &cap, path_start, path_len,
-                                      "?", true, false, true);
+                                      "C", false, false, true, true);
+                } else if (x == '?' && y == '?') {
+                    append_diff_entry(&files, &count, &cap, path_start, path_len,
+                                      "?", true, false, true, false);
                 } else if (x != '!' && y != '!') {
                     if (x != ' ' && x != '?') {
                         char st[4];
                         status_str_from_xy_char(x, st);
                         append_diff_entry(&files, &count, &cap, path_start, path_len,
-                                          st, false, true, false);
+                                          st, false, true, false, false);
                     }
                     if (y != ' ' && y != '?') {
                         char st[4];
                         status_str_from_xy_char(y, st);
                         append_diff_entry(&files, &count, &cap, path_start, path_len,
-                                          st, false, false, true);
+                                          st, false, false, true, false);
                     }
                 }
             }
@@ -1270,55 +1310,16 @@ bool mcode_git_push(const char *workdir, char *err, size_t err_cap) {
     return true;
 }
 
-#ifdef _WIN32
-
-struct mcode_git_op {
-    mcode_git_op_kind kind;
-    char workdir[MCODE_PATH_MAX];
-    bool ok;
-    char message[256];
-};
-
-mcode_git_op *mcode_git_op_start(mcode_git_op_kind kind, const char *workdir,
-                                 const char *remote, bool has_upstream) {
-    (void)remote;
-    (void)has_upstream;
-    if (kind == MCODE_GIT_OP_NONE || !workdir || !workdir[0]) return NULL;
-    mcode_git_op *op = calloc(1, sizeof *op);
-    if (!op) return NULL;
-    op->kind = kind;
-    snprintf(op->workdir, sizeof op->workdir, "%s", workdir);
-    op->ok = false;
-    snprintf(op->message, sizeof op->message, "Git remote operations are not supported on this platform yet.");
-    return op;
-}
-
-bool mcode_git_op_poll(mcode_git_op *op, bool *ok_out, char *msg_out, size_t msg_cap) {
-    if (!op) return true;
-    if (ok_out) *ok_out = op->ok;
-    if (msg_out && msg_cap > 0) snprintf(msg_out, msg_cap, "%s", op->message);
-    return true;
-}
-
-void mcode_git_op_stop(mcode_git_op *op) { (void)op; }
-void mcode_git_op_kill(mcode_git_op *op) { (void)op; }
-void mcode_git_op_destroy_timeout(mcode_git_op *op, int grace_ms) { (void)grace_ms; free(op); }
-void mcode_git_op_destroy(mcode_git_op *op) { free(op); }
-mcode_git_op_kind mcode_git_op_kind_of(const mcode_git_op *op) { return op ? op->kind : MCODE_GIT_OP_NONE; }
-const char *mcode_git_op_workdir(const mcode_git_op *op) { return op ? op->workdir : ""; }
-
-#else
-
 struct mcode_git_op {
     mcode_git_op_kind kind;
     char workdir[MCODE_PATH_MAX];
     char remote[64];
     bool has_upstream;
 
-    pthread_t thread;
+    mcode_thread_handle thread;
     bool thread_started;
-    pthread_mutex_t mu;
-    pthread_cond_t done_cond;
+    mcode_mutex mu;
+    mcode_cond done_cond;
     mcode_proc *active_proc;
     bool stop_requested;
     bool kill_requested;
@@ -1329,8 +1330,8 @@ struct mcode_git_op {
 
 typedef struct {
     mcode_str buf;
-    pthread_mutex_t mu;
-    pthread_cond_t done_cond;
+    mcode_mutex mu;
+    mcode_cond done_cond;
     bool done;
     int exit_code;
     bool killed;
@@ -1339,23 +1340,23 @@ typedef struct {
 static void git_op_cmd_on_bytes(const char *data, size_t len, bool is_stderr, void *user) {
     (void)is_stderr;
     git_op_cmd_ctx *ctx = (git_op_cmd_ctx *)user;
-    pthread_mutex_lock(&ctx->mu);
+    mcode_mutex_lock(&ctx->mu);
     if (ctx->buf.len < 64 * 1024) {
         size_t take = len;
         if (ctx->buf.len + take > 64 * 1024) take = 64 * 1024 - ctx->buf.len;
         mcode_str_append(&ctx->buf, data, take);
     }
-    pthread_mutex_unlock(&ctx->mu);
+    mcode_mutex_unlock(&ctx->mu);
 }
 
 static void git_op_cmd_on_exit(int exit_code, bool killed, void *user) {
     git_op_cmd_ctx *ctx = (git_op_cmd_ctx *)user;
-    pthread_mutex_lock(&ctx->mu);
+    mcode_mutex_lock(&ctx->mu);
     ctx->exit_code = exit_code;
     ctx->killed = killed;
     ctx->done = true;
-    pthread_cond_broadcast(&ctx->done_cond);
-    pthread_mutex_unlock(&ctx->mu);
+    mcode_cond_broadcast(&ctx->done_cond);
+    mcode_mutex_unlock(&ctx->mu);
 }
 
 static bool git_op_run_cmd(mcode_git_op *op, const char *const *argv,
@@ -1363,16 +1364,16 @@ static bool git_op_run_cmd(mcode_git_op *op, const char *const *argv,
     if (out_exit) *out_exit = -1;
     if (out_buf) *out_buf = NULL;
 
-    pthread_mutex_lock(&op->mu);
+    mcode_mutex_lock(&op->mu);
     bool cancelled = op->stop_requested || op->kill_requested;
-    pthread_mutex_unlock(&op->mu);
+    mcode_mutex_unlock(&op->mu);
     if (cancelled) return false;
 
     git_op_cmd_ctx ctx;
     memset(&ctx, 0, sizeof ctx);
     mcode_str_init(&ctx.buf);
-    pthread_mutex_init(&ctx.mu, NULL);
-    pthread_cond_init(&ctx.done_cond, NULL);
+    mcode_mutex_init(&ctx.mu);
+    mcode_cond_init(&ctx.done_cond);
     ctx.exit_code = -1;
 
     mcode_proc *proc = mcode_proc_spawn(&(mcode_proc_desc){
@@ -1384,13 +1385,13 @@ static bool git_op_run_cmd(mcode_git_op *op, const char *const *argv,
         .user = &ctx,
     });
     if (!proc) {
-        pthread_cond_destroy(&ctx.done_cond);
-        pthread_mutex_destroy(&ctx.mu);
+        mcode_cond_destroy(&ctx.done_cond);
+        mcode_mutex_destroy(&ctx.mu);
         mcode_str_free(&ctx.buf);
         return false;
     }
 
-    pthread_mutex_lock(&op->mu);
+    mcode_mutex_lock(&op->mu);
     op->active_proc = proc;
     bool want_kill = op->kill_requested;
     bool want_stop = op->stop_requested;
@@ -1399,24 +1400,24 @@ static bool git_op_run_cmd(mcode_git_op *op, const char *const *argv,
     } else if (want_stop) {
         mcode_proc_stop(proc);
     }
-    pthread_mutex_unlock(&op->mu);
+    mcode_mutex_unlock(&op->mu);
 
-    pthread_mutex_lock(&ctx.mu);
+    mcode_mutex_lock(&ctx.mu);
     while (!ctx.done) {
-        pthread_cond_wait(&ctx.done_cond, &ctx.mu);
+        (void)mcode_cond_timedwait_ms(&ctx.done_cond, &ctx.mu, -1);
     }
     int rc = ctx.exit_code;
     bool killed = ctx.killed;
-    pthread_mutex_unlock(&ctx.mu);
+    mcode_mutex_unlock(&ctx.mu);
 
-    pthread_mutex_lock(&op->mu);
+    mcode_mutex_lock(&op->mu);
     op->active_proc = NULL;
-    pthread_mutex_unlock(&op->mu);
+    mcode_mutex_unlock(&op->mu);
 
     mcode_proc_destroy_timeout(proc, 0);
 
-    pthread_cond_destroy(&ctx.done_cond);
-    pthread_mutex_destroy(&ctx.mu);
+    mcode_cond_destroy(&ctx.done_cond);
+    mcode_mutex_destroy(&ctx.mu);
 
     if (out_exit) *out_exit = rc;
     if (out_buf) {
@@ -1433,22 +1434,12 @@ static bool git_op_run_cmd(mcode_git_op *op, const char *const *argv,
 
 static bool git_op_sleep_ms(mcode_git_op *op, int ms) {
     if (!op || ms <= 0) return true;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += ms / 1000;
-    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += 1;
-        ts.tv_nsec -= 1000000000L;
-    }
-    pthread_mutex_lock(&op->mu);
-    while (!op->stop_requested && !op->kill_requested) {
-        int wrc = pthread_cond_timedwait(&op->done_cond, &op->mu, &ts);
-        if (wrc == ETIMEDOUT) break;
-        if (wrc != 0 && wrc != EINTR) break;
+    mcode_mutex_lock(&op->mu);
+    if (!op->stop_requested && !op->kill_requested) {
+        (void)mcode_cond_timedwait_ms(&op->done_cond, &op->mu, ms);
     }
     bool cancelled = op->stop_requested || op->kill_requested;
-    pthread_mutex_unlock(&op->mu);
+    mcode_mutex_unlock(&op->mu);
     return !cancelled;
 }
 
@@ -1591,12 +1582,12 @@ static void *git_op_worker_main(void *arg) {
         }
     }
 
-    pthread_mutex_lock(&op->mu);
+    mcode_mutex_lock(&op->mu);
     op->ok = ok;
     snprintf(op->message, sizeof op->message, "%s", msg);
     op->finished = true;
-    pthread_cond_broadcast(&op->done_cond);
-    pthread_mutex_unlock(&op->mu);
+    mcode_cond_broadcast(&op->done_cond);
+    mcode_mutex_unlock(&op->mu);
     return NULL;
 }
 
@@ -1610,12 +1601,12 @@ mcode_git_op *mcode_git_op_start(mcode_git_op_kind kind, const char *workdir,
     snprintf(op->remote, sizeof op->remote, "%s",
              (remote && remote[0]) ? remote : "origin");
     op->has_upstream = has_upstream;
-    pthread_mutex_init(&op->mu, NULL);
-    pthread_cond_init(&op->done_cond, NULL);
+    mcode_mutex_init(&op->mu);
+    mcode_cond_init(&op->done_cond);
 
-    if (pthread_create(&op->thread, NULL, git_op_worker_main, op) != 0) {
-        pthread_cond_destroy(&op->done_cond);
-        pthread_mutex_destroy(&op->mu);
+    if (!mcode_thread_create(&op->thread, git_op_worker_main, op)) {
+        mcode_cond_destroy(&op->done_cond);
+        mcode_mutex_destroy(&op->mu);
         free(op);
         return NULL;
     }
@@ -1628,71 +1619,61 @@ bool mcode_git_op_poll(mcode_git_op *op, bool *ok_out, char *msg_out, size_t msg
     if (msg_out && msg_cap > 0) msg_out[0] = '\0';
     if (!op) return true;
 
-    pthread_mutex_lock(&op->mu);
+    mcode_mutex_lock(&op->mu);
     bool done = op->finished;
     if (done) {
         if (ok_out) *ok_out = op->ok;
         if (msg_out && msg_cap > 0) snprintf(msg_out, msg_cap, "%s", op->message);
     }
-    pthread_mutex_unlock(&op->mu);
+    mcode_mutex_unlock(&op->mu);
     return done;
 }
 
 void mcode_git_op_stop(mcode_git_op *op) {
     if (!op) return;
-    pthread_mutex_lock(&op->mu);
+    mcode_mutex_lock(&op->mu);
     op->stop_requested = true;
     if (op->active_proc) mcode_proc_stop(op->active_proc);
-    pthread_cond_broadcast(&op->done_cond);
-    pthread_mutex_unlock(&op->mu);
+    mcode_cond_broadcast(&op->done_cond);
+    mcode_mutex_unlock(&op->mu);
 }
 
 void mcode_git_op_kill(mcode_git_op *op) {
     if (!op) return;
-    pthread_mutex_lock(&op->mu);
+    mcode_mutex_lock(&op->mu);
     op->stop_requested = true;
     op->kill_requested = true;
     if (op->active_proc) mcode_proc_kill(op->active_proc);
-    pthread_cond_broadcast(&op->done_cond);
-    pthread_mutex_unlock(&op->mu);
+    mcode_cond_broadcast(&op->done_cond);
+    mcode_mutex_unlock(&op->mu);
 }
 
 void mcode_git_op_destroy_timeout(mcode_git_op *op, int grace_ms) {
     if (!op) return;
-    pthread_mutex_lock(&op->mu);
+    mcode_mutex_lock(&op->mu);
     bool done = op->finished;
-    pthread_mutex_unlock(&op->mu);
+    mcode_mutex_unlock(&op->mu);
 
     if (!done) {
         if (grace_ms > 0) {
             mcode_git_op_stop(op);
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += grace_ms / 1000;
-            ts.tv_nsec += (long)(grace_ms % 1000) * 1000000L;
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_sec += 1;
-                ts.tv_nsec -= 1000000000L;
-            }
-            pthread_mutex_lock(&op->mu);
-            while (!op->finished) {
-                int wrc = pthread_cond_timedwait(&op->done_cond, &op->mu, &ts);
-                if (wrc == ETIMEDOUT) break;
-                if (wrc != 0 && wrc != EINTR) break;
+            mcode_mutex_lock(&op->mu);
+            if (!op->finished) {
+                (void)mcode_cond_timedwait_ms(&op->done_cond, &op->mu, grace_ms);
             }
             done = op->finished;
-            pthread_mutex_unlock(&op->mu);
+            mcode_mutex_unlock(&op->mu);
         }
         if (!done) {
             mcode_git_op_kill(op);
         }
     }
     if (op->thread_started) {
-        pthread_join(op->thread, NULL);
+        mcode_thread_join(op->thread);
         op->thread_started = false;
     }
-    pthread_cond_destroy(&op->done_cond);
-    pthread_mutex_destroy(&op->mu);
+    mcode_cond_destroy(&op->done_cond);
+    mcode_mutex_destroy(&op->mu);
     free(op);
 }
 
@@ -1707,8 +1688,6 @@ mcode_git_op_kind mcode_git_op_kind_of(const mcode_git_op *op) {
 const char *mcode_git_op_workdir(const mcode_git_op *op) {
     return op ? op->workdir : "";
 }
-
-#endif
 
 static void url_encode_append(mcode_str *s, const char *text) {
     static const char hex[] = "0123456789ABCDEF";
@@ -2086,4 +2065,499 @@ bool mcode_git_collect_commit_context(const char *workdir, bool staged_only,
     if (!res) return false;
     *out_context = res;
     return true;
+}
+
+static bool rel_path_is_safe(const char *rel_path) {
+    if (!rel_path || !rel_path[0] || rel_path[0] == '/' || rel_path[0] == '\\') return false;
+    for (const char *p = rel_path; *p; ++p) {
+        if (p[0] == '.' && p[1] == '.' &&
+            (p[2] == '\0' || p[2] == '/' || p[2] == '\\') &&
+            (p == rel_path || p[-1] == '/' || p[-1] == '\\')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool git_run_ok(const char *workdir, const char *const *argv,
+                       const char *const *fallback_argv,
+                       char *err, size_t err_cap, const char *fallback_err) {
+    if (err && err_cap) err[0] = '\0';
+    int rc = -1;
+    char *out = NULL;
+    bool ok = mcode_proc_run_capture(argv, workdir, true, &rc, &out, NULL) && rc == 0;
+    if (!ok && fallback_argv) {
+        free(out);
+        out = NULL;
+        ok = mcode_proc_run_capture(fallback_argv, workdir, true, &rc, &out, NULL) && rc == 0;
+    }
+    if (!ok && err && err_cap) {
+        if (out && out[0]) extract_git_error_line(out, err, err_cap);
+        if (!err[0] && fallback_err) snprintf(err, err_cap, "%s", fallback_err);
+    }
+    free(out);
+    return ok;
+}
+
+static int split_tsv_line(char *line, char **cols, int max_cols) {
+    size_t len = strlen(line);
+    while (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
+    int n = 0;
+    char *p = line;
+    while (n < max_cols) {
+        cols[n++] = p;
+        char *tab = strchr(p, '\t');
+        if (!tab) break;
+        *tab = '\0';
+        p = tab + 1;
+    }
+    return n;
+}
+
+static bool git_resolve_subpath(const char *workdir, const char *rev_flag,
+                                const char *suffix, char *out, size_t cap) {
+    const char *argv[] = { "git", "rev-parse", rev_flag, NULL };
+    int rc = -1;
+    char *gdir = NULL;
+    if (!mcode_proc_run_capture(argv, workdir, false, &rc, &gdir, NULL) || rc != 0 || !gdir) {
+        free(gdir);
+        return false;
+    }
+    trim_trailing(gdir);
+    bool is_abs = (gdir[0] == '/' || (isalpha((unsigned char)gdir[0]) && gdir[1] == ':'));
+    int n = is_abs ? snprintf(out, cap, "%s/%s", gdir, suffix)
+                   : snprintf(out, cap, "%s/%s/%s", workdir, gdir, suffix);
+    free(gdir);
+    return n > 0 && (size_t)n < cap;
+}
+
+bool mcode_git_discard_file(const char *workdir, const char *rel_path,
+                            bool is_untracked, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!workdir || !workdir[0] || !rel_path_is_safe(rel_path)) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid file path.");
+        return false;
+    }
+    if (is_untracked) {
+        char full[MCODE_PATH_MAX + 512];
+        int n = snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+        if (n <= 0 || (size_t)n >= sizeof full) {
+            if (err && err_cap) snprintf(err, err_cap, "Path is too long.");
+            return false;
+        }
+        if (remove(full) != 0) {
+            if (err && err_cap) snprintf(err, err_cap, "Could not delete %s: %s", rel_path, strerror(errno));
+            return false;
+        }
+        return true;
+    }
+    const char *argv_r[] = { "git", "restore", "--worktree", "--", rel_path, NULL };
+    const char *argv_c[] = { "git", "checkout", "--", rel_path, NULL };
+    return git_run_ok(workdir, argv_r, argv_c, err, err_cap, "Could not discard file changes.");
+}
+
+bool mcode_git_resolve_conflict(const char *workdir, const char *rel_path,
+                                bool use_ours, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!workdir || !workdir[0] || !rel_path_is_safe(rel_path)) return false;
+    const char *side = use_ours ? "--ours" : "--theirs";
+    const char *argv[] = { "git", "checkout", side, "--", rel_path, NULL };
+    char fb[64];
+    snprintf(fb, sizeof fb, "Could not checkout %s version.", side);
+    if (!git_run_ok(workdir, argv, NULL, err, err_cap, fb)) return false;
+    return mcode_git_stage_file(workdir, rel_path, err, err_cap);
+}
+
+bool mcode_git_extract_ref_to_file(const char *workdir, const char *spec,
+                                   const char *dest_path, size_t max_bytes) {
+    if (!workdir || !workdir[0] || !spec || !spec[0] || !dest_path || !dest_path[0]) return false;
+    if (max_bytes == 0) max_bytes = 16 * 1024 * 1024;
+    const char *argv[] = { "git", "show", spec, NULL };
+    int rc = -1;
+    char *buf = NULL;
+    size_t len = 0;
+    if (!mcode_proc_run_capture(argv, workdir, false, &rc, &buf, &len) ||
+        rc != 0 || !buf || len == 0 || len > max_bytes) {
+        free(buf);
+        return false;
+    }
+
+    char parent[MCODE_PATH_MAX];
+    snprintf(parent, sizeof parent, "%s", dest_path);
+    char *slash = strrchr(parent, '/');
+#ifdef _WIN32
+    char *bslash = strrchr(parent, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+    if (slash && slash > parent) { *slash = '\0'; (void)mkdir_p(parent); }
+
+    FILE *f = fopen(dest_path, "wb");
+    bool ok = f && fwrite(buf, 1, len, f) == len;
+    if (f && fclose(f) != 0) ok = false;
+    free(buf);
+    if (!ok) (void)remove(dest_path);
+    return ok;
+}
+
+int mcode_git_list_branches(const char *workdir, mcode_git_branch *out, int max_count) {
+    if (!workdir || !workdir[0] || !out || max_count <= 0) return 0;
+    const char *argv[] = {
+        "git", "for-each-ref", "--sort=-committerdate",
+        "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(refname)",
+        "refs/heads", NULL
+    };
+    int rc = -1;
+    char *text = NULL;
+    if (!mcode_proc_run_capture(argv, workdir, false, &rc, &text, NULL) || rc != 0 || !text) {
+        free(text);
+        return 0;
+    }
+    int count = 0;
+    for (char *p = text, *eol; *p && count < max_count; p = eol ? eol + 1 : p + strlen(p)) {
+        eol = strchr(p, '\n');
+        if (eol) *eol = '\0';
+        char *cols[4];
+        if (split_tsv_line(p, cols, 4) >= 3 && cols[1][0]) {
+            mcode_git_branch *b = &out[count++];
+            memset(b, 0, sizeof *b);
+            b->is_current = (cols[0][0] == '*');
+            snprintf(b->name, sizeof b->name, "%s", cols[1]);
+            snprintf(b->upstream, sizeof b->upstream, "%s", cols[2]);
+        }
+        if (!eol) break;
+    }
+    free(text);
+    return count;
+}
+
+bool mcode_git_checkout_branch(const char *workdir, const char *branch,
+                               char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!workdir || !workdir[0] || !branch || !branch[0]) return false;
+    const char *argv[] = { "git", "checkout", branch, NULL };
+    return git_run_ok(workdir, argv, NULL, err, err_cap, "git checkout failed.");
+}
+
+bool mcode_git_create_branch(const char *workdir, const char *branch,
+                             const char *start_point, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!workdir || !workdir[0] || !branch || !branch[0]) {
+        if (err && err_cap) snprintf(err, err_cap, "Enter a branch name.");
+        return false;
+    }
+    const char *argv[] = {
+        "git", "checkout", "-b", branch,
+        (start_point && start_point[0]) ? start_point : NULL, NULL
+    };
+    return git_run_ok(workdir, argv, NULL, err, err_cap, "Could not create branch.");
+}
+
+bool mcode_git_delete_branch(const char *workdir, const char *branch,
+                             bool force, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!workdir || !workdir[0] || !branch || !branch[0]) return false;
+    const char *argv[] = { "git", "branch", force ? "-D" : "-d", branch, NULL };
+    return git_run_ok(workdir, argv, NULL, err, err_cap, "Could not delete branch.");
+}
+
+int mcode_git_list_worktrees(const char *workdir, mcode_git_worktree *out, int max_count) {
+    if (!workdir || !workdir[0] || !out || max_count <= 0) return 0;
+    const char *argv[] = { "git", "worktree", "list", "--porcelain", NULL };
+    int rc = -1;
+    char *text = NULL;
+    if (!mcode_proc_run_capture(argv, workdir, false, &rc, &text, NULL) || rc != 0 || !text) {
+        free(text);
+        return 0;
+    }
+    int count = 0;
+    mcode_git_worktree cur;
+    memset(&cur, 0, sizeof cur);
+    for (char *p = text, *eol; *p; p = eol ? eol + 1 : p + strlen(p)) {
+        eol = strchr(p, '\n');
+        if (eol) *eol = '\0';
+        size_t len = strlen(p);
+        while (len > 0 && p[len - 1] == '\r') p[--len] = '\0';
+
+        if (len == 0 || strncmp(p, "worktree ", 9) == 0) {
+            if (cur.path[0] && count < max_count) {
+                cur.is_main = (count == 0);
+                out[count++] = cur;
+            }
+            memset(&cur, 0, sizeof cur);
+            if (len > 0) snprintf(cur.path, sizeof cur.path, "%s", p + 9);
+        } else if (strncmp(p, "HEAD ", 5) == 0) {
+            snprintf(cur.head, sizeof cur.head, "%s", p + 5);
+        } else if (strncmp(p, "branch ", 7) == 0) {
+            const char *b = p + 7;
+            if (strncmp(b, "refs/heads/", 11) == 0) b += 11;
+            snprintf(cur.branch, sizeof cur.branch, "%s", b);
+        } else if (strcmp(p, "bare") == 0) {
+            cur.is_bare = true;
+        }
+        if (!eol) break;
+    }
+    if (cur.path[0] && count < max_count) {
+        cur.is_main = (count == 0);
+        out[count++] = cur;
+    }
+    free(text);
+    return count;
+}
+
+static void ensure_git_exclude_entry(const char *repo_dir, const char *entry) {
+    char excl_dir[MCODE_PATH_MAX], excl_path[MCODE_PATH_MAX];
+    if (!repo_dir || !repo_dir[0] || !entry || !entry[0] ||
+        !git_resolve_subpath(repo_dir, "--git-common-dir", "info", excl_dir, sizeof excl_dir)) {
+        return;
+    }
+    (void)mkdir_p(excl_dir);
+    snprintf(excl_path, sizeof excl_path, "%s/exclude", excl_dir);
+    FILE *f = fopen(excl_path, "rb");
+    bool found = false;
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            trim_trailing(line);
+            if (strcmp(line, entry) == 0) { found = true; break; }
+        }
+        fclose(f);
+    }
+    if (!found && (f = fopen(excl_path, "ab")) != NULL) {
+        fprintf(f, "\n%s\n", entry);
+        fclose(f);
+    }
+}
+
+static void sanitize_branch_slug(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    size_t w = 0;
+    for (const char *p = in; p && *p && w + 1 < cap; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c) || c == '-' || c == '_') out[w++] = (char)c;
+        else if ((c == '/' || c == ' ' || c == '.') && w > 0 && out[w - 1] != '-') out[w++] = '-';
+    }
+    while (w > 0 && out[w - 1] == '-') --w;
+    out[w] = '\0';
+}
+
+bool mcode_git_worktree_add(const char *repo_dir, const char *branch_name,
+                            char *out_path, size_t out_cap,
+                            char *out_branch, size_t branch_cap,
+                            char *err, size_t err_cap) {
+    if (out_path && out_cap) out_path[0] = '\0';
+    if (out_branch && branch_cap) out_branch[0] = '\0';
+    if (err && err_cap) err[0] = '\0';
+    if (!repo_dir || !repo_dir[0]) return false;
+
+    char branch[MCODE_BRANCH_MAX] = "";
+    if (branch_name && branch_name[0]) {
+        snprintf(branch, sizeof branch, "%s", branch_name);
+        trim_trailing(branch);
+    }
+    if (!branch[0]) {
+        char id[MCODE_ID_MAX];
+        mcode_gen_id(id, sizeof id, "wt");
+        snprintf(branch, sizeof branch, "mcode/%s", id);
+    }
+    char slug[96];
+    sanitize_branch_slug(branch, slug, sizeof slug);
+    if (!slug[0]) snprintf(slug, sizeof slug, "worktree");
+
+    ensure_git_exclude_entry(repo_dir, ".mcode-worktrees/");
+
+    char base_dir[MCODE_PATH_MAX], wt_path[MCODE_PATH_MAX];
+    int bn = snprintf(base_dir, sizeof base_dir, "%s/.mcode-worktrees", repo_dir);
+    if (bn <= 0 || (size_t)bn >= sizeof base_dir) {
+        if (err && err_cap) snprintf(err, err_cap, "Repository path is too long.");
+        return false;
+    }
+    (void)mkdir_p(base_dir);
+
+    int wn = snprintf(wt_path, sizeof wt_path, "%s/%s", base_dir, slug);
+    if (wn <= 0 || (size_t)wn >= sizeof wt_path) {
+        if (err && err_cap) snprintf(err, err_cap, "Worktree path is too long.");
+        return false;
+    }
+    if (path_exists(wt_path)) {
+        char id[MCODE_ID_MAX];
+        mcode_gen_id(id, sizeof id, "w");
+        wn = snprintf(wt_path, sizeof wt_path, "%s/%s-%s", base_dir, slug, id);
+        if (wn <= 0 || (size_t)wn >= sizeof wt_path) return false;
+    }
+
+    char ref_spec[MCODE_BRANCH_MAX + 32];
+    snprintf(ref_spec, sizeof ref_spec, "refs/heads/%s", branch);
+    const char *argv_check[] = { "git", "show-ref", "--verify", "--quiet", ref_spec, NULL };
+    bool branch_exists = git_run_ok(repo_dir, argv_check, NULL, NULL, 0, NULL);
+
+    const char *argv_existing[] = { "git", "worktree", "add", wt_path, branch, NULL };
+    const char *argv_new[] = { "git", "worktree", "add", "-b", branch, wt_path, NULL };
+    if (!git_run_ok(repo_dir, branch_exists ? argv_existing : argv_new, NULL,
+                    err, err_cap, "Could not create Git worktree.")) {
+        return false;
+    }
+    if (out_path && out_cap) snprintf(out_path, out_cap, "%s", wt_path);
+    if (out_branch && branch_cap) snprintf(out_branch, branch_cap, "%s", branch);
+    return true;
+}
+
+bool mcode_git_worktree_remove(const char *repo_dir, const char *wt_path,
+                               bool force, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!repo_dir || !repo_dir[0] || !wt_path || !wt_path[0]) return false;
+    const char *argv_norm[] = { "git", "worktree", "remove", wt_path, NULL };
+    const char *argv_force[] = { "git", "worktree", "remove", "--force", wt_path, NULL };
+    return git_run_ok(repo_dir, force ? argv_force : argv_norm, NULL,
+                      err, err_cap, "Could not remove Git worktree.");
+}
+
+int mcode_git_stash_list(const char *workdir, mcode_git_stash_entry *out, int max_count) {
+    if (!workdir || !workdir[0] || !out || max_count <= 0) return 0;
+    const char *argv[] = { "git", "stash", "list", "--format=%gd\t%gs\t%cr", NULL };
+    int rc = -1;
+    char *text = NULL;
+    if (!mcode_proc_run_capture(argv, workdir, false, &rc, &text, NULL) || rc != 0 || !text) {
+        free(text);
+        return 0;
+    }
+    int count = 0;
+    for (char *p = text, *eol; *p && count < max_count; p = eol ? eol + 1 : p + strlen(p)) {
+        eol = strchr(p, '\n');
+        if (eol) *eol = '\0';
+        char *cols[3];
+        if (split_tsv_line(p, cols, 3) == 3) {
+            mcode_git_stash_entry *e = &out[count++];
+            memset(e, 0, sizeof *e);
+            snprintf(e->ref, sizeof e->ref, "%s", cols[0]);
+            snprintf(e->message, sizeof e->message, "%s", cols[1]);
+            snprintf(e->date, sizeof e->date, "%s", cols[2]);
+        }
+        if (!eol) break;
+    }
+    free(text);
+    return count;
+}
+
+bool mcode_git_stash_push(const char *workdir, const char *message,
+                          bool include_untracked, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!workdir || !workdir[0]) return false;
+    const char *argv[8];
+    int n = 0;
+    argv[n++] = "git";
+    argv[n++] = "stash";
+    argv[n++] = "push";
+    if (include_untracked) argv[n++] = "-u";
+    if (message && message[0]) { argv[n++] = "-m"; argv[n++] = message; }
+    argv[n] = NULL;
+    return git_run_ok(workdir, argv, NULL, err, err_cap, "git stash push failed.");
+}
+
+static bool run_stash_ref_cmd(const char *workdir, const char *subcmd, const char *ref,
+                              char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!workdir || !workdir[0]) return false;
+    const char *argv[] = { "git", "stash", subcmd, (ref && ref[0]) ? ref : NULL, NULL };
+    char fb[64];
+    snprintf(fb, sizeof fb, "git stash %s failed.", subcmd);
+    return git_run_ok(workdir, argv, NULL, err, err_cap, fb);
+}
+
+bool mcode_git_stash_pop(const char *w, const char *r, char *e, size_t c)   { return run_stash_ref_cmd(w, "pop", r, e, c); }
+bool mcode_git_stash_apply(const char *w, const char *r, char *e, size_t c) { return run_stash_ref_cmd(w, "apply", r, e, c); }
+bool mcode_git_stash_drop(const char *w, const char *r, char *e, size_t c)  { return run_stash_ref_cmd(w, "drop", r, e, c); }
+
+int mcode_git_log(const char *workdir, int max_count, mcode_git_commit *out) {
+    if (!workdir || !workdir[0] || !out || max_count <= 0) return 0;
+    char nbuf[24];
+    snprintf(nbuf, sizeof nbuf, "%d", max_count);
+    const char *argv[] = { "git", "log", "-n", nbuf, "--format=%H\t%h\t%s\t%an\t%cr", NULL };
+    int rc = -1;
+    char *text = NULL;
+    if (!mcode_proc_run_capture(argv, workdir, false, &rc, &text, NULL) || rc != 0 || !text) {
+        free(text);
+        return 0;
+    }
+    int count = 0;
+    for (char *p = text, *eol; *p && count < max_count; p = eol ? eol + 1 : p + strlen(p)) {
+        eol = strchr(p, '\n');
+        if (eol) *eol = '\0';
+        char *cols[5];
+        if (split_tsv_line(p, cols, 5) == 5) {
+            mcode_git_commit *c = &out[count++];
+            memset(c, 0, sizeof *c);
+            snprintf(c->hash, sizeof c->hash, "%s", cols[0]);
+            snprintf(c->short_hash, sizeof c->short_hash, "%s", cols[1]);
+            snprintf(c->subject, sizeof c->subject, "%s", cols[2]);
+            snprintf(c->author, sizeof c->author, "%s", cols[3]);
+            snprintf(c->date, sizeof c->date, "%s", cols[4]);
+        }
+        if (!eol) break;
+    }
+    free(text);
+    return count;
+}
+
+bool mcode_git_show_commit(const char *workdir, const char *hash,
+                           size_t max_bytes, char **out_patch) {
+    if (out_patch) *out_patch = NULL;
+    if (!workdir || !workdir[0] || !hash || !hash[0] || !out_patch) return false;
+    if (max_bytes == 0) max_bytes = 512 * 1024;
+    const char *argv[] = { "git", "show", "--stat", "--patch", "--no-color", hash, NULL };
+    int rc = -1;
+    char *text = NULL;
+    size_t len = 0;
+    if (!mcode_proc_run_capture(argv, workdir, false, &rc, &text, &len) || rc != 0 || !text) {
+        free(text);
+        return false;
+    }
+    if (len > max_bytes) text[max_bytes] = '\0';
+    *out_patch = text;
+    return true;
+}
+
+bool mcode_git_capture_tree(const char *workdir, char *out_tree, size_t out_cap) {
+    if (out_tree && out_cap) out_tree[0] = '\0';
+    if (!workdir || !workdir[0] || !out_tree || out_cap < 41) return false;
+
+    char id[MCODE_ID_MAX], suffix[96], tmp_idx[MCODE_PATH_MAX];
+    mcode_gen_id(id, sizeof id, "idx");
+    snprintf(suffix, sizeof suffix, "mcode-ckpt-%s", id);
+    if (!git_resolve_subpath(workdir, "--git-dir", suffix, tmp_idx, sizeof tmp_idx)) return false;
+
+    char env_idx[MCODE_PATH_MAX + 32];
+    snprintf(env_idx, sizeof env_idx, "GIT_INDEX_FILE=%s", tmp_idx);
+    const char *env[] = { env_idx, NULL };
+
+    int rc = -1;
+    const char *argv_rt[] = { "git", "read-tree", "HEAD", NULL };
+    const char *argv_au[] = { "git", "add", "-u", NULL };
+    const char *argv_wt[] = { "git", "write-tree", NULL };
+    char *tree = NULL;
+    bool ok = mcode_proc_run_capture_env(argv_rt, workdir, env, true, &rc, NULL, NULL) && rc == 0 &&
+              mcode_proc_run_capture_env(argv_au, workdir, env, true, &rc, NULL, NULL) && rc == 0 &&
+              mcode_proc_run_capture_env(argv_wt, workdir, env, true, &rc, &tree, NULL) && rc == 0 && tree;
+    (void)remove(tmp_idx);
+    if (ok) {
+        trim_trailing(tree);
+        if (strlen(tree) >= 40) {
+            snprintf(out_tree, out_cap, "%s", tree);
+            free(tree);
+            return true;
+        }
+    }
+    free(tree);
+    return false;
+}
+
+bool mcode_git_restore_tree(const char *workdir, const char *tree_hash,
+                            char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!workdir || !workdir[0] || !tree_hash || strlen(tree_hash) < 7) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid checkpoint hash.");
+        return false;
+    }
+    const char *argv[] = { "git", "restore", "--source", tree_hash, "--worktree", "--", ":/", NULL };
+    const char *argv_fb[] = { "git", "checkout", tree_hash, "--", ".", NULL };
+    return git_run_ok(workdir, argv, argv_fb, err, err_cap, "Could not restore checkpoint.");
 }

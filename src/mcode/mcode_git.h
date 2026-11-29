@@ -77,6 +77,83 @@ bool mcode_git_unstage_all(const char *workdir, char *err, size_t err_cap);
  * Preserves staged index changes and gitignored files. */
 bool mcode_git_discard_all(const char *workdir, char *err, size_t err_cap);
 
+/* Discard unstaged changes in a single file (or delete an untracked file). */
+bool mcode_git_discard_file(const char *workdir, const char *rel_path,
+                            bool is_untracked, char *err, size_t err_cap);
+
+/* Resolve a merge conflict on `rel_path` by taking --ours or --theirs and staging it. */
+bool mcode_git_resolve_conflict(const char *workdir, const char *rel_path,
+                                bool use_ours, char *err, size_t err_cap);
+
+/* Extract a binary/text object from git (`spec`, e.g. "HEAD:img.png" or ":img.png")
+ * directly to `dest_path` (up to `max_bytes`). Returns true if written. */
+bool mcode_git_extract_ref_to_file(const char *workdir, const char *spec,
+                                   const char *dest_path, size_t max_bytes);
+
+typedef struct {
+    char name[MCODE_BRANCH_MAX];
+    bool is_current;
+    bool is_remote;
+    char upstream[MCODE_BRANCH_MAX];
+} mcode_git_branch;
+
+int mcode_git_list_branches(const char *workdir, mcode_git_branch *out, int max_count);
+bool mcode_git_checkout_branch(const char *workdir, const char *branch,
+                               char *err, size_t err_cap);
+bool mcode_git_create_branch(const char *workdir, const char *branch,
+                             const char *start_point, char *err, size_t err_cap);
+bool mcode_git_delete_branch(const char *workdir, const char *branch,
+                             bool force, char *err, size_t err_cap);
+
+typedef struct {
+    char path[MCODE_PATH_MAX];
+    char branch[MCODE_BRANCH_MAX];
+    char head[48];
+    bool is_main;
+    bool is_bare;
+} mcode_git_worktree;
+
+int mcode_git_list_worktrees(const char *workdir, mcode_git_worktree *out, int max_count);
+bool mcode_git_worktree_add(const char *repo_dir, const char *branch_name,
+                            char *out_path, size_t out_cap,
+                            char *out_branch, size_t branch_cap,
+                            char *err, size_t err_cap);
+bool mcode_git_worktree_remove(const char *repo_dir, const char *wt_path,
+                               bool force, char *err, size_t err_cap);
+
+typedef struct {
+    char ref[32];
+    char message[256];
+    char date[64];
+} mcode_git_stash_entry;
+
+int mcode_git_stash_list(const char *workdir, mcode_git_stash_entry *out, int max_count);
+bool mcode_git_stash_push(const char *workdir, const char *message,
+                          bool include_untracked, char *err, size_t err_cap);
+bool mcode_git_stash_pop(const char *workdir, const char *ref,
+                         char *err, size_t err_cap);
+bool mcode_git_stash_apply(const char *workdir, const char *ref,
+                           char *err, size_t err_cap);
+bool mcode_git_stash_drop(const char *workdir, const char *ref,
+                          char *err, size_t err_cap);
+
+typedef struct {
+    char hash[48];
+    char short_hash[16];
+    char subject[256];
+    char author[96];
+    char date[64];
+} mcode_git_commit;
+
+int mcode_git_log(const char *workdir, int max_count, mcode_git_commit *out);
+bool mcode_git_show_commit(const char *workdir, const char *hash,
+                           size_t max_bytes, char **out_patch);
+
+/* Non-destructive working-tree checkpointing (tracked files) using a temporary index. */
+bool mcode_git_capture_tree(const char *workdir, char *out_tree, size_t out_cap);
+bool mcode_git_restore_tree(const char *workdir, const char *tree_hash,
+                            char *err, size_t err_cap);
+
 /* Push current branch to upstream (or `git push -u <remote> HEAD` if no upstream). */
 bool mcode_git_push(const char *workdir, char *err, size_t err_cap);
 

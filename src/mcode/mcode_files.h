@@ -66,4 +66,36 @@ bool mcode_file_read_preview(const char *root_path, const char *rel_path,
                              bool *out_is_binary, bool *out_truncated,
                              int64_t *out_file_size);
 
+/* Atomically write UTF-8 text back to `<root_path>/<rel_path>`. */
+bool mcode_file_write(const char *root_path, const char *rel_path,
+                      const char *data, size_t len,
+                      char *err, size_t err_cap);
+
+/* File Explorer CRUD helpers (paths are relative to `root_path`). */
+bool mcode_file_create(const char *root_path, const char *rel_path,
+                       char *err, size_t err_cap);
+bool mcode_dir_create(const char *root_path, const char *rel_path,
+                      char *err, size_t err_cap);
+bool mcode_file_rename(const char *root_path, const char *old_rel,
+                       const char *new_rel, char *err, size_t err_cap);
+bool mcode_file_delete(const char *root_path, const char *rel_path,
+                       char *err, size_t err_cap);
+
+/* List project files (relative paths) for Quick Open & @-mention autocomplete.
+ * Caller frees *out_paths with free(). Returns number of files listed. */
+int mcode_project_list_files(const char *root_path, bool is_git_repo,
+                             char (**out_paths)[512], int max_files);
+
+typedef struct {
+    char rel_path[512];
+    int line;
+    int col;
+    char snippet[256];
+} mcode_search_hit;
+
+/* Search text across project files (uses rg -> git grep -> C fallback). */
+int mcode_project_search_text(const char *root_path, bool is_git_repo,
+                              const char *query, bool case_sensitive,
+                              mcode_search_hit *out, int max_hits);
+
 #endif

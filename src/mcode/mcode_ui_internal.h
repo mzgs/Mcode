@@ -26,10 +26,39 @@ bool mcode_ui_is_git_op_running(const mcode_app *app, const char *workdir);
 void mcode_ui_open_discard_all_dialog(mcode_app *app, const char *workdir);
 void mcode_ui_perform_discard_all(mcode_app *app, cui_ctx *ui);
 void mcode_ui_refresh_file_tree(mcode_app *app);
+void mcode_ui_invalidate_project_file_cache(mcode_app *app);
+void mcode_ui_ensure_project_file_cache(mcode_app *app, const char *root_path, bool is_git);
 void mcode_ui_open_diff_file(mcode_app *app, int file_idx);
 void mcode_ui_open_file_preview(mcode_app *app, cui_ctx *ui, const char *root_path,
                                 const char *rel_path);
+void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_path,
+                                const char *rel_path, int line);
+void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
+                              const char *hash, const char *subject);
+bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
+void mcode_ui_reload_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
+void mcode_ui_close_inspector_tab(mcode_app *app, int tab_idx);
 void mcode_ui_close_inspector(mcode_app *app);
+bool mcode_ui_any_modal_open(const mcode_app *app);
+
+/* Git tools, File CRUD, Quick Open, Project Search modals */
+void mcode_ui_open_git_tools(mcode_app *app, cui_ctx *ui, int tab_idx);
+void mcode_ui_refresh_git_tools(mcode_app *app);
+void mcode_ui_open_fs_modal(mcode_app *app, mcode_fs_modal_kind kind,
+                            const char *workdir, const char *target_rel);
+void mcode_ui_open_quick_open(mcode_app *app, cui_ctx *ui);
+void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui);
+void mcode_ui_fork_thread(mcode_app *app, cui_ctx *ui, const char *thread_id, int up_to_turn);
+void mcode_ui_rewind_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                          int turn_idx, bool restore_checkpoint);
+void mcode_ui_export_thread_markdown(mcode_app *app, cui_ctx *ui, const mcode_thread *thread);
+
+/* Multi-tab terminal helpers */
+cui_vterm_session *mcode_ui_active_terminal(mcode_app *app);
+bool mcode_ui_add_terminal_tab(mcode_app *app, const char *cwd, const char *project_id);
+void mcode_ui_close_terminal_tab(mcode_app *app, int idx);
+bool mcode_ui_poll_terminals(mcode_app *app, bool *out_any_visible_running);
+void mcode_ui_destroy_all_terminals(mcode_app *app);
 
 /* Commit message auto-generation & shared input with trailing sparkle button */
 void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *workdir,
@@ -61,6 +90,10 @@ void mcode_ui_cancel_clone(mcode_app *app);
 mcode_thread *mcode_ui_create_thread(mcode_app *app, cui_ctx *ui, mcode_project *proj,
                                      const char *title, app_agent_kind agent,
                                      const char *model, bool auto_approve);
+mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_project *proj,
+                                        const char *title, app_agent_kind agent,
+                                        const char *model, bool auto_approve,
+                                        bool use_worktree, const char *wt_branch);
 mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_project *proj);
 void mcode_ui_open_new_thread_dialog(mcode_app *app, const mcode_project *proj);
 
@@ -78,12 +111,19 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
 void mcode_ui_stop_terminal(mcode_app *app);
 
 void mcode_ui_format_elapsed(float seconds, char *out, size_t cap);
+void mcode_ui_format_file_size(int64_t bytes, char *out, size_t cap);
+bool mcode_ui_contains_icase(const char *hay, const char *needle);
+bool mcode_ui_score_path_match(const char *path, const char *query, int *out_score);
 void mcode_ui_draw_project_badge(cui_ctx *ui, const char *name, float size);
 void mcode_ui_draw_provider_icon(mcode_app *app, cui_ctx *ui, app_agent_kind agent,
                                  float size, cui_color tint);
 
 /* Shared local & remote image resolution, LRU texture cache, and inline preview cards */
 void mcode_ui_images_shutdown(mcode_app *app);
+void mcode_ui_images_prune_cache(mcode_app *app);
+int mcode_images_prune_dir(const char *dir, size_t max_bytes, int64_t max_age_sec);
+bool mcode_ui_paste_clipboard_image(mcode_app *app, char *out_path, size_t out_cap);
+void mcode_ui_set_test_clipboard_files(const char *const *paths, int count);
 bool mcode_ui_images_poll(mcode_app *app, bool *out_loading);
 bool mcode_image_is_http_url(const char *s);
 bool mcode_image_has_supported_ext(const char *path);

@@ -4,11 +4,11 @@
 
 #include "mcode_agent.h"
 #include "mcode_proc.h"
+#include "mcode_thread.h"
 #include "app_log.h"
 #include <yyjson.h>
 
 #include <ctype.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,6 +71,7 @@ typedef enum {
     QUESTION_KIND_NONE = 0,
     QUESTION_KIND_CODEX,
     QUESTION_KIND_CLAUDE,
+    QUESTION_KIND_AGY,
 } question_rpc_kind;
 
 typedef struct agent_ev {
@@ -174,7 +175,7 @@ struct mcode_agent_run {
     char active_tool_id[128];
 
     /* Thread-safe event queue */
-    pthread_mutex_t mu;
+    mcode_mutex mu;
     agent_ev *head;
     agent_ev *tail;
     bool finished;
@@ -201,11 +202,11 @@ static char *dup_or_null(const char *s) {
 static void push_ev(mcode_agent_run *run, agent_ev *ev) {
     if (!run || !ev) { ev_free(ev); return; }
     ev->next = NULL;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     if (run->tail) run->tail->next = ev;
     else run->head = ev;
     run->tail = ev;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 }
 
 static void emit_simple(mcode_agent_run *run, agent_ev_kind kind, const char *text) {
@@ -943,13 +944,13 @@ static void approval_queue_push(mcode_agent_run *run, pending_approval_item *it)
         return;
     }
     agent_ev *ev = approval_make_ev(it);
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     bool was_empty = (run->approval_head == NULL);
     it->next = NULL;
     if (run->approval_tail) run->approval_tail->next = it;
     else run->approval_head = it;
     run->approval_tail = it;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     if (was_empty && ev) {
         push_ev(run, ev);
@@ -963,7 +964,7 @@ static void approval_queue_cancel(mcode_agent_run *run, yyjson_val *id_val, cons
     if (!run) return;
     bool head_changed = false;
     agent_ev *next_ev = NULL;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     pending_approval_item *prev = NULL;
     pending_approval_item *cur = run->approval_head;
     while (cur) {
@@ -988,7 +989,7 @@ static void approval_queue_cancel(mcode_agent_run *run, yyjson_val *id_val, cons
     if (head_changed && run->approval_head) {
         next_ev = approval_make_ev(run->approval_head);
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     if (head_changed) {
         if (next_ev) {
@@ -1290,7 +1291,7 @@ static bool claude_ctl_send_user_msg(mcode_agent_run *run, const char *uuid,
 
 static void claude_mark_steer_started(mcode_agent_run *run, const char *uuid) {
     if (!run || !uuid || !uuid[0]) return;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     run->claude_seen_replay_support = true;
     for (int i = 0; i < run->claude_steer_count; ++i) {
         if (strcmp(run->claude_steers[i].uuid, uuid) == 0) {
@@ -1299,14 +1300,14 @@ static void claude_mark_steer_started(mcode_agent_run *run, const char *uuid) {
             break;
         }
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 }
 
 static void claude_reject_steer_uuid(mcode_agent_run *run, const char *uuid) {
     if (!run || !uuid || !uuid[0]) return;
     char *rejected_text = NULL;
     bool close_now = false;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     for (int i = 0; i < run->claude_steer_count; ++i) {
         if (strcmp(run->claude_steers[i].uuid, uuid) == 0 && !run->claude_steers[i].started) {
             rejected_text = run->claude_steers[i].text;
@@ -1330,7 +1331,7 @@ static void claude_reject_steer_uuid(mcode_agent_run *run, const char *uuid) {
             close_now = true;
         }
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     if (rejected_text && rejected_text[0]) {
         emit_simple(run, EV_STEER_REJECTED, rejected_text);
@@ -1392,9 +1393,9 @@ static void parse_claude_json(mcode_agent_run *run, yyjson_val *root) {
     }
 
     if (strcmp(type, "command_lifecycle") == 0 && run->proto == AGENT_PROTO_CLAUDE_CTL) {
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         run->claude_seen_replay_support = true;
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
         const char *cmd_uuid = jstr(root, "command_uuid");
         if (!cmd_uuid || !cmd_uuid[0]) cmd_uuid = jstr(root, "uuid");
         const char *state = jstr(root, "state");
@@ -1412,13 +1413,13 @@ static void parse_claude_json(mcode_agent_run *run, yyjson_val *root) {
         const char *rid = jstr(root, "request_id");
         approval_queue_cancel(run, NULL, (rid && rid[0]) ? rid : NULL);
         bool cleared_q = false;
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         if (run->question_pending &&
             (!rid || !rid[0] || strcmp(run->question_rpc_id_str, rid) == 0)) {
             run->question_pending = false;
             cleared_q = true;
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
         if (cleared_q) emit_simple(run, EV_QUESTION_CLEAR, NULL);
         return;
     }
@@ -1437,14 +1438,14 @@ static void parse_claude_json(mcode_agent_run *run, yyjson_val *root) {
                 mcode_pending_question pq;
                 if (parse_questions_array(yyjson_obj_get(inp, "questions"), true, &pq)) {
                     char *compact_inp = yyjson_val_write(inp, 0, NULL);
-                    pthread_mutex_lock(&run->mu);
+                    mcode_mutex_lock(&run->mu);
                     run->question_pending = true;
                     run->question_kind = QUESTION_KIND_CLAUDE;
                     run->question_rpc_id_is_str = true;
                     snprintf(run->question_rpc_id_str, sizeof run->question_rpc_id_str, "%s", rid);
                     free(run->question_payload_json);
                     run->question_payload_json = compact_inp ? compact_inp : strdup("{}");
-                    pthread_mutex_unlock(&run->mu);
+                    mcode_mutex_unlock(&run->mu);
                     emit_question_request_ev(run, &pq);
                     return;
                 }
@@ -1645,9 +1646,9 @@ static void parse_claude_json(mcode_agent_run *run, yyjson_val *root) {
         if (yyjson_is_bool(is_rep_v) && yyjson_get_bool(is_rep_v)) {
             if (run->proto == AGENT_PROTO_CLAUDE_CTL) {
                 const char *uuid = jstr(root, "uuid");
-                pthread_mutex_lock(&run->mu);
+                mcode_mutex_lock(&run->mu);
                 run->claude_seen_replay_support = true;
-                pthread_mutex_unlock(&run->mu);
+                mcode_mutex_unlock(&run->mu);
                 if (uuid && uuid[0]) {
                     claude_mark_steer_started(run, uuid);
                 }
@@ -1733,7 +1734,7 @@ static void parse_claude_json(mcode_agent_run *run, yyjson_val *root) {
     if (strcmp(type, "result") == 0) {
         bool steer_int = false;
         bool wait_for_followup = false;
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         steer_int = run->steer_interrupting;
         if (run->proto == AGENT_PROTO_CLAUDE_CTL) {
             int unstarted = 0;
@@ -1752,7 +1753,7 @@ static void parse_claude_json(mcode_agent_run *run, yyjson_val *root) {
                 run->claude_waiting_steer_at = 0.0;
             }
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
         yyjson_val *is_err_v = yyjson_obj_get(root, "is_error");
         bool is_err = yyjson_is_bool(is_err_v) && yyjson_get_bool(is_err_v);
         const char *res_text = jstr(root, "result");
@@ -2984,9 +2985,9 @@ static void codex_rpc_send_turn_start(mcode_agent_run *run) {
         yyjson_mut_obj_add_str(doc, params, "serviceTier", "default");
     }
     yyjson_mut_obj_add_val(doc, root, "params", params);
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     run->rpc_prompt_sent = true;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
     send_json_doc(run->proc, doc);
     yyjson_mut_doc_free(doc);
 }
@@ -3000,7 +3001,7 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
 
     int64_t rpc_id = 0;
     bool tracked = false;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     if (run->next_rpc_id < 100) run->next_rpc_id = 100;
     rpc_id = run->next_rpc_id++;
     if (run->inflight_steer_count < 16) {
@@ -3012,12 +3013,12 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
             tracked = true;
         }
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) {
         if (tracked) {
-            pthread_mutex_lock(&run->mu);
+            mcode_mutex_lock(&run->mu);
             for (int i = 0; i < run->inflight_steer_count; ++i) {
                 if (run->inflight_steer_ids[i] == rpc_id) {
                     free(run->inflight_steer_texts[i]);
@@ -3029,7 +3030,7 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
                     break;
                 }
             }
-            pthread_mutex_unlock(&run->mu);
+            mcode_mutex_unlock(&run->mu);
         }
         return false;
     }
@@ -3050,7 +3051,7 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
     yyjson_mut_doc_free(doc);
 
     if (!ok && tracked) {
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         for (int i = 0; i < run->inflight_steer_count; ++i) {
             if (run->inflight_steer_ids[i] == rpc_id) {
                 free(run->inflight_steer_texts[i]);
@@ -3062,7 +3063,7 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
                 break;
             }
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
     }
     return ok;
 }
@@ -3072,12 +3073,12 @@ static bool codex_rpc_send_turn_interrupt(mcode_agent_run *run) {
     char sid[MCODE_SESSION_MAX] = "";
     char tid[128] = "";
     int64_t rpc_id = 0;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     snprintf(sid, sizeof sid, "%s", run->active_session_id);
     snprintf(tid, sizeof tid, "%s", run->active_turn_id);
     if (run->next_rpc_id < 100) run->next_rpc_id = 100;
     rpc_id = run->next_rpc_id++;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
     if (!sid[0] || !tid[0]) return false;
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -3103,7 +3104,7 @@ static void codex_rpc_set_active_turn(mcode_agent_run *run, const char *turn_id)
     int queued_n = 0;
     bool want_interrupt = false;
 
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     snprintf(run->active_turn_id, sizeof run->active_turn_id, "%s", turn_id);
     snprintf(sid, sizeof sid, "%s", run->active_session_id);
     want_interrupt = run->deferred_interrupt;
@@ -3115,7 +3116,7 @@ static void codex_rpc_set_active_turn(mcode_agent_run *run, const char *turn_id)
         run->pending_live_steer_count = 0;
         run->pending_live_steer_cap = 0;
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     if (want_interrupt) {
         codex_rpc_send_turn_interrupt(run);
@@ -3142,7 +3143,7 @@ static void flush_unsent_live_steers(mcode_agent_run *run) {
     bool cl_can_reject = false;
     bool user_stopped = false;
 
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     user_stopped = run->stop_requested;
     if (run->pending_live_steer_count > 0) {
         queued = run->pending_live_steers;
@@ -3164,7 +3165,7 @@ static void flush_unsent_live_steers(mcode_agent_run *run) {
         run->claude_steer_count = 0;
         run->claude_steer_cap = 0;
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     for (int i = 0; i < unacked_n; ++i) {
         if (!user_stopped && unacked[i] && unacked[i][0]) {
@@ -3198,11 +3199,11 @@ static void codex_rpc_finish_turn(mcode_agent_run *run) {
                       run->codex_turn_cached_tokens, run->codex_last_ctx_tokens,
                       run->codex_ctx_window, 0.0, true);
     }
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     run->rpc_turn_done = true;
     approval_queue_clear_locked(run);
     run->question_pending = false;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
     emit_simple(run, EV_APPROVAL_CLEAR, NULL);
     emit_simple(run, EV_QUESTION_CLEAR, NULL);
     mcode_proc_stop(run->proc);
@@ -3258,9 +3259,9 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
                 snprintf(run->resolved_model, sizeof run->resolved_model, "%s", rmodel);
             }
             if (tid && tid[0]) {
-                pthread_mutex_lock(&run->mu);
+                mcode_mutex_lock(&run->mu);
                 snprintf(run->active_session_id, sizeof run->active_session_id, "%s", tid);
-                pthread_mutex_unlock(&run->mu);
+                mcode_mutex_unlock(&run->mu);
                 emit_simple(run, EV_SESSION, tid);
                 codex_rpc_send_turn_start(run);
             } else {
@@ -3288,7 +3289,7 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
         /* Check if this response matches an in-flight `turn/steer` request */
         char *steer_text = NULL;
         bool matched_steer = false;
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         for (int i = 0; i < run->inflight_steer_count; ++i) {
             if (run->inflight_steer_ids[i] == rid) {
                 matched_steer = true;
@@ -3301,7 +3302,7 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
                 break;
             }
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
         if (matched_steer) {
             if (err_v) {
                 const char *emsg = jstr(err_v, "message");
@@ -3429,7 +3430,7 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
             mcode_pending_question pq;
             yyjson_val *q_arr = yyjson_is_obj(params) ? yyjson_obj_get(params, "questions") : NULL;
             if (parse_questions_array(q_arr, false, &pq)) {
-                pthread_mutex_lock(&run->mu);
+                mcode_mutex_lock(&run->mu);
                 run->question_pending = true;
                 run->question_kind = QUESTION_KIND_CODEX;
                 if (yyjson_is_str(id_val)) {
@@ -3442,7 +3443,7 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
                 }
                 free(run->question_payload_json);
                 run->question_payload_json = NULL;
-                pthread_mutex_unlock(&run->mu);
+                mcode_mutex_unlock(&run->mu);
                 emit_question_request_ev(run, &pq);
                 return;
             }
@@ -3519,7 +3520,7 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
         yyjson_val *req_id = yyjson_is_obj(params) ? yyjson_obj_get(params, "requestId") : NULL;
         approval_queue_cancel(run, req_id, NULL);
         bool clear_q = false;
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         if (run->question_pending) {
             if (!req_id || yyjson_is_null(req_id)) {
                 clear_q = true;
@@ -3532,7 +3533,7 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
             }
             if (clear_q) run->question_pending = false;
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
         if (clear_q) emit_simple(run, EV_QUESTION_CLEAR, NULL);
         return;
     }
@@ -3972,9 +3973,9 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
     }
 
     if (strcmp(method, "turn/completed") == 0) {
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         bool steer_int = run->steer_interrupting;
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
         yyjson_val *turn = yyjson_is_obj(params) ? yyjson_obj_get(params, "turn") : NULL;
         yyjson_val *err_v = yyjson_is_obj(turn) ? yyjson_obj_get(turn, "error") : NULL;
         if (err_v && !yyjson_is_null(err_v) && !steer_int) {
@@ -4026,9 +4027,9 @@ static void agy_acp_send_session_open(mcode_agent_run *run, bool load, int rpc_i
 static bool agy_acp_send_cancel(mcode_agent_run *run) {
     if (!run || !run->proc) return false;
     char sid[MCODE_SESSION_MAX] = "";
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     snprintf(sid, sizeof sid, "%s", run->active_session_id);
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
     if (!sid[0]) return false;
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -4076,7 +4077,7 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
     int64_t rpc_id = 0;
     bool tracked_open = false;
     bool tracked_steer = false;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     if (run->next_rpc_id < 100) run->next_rpc_id = 100;
     rpc_id = run->next_rpc_id++;
     if (run->agy_open_prompt_count < 16) {
@@ -4092,11 +4093,11 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
             tracked_steer = true;
         }
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) {
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         if (tracked_open) {
             for (int i = 0; i < run->agy_open_prompt_count; ++i) {
                 if (run->agy_open_prompts[i] == rpc_id) {
@@ -4121,7 +4122,7 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
                 }
             }
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
         return false;
     }
 
@@ -4140,7 +4141,7 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
     yyjson_mut_doc_free(doc);
 
     if (!ok) {
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         if (tracked_open) {
             for (int i = 0; i < run->agy_open_prompt_count; ++i) {
                 if (run->agy_open_prompts[i] == rpc_id) {
@@ -4165,7 +4166,7 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
                 }
             }
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
     }
     return ok;
 }
@@ -4173,9 +4174,9 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
 static void agy_acp_finish_turn(mcode_agent_run *run);
 
 static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     bool already_interrupted = run->deferred_interrupt;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
     if (already_interrupted) {
         agy_acp_finish_turn(run);
         return;
@@ -4237,7 +4238,7 @@ static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
                                     run->init_prompt ? run->init_prompt : "", run->init_cwd);
             yyjson_mut_obj_add_val(doc, params, "prompt", prompt_arr);
             yyjson_mut_obj_add_val(doc, root, "params", params);
-            pthread_mutex_lock(&run->mu);
+            mcode_mutex_lock(&run->mu);
             run->rpc_prompt_sent = true;
             run->agy_open_prompts[0] = 5;
             run->agy_open_prompt_count = 1;
@@ -4249,7 +4250,7 @@ static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
                 run->pending_live_steer_count = 0;
                 run->pending_live_steer_cap = 0;
             }
-            pthread_mutex_unlock(&run->mu);
+            mcode_mutex_unlock(&run->mu);
             send_json_doc(run->proc, doc);
             yyjson_mut_doc_free(doc);
         }
@@ -4267,10 +4268,10 @@ static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
 
 static void agy_acp_finish_turn(mcode_agent_run *run) {
     flush_unsent_live_steers(run);
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     run->rpc_turn_done = true;
     approval_queue_clear_locked(run);
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
     emit_simple(run, EV_APPROVAL_CLEAR, NULL);
     emit_simple(run, EV_REASONING_DONE, NULL);
     mcode_proc_stop(run->proc);
@@ -4369,9 +4370,9 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
             const char *sid = jstr(res_v, "sessionId");
             if (!sid || !sid[0]) sid = run->init_session_id;
             if (sid && sid[0]) {
-                pthread_mutex_lock(&run->mu);
+                mcode_mutex_lock(&run->mu);
                 snprintf(run->active_session_id, sizeof run->active_session_id, "%s", sid);
-                pthread_mutex_unlock(&run->mu);
+                mcode_mutex_unlock(&run->mu);
                 emit_simple(run, EV_SESSION, sid);
                 agy_acp_send_configure_and_prompt(run);
             } else {
@@ -4389,7 +4390,7 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
         bool matched_steer = false;
         bool steer_int = false;
         char *steer_text = NULL;
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         steer_int = run->steer_interrupting;
         for (int i = 0; i < run->agy_open_prompt_count; ++i) {
             if (run->agy_open_prompts[i] == rid) {
@@ -4417,7 +4418,7 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
                 break;
             }
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
 
         if (matched_prompt) {
             if (err_v) {
@@ -4521,6 +4522,78 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
         }
         free(pretty_in);
         return;
+    }
+
+    /* Interactive user question request from Antigravity ACP */
+    if ((strcmp(method, "session/ask_user") == 0 ||
+         strcmp(method, "session/request_user_input") == 0 ||
+         strcmp(method, "ask_user") == 0 ||
+         strcmp(method, "request_user_input") == 0 ||
+         strcmp(method, "user/input") == 0) &&
+        id_val && !yyjson_is_null(id_val)) {
+        mcode_pending_question pq;
+        memset(&pq, 0, sizeof pq);
+        bool parsed = false;
+        yyjson_val *q_arr = yyjson_is_obj(params) ? yyjson_obj_get(params, "questions") : NULL;
+        if (q_arr) {
+            parsed = parse_questions_array(q_arr, true, &pq);
+        } else if (yyjson_is_obj(params)) {
+            const char *qtxt = jstr(params, "question");
+            if (!qtxt || !qtxt[0]) qtxt = jstr(params, "prompt");
+            if (!qtxt || !qtxt[0]) qtxt = jstr(params, "message");
+            if (qtxt && qtxt[0]) {
+                mcode_question_item *qi = &pq.items[0];
+                const char *qid = jstr(params, "id");
+                const char *hdr = jstr(params, "header");
+                snprintf(qi->id, sizeof qi->id, "%s", (qid && qid[0]) ? qid : "q0");
+                if (hdr && hdr[0]) snprintf(qi->header, sizeof qi->header, "%s", hdr);
+                snprintf(qi->question, sizeof qi->question, "%s", qtxt);
+                yyjson_val *ms_v = yyjson_obj_get(params, "multiSelect");
+                if (!ms_v) ms_v = yyjson_obj_get(params, "multi_select");
+                qi->multi_select = yyjson_is_bool(ms_v) && yyjson_get_bool(ms_v);
+                yyjson_val *ao_v = yyjson_obj_get(params, "allowOther");
+                qi->allow_other = yyjson_is_bool(ao_v) ? yyjson_get_bool(ao_v) : true;
+                yyjson_val *opts = yyjson_obj_get(params, "options");
+                if (yyjson_is_arr(opts)) {
+                    size_t oi, omax;
+                    yyjson_val *ov;
+                    yyjson_arr_foreach(opts, oi, omax, ov) {
+                        if (qi->option_count >= MCODE_MAX_QUESTION_OPTIONS) break;
+                        const char *olbl = yyjson_is_str(ov) ? yyjson_get_str(ov) : jstr(ov, "label");
+                        if (!olbl || !olbl[0]) olbl = jstr(ov, "title");
+                        const char *odesc = yyjson_is_obj(ov) ? jstr(ov, "description") : NULL;
+                        if (olbl && olbl[0]) {
+                            mcode_question_option *qo = &qi->options[qi->option_count++];
+                            snprintf(qo->label, sizeof qo->label, "%s", olbl);
+                            if (odesc && odesc[0]) {
+                                snprintf(qo->description, sizeof qo->description, "%s", odesc);
+                            }
+                        }
+                    }
+                }
+                pq.active = true;
+                pq.count = 1;
+                parsed = true;
+            }
+        }
+        if (parsed) {
+            mcode_mutex_lock(&run->mu);
+            run->question_pending = true;
+            run->question_kind = QUESTION_KIND_AGY;
+            if (yyjson_is_str(id_val)) {
+                run->question_rpc_id_is_str = true;
+                snprintf(run->question_rpc_id_str, sizeof run->question_rpc_id_str,
+                         "%s", yyjson_get_str(id_val));
+            } else {
+                run->question_rpc_id_is_str = false;
+                run->question_rpc_id_num = yyjson_get_sint(id_val);
+            }
+            free(run->question_payload_json);
+            run->question_payload_json = NULL;
+            mcode_mutex_unlock(&run->mu);
+            emit_question_request_ev(run, &pq);
+            return;
+        }
     }
 
     if (strcmp(method, "session/update") != 0 || !run->rpc_prompt_sent) return;
@@ -4769,10 +4842,10 @@ static void on_proc_exit(int exit_code, bool killed, void *user) {
         mcode_str_clear(&run->err_line);
     }
     flush_unsent_live_steers(run);
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     bool clean_rpc_done = run->rpc_turn_done;
     bool steer_int = run->steer_interrupting;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
     if (clean_rpc_done || steer_int) {
         exit_code = 0;
         killed = false;
@@ -4789,9 +4862,9 @@ static void on_proc_exit(int exit_code, bool killed, void *user) {
         }
         push_ev(run, ev);
     }
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     run->finished = true;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 }
 
 static void merge_provider_quota(mcode_provider_quota *dst, const mcode_provider_quota *src) {
@@ -5210,7 +5283,7 @@ void mcode_agent_detect_clis(const app_settings *settings, mcode_cli_status *out
 
 struct mcode_model_fetch {
     mcode_proc *proc;
-    pthread_mutex_t mu;
+    mcode_mutex mu;
     mcode_str stdout_buf;
     bool finished;
     int exit_code;
@@ -5598,20 +5671,20 @@ static bool load_codex_models_from_cache(mcode_model_catalog *cat) {
 static void on_agy_models_bytes(const char *data, size_t len, bool is_stderr, void *user) {
     if (is_stderr) return;
     mcode_model_fetch *fetch = (mcode_model_fetch *)user;
-    pthread_mutex_lock(&fetch->mu);
+    mcode_mutex_lock(&fetch->mu);
     if (fetch->stdout_buf.len < 256 * 1024) {
         mcode_str_append(&fetch->stdout_buf, data, len);
     }
-    pthread_mutex_unlock(&fetch->mu);
+    mcode_mutex_unlock(&fetch->mu);
 }
 
 static void on_agy_models_exit(int exit_code, bool killed, void *user) {
     (void)killed;
     mcode_model_fetch *fetch = (mcode_model_fetch *)user;
-    pthread_mutex_lock(&fetch->mu);
+    mcode_mutex_lock(&fetch->mu);
     fetch->exit_code = exit_code;
     fetch->finished = true;
-    pthread_mutex_unlock(&fetch->mu);
+    mcode_mutex_unlock(&fetch->mu);
 }
 
 static void agy_fetch_destroy(mcode_model_fetch *fetch) {
@@ -5621,7 +5694,7 @@ static void agy_fetch_destroy(mcode_model_fetch *fetch) {
         fetch->proc = NULL;
     }
     mcode_str_free(&fetch->stdout_buf);
-    pthread_mutex_destroy(&fetch->mu);
+    mcode_mutex_destroy(&fetch->mu);
     free(fetch);
 }
 
@@ -5646,7 +5719,7 @@ void mcode_model_catalog_refresh(mcode_model_catalog *cat, const mcode_cli_statu
         !cat->agy_fetch) {
         mcode_model_fetch *fetch = calloc(1, sizeof *fetch);
         if (!fetch) return;
-        pthread_mutex_init(&fetch->mu, NULL);
+        mcode_mutex_init(&fetch->mu);
         mcode_str_init(&fetch->stdout_buf);
         const char *argv[] = { clis->resolved_path[APP_AGENT_AGY], "models", NULL };
         fetch->proc = mcode_proc_spawn(&(mcode_proc_desc){
@@ -5669,9 +5742,9 @@ void mcode_model_catalog_refresh(mcode_model_catalog *cat, const mcode_cli_statu
 bool mcode_model_catalog_poll(mcode_model_catalog *cat) {
     if (!cat || !cat->agy_fetch) return false;
     mcode_model_fetch *fetch = cat->agy_fetch;
-    pthread_mutex_lock(&fetch->mu);
+    mcode_mutex_lock(&fetch->mu);
     bool finished = fetch->finished;
-    pthread_mutex_unlock(&fetch->mu);
+    mcode_mutex_unlock(&fetch->mu);
     if (!finished) return false;
 
     bool updated = false;
@@ -6122,7 +6195,7 @@ bool mcode_agent_parse_codex_account_usage_json(const char *json, size_t len,
 
 struct mcode_usage_fetch {
     mcode_proc *proc;
-    pthread_mutex_t mu;
+    mcode_mutex mu;
     mcode_str out_line;
     char today_ymd[16];
     double started_mono;
@@ -6166,7 +6239,7 @@ static void usage_fetch_handle_line(mcode_usage_fetch *f, const char *line) {
         bool should_send = false;
         bool should_stop = false;
 
-        pthread_mutex_lock(&f->mu);
+        mcode_mutex_lock(&f->mu);
         if (rid == 1) {
             if (err_v) {
                 const char *emsg = jstr(err_v, "message");
@@ -6195,7 +6268,7 @@ static void usage_fetch_handle_line(mcode_usage_fetch *f, const char *line) {
             }
             if (f->got_rate_limits) should_stop = true;
         }
-        pthread_mutex_unlock(&f->mu);
+        mcode_mutex_unlock(&f->mu);
 
         if (should_send) {
             usage_fetch_send_queries(f);
@@ -6229,9 +6302,9 @@ static void on_usage_fetch_exit(int exit_code, bool killed, void *user) {
         usage_fetch_handle_line(f, mcode_str_cstr(&f->out_line));
         mcode_str_clear(&f->out_line);
     }
-    pthread_mutex_lock(&f->mu);
+    mcode_mutex_lock(&f->mu);
     f->finished = true;
-    pthread_mutex_unlock(&f->mu);
+    mcode_mutex_unlock(&f->mu);
 }
 
 static void usage_fetch_destroy(mcode_usage_fetch *f) {
@@ -6241,13 +6314,13 @@ static void usage_fetch_destroy(mcode_usage_fetch *f) {
         f->proc = NULL;
     }
     mcode_str_free(&f->out_line);
-    pthread_mutex_destroy(&f->mu);
+    mcode_mutex_destroy(&f->mu);
     free(f);
 }
 
 struct mcode_reset_consume {
     mcode_proc *proc;
-    pthread_mutex_t mu;
+    mcode_mutex mu;
     mcode_str out_line;
     char idempotency_key[40];
     char credit_id[128];
@@ -6316,7 +6389,7 @@ static void reset_consume_handle_line(mcode_reset_consume *c, const char *line) 
         bool should_send_refresh = false;
         bool should_stop = false;
 
-        pthread_mutex_lock(&c->mu);
+        mcode_mutex_lock(&c->mu);
         if (rid == 1) {
             if (err_v) {
                 const char *emsg = jstr(err_v, "message");
@@ -6353,7 +6426,7 @@ static void reset_consume_handle_line(mcode_reset_consume *c, const char *line) 
             }
             should_stop = true;
         }
-        pthread_mutex_unlock(&c->mu);
+        mcode_mutex_unlock(&c->mu);
 
         if (should_send_consume) {
             reset_consume_send_consume(c);
@@ -6389,9 +6462,9 @@ static void on_reset_consume_exit(int exit_code, bool killed, void *user) {
         reset_consume_handle_line(c, mcode_str_cstr(&c->out_line));
         mcode_str_clear(&c->out_line);
     }
-    pthread_mutex_lock(&c->mu);
+    mcode_mutex_lock(&c->mu);
     c->finished = true;
-    pthread_mutex_unlock(&c->mu);
+    mcode_mutex_unlock(&c->mu);
 }
 
 static void reset_consume_destroy(mcode_reset_consume *c) {
@@ -6401,7 +6474,7 @@ static void reset_consume_destroy(mcode_reset_consume *c) {
         c->proc = NULL;
     }
     mcode_str_free(&c->out_line);
-    pthread_mutex_destroy(&c->mu);
+    mcode_mutex_destroy(&c->mu);
     free(c);
 }
 
@@ -6648,7 +6721,7 @@ static void scan_claude_local_usage(const char *today_ymd,
 
 struct mcode_simple_fetch {
     mcode_proc *proc;
-    pthread_mutex_t mu;
+    mcode_mutex mu;
     mcode_str stdout_buf;
     mcode_str stderr_buf;
     double started_mono;
@@ -6660,27 +6733,27 @@ struct mcode_simple_fetch {
 
 static void on_simple_fetch_bytes(const char *data, size_t len, bool is_stderr, void *user) {
     mcode_simple_fetch *f = (mcode_simple_fetch *)user;
-    pthread_mutex_lock(&f->mu);
+    mcode_mutex_lock(&f->mu);
     mcode_str *dst = is_stderr ? &f->stderr_buf : &f->stdout_buf;
     if (dst->len < 256 * 1024) {
         mcode_str_append(dst, data, len);
     }
-    pthread_mutex_unlock(&f->mu);
+    mcode_mutex_unlock(&f->mu);
 }
 
 static void on_simple_fetch_exit(int exit_code, bool killed, void *user) {
     (void)killed;
     mcode_simple_fetch *f = (mcode_simple_fetch *)user;
-    pthread_mutex_lock(&f->mu);
+    mcode_mutex_lock(&f->mu);
     f->exit_code = exit_code;
     f->finished = true;
-    pthread_mutex_unlock(&f->mu);
+    mcode_mutex_unlock(&f->mu);
 }
 
 static mcode_simple_fetch *simple_fetch_spawn(const char *const *argv, double timeout_sec) {
     mcode_simple_fetch *f = calloc(1, sizeof *f);
     if (!f) return NULL;
-    pthread_mutex_init(&f->mu, NULL);
+    mcode_mutex_init(&f->mu);
     mcode_str_init(&f->stdout_buf);
     mcode_str_init(&f->stderr_buf);
     f->started_mono = mcode_now_mono();
@@ -6697,7 +6770,7 @@ static mcode_simple_fetch *simple_fetch_spawn(const char *const *argv, double ti
     if (!f->proc) {
         mcode_str_free(&f->stdout_buf);
         mcode_str_free(&f->stderr_buf);
-        pthread_mutex_destroy(&f->mu);
+        mcode_mutex_destroy(&f->mu);
         free(f);
         return NULL;
     }
@@ -6706,9 +6779,9 @@ static mcode_simple_fetch *simple_fetch_spawn(const char *const *argv, double ti
 
 static bool simple_fetch_poll(mcode_simple_fetch *f) {
     if (!f) return false;
-    pthread_mutex_lock(&f->mu);
+    mcode_mutex_lock(&f->mu);
     bool finished = f->finished;
-    pthread_mutex_unlock(&f->mu);
+    mcode_mutex_unlock(&f->mu);
     if (!finished && !f->timed_out && (mcode_now_mono() - f->started_mono) > f->timeout_sec) {
         f->timed_out = true;
         if (f->proc) mcode_proc_stop(f->proc);
@@ -6724,7 +6797,7 @@ static void simple_fetch_destroy(mcode_simple_fetch *f) {
     }
     mcode_str_free(&f->stdout_buf);
     mcode_str_free(&f->stderr_buf);
-    pthread_mutex_destroy(&f->mu);
+    mcode_mutex_destroy(&f->mu);
     free(f);
 }
 
@@ -6739,7 +6812,7 @@ static void start_codex_usage_fetch(mcode_usage_tracker *tracker, const mcode_cl
 
     mcode_usage_fetch *f = calloc(1, sizeof *f);
     if (!f) return;
-    pthread_mutex_init(&f->mu, NULL);
+    mcode_mutex_init(&f->mu);
     mcode_str_init(&f->out_line);
     f->started_mono = mcode_now_mono();
     format_local_today_ymd(f->today_ymd, sizeof f->today_ymd);
@@ -6841,7 +6914,7 @@ bool mcode_usage_tracker_consume_codex_reset(mcode_usage_tracker *tracker,
 
     mcode_reset_consume *c = calloc(1, sizeof *c);
     if (!c) return false;
-    pthread_mutex_init(&c->mu, NULL);
+    mcode_mutex_init(&c->mu);
     mcode_str_init(&c->out_line);
     c->started_mono = mcode_now_mono();
 
@@ -6908,9 +6981,9 @@ bool mcode_usage_tracker_poll(mcode_usage_tracker *tracker, const mcode_cli_stat
     /* 1. Codex app-server RPC fetch */
     if (tracker->codex_fetch) {
         mcode_usage_fetch *f = tracker->codex_fetch;
-        pthread_mutex_lock(&f->mu);
+        mcode_mutex_lock(&f->mu);
         bool finished = f->finished;
-        pthread_mutex_unlock(&f->mu);
+        mcode_mutex_unlock(&f->mu);
 
         if (!finished) {
             if (!f->timed_out && (mcode_now_mono() - f->started_mono) > 10.0) {
@@ -6947,9 +7020,9 @@ bool mcode_usage_tracker_poll(mcode_usage_tracker *tracker, const mcode_cli_stat
     /* 1b. Codex rate-limit reset credit redemption */
     if (tracker->codex_reset) {
         mcode_reset_consume *c = tracker->codex_reset;
-        pthread_mutex_lock(&c->mu);
+        mcode_mutex_lock(&c->mu);
         bool finished = c->finished;
-        pthread_mutex_unlock(&c->mu);
+        mcode_mutex_unlock(&c->mu);
 
         if (!finished) {
             if (!c->timed_out && (mcode_now_mono() - c->started_mono) > 15.0) {
@@ -7132,8 +7205,47 @@ const char *mcode_agent_icon(app_agent_kind kind) {
     }
 }
 
-mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *settings,
-                                   const char *prompt, char *err, size_t err_cap) {
+static void parse_env_block(const char *block, char **out_items, int *count_p, int max_items) {
+    if (!block || !block[0] || !out_items || !count_p) return;
+    const char *p = block;
+    while (*p && *count_p < max_items) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t')) --len;
+        const char *s = p;
+        while (len > 0 && (*s == ' ' || *s == '\t')) { ++s; --len; }
+        if (len >= 3 && s[0] != '#') {
+            const char *eq = memchr(s, '=', len);
+            if (eq && eq > s) {
+                /* Overwrite existing key if project overrides global */
+                size_t klen = (size_t)(eq - s);
+                char *entry = malloc(len + 1);
+                if (entry) {
+                    memcpy(entry, s, len);
+                    entry[len] = '\0';
+                    bool replaced = false;
+                    for (int i = 0; i < *count_p; ++i) {
+                        if (strncmp(out_items[i], s, klen) == 0 && out_items[i][klen] == '=') {
+                            free(out_items[i]);
+                            out_items[i] = entry;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        out_items[(*count_p)++] = entry;
+                    }
+                }
+            }
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+}
+
+mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *settings,
+                                      const mcode_project *project,
+                                      const char *prompt, char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
     if (!thread || !prompt || !prompt[0]) return NULL;
 
@@ -7147,9 +7259,44 @@ mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *set
         return NULL;
     }
 
+    /* Merge global + project custom instructions, env vars, and MCP config path */
+    mcode_str merged_inst;
+    mcode_str_init(&merged_inst);
+    if (settings && settings->mcode.custom_instructions[0]) {
+        mcode_str_append_cstr(&merged_inst, settings->mcode.custom_instructions);
+    }
+    if (project && project->custom_instructions[0]) {
+        if (merged_inst.len > 0) mcode_str_append_cstr(&merged_inst, "\n\n");
+        mcode_str_append_cstr(&merged_inst, project->custom_instructions);
+    }
+
+    const char *mcp_path = "";
+    if (project && project->mcp_config_path[0]) mcp_path = project->mcp_config_path;
+    else if (settings && settings->mcode.mcp_config_path[0]) mcp_path = settings->mcode.mcp_config_path;
+
+    char *env_owned[66];
+    int env_count = 0;
+    if (settings && settings->mcode.env_vars[0]) {
+        parse_env_block(settings->mcode.env_vars, env_owned, &env_count, 64);
+    }
+    if (project && project->env_vars[0]) {
+        parse_env_block(project->env_vars, env_owned, &env_count, 64);
+    }
+    if (mcp_path[0] && env_count < 65) {
+        size_t need = strlen(mcp_path) + 24;
+        char *me = malloc(need);
+        if (me) {
+            snprintf(me, need, "MCODE_MCP_CONFIG=%s", mcp_path);
+            env_owned[env_count++] = me;
+        }
+    }
+    const char *env_ptrs[67];
+    for (int i = 0; i < env_count; ++i) env_ptrs[i] = env_owned[i];
+    env_ptrs[env_count] = NULL;
+
     const char *bin = status.resolved_path[thread->agent];
     const char *model = mcode_agent_effective_model(thread, settings);
-    const char *argv[32];
+    const char *argv[40];
     int n = 0;
     agent_proto_kind proto = AGENT_PROTO_STREAM;
     mcode_permission_mode perm_mode = thread->perm_mode;
@@ -7178,6 +7325,14 @@ mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *set
         if (thread->reasoning_effort[0]) {
             argv[n++] = "--effort";
             argv[n++] = thread->reasoning_effort;
+        }
+        if (merged_inst.len > 0) {
+            argv[n++] = "--append-system-prompt";
+            argv[n++] = mcode_str_cstr(&merged_inst);
+        }
+        if (mcp_path[0]) {
+            argv[n++] = "--mcp-config";
+            argv[n++] = mcp_path;
         }
         if (full_access) {
             argv[n++] = "--dangerously-skip-permissions";
@@ -7211,12 +7366,29 @@ mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *set
     }
     argv[n] = NULL;
 
+    /* For Codex / AGY first turn, prepend custom instructions to the dispatched prompt
+     * while keeping the raw prompt clean in the displayed conversation turn. */
+    mcode_str effective_prompt;
+    mcode_str_init(&effective_prompt);
+    if (merged_inst.len > 0 && thread->agent != APP_AGENT_CLAUDE && !thread->session_id[0]) {
+        mcode_str_append_cstr(&effective_prompt, "[Custom Instructions]\n");
+        mcode_str_append_cstr(&effective_prompt, mcode_str_cstr(&merged_inst));
+        mcode_str_append_cstr(&effective_prompt, "\n\n");
+    }
+    mcode_str_append_cstr(&effective_prompt, prompt);
+
     mcode_agent_run *run = calloc(1, sizeof *run);
-    if (!run) return NULL;
+    if (!run) {
+        mcode_str_free(&merged_inst);
+        mcode_str_free(&effective_prompt);
+        for (int i = 0; i < env_count; ++i) free(env_owned[i]);
+        return NULL;
+    }
     run->agent = thread->agent;
     run->proto = proto;
     run->next_rpc_id = 100;
-    run->init_prompt = dup_or_null(prompt);
+    run->init_prompt = dup_or_null(mcode_str_cstr(&effective_prompt));
+    mcode_str_free(&effective_prompt);
     if (thread->workdir[0]) snprintf(run->init_cwd, sizeof run->init_cwd, "%s", thread->workdir);
     if (model[0]) snprintf(run->init_model, sizeof run->init_model, "%s", model);
     if (thread->reasoning_effort[0]) {
@@ -7230,13 +7402,15 @@ mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *set
     mcode_str_init(&run->out_line);
     mcode_str_init(&run->err_line);
     mcode_str_init(&run->stderr_tail);
-    pthread_mutex_init(&run->mu, NULL);
+    mcode_mutex_init(&run->mu);
 
     mcode_turn *turn = mcode_thread_add_turn(thread, prompt);
     if (!turn) {
         free(run->init_prompt);
-        pthread_mutex_destroy(&run->mu);
+        mcode_mutex_destroy(&run->mu);
         free(run);
+        mcode_str_free(&merged_inst);
+        for (int i = 0; i < env_count; ++i) free(env_owned[i]);
         return NULL;
     }
     turn->running = true;
@@ -7251,28 +7425,32 @@ mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *set
     run->proc = mcode_proc_spawn(&(mcode_proc_desc){
         .argv = argv,
         .cwd = thread->workdir[0] ? thread->workdir : NULL,
+        .env = env_count > 0 ? env_ptrs : NULL,
         .merge_stderr = false,
         .open_stdin = (proto != AGENT_PROTO_STREAM),
         .on_bytes = on_proc_bytes,
         .on_exit = on_proc_exit,
         .user = run,
     });
+    mcode_str_free(&merged_inst);
+    for (int i = 0; i < env_count; ++i) free(env_owned[i]);
+
     if (!run->proc) {
         turn->running = false;
         turn->failed = true;
         snprintf(thread->status_text, sizeof thread->status_text, "Launch failed");
         if (err && err_cap) snprintf(err, err_cap, "Failed to spawn %s.", bin);
         free(run->init_prompt);
-        pthread_mutex_destroy(&run->mu);
+        mcode_mutex_destroy(&run->mu);
         free(run);
         return NULL;
     }
 
     if (proto == AGENT_PROTO_CLAUDE_CTL) {
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         claude_make_uuid_locked(run, run->claude_init_uuid);
         run->rpc_prompt_sent = true;
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
         claude_ctl_send_user_msg(run, run->claude_init_uuid, NULL, prompt);
     } else if (proto == AGENT_PROTO_CODEX_RPC) {
         codex_rpc_send_initialize(run);
@@ -7285,13 +7463,18 @@ mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *set
     return run;
 }
 
+mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *settings,
+                                   const char *prompt, char *err, size_t err_cap) {
+    return mcode_agent_start_ex(thread, settings, NULL, prompt, err, err_cap);
+}
+
 static bool claude_ctl_send_interrupt(mcode_agent_run *run) {
     if (!run || !run->proc) return false;
     int64_t rpc_id = 0;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     if (run->next_rpc_id < 100) run->next_rpc_id = 100;
     rpc_id = run->next_rpc_id++;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     char req_id[48];
     snprintf(req_id, sizeof req_id, "int_%lld", (long long)rpc_id);
@@ -7317,7 +7500,7 @@ bool mcode_agent_poll(mcode_agent_run *run, mcode_thread *thread,
 
     bool escalate_stop = false;
     bool close_claude_stdin = false;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     agent_ev *list = run->head;
     run->head = NULL;
     run->tail = NULL;
@@ -7333,7 +7516,7 @@ bool mcode_agent_poll(mcode_agent_run *run, mcode_thread *thread,
         run->claude_waiting_steer_at = -1.0;
         close_claude_stdin = true;
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     if (escalate_stop && run->proc) {
         mcode_proc_stop(run->proc);
@@ -7353,15 +7536,18 @@ bool mcode_agent_poll(mcode_agent_run *run, mcode_thread *thread,
     if (turn->running) {
         turn->duration_sec = (float)(mcode_now_mono() - turn->started_mono);
     }
+    if (changed || finished) {
+        thread->turns_dirty = true;
+    }
     if (finished && out_finished) *out_finished = true;
     return changed || finished;
 }
 
 void mcode_agent_stop(mcode_agent_run *run) {
     if (!run || !run->proc) return;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     run->stop_requested = true;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
     if (run->proto == AGENT_PROTO_CODEX_RPC) {
         codex_rpc_send_turn_interrupt(run);
     } else if (run->proto == AGENT_PROTO_CLAUDE_CTL) {
@@ -7386,11 +7572,11 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
     bool has_approval = false;
     bool has_question = false;
     bool already_done = false;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     has_approval = (run->approval_head != NULL);
     has_question = run->question_pending;
     already_done = run->rpc_turn_done || run->finished;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     if (already_done) {
         return MCODE_STEER_INTERRUPTING;
@@ -7401,16 +7587,16 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
     if (has_approval || has_question) {
         for (int n = 0; n < 64 && has_approval; ++n) {
             mcode_agent_respond_approval(run, thread, MCODE_APPROVAL_DENY);
-            pthread_mutex_lock(&run->mu);
+            mcode_mutex_lock(&run->mu);
             has_approval = (run->approval_head != NULL);
-            pthread_mutex_unlock(&run->mu);
+            mcode_mutex_unlock(&run->mu);
         }
         emit_simple(run, EV_APPROVAL_CLEAR, NULL);
         if (has_question) mcode_agent_respond_question(run, thread, false);
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         run->steer_interrupting = true;
         run->interrupt_requested_at = mcode_now_mono();
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
         if (run->proto == AGENT_PROTO_CLAUDE_CTL) {
             claude_ctl_send_interrupt(run);
         } else if (run->proto == AGENT_PROTO_AGY_ACP) {
@@ -7427,9 +7613,9 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
         bool buffered = false;
         bool buf_oom = false;
 
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         if (run->rpc_turn_done || run->finished) {
-            pthread_mutex_unlock(&run->mu);
+            mcode_mutex_unlock(&run->mu);
             return MCODE_STEER_INTERRUPTING;
         }
         snprintf(sid, sizeof sid, "%s", run->active_session_id);
@@ -7455,7 +7641,7 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
                 }
             }
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
 
         if (buffered) return MCODE_STEER_INJECTED;
         if (buf_oom) return MCODE_STEER_FAILED;
@@ -7469,9 +7655,9 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
         char steer_uuid[40] = "";
         bool oom = false;
 
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         if (run->rpc_turn_done || run->finished) {
-            pthread_mutex_unlock(&run->mu);
+            mcode_mutex_unlock(&run->mu);
             return MCODE_STEER_INTERRUPTING;
         }
         if (run->claude_steer_count >= run->claude_steer_cap) {
@@ -7497,13 +7683,13 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
                 oom = true;
             }
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
 
         if (oom) return MCODE_STEER_FAILED;
         if (claude_ctl_send_user_msg(run, steer_uuid, "next", message)) {
             return MCODE_STEER_INJECTED;
         }
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         for (int i = 0; i < run->claude_steer_count; ++i) {
             if (strcmp(run->claude_steers[i].uuid, steer_uuid) == 0) {
                 free(run->claude_steers[i].text);
@@ -7514,7 +7700,7 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
                 break;
             }
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
         return MCODE_STEER_INTERRUPTING;
     }
 
@@ -7524,9 +7710,9 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
         bool buffered = false;
         bool buf_oom = false;
 
-        pthread_mutex_lock(&run->mu);
+        mcode_mutex_lock(&run->mu);
         if (run->rpc_turn_done || run->finished) {
-            pthread_mutex_unlock(&run->mu);
+            mcode_mutex_unlock(&run->mu);
             return MCODE_STEER_INTERRUPTING;
         }
         prompt_sent = run->rpc_prompt_sent;
@@ -7552,7 +7738,7 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
                 }
             }
         }
-        pthread_mutex_unlock(&run->mu);
+        mcode_mutex_unlock(&run->mu);
 
         if (buffered) return MCODE_STEER_INJECTED;
         if (buf_oom) return MCODE_STEER_FAILED;
@@ -7563,10 +7749,10 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
     }
 
     /* Stream-only fallback */
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     run->steer_interrupting = true;
     run->interrupt_requested_at = -1.0;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
     mcode_proc_stop(run->proc);
     return MCODE_STEER_INTERRUPTING;
 }
@@ -7581,7 +7767,7 @@ bool mcode_agent_respond_approval(mcode_agent_run *run, mcode_thread *thread,
     pending_approval_item *item = NULL;
     agent_ev *next_ev = NULL;
 
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     item = run->approval_head;
     if (item) {
         run->approval_head = item->next;
@@ -7591,7 +7777,7 @@ bool mcode_agent_respond_approval(mcode_agent_run *run, mcode_thread *thread,
             next_ev = approval_make_ev(run->approval_head);
         }
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     if (!item) {
         ev_free(next_ev);
@@ -7744,7 +7930,7 @@ bool mcode_agent_respond_question(mcode_agent_run *run, mcode_thread *thread, bo
     int64_t id_num = 0;
     char *payload = NULL;
 
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     pending = run->question_pending;
     if (pending) {
         run->question_pending = false;
@@ -7755,7 +7941,7 @@ bool mcode_agent_respond_question(mcode_agent_run *run, mcode_thread *thread, bo
         payload = run->question_payload_json;
         run->question_payload_json = NULL;
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     if (!pending) {
         free(payload);
@@ -7849,6 +8035,49 @@ bool mcode_agent_respond_question(mcode_agent_run *run, mcode_thread *thread, bo
             yyjson_mut_obj_add_val(doc, resp, "response", inner);
             yyjson_mut_obj_add_val(doc, root, "response", resp);
             ok = send_json_doc(run->proc, doc);
+        } else if (kind == QUESTION_KIND_AGY) {
+            yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+            rpc_add_saved_id(doc, root, id_is_str, id_str, id_num);
+            yyjson_mut_val *res = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_bool(doc, res, "cancelled", !submit);
+            yyjson_mut_val *ans_map = yyjson_mut_obj(doc);
+            mcode_str first_answer;
+            mcode_str_init(&first_answer);
+            if (submit) {
+                for (int i = 0; i < snap.count; ++i) {
+                    const mcode_question_item *qi = &snap.items[i];
+                    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+                    mcode_str joined;
+                    mcode_str_init(&joined);
+                    for (int oi = 0; oi < qi->option_count; ++oi) {
+                        if (qi->selected_mask & (1u << oi)) {
+                            yyjson_mut_arr_add_strcpy(doc, arr, qi->options[oi].label);
+                            if (joined.len > 0) mcode_str_append_cstr(&joined, ", ");
+                            mcode_str_append_cstr(&joined, qi->options[oi].label);
+                        }
+                    }
+                    const char *ot = qi->other_text;
+                    while (*ot == ' ' || *ot == '\t') ++ot;
+                    if (ot[0]) {
+                        yyjson_mut_arr_add_strcpy(doc, arr, ot);
+                        if (joined.len > 0) mcode_str_append_cstr(&joined, ", ");
+                        mcode_str_append_cstr(&joined, ot);
+                    }
+                    if (i == 0 && joined.len > 0) {
+                        mcode_str_set(&first_answer, mcode_str_cstr(&joined));
+                    }
+                    yyjson_mut_val *qk = yyjson_mut_strcpy(doc, qi->id[0] ? qi->id : qi->question);
+                    if (qk) yyjson_mut_obj_put(ans_map, qk, arr);
+                    mcode_str_free(&joined);
+                }
+            }
+            yyjson_mut_obj_add_val(doc, res, "answers", ans_map);
+            if (submit && first_answer.len > 0) {
+                yyjson_mut_obj_add_strcpy(doc, res, "answer", mcode_str_cstr(&first_answer));
+            }
+            mcode_str_free(&first_answer);
+            yyjson_mut_obj_add_val(doc, root, "result", res);
+            ok = send_json_doc(run->proc, doc);
         }
 
         yyjson_mut_doc_free(doc);
@@ -7868,7 +8097,7 @@ void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms) {
         mcode_proc_destroy_timeout(run->proc, grace_ms);
         run->proc = NULL;
     }
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     agent_ev *cur = run->head;
     run->head = run->tail = NULL;
     approval_queue_clear_locked(run);
@@ -7893,7 +8122,7 @@ void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms) {
     run->claude_steers = NULL;
     run->claude_steer_count = 0;
     run->claude_steer_cap = 0;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
     while (cur) {
         agent_ev *next = cur->next;
         ev_free(cur);
@@ -7903,7 +8132,7 @@ void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms) {
     mcode_str_free(&run->out_line);
     mcode_str_free(&run->err_line);
     mcode_str_free(&run->stderr_tail);
-    pthread_mutex_destroy(&run->mu);
+    mcode_mutex_destroy(&run->mu);
     free(run);
 }
 
@@ -7916,7 +8145,7 @@ void mcode_agent_destroy(mcode_agent_run *run) {
 struct mcode_title_run {
     app_agent_kind agent;
     mcode_proc *proc;
-    pthread_mutex_t mu;
+    mcode_mutex mu;
     mcode_str stdout_buf;
     mcode_str stderr_buf;
     double started_mono;
@@ -8607,7 +8836,7 @@ static void summarize_one_shot_failure(const mcode_str *stdout_buf,
 
 static void on_title_bytes(const char *data, size_t len, bool is_stderr, void *user) {
     mcode_title_run *run = (mcode_title_run *)user;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     if (is_stderr) {
         if (run->stderr_buf.len < 4 * 1024) {
             mcode_str_append(&run->stderr_buf, data, len);
@@ -8615,16 +8844,16 @@ static void on_title_bytes(const char *data, size_t len, bool is_stderr, void *u
     } else if (run->stdout_buf.len < 64 * 1024) {
         mcode_str_append(&run->stdout_buf, data, len);
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 }
 
 static void on_title_exit(int exit_code, bool killed, void *user) {
     mcode_title_run *run = (mcode_title_run *)user;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     run->exit_code = exit_code;
     run->killed = killed;
     run->finished = true;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 }
 
 mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
@@ -8664,7 +8893,7 @@ mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
     run->started_mono = mcode_now_mono();
     mcode_str_init(&run->stdout_buf);
     mcode_str_init(&run->stderr_buf);
-    pthread_mutex_init(&run->mu, NULL);
+    mcode_mutex_init(&run->mu);
 
     run->proc = spawn_one_shot_prompt(thread->agent, bin, model, thread->workdir,
                                       mcode_str_cstr(&title_prompt), "30s",
@@ -8674,7 +8903,7 @@ mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
     if (!run->proc) {
         mcode_str_free(&run->stdout_buf);
         mcode_str_free(&run->stderr_buf);
-        pthread_mutex_destroy(&run->mu);
+        mcode_mutex_destroy(&run->mu);
         free(run);
         return NULL;
     }
@@ -8688,9 +8917,9 @@ bool mcode_agent_poll_title(mcode_title_run *run, char *out_title, size_t cap, b
     if (out_ok) *out_ok = false;
     if (!run) return true;
 
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     bool finished = run->finished;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     if (!finished) {
         if (!run->timed_out && (mcode_now_mono() - run->started_mono) > 45.0) {
@@ -8736,7 +8965,7 @@ void mcode_agent_title_destroy(mcode_title_run *run) {
     }
     mcode_str_free(&run->stdout_buf);
     mcode_str_free(&run->stderr_buf);
-    pthread_mutex_destroy(&run->mu);
+    mcode_mutex_destroy(&run->mu);
     free(run);
 }
 
@@ -8745,7 +8974,7 @@ void mcode_agent_title_destroy(mcode_title_run *run) {
 struct mcode_commit_msg_run {
     app_agent_kind agent;
     mcode_proc *proc;
-    pthread_mutex_t mu;
+    mcode_mutex mu;
     mcode_str stdout_buf;
     mcode_str stderr_buf;
     double started_mono;
@@ -8757,7 +8986,7 @@ struct mcode_commit_msg_run {
 
 static void on_commit_msg_bytes(const char *data, size_t len, bool is_stderr, void *user) {
     mcode_commit_msg_run *run = (mcode_commit_msg_run *)user;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     if (is_stderr) {
         if (run->stderr_buf.len < 4 * 1024) {
             mcode_str_append(&run->stderr_buf, data, len);
@@ -8765,16 +8994,16 @@ static void on_commit_msg_bytes(const char *data, size_t len, bool is_stderr, vo
     } else if (run->stdout_buf.len < 64 * 1024) {
         mcode_str_append(&run->stdout_buf, data, len);
     }
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 }
 
 static void on_commit_msg_exit(int exit_code, bool killed, void *user) {
     mcode_commit_msg_run *run = (mcode_commit_msg_run *)user;
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     run->exit_code = exit_code;
     run->killed = killed;
     run->finished = true;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 }
 
 mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
@@ -8818,7 +9047,7 @@ mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
     run->started_mono = mcode_now_mono();
     mcode_str_init(&run->stdout_buf);
     mcode_str_init(&run->stderr_buf);
-    pthread_mutex_init(&run->mu, NULL);
+    mcode_mutex_init(&run->mu);
 
     run->proc = spawn_one_shot_prompt(agent, bin, eff_model, workdir,
                                       mcode_str_cstr(&prompt), "45s",
@@ -8828,7 +9057,7 @@ mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
     if (!run->proc) {
         mcode_str_free(&run->stdout_buf);
         mcode_str_free(&run->stderr_buf);
-        pthread_mutex_destroy(&run->mu);
+        mcode_mutex_destroy(&run->mu);
         free(run);
         return NULL;
     }
@@ -8843,9 +9072,9 @@ bool mcode_agent_poll_commit_msg(mcode_commit_msg_run *run, char *out_msg, size_
     if (out_ok) *out_ok = false;
     if (!run) return true;
 
-    pthread_mutex_lock(&run->mu);
+    mcode_mutex_lock(&run->mu);
     bool finished = run->finished;
-    pthread_mutex_unlock(&run->mu);
+    mcode_mutex_unlock(&run->mu);
 
     if (!finished) {
         if (!run->timed_out && (mcode_now_mono() - run->started_mono) > 60.0) {
@@ -8891,7 +9120,7 @@ void mcode_agent_commit_msg_destroy(mcode_commit_msg_run *run) {
     }
     mcode_str_free(&run->stdout_buf);
     mcode_str_free(&run->stderr_buf);
-    pthread_mutex_destroy(&run->mu);
+    mcode_mutex_destroy(&run->mu);
     free(run);
 }
 
@@ -8904,9 +9133,14 @@ void mcode_agent_parse_line_for_test(app_agent_kind agent, mcode_thread *thread,
     mcode_agent_run run;
     memset(&run, 0, sizeof run);
     run.agent = agent;
+    if (!is_stderr && line && (strstr(line, "\"jsonrpc\"") || strstr(line, "\"method\""))) {
+        if (agent == APP_AGENT_AGY) run.proto = AGENT_PROTO_AGY_ACP;
+        else if (agent == APP_AGENT_CODEX) run.proto = AGENT_PROTO_CODEX_RPC;
+        run.rpc_prompt_sent = true;
+    }
     mcode_str_init(&run.out_line);
     mcode_str_init(&run.err_line);
-    pthread_mutex_init(&run.mu, NULL);
+    mcode_mutex_init(&run.mu);
 
     handle_line(&run, line, is_stderr);
 
@@ -8919,5 +9153,5 @@ void mcode_agent_parse_line_for_test(app_agent_kind agent, mcode_thread *thread,
     }
     mcode_str_free(&run.out_line);
     mcode_str_free(&run.err_line);
-    pthread_mutex_destroy(&run.mu);
+    mcode_mutex_destroy(&run.mu);
 }

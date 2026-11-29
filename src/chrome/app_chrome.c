@@ -23,12 +23,17 @@ static const app_settings k_default_settings = {
     .mcode = {
         .default_agent = APP_AGENT_CLAUDE,
         .auto_approve_permissions = false,
+        .notify_when_unfocused = true,
+        .notify_sound = true,
         .claude_bin = "claude",
         .codex_bin = "codex",
         .agy_bin = "agy",
         .default_claude_model = "",
         .default_codex_model = "",
         .default_agy_model = "",
+        .custom_instructions = "",
+        .env_vars = "",
+        .mcp_config_path = "",
     },
     .appearance = {
         .theme_mode = APP_THEME_SYSTEM,
@@ -806,6 +811,7 @@ static void sync_window_state(app_chrome *chrome, cui_ctx *ui) {
         !chrome->window_reset_settling && capture_live_window_bounds(chrome)) {
         chrome->window_dirty_since = cui_time(ui);
     }
+    app_window_poll_hooks(chrome->native_window, chrome->window_backend);
     if (chrome->window_dirty) {
         double elapsed = cui_time(ui) - chrome->window_dirty_since;
         if (elapsed >= 0.5) {
@@ -834,6 +840,7 @@ void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui) {
         .settings_section = &chrome->settings_section,
         .about_section = SETTINGS_SECTION_ABOUT,
         .palette_open = &chrome->palette_open,
+        .app_modal_open = &chrome->app_modal_open,
         .user = chrome,
         .on_action = on_menu_action,
         .on_edit_key = on_menu_edit_key,
@@ -907,33 +914,90 @@ void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui) {
 #endif
 }
 
+void app_chrome_set_modal_open(app_chrome *chrome, bool open) {
+    if (chrome) chrome->app_modal_open = open;
+}
+
+static bool combo_allowed_while_typing(cui_key_combo combo) {
+    if (combo.key == CUI_KEY_NONE) return false;
+    if (!(combo.mods & CUI_MOD_PRIMARY)) return false;
+    /* Preserve standard text-editing shortcuts inside focused inputs/editors. */
+    if (combo.mods == CUI_MOD_PRIMARY) {
+        switch (combo.key) {
+        case CUI_KEY_A:
+        case CUI_KEY_C:
+        case CUI_KEY_V:
+        case CUI_KEY_X:
+        case CUI_KEY_Z:
+        case CUI_KEY_Y:
+        case CUI_KEY_ENTER:
+        case CUI_KEY_BACKSPACE:
+        case CUI_KEY_DELETE:
+        case CUI_KEY_LEFT:
+        case CUI_KEY_RIGHT:
+        case CUI_KEY_UP:
+        case CUI_KEY_DOWN:
+        case CUI_KEY_HOME:
+        case CUI_KEY_END:
+        case CUI_KEY_TAB:
+            return false;
+        default:
+            break;
+        }
+    } else if (combo.mods == (CUI_MOD_PRIMARY | CUI_MOD_SHIFT)) {
+        switch (combo.key) {
+        case CUI_KEY_Z:
+        case CUI_KEY_LEFT:
+        case CUI_KEY_RIGHT:
+        case CUI_KEY_UP:
+        case CUI_KEY_DOWN:
+        case CUI_KEY_HOME:
+        case CUI_KEY_END:
+            return false;
+        default:
+            break;
+        }
+    }
+    return true;
+}
+
 static void handle_chrome_shortcuts(app_chrome *chrome, cui_ctx *ui) {
 #ifdef __APPLE__
     if (chrome->injected_edit_key != CUI_KEY_NONE) return;
     if (!chrome->settings_open &&
         cui_shortcut(ui, CUI_MOD_PRIMARY | CUI_MOD_CTRL, CUI_KEY_F)) {
+        cui_key_consume(ui, CUI_KEY_F);
         chrome_toggle_fullscreen();
         return;
     }
 #else
     if (!chrome->settings_open) {
         if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_COMMA)) {
+            cui_key_consume(ui, CUI_KEY_COMMA);
             chrome->palette_open = false;
             chrome->settings_open = true;
             return;
         }
         if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_Q)) {
+            cui_key_consume(ui, CUI_KEY_Q);
             cui_app_quit(NULL);
             return;
         }
         if (cui_shortcut(ui, 0, CUI_KEY_F11)) {
+            cui_key_consume(ui, CUI_KEY_F11);
             chrome_toggle_fullscreen();
             return;
         }
     }
 #endif
-    if (chrome->settings_open || chrome->palette_open || cui_wants_keyboard(ui)) return;
-    if (app_keybinding_pressed(ui, &chrome->settings, chrome->command_palette_kb)) {
+    if (chrome->settings_open || chrome->palette_open || chrome->app_modal_open) return;
+
+    bool wants_kb = cui_wants_keyboard(ui);
+    cui_key_combo palette_combo = chrome_palette_combo(chrome);
+    if (palette_combo.key != CUI_KEY_NONE &&
+        (!wants_kb || combo_allowed_while_typing(palette_combo)) &&
+        cui_shortcut(ui, palette_combo.mods, palette_combo.key)) {
+        cui_key_consume(ui, palette_combo.key);
         chrome->palette_open = true;
         return;
     }
@@ -941,7 +1005,10 @@ static void handle_chrome_shortcuts(app_chrome *chrome, cui_ctx *ui) {
         const app_registered_action *action = &chrome->actions[i];
         if (!action->enabled) continue;
         cui_key_combo combo = chrome_action_combo(chrome, action);
-        if (combo.key != CUI_KEY_NONE && cui_shortcut(ui, combo.mods, combo.key)) {
+        if (combo.key != CUI_KEY_NONE &&
+            (!wants_kb || combo_allowed_while_typing(combo)) &&
+            cui_shortcut(ui, combo.mods, combo.key)) {
+            cui_key_consume(ui, combo.key);
             chrome_trigger_action_index(chrome, ui, i);
             break;
         }

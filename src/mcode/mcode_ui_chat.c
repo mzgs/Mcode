@@ -1,4 +1,5 @@
 #include "mcode_ui_internal.h"
+#include "platform.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -1347,13 +1348,39 @@ static void draw_user_message(mcode_app *app, cui_ctx *ui, const char *thread_id
     cui_pop_id(ui);
 }
 
-static void draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int turn_idx,
-                      float fallback_md_w) {
+static bool turn_matches_chat_find(const mcode_turn *turn, const char *query) {
+    if (!turn || !query || !query[0]) return false;
+    if (mcode_ui_contains_icase(mcode_str_cstr(&turn->prompt), query)) return true;
+    for (int bi = 0; bi < turn->block_count; ++bi) {
+        mcode_block_kind k = turn->blocks[bi].kind;
+        if ((k == MCODE_BLOCK_TEXT || k == MCODE_BLOCK_PLAN || k == MCODE_BLOCK_ERROR) &&
+            mcode_ui_contains_icase(mcode_str_cstr(&turn->blocks[bi].text), query)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int turn_idx,
+                      float fallback_md_w, bool find_highlight, bool find_active) {
     mcode_turn *turn = &thread->turns[turn_idx];
     bool is_last_turn = (turn_idx == thread->turn_count - 1);
+    bool mutated = false;
     cui_push_id_int(ui, turn_idx);
 
-    cui_column(ui, .width = CUI_FILL, .gap = 10) {
+    cui_column(ui, .id = "turn-box", .width = CUI_FILL, .gap = 10,
+               .pad = find_highlight ? 8 : 0,
+               .radius = find_highlight ? 10.0f : 0.0f,
+               .border = find_highlight ? 1.0f : 0.0f,
+               .border_color = find_active ? cui_color_of(ui, CUI_COLOR_ACCENT)
+                                           : cui_alpha(cui_color_of(ui, CUI_COLOR_WARNING), 0.55f)) {
+        if (find_highlight) {
+            cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                cui_badge(ui, find_active ? "Current Match" : "Match",
+                          .tone = find_active ? CUI_TONE_ACCENT : CUI_TONE_WARNING,
+                          .size = CUI_SIZE_SM);
+            }
+        }
         /* User prompt bubble */
         draw_user_message(app, ui, thread->id, thread->workdir,
                           mcode_str_cstr(&turn->prompt), turn->steered);
@@ -1750,31 +1777,59 @@ static void draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                         free(retry_prompt);
                     }
                 }
-                cui_spacer(ui);
-                char meta[160] = "";
-                int pos = 0;
-                if (turn->duration_sec > 0.05f) {
-                    char dur[32];
-                    format_work_duration(turn->duration_sec, false, dur, sizeof dur);
-                    pos += snprintf(meta + pos, sizeof meta - (size_t)pos, "Worked for %s", dur);
-                }
-                if (turn->input_tokens > 0 || turn->output_tokens > 0) {
-                    pos += snprintf(meta + pos, sizeof meta - (size_t)pos, "%s%lld in / %lld out",
-                                    pos > 0 ? " · " : "",
-                                    (long long)turn->input_tokens,
-                                    (long long)turn->output_tokens);
-                    if (turn->cost_usd > 0.0 && (size_t)pos < sizeof meta) {
-                        snprintf(meta + pos, sizeof meta - (size_t)pos, " · $%.4f", turn->cost_usd);
+                if (!thread->active_run) {
+                    if (cui_icon_button(ui, CUI_ICON_GIT_BRANCH, .size = CUI_SIZE_SM,
+                                        .variant = CUI_BUTTON_GHOST, .width = CUI_PX(24),
+                                        .tooltip = "Fork thread from this turn")) {
+                        char fid[MCODE_ID_MAX];
+                        snprintf(fid, sizeof fid, "%s", thread->id);
+                        mcode_ui_fork_thread(app, ui, fid, turn_idx);
+                        mutated = true;
+                    }
+                    if (!mutated &&
+                        cui_icon_button(ui, CUI_ICON_UNDO_2, .size = CUI_SIZE_SM,
+                                        .variant = CUI_BUTTON_GHOST, .width = CUI_PX(24),
+                                        .tooltip = "Edit prompt & rewind turns from here")) {
+                        mcode_ui_rewind_turn(app, ui, thread, turn_idx, false);
+                        mutated = true;
+                    }
+                    if (!mutated && turn->checkpoint_tree[0]) {
+                        if (cui_icon_button(ui, CUI_ICON_HISTORY, .size = CUI_SIZE_SM,
+                                            .variant = CUI_BUTTON_GHOST, .width = CUI_PX(24),
+                                            .tooltip = "Rewind turn & restore tracked files to pre-turn checkpoint")) {
+                            mcode_ui_rewind_turn(app, ui, thread, turn_idx, true);
+                            mutated = true;
+                        }
                     }
                 }
-                if (meta[0]) {
-                    cui_text(ui, meta, .size = 12, .color = CUI_COLOR_TEXT_MUTED, .tabular = true);
+                cui_spacer(ui);
+                if (!mutated) {
+                    char meta[160] = "";
+                    int pos = 0;
+                    if (turn->duration_sec > 0.05f) {
+                        char dur[32];
+                        format_work_duration(turn->duration_sec, false, dur, sizeof dur);
+                        pos += snprintf(meta + pos, sizeof meta - (size_t)pos, "Worked for %s", dur);
+                    }
+                    if (turn->input_tokens > 0 || turn->output_tokens > 0) {
+                        pos += snprintf(meta + pos, sizeof meta - (size_t)pos, "%s%lld in / %lld out",
+                                        pos > 0 ? " · " : "",
+                                        (long long)turn->input_tokens,
+                                        (long long)turn->output_tokens);
+                        if (turn->cost_usd > 0.0 && (size_t)pos < sizeof meta) {
+                            snprintf(meta + pos, sizeof meta - (size_t)pos, " · $%.4f", turn->cost_usd);
+                        }
+                    }
+                    if (meta[0]) {
+                        cui_text(ui, meta, .size = 12, .color = CUI_COLOR_TEXT_MUTED, .tabular = true);
+                    }
                 }
             }
         }
     }
 
     cui_pop_id(ui);
+    return mutated;
 }
 
 static bool model_contains_icase(const char *hay, const char *needle) {
@@ -2848,6 +2903,37 @@ static void draw_message_queue_dock(mcode_app *app, cui_ctx *ui, mcode_thread *t
     }
 }
 
+static bool s_test_clip_override = false;
+static char s_test_clip_files[16][4096];
+static int s_test_clip_file_count = 0;
+
+void mcode_ui_set_test_clipboard_files(const char *const *paths, int count) {
+    if (!paths || count < 0) {
+        s_test_clip_override = false;
+        s_test_clip_file_count = 0;
+        return;
+    }
+    s_test_clip_override = true;
+    s_test_clip_file_count = 0;
+    for (int i = 0; i < count && i < 16; ++i) {
+        if (!paths[i] || !paths[i][0]) continue;
+        snprintf(s_test_clip_files[s_test_clip_file_count],
+                 sizeof s_test_clip_files[0], "%s", paths[i]);
+        s_test_clip_file_count++;
+    }
+}
+
+static int read_composer_clipboard_files(char (*out_paths)[4096], int max_paths) {
+    if (s_test_clip_override) {
+        int n = s_test_clip_file_count < max_paths ? s_test_clip_file_count : max_paths;
+        for (int i = 0; i < n; ++i) {
+            memcpy(out_paths[i], s_test_clip_files[i], sizeof out_paths[0]);
+        }
+        return n;
+    }
+    return app_clipboard_get_file_paths(out_paths, max_paths);
+}
+
 static void append_attached_path_to_draft(mcode_thread *thread, const char *fpath) {
     if (!thread || !fpath || !fpath[0]) return;
     size_t cur_len = strlen(thread->composer_draft);
@@ -2857,9 +2943,15 @@ static void append_attached_path_to_draft(mcode_thread *thread, const char *fpat
         (fpath[wd_len] == '/' || fpath[wd_len] == '\\')) {
         rel = fpath + wd_len + 1;
     }
-    bool has_space = (strchr(rel, ' ') != NULL || strchr(rel, '\t') != NULL);
+    bool need_quotes = false;
+    for (const char *p = rel; *p; ++p) {
+        if (is_token_delim((unsigned char)*p)) {
+            need_quotes = true;
+            break;
+        }
+    }
     bool need_sep = (cur_len > 0 && !isspace((unsigned char)thread->composer_draft[cur_len - 1]));
-    if (has_space) {
+    if (need_quotes) {
         snprintf(thread->composer_draft + cur_len,
                  sizeof thread->composer_draft - cur_len,
                  "%s@\"%s\" ", need_sep ? " " : "", rel);
@@ -2879,7 +2971,329 @@ static bool composer_blocked_by_modal(const mcode_app *app) {
            app->discard_dialog_open ||
            app->actions_dialog_open ||
            app->image_lightbox_open ||
+           app->git_tools_open ||
+           app->fs_modal_open ||
+           app->quick_open_open ||
+           app->project_search_open ||
            (app->chrome && (app->chrome->settings_open || app->chrome->palette_open));
+}
+
+typedef struct {
+    const char *cmd;
+    const char *desc;
+} mcode_slash_cmd;
+
+static const mcode_slash_cmd k_slash_cmds[] = {
+    { "/plan",         "Switch thread to Plan mode" },
+    { "/accept-edits", "Switch thread to Accept Edits mode" },
+    { "/full-access",  "Switch thread to Full Access mode" },
+    { "/supervised",   "Switch thread to Supervised mode" },
+    { "/fork",         "Fork this thread into a new copy" },
+    { "/export",       "Export thread transcript as Markdown" },
+    { "/diff",         "Toggle Changes & Files panel" },
+    { "/terminal",     "Toggle integrated terminal" },
+    { "/branch",       "Open Git Branches, Stash & History" },
+    { "/open",         "Quick Open a project file" },
+    { "/search",       "Search text across project files" },
+    { "/find",         "Find text in current chat" },
+    { "/clear",        "Start a fresh thread in this project" },
+    { "/help",         "Show built-in slash commands" },
+};
+
+static int parse_builtin_slash_index(const char *raw) {
+    if (!raw) return -1;
+    while (*raw == ' ' || *raw == '\t') ++raw;
+    if (raw[0] != '/') return -1;
+    char cmd[64];
+    size_t len = 0;
+    while (raw[len] && !isspace((unsigned char)raw[len]) && len + 1 < sizeof cmd) {
+        cmd[len] = (char)tolower((unsigned char)raw[len]);
+        ++len;
+    }
+    cmd[len] = '\0';
+    const char *rest = raw + len;
+    while (*rest == ' ' || *rest == '\t' || *rest == '\r' || *rest == '\n') ++rest;
+    if (*rest != '\0' && strcmp(cmd, "/help") != 0) return -1;
+    for (size_t i = 0; i < sizeof k_slash_cmds / sizeof k_slash_cmds[0]; ++i) {
+        if (strcmp(cmd, k_slash_cmds[i].cmd) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static bool composer_is_builtin_slash(const char *raw) {
+    return parse_builtin_slash_index(raw) >= 0;
+}
+
+static bool execute_builtin_slash_command(mcode_app *app, cui_ctx *ui,
+                                          mcode_thread *thread, const char *raw) {
+    int idx = (app && thread) ? parse_builtin_slash_index(raw) : -1;
+    if (idx < 0) return false;
+    static const struct { mcode_permission_mode mode; bool auto_ap; const char *msg; cui_tone tone; } k_perms[4] = {
+        { MCODE_PERM_PLAN,         false, "Switched to Plan mode.",         CUI_TONE_INFO },
+        { MCODE_PERM_ACCEPT_EDITS, false, "Switched to Accept Edits mode.", CUI_TONE_INFO },
+        { MCODE_PERM_FULL_ACCESS,  true,  "Switched to Full Access mode.",  CUI_TONE_WARNING },
+        { MCODE_PERM_SUPERVISED,   false, "Switched to Supervised mode.",   CUI_TONE_INFO },
+    };
+    if (idx < 4) {
+        thread->perm_mode = k_perms[idx].mode;
+        thread->auto_approve = k_perms[idx].auto_ap;
+        mcode_ui_mark_dirty(app);
+        if (ui) app_chrome_notify(app->chrome, ui, k_perms[idx].msg, k_perms[idx].tone);
+        return true;
+    }
+    switch (idx) {
+        case 4: { char tid[MCODE_ID_MAX]; snprintf(tid, sizeof tid, "%s", thread->id);
+                  mcode_ui_fork_thread(app, ui, tid, -1); return true; }
+        case 5: mcode_ui_export_thread_markdown(app, ui, thread); return true;
+        case 6: mcode_app_action_toggle_diff(ui, app); return true;
+        case 7: mcode_app_action_toggle_terminal(ui, app); return true;
+        case 8: mcode_ui_open_git_tools(app, ui, 0); return true;
+        case 9: mcode_ui_open_quick_open(app, ui); return true;
+        case 10: mcode_ui_open_project_search(app, ui); return true;
+        case 11: mcode_app_action_find_in_chat(ui, app); return true;
+        case 12: { mcode_project *p = mcode_store_find_project(&app->store, thread->project_id);
+                   if (p) mcode_ui_quick_new_thread(app, ui, p); return true; }
+        case 13:
+            if (ui) app_chrome_notify(app->chrome, ui,
+                "Commands: /plan, /accept-edits, /full-access, /supervised, /fork, /export, /diff, /terminal, /branch, /open, /search, /find, /clear",
+                CUI_TONE_INFO);
+            return true;
+        default: return false;
+    }
+}
+
+static const char *autocomplete_tail_key(const char *draft, size_t len) {
+    return !draft ? "" : (len > 127 ? draft + (len - 127) : draft);
+}
+
+static bool composer_draft_has_autocomplete_token(const char *draft) {
+    if (!draft || !draft[0]) return false;
+    if (draft[0] == '/' && !strchr(draft, ' ') && !strchr(draft, '\n')) return true;
+    size_t tok = strlen(draft);
+    while (tok > 0 && !isspace((unsigned char)draft[tok - 1])) --tok;
+    return draft[tok] == '@' && draft[tok + 1] != '"';
+}
+
+static void autocomplete_close(mcode_app *app) {
+    app->chat_autocomplete_open = false;
+    app->chat_autocomplete_last_query[0] = '\0';
+}
+
+static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                                       cui_id composer_fid, bool focused) {
+    if (!app || !thread) return false;
+    if (composer_blocked_by_modal(app)) { autocomplete_close(app); return false; }
+
+    const char *draft = thread->composer_draft;
+    size_t len = strlen(draft);
+    if (len == 0) {
+        autocomplete_close(app);
+        app->chat_autocomplete_dismissed[0] = '\0';
+        return false;
+    }
+    const char *tail_key = autocomplete_tail_key(draft, len);
+    if (app->chat_autocomplete_dismissed[0] &&
+        strcmp(app->chat_autocomplete_dismissed, tail_key) == 0) {
+        app->chat_autocomplete_open = false;
+        return false;
+    }
+    app->chat_autocomplete_dismissed[0] = '\0';
+
+    /* Check whether any autocomplete row holds focus (e.g. after mouse-down or Tab). */
+    int focused_sac_row = -1, focused_fac_row = -1;
+    for (int ri = 0; ri < 8; ++ri) {
+        cui_push_id_int(ui, ri);
+        if (focused_sac_row < 0 && cui_is_focused(ui, cui_make_id(ui, "sac-row"))) focused_sac_row = ri;
+        if (focused_fac_row < 0 && cui_is_focused(ui, cui_make_id(ui, "fac-row"))) focused_fac_row = ri;
+        cui_pop_id(ui);
+    }
+    bool ac_row_focused = (focused_sac_row >= 0 || focused_fac_row >= 0);
+    bool ac_active = focused || ac_row_focused;
+
+    /* Stay alive across mouse press/release on autocomplete rows. */
+    cui_vec2 mp = cui_mouse_pos(ui);
+    cui_rect sbox_r = cui_get_rect(ui, cui_make_id(ui, "slash-ac-box"));
+    cui_rect fbox_r = cui_get_rect(ui, cui_make_id(ui, "file-ac-box"));
+    bool over_box = (sbox_r.w > 0.0f && mp.x >= sbox_r.x && mp.x <= sbox_r.x + sbox_r.w &&
+                     mp.y >= sbox_r.y && mp.y <= sbox_r.y + sbox_r.h) ||
+                    (fbox_r.w > 0.0f && mp.x >= fbox_r.x && mp.x <= fbox_r.x + fbox_r.w &&
+                     mp.y >= fbox_r.y && mp.y <= fbox_r.y + fbox_r.h);
+    if (!ac_active) {
+        if (!app->chat_autocomplete_open) return false;
+        if (!over_box && !cui_mouse_down(ui, CUI_MOUSE_LEFT) && !cui_mouse_released(ui, CUI_MOUSE_LEFT)) {
+            autocomplete_close(app);
+            return false;
+        }
+    }
+
+    /* Gather candidates for either Slash mode (is_slash=true) or @file mention mode. */
+    bool is_slash = (draft[0] == '/' && !strchr(draft, ' ') && !strchr(draft, '\n'));
+    int items[16];
+    int show = 0;
+    size_t tok_start = len;
+
+    if (is_slash) {
+        for (size_t i = 0; i < sizeof k_slash_cmds / sizeof k_slash_cmds[0] && show < 6; ++i) {
+            if (strncmp(k_slash_cmds[i].cmd, draft, len) == 0 ||
+                mcode_ui_contains_icase(k_slash_cmds[i].cmd, draft)) {
+                items[show++] = (int)i;
+            }
+        }
+    } else {
+        while (tok_start > 0 && !isspace((unsigned char)draft[tok_start - 1])) --tok_start;
+        const char *prefix = (draft[tok_start] == '@') ? (draft + tok_start + 1) : NULL;
+        mcode_project *proj = prefix ? mcode_store_find_project(&app->store, thread->project_id) : NULL;
+        const char *root = prefix ? (thread->workdir[0] ? thread->workdir : (proj ? proj->path : "")) : "";
+        if (!prefix || prefix[0] == '"' || !root[0]) { autocomplete_close(app); return false; }
+        mcode_ui_ensure_project_file_cache(app, root, proj ? proj->is_git_repo : false);
+        if (app->cached_project_file_count <= 0) { autocomplete_close(app); return false; }
+
+        int fscores[8];
+        for (int i = 0; i < app->cached_project_file_count; ++i) {
+            int sc = 0;
+            if (!mcode_ui_score_path_match(app->cached_project_files[i], prefix, &sc)) continue;
+            if (show < 8 || sc > fscores[7]) {
+                int pos = (show < 8) ? show++ : 7;
+                while (pos > 0 && sc > fscores[pos - 1]) {
+                    items[pos] = items[pos - 1];
+                    fscores[pos] = fscores[pos - 1];
+                    --pos;
+                }
+                items[pos] = i;
+                fscores[pos] = sc;
+            }
+        }
+        /* If user typed an exact file path verbatim (e.g. "@main.c") and no other match starts
+         * with it as a prefix (like "main.cpp"), close autocomplete so Enter sends immediately. */
+        if (show > 0 && strcmp(app->cached_project_files[items[0]], prefix) == 0) {
+            size_t plen = strlen(prefix);
+            bool has_longer_prefix = false;
+            for (int mi = 1; mi < show && !has_longer_prefix; ++mi) {
+                const char *other = app->cached_project_files[items[mi]];
+                size_t k = 0;
+                while (k < plen && other[k] &&
+                       tolower((unsigned char)other[k]) == tolower((unsigned char)prefix[k])) ++k;
+                if (k == plen) has_longer_prefix = true;
+            }
+            if (!has_longer_prefix) { autocomplete_close(app); return false; }
+        }
+    }
+
+    if (show == 0) { autocomplete_close(app); return false; }
+
+    /* Shared selection sync, Tab claim, Escape dismissal, and Up/Down/Tab/Enter handling */
+    if (strcmp(app->chat_autocomplete_last_query, tail_key) != 0) {
+        snprintf(app->chat_autocomplete_last_query, sizeof app->chat_autocomplete_last_query, "%s", tail_key);
+        app->chat_autocomplete_idx = 0;
+    }
+    int foc_row = is_slash ? focused_sac_row : focused_fac_row;
+    if (foc_row >= 0 && foc_row < show) app->chat_autocomplete_idx = foc_row;
+    if (app->chat_autocomplete_idx >= show) app->chat_autocomplete_idx = 0;
+    if (app->chat_autocomplete_idx < 0) app->chat_autocomplete_idx = show - 1;
+
+    app->chat_autocomplete_open = true;
+    if (focused) cui_claim_text_input(ui, composer_fid, true, (cui_rect){ 0 });
+
+    if (ac_active && cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
+        cui_key_consume(ui, CUI_KEY_ESCAPE);
+        snprintf(app->chat_autocomplete_dismissed, sizeof app->chat_autocomplete_dismissed, "%s", tail_key);
+        autocomplete_close(app);
+        cui_set_focus(ui, composer_fid);
+        return false;
+    }
+
+    bool accept_tab = false, accept_enter = false;
+    int mods = cui_key_mods(ui);
+    if (ac_active) {
+        if (cui_key_pressed(ui, CUI_KEY_DOWN)) {
+            cui_key_consume(ui, CUI_KEY_DOWN);
+            app->chat_autocomplete_idx = (app->chat_autocomplete_idx + 1) % show;
+            if (ac_row_focused) cui_set_focus(ui, composer_fid);
+        } else if (cui_key_pressed(ui, CUI_KEY_UP)) {
+            cui_key_consume(ui, CUI_KEY_UP);
+            app->chat_autocomplete_idx = (app->chat_autocomplete_idx + show - 1) % show;
+            if (ac_row_focused) cui_set_focus(ui, composer_fid);
+        }
+        if (cui_key_pressed(ui, CUI_KEY_TAB)) {
+            cui_key_consume(ui, CUI_KEY_TAB);
+            accept_tab = true;
+        } else if (cui_key_pressed(ui, CUI_KEY_ENTER) &&
+                   !(mods & (CUI_MOD_SHIFT | CUI_MOD_CTRL | CUI_MOD_SUPER))) {
+            cui_key_consume(ui, CUI_KEY_ENTER);
+            accept_enter = true;
+        }
+    }
+
+    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    cui_color sel_tint = app_theme_has_accent(ui)
+        ? cui_color_of(ui, CUI_COLOR_ACCENT) : cui_color_of(ui, CUI_COLOR_FOREGROUND);
+    cui_color sel_bg = cui_alpha(sel_tint, dark ? 0.18f : 0.11f);
+
+    int picked = -1;
+    bool clicked = false;
+    cui_column(ui, .id = is_slash ? "slash-ac-box" : "file-ac-box",
+               .width = CUI_FILL, .pad = 6, .gap = 2, .radius = 10.0f, .border = 1.0f,
+               .border_color = cui_color_of(ui, CUI_COLOR_BORDER), .bg = CUI_COLOR_SURFACE) {
+        for (int i = 0; i < show; ++i) {
+            bool sel = (i == app->chat_autocomplete_idx);
+            cui_push_id_int(ui, i);
+            bool clk = cui_card_begin(ui, &(cui_card_opts){
+                .id = is_slash ? "sac-row" : "fac-row",
+                .dir = CUI_ROW, .width = CUI_FILL, .pad_x = 8, .pad_y = 5,
+                .gap = is_slash ? 10 : 8, .align = CUI_ALIGN_CENTER,
+                .hoverable = true, .border = -1.0f, .radius = 6.0f,
+                .bg = sel ? sel_bg : CUI_RGBA(0x00000001u),
+            });
+            if (is_slash) {
+                const mcode_slash_cmd *sc = &k_slash_cmds[items[i]];
+                cui_text(ui, sc->cmd, .font = CUI_FONT_MONO, .size = 12.0f,
+                         .color = CUI_COLOR_ACCENT, .nowrap = true);
+                cui_text(ui, sc->desc, .size = 12.0f, .color = CUI_COLOR_TEXT_SECONDARY,
+                         .width = CUI_FILL, .nowrap = true);
+            } else {
+                cui_icon(ui, CUI_ICON_FILE_TEXT, 12, CUI_COLOR_TEXT_SECONDARY);
+                cui_text(ui, app->cached_project_files[items[i]], .font = CUI_FONT_MONO, .size = 12.0f,
+                         .color = sel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
+                         .width = CUI_FILL, .nowrap = true);
+            }
+            cui_card_end(ui);
+            if (clk) { picked = items[i]; clicked = true; }
+            cui_pop_id(ui);
+        }
+    }
+
+    if ((accept_tab || accept_enter) && picked < 0) picked = items[app->chat_autocomplete_idx];
+    if (picked < 0) return false;
+
+    cui_key_consume(ui, CUI_KEY_ENTER);
+    cui_key_consume(ui, CUI_KEY_TAB);
+    cui_key_consume(ui, CUI_KEY_SPACE);
+    cui_input_text_consume(ui);
+    autocomplete_close(app);
+    app->chat_autocomplete_idx = 0;
+
+    if (is_slash) {
+        if (clicked || accept_enter) {
+            thread->composer_draft[0] = '\0';
+            (void)execute_builtin_slash_command(app, ui, thread, k_slash_cmds[picked].cmd);
+        } else {
+            snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", k_slash_cmds[picked].cmd);
+            app->composer_cursor_to_end = true;
+        }
+    } else {
+        const char *rel = app->cached_project_files[picked];
+        bool need_quotes = false;
+        for (const char *p = rel; *p; ++p) {
+            if (is_token_delim((unsigned char)*p)) { need_quotes = true; break; }
+        }
+        snprintf(thread->composer_draft + tok_start,
+                 sizeof thread->composer_draft - tok_start,
+                 need_quotes ? "@\"%s\" " : "@%s ", rel);
+        app->composer_cursor_to_end = true;
+    }
+    cui_set_focus(ui, composer_fid);
+    cui_request_redraw(ui);
+    return true;
 }
 
 static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thread, bool centered) {
@@ -2918,10 +3332,76 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
 
     bool want_queue = false;
     bool want_steer = false;
-    if (cui_is_focused(ui, composer_fid)) {
+    bool autocomplete_handled = false;
+    if (app->composer_want_focus && !composer_blocked_by_modal(app)) {
+        cui_set_focus(ui, composer_fid);
+        app->composer_want_focus = false;
+    }
+    bool composer_focused = cui_is_focused(ui, composer_fid);
+    if (draw_composer_autocomplete(app, ui, thread, composer_fid, composer_focused)) {
+        autocomplete_handled = true;
+        /* Autocomplete may have executed /clear or /fork and switched threads */
+        thread = mcode_store_selected_thread(&app->store);
+        if (!thread) return;
+        busy = (thread->active_run != NULL);
+        draft_blank = composer_draft_is_blank(thread->composer_draft);
+        composer_focused = cui_is_focused(ui, composer_fid);
+    }
+    if (composer_focused) {
+        /* Clipboard file/image paste: intercept Primary+V if OS clipboard has copied file(s)
+         * (e.g. Finder/Explorer Cmd+C on Desktop/image.jpg) or raw image data. */
+        if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_V)) {
+            char clip_files[16][4096];
+            int nfiles = read_composer_clipboard_files(clip_files, 16);
+            if (nfiles > 0) {
+                cui_key_consume(ui, CUI_KEY_V);
+                int img_count = 0;
+                for (int fi = 0; fi < nfiles; ++fi) {
+                    append_attached_path_to_draft(thread, clip_files[fi]);
+                    if (mcode_image_has_supported_ext(clip_files[fi])) img_count++;
+                }
+                app->composer_cursor_to_end = true;
+                mcode_ui_mark_dirty(app);
+                char msg[96];
+                if (nfiles == 1) {
+                    snprintf(msg, sizeof msg, img_count == 1 ? "Attached pasted image." : "Attached pasted file.");
+                } else if (img_count == nfiles) {
+                    snprintf(msg, sizeof msg, "Attached %d pasted images.", nfiles);
+                } else {
+                    snprintf(msg, sizeof msg, "Attached %d pasted files.", nfiles);
+                }
+                app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+                cui_request_redraw(ui);
+                draft_blank = false;
+            } else if (!s_test_clip_override) {
+                char pasted_img[MCODE_PATH_MAX] = "";
+                if (mcode_ui_paste_clipboard_image(app, pasted_img, sizeof pasted_img)) {
+                    cui_key_consume(ui, CUI_KEY_V);
+                    append_attached_path_to_draft(thread, pasted_img);
+                    app->composer_cursor_to_end = true;
+                    mcode_ui_mark_dirty(app);
+                    app_chrome_notify(app->chrome, ui, "Attached pasted clipboard image.", CUI_TONE_INFO);
+                    cui_request_redraw(ui);
+                    draft_blank = false;
+                }
+            }
+        }
         int mods = cui_key_mods(ui);
-        if (busy && !draft_blank && cui_key_pressed(ui, CUI_KEY_ENTER) && !(mods & CUI_MOD_SHIFT)) {
-            if (mods & (CUI_MOD_PRIMARY | CUI_MOD_ALT)) {
+        if (!autocomplete_handled && busy && !draft_blank &&
+            cui_key_pressed(ui, CUI_KEY_ENTER) && !(mods & CUI_MOD_SHIFT)) {
+            if (composer_is_builtin_slash(thread->composer_draft)) {
+                cui_key_consume(ui, CUI_KEY_ENTER);
+                char *copy = strdup(thread->composer_draft);
+                thread->composer_draft[0] = '\0';
+                if (copy) {
+                    (void)execute_builtin_slash_command(app, ui, thread, copy);
+                    free(copy);
+                }
+                thread = mcode_store_selected_thread(&app->store);
+                if (!thread) return;
+                busy = (thread->active_run != NULL);
+                draft_blank = composer_draft_is_blank(thread->composer_draft);
+            } else if (mods & (CUI_MOD_PRIMARY | CUI_MOD_ALT)) {
                 cui_key_consume(ui, CUI_KEY_ENTER);
                 if (steer_default) want_queue = true;
                 else want_steer = true;
@@ -2930,7 +3410,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                 if (steer_default) want_steer = true;
                 else want_queue = true;
             }
-        } else if (draft_blank && thread->queued_count > 0 &&
+        } else if (!autocomplete_handled && draft_blank && thread->queued_count > 0 &&
                    cui_key_pressed(ui, CUI_KEY_UP) && mods == 0) {
             cui_key_consume(ui, CUI_KEY_UP);
             int last = thread->queued_count - 1;
@@ -2938,9 +3418,18 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                      mcode_str_cstr(&thread->queued_msgs[last].text));
             mcode_thread_queue_remove(thread, last);
             if (thread->queued_count == 0) thread->queue_paused = false;
+            app->composer_cursor_to_end = true;
             mcode_ui_mark_dirty(app);
             draft_blank = composer_draft_is_blank(thread->composer_draft);
         }
+    }
+
+    bool injected_end = false;
+    int saved_mods = cui_key_mods(ui);
+    if (app->composer_cursor_to_end && cui_is_focused(ui, composer_fid) && !composer_blocked_by_modal(app)) {
+        cui_input_key(ui, CUI_KEY_END, true, CUI_MOD_PRIMARY);
+        injected_end = true;
+        app->composer_cursor_to_end = false;
     }
 
     static const char *const k_first_placeholders[APP_AGENT_COUNT] = {
@@ -3021,9 +3510,15 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         }
     }
 
-    if (app->composer_want_focus && !composer_blocked_by_modal(app)) {
-        cui_set_focus(ui, composer_fid);
-        app->composer_want_focus = false;
+    if (injected_end) {
+        cui_key_consume(ui, CUI_KEY_END);
+        cui_input_key(ui, CUI_KEY_END, false, saved_mods);
+        cui_input_key(ui, CUI_KEY_NONE, true, saved_mods);
+    }
+
+    if (cui_is_focused(ui, composer_fid) && !composer_blocked_by_modal(app) &&
+        composer_draft_has_autocomplete_token(thread->composer_draft)) {
+        cui_claim_text_input(ui, composer_fid, true, (cui_rect){ 0 });
     }
 
     if (centered) {
@@ -3037,27 +3532,31 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                 .title = "Attach File or Image to Prompt",
             }, fpath, sizeof fpath)) {
             append_attached_path_to_draft(thread, fpath);
+            app->composer_cursor_to_end = true;
         }
     }
-    if (want_steer && !composer_draft_is_blank(thread->composer_draft)) {
+    if (!autocomplete_handled && want_steer && !composer_draft_is_blank(thread->composer_draft)) {
         char *copy = strdup(thread->composer_draft);
         thread->composer_draft[0] = '\0';
         if (copy) {
             mcode_ui_steer_message(app, ui, thread, copy);
             free(copy);
         }
-    } else if (want_queue && !composer_draft_is_blank(thread->composer_draft)) {
+    } else if (!autocomplete_handled && want_queue && !composer_draft_is_blank(thread->composer_draft)) {
         char *copy = strdup(thread->composer_draft);
         thread->composer_draft[0] = '\0';
         if (copy) {
             mcode_ui_queue_message(app, ui, thread, copy);
             free(copy);
         }
-    } else if ((ev & CUI_COMPOSER_SEND) && !composer_draft_is_blank(thread->composer_draft)) {
+    } else if (!autocomplete_handled && (ev & CUI_COMPOSER_SEND) &&
+               !composer_draft_is_blank(thread->composer_draft)) {
         char *copy = strdup(thread->composer_draft);
         thread->composer_draft[0] = '\0';
         if (copy) {
-            mcode_ui_send_prompt(app, ui, thread, copy);
+            if (!execute_builtin_slash_command(app, ui, thread, copy)) {
+                mcode_ui_send_prompt(app, ui, thread, copy);
+            }
             free(copy);
         }
     }
@@ -3196,21 +3695,131 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                 }
             }
 
+            /* Optional inline Find in Chat bar (Cmd+F / Ctrl+F) */
+            int find_match_turns[256];
+            int find_match_count = 0;
+            if (app->chat_find_open) {
+                cui_row(ui, .width = CUI_FILL, .pad_x = 14, .pad_y = 6, .gap = 6,
+                        .bg = CUI_COLOR_SURFACE, .align = CUI_ALIGN_CENTER) {
+                    cui_id cfid = cui_make_id(ui, "chat-find-input");
+                    bool was_focused = cui_is_focused(ui, cfid);
+                    bool esc_pressed = cui_key_pressed(ui, CUI_KEY_ESCAPE);
+                    int sfl = cui_search(ui, "chat-find-input",
+                                         app->chat_find_query, sizeof app->chat_find_query,
+                                         .placeholder = "Find in conversation...",
+                                         .width = CUI_PX(280), .size = CUI_SIZE_SM);
+                    if (app->chat_find_want_focus) {
+                        cui_set_focus(ui, cfid);
+                        app->chat_find_want_focus = false;
+                    }
+                    if (app->chat_find_query[0]) {
+                        for (int fi = 0; fi < thread->turn_count && find_match_count < 256; ++fi) {
+                            if (turn_matches_chat_find(&thread->turns[fi], app->chat_find_query)) {
+                                find_match_turns[find_match_count++] = fi;
+                            }
+                        }
+                    }
+                    int step = 0;
+                    if (sfl & CUI_CHANGED) {
+                        app->chat_find_match_idx = 0;
+                        if (find_match_count > 0) {
+                            app->chat_find_scroll_pending = true;
+                            app->chat_find_scroll_turn = find_match_turns[0];
+                        }
+                    }
+                    if (find_match_count == 0) app->chat_find_match_idx = 0;
+                    else if (app->chat_find_match_idx >= find_match_count) app->chat_find_match_idx = 0;
+                    else if (app->chat_find_match_idx < 0) app->chat_find_match_idx = find_match_count - 1;
+
+                    if ((sfl & CUI_SUBMITTED) && find_match_count > 0) {
+                        step = (cui_key_mods(ui) & CUI_MOD_SHIFT) ? -1 : 1;
+                    }
+                    bool close_find = (was_focused || (sfl & CUI_BLURRED)) && esc_pressed;
+                    if (close_find) cui_key_consume(ui, CUI_KEY_ESCAPE);
+                    if (app->chat_find_query[0]) {
+                        char mcnt[40];
+                        if (find_match_count > 0) snprintf(mcnt, sizeof mcnt, "%d / %d turns", app->chat_find_match_idx + 1, find_match_count);
+                        else snprintf(mcnt, sizeof mcnt, "0 matches");
+                        cui_text(ui, mcnt, .size = 11.5f, .color = CUI_COLOR_TEXT_SECONDARY);
+                    }
+                    if (cui_icon_button(ui, CUI_ICON_CHEVRON_UP, .size = CUI_SIZE_SM,
+                                        .disabled = find_match_count == 0, .tooltip = "Previous Match")) step = -1;
+                    if (cui_icon_button(ui, CUI_ICON_CHEVRON_DOWN, .size = CUI_SIZE_SM,
+                                        .disabled = find_match_count == 0, .tooltip = "Next Match")) step = 1;
+                    cui_spacer(ui);
+                    if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM, .tooltip = "Close Find")) close_find = true;
+
+                    if (step != 0 && find_match_count > 0) {
+                        app->chat_find_match_idx = (app->chat_find_match_idx + find_match_count + step) % find_match_count;
+                        app->chat_find_scroll_pending = true;
+                        app->chat_find_scroll_turn = find_match_turns[app->chat_find_match_idx];
+                    }
+                    if (close_find) {
+                        app->chat_find_open = false;
+                        app->chat_find_scroll_pending = false;
+                        mcode_ui_focus_composer(app, ui);
+                    }
+                }
+                cui_separator(ui);
+            }
+
             /* Scrollable transcript */
+            bool turns_mutated = false;
+            cui_rect find_target_rect = { 0 };
             cui_scroll(ui, .id = "chat-transcript", .width = CUI_FILL, .height = CUI_FILL,
                        .pad = MCODE_CHAT_SCROLL_PAD, .gap = 16, .fade_edges = true) {
                 cui_row(ui, .id = "chat-transcript-content", .width = CUI_FILL,
                         .justify = CUI_JUSTIFY_CENTER) {
                     cui_column(ui, .width = CUI_FILL, .max_width = MCODE_CHAT_COL_MAX_W, .gap = 18) {
                         for (int i = 0; i < thread->turn_count; ++i) {
-                            draw_turn(app, ui, thread, i, fallback_md_w);
+                            bool fhi = false;
+                            bool fact = false;
+                            if (app->chat_find_open && find_match_count > 0) {
+                                for (int fi = 0; fi < find_match_count; ++fi) {
+                                    if (find_match_turns[fi] == i) {
+                                        fhi = true;
+                                        if (fi == app->chat_find_match_idx) fact = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (app->chat_find_scroll_pending && i == app->chat_find_scroll_turn) {
+                                cui_push_id_int(ui, i);
+                                find_target_rect = cui_get_rect(ui, cui_make_id(ui, "turn-box"));
+                                cui_pop_id(ui);
+                            }
+                            if (draw_turn(app, ui, thread, i, fallback_md_w, fhi, fact)) {
+                                turns_mutated = true;
+                                break;
+                            }
                         }
                     }
                 }
             }
-            thread->scroll_ui_ready = true;
+            if (turns_mutated) {
+                thread = mcode_store_selected_thread(&app->store);
+            }
+            if (thread) {
+                thread->scroll_ui_ready = true;
 
-            if (thread->scroll_to_bottom_frames > 0) {
+            if (app->chat_find_scroll_pending && app->chat_find_open) {
+                thread->scroll_to_bottom_frames = 0;
+                thread->scroll_restore_pending = false;
+                thread->scroll_restore_frames = 0;
+                thread->scroll_restore_settled = 0;
+                if (has_layout && find_target_rect.h > 0.0f) {
+                    float target_y = (find_target_rect.y - content_r.y) - 12.0f;
+                    if (target_y < 0.0f) target_y = 0.0f;
+                    cui_scroll_to(ui, "chat-transcript", target_y);
+                    thread->scroll_y = target_y;
+                    thread->scroll_at_bottom = false;
+                    thread->has_scroll_y = true;
+                    app->chat_find_scroll_pending = false;
+                    cui_request_redraw(ui);
+                } else {
+                    cui_request_redraw(ui);
+                }
+            } else if (thread->scroll_to_bottom_frames > 0) {
                 thread->scroll_restore_pending = false;
                 thread->scroll_restore_frames = 0;
                 thread->scroll_restore_settled = 0;
@@ -3293,14 +3902,17 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             snprintf(app->last_chat_scroll_thread_id, sizeof app->last_chat_scroll_thread_id,
                      "%s", thread->id);
             app->last_chat_scroll_frame = cur_frame;
+            }
 
             cui_pop_id(ui);
             cui_pop_id(ui);
 
             /* Composer dock */
-            cui_row(ui, .width = CUI_FILL, .justify = CUI_JUSTIFY_CENTER, .pad_x = 16, .pad_y = 12) {
-                cui_column(ui, .width = CUI_FILL, .max_width = 860, .gap = 8) {
-                    draw_thread_composer(app, ui, thread, false);
+            if (thread) {
+                cui_row(ui, .width = CUI_FILL, .justify = CUI_JUSTIFY_CENTER, .pad_x = 16, .pad_y = 12) {
+                    cui_column(ui, .width = CUI_FILL, .max_width = 860, .gap = 8) {
+                        draw_thread_composer(app, ui, thread, false);
+                    }
                 }
             }
         }

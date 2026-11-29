@@ -2,6 +2,7 @@
 #include <cui/cui.h>
 #include "app_chrome.h"
 #include "mcode_ui.h"
+#include "platform.h"
 
 typedef struct {
     app_chrome chrome;
@@ -17,7 +18,7 @@ static void frame(cui_ctx *ui, void *user) {
 
 int main(int argc, char **argv) {
     static app_state app;
-    static const app_action_desc actions[] = {
+    static app_action_desc actions[] = {
         {
             .id = "new_thread",
             .title = "New Thread",
@@ -38,7 +39,7 @@ int main(int argc, char **argv) {
         },
         {
             .id = "open_folder",
-            .title = "Open Folder in Finder",
+            .title = "Open Folder in File Manager",
             .icon = CUI_ICON_FOLDER_OPEN,
             .group = "Projects",
             .menu = APP_MENU_FILE,
@@ -109,12 +110,75 @@ int main(int argc, char **argv) {
             .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_J },
             .on_trigger = mcode_app_action_toggle_terminal,
         },
+        {
+            .id = "quick_open",
+            .title = "Quick Open File...",
+            .icon = CUI_ICON_FILE_TEXT,
+            .group = "Navigation",
+            .menu = APP_MENU_FILE,
+            .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_P },
+            .on_trigger = mcode_app_action_quick_open,
+        },
+        {
+            .id = "project_search",
+            .title = "Search in Project...",
+            .icon = CUI_ICON_SEARCH,
+            .group = "Navigation",
+            .menu = APP_MENU_EDIT,
+            .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_G },
+            .on_trigger = mcode_app_action_project_search,
+        },
+        {
+            .id = "find_in_chat",
+            .title = "Find in Chat...",
+            .icon = CUI_ICON_SEARCH,
+            .group = "Navigation",
+            .menu = APP_MENU_EDIT,
+            .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_F },
+            .on_trigger = mcode_app_action_find_in_chat,
+        },
+        {
+            .id = "git_tools",
+            .title = "Git Branches, Stash & History...",
+            .icon = CUI_ICON_GIT_BRANCH,
+            .group = "Git",
+            .menu = APP_MENU_EDIT,
+            .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_B },
+            .on_trigger = mcode_app_action_git_tools,
+        },
+        {
+            .id = "fork_thread",
+            .title = "Fork Current Thread",
+            .icon = CUI_ICON_COPY,
+            .group = "Threads",
+            .menu = APP_MENU_FILE,
+            .on_trigger = mcode_app_action_fork_thread,
+        },
+        {
+            .id = "export_markdown",
+            .title = "Export Thread as Markdown...",
+            .icon = CUI_ICON_DOWNLOAD,
+            .group = "Threads",
+            .menu = APP_MENU_FILE,
+            .on_trigger = mcode_app_action_export_markdown,
+        },
+        {
+            .id = "close_tab",
+            .title = "Close Tab",
+            .icon = CUI_ICON_X,
+            .group = "Navigation",
+            .menu = APP_MENU_FILE,
+            .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_W },
+            .disabled = true,
+            .on_trigger = mcode_app_action_close_tab,
+        },
     };
 
     int exit_code = 0;
     if (!app_chrome_init(&app.chrome, argc, argv, &exit_code))
         return exit_code;
 
+    actions[2].title = app_open_folder_label();
     mcode_app_init(&app.mcode, &app.chrome);
     app_chrome_register_actions(&app.chrome, actions,
                                 sizeof actions / sizeof actions[0], &app.mcode);

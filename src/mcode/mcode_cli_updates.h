@@ -2,7 +2,7 @@
 #define MCODE_CLI_UPDATES_H
 
 #include "mcode_agent.h"
-#include <pthread.h>
+#include "mcode_thread.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -51,7 +51,7 @@ struct mcode_cli_check_job;
 struct mcode_cli_install_job;
 
 typedef struct {
-    pthread_mutex_t mu;
+    mcode_mutex mu;
     bool initialized;
     bool abort_requested;
     bool dirty;

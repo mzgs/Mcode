@@ -132,6 +132,7 @@ mcode_turn *mcode_thread_add_turn(mcode_thread *thread, const char *prompt) {
     mcode_str_init(&t->prompt);
     mcode_str_set(&t->prompt, prompt ? prompt : "");
     t->created_at = mcode_now_epoch();
+    thread->turns_dirty = true;
     return t;
 }
 

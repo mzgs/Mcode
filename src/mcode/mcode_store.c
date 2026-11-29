@@ -15,7 +15,12 @@
 #include <string.h>
 
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
+#else
+#include <direct.h>
+#include <sys/stat.h>
+#include <windows.h>
 #endif
 
 void mcode_store_init(mcode_store *store) {
@@ -342,6 +347,271 @@ static cui_tone tone_from_json(yyjson_val *obj, const char *key, cui_tone fallba
     return fallback;
 }
 
+static bool write_json_atomic(const char *path, yyjson_mut_doc *doc) {
+    if (!path || !path[0] || !doc) return false;
+    bool ok = false;
+#ifdef _WIN32
+    char tmp[MCODE_PATH_MAX + 64];
+    int n = snprintf(tmp, sizeof tmp, "%s.tmp.%lu", path, (unsigned long)GetCurrentProcessId());
+    if (n > 0 && (size_t)n < sizeof tmp) {
+        FILE *f = fopen(tmp, "wb");
+        if (f) {
+            ok = yyjson_mut_write_fp(f, doc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL, NULL);
+            if (fclose(f) != 0) ok = false;
+            if (ok && !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                ok = false;
+            }
+            if (!ok) (void)remove(tmp);
+        }
+    }
+#else
+    char tmp[MCODE_PATH_MAX + 32];
+    int n = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+    if (n > 0 && (size_t)n < sizeof tmp) {
+        int fd = mkstemp(tmp);
+        if (fd >= 0) {
+            FILE *f = fdopen(fd, "wb");
+            if (!f) {
+                close(fd);
+                unlink(tmp);
+            } else {
+                ok = yyjson_mut_write_fp(f, doc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL, NULL);
+                if (fclose(f) != 0) ok = false;
+                if (ok && rename(tmp, path) != 0) {
+                    ok = false;
+                    unlink(tmp);
+                } else if (!ok) {
+                    unlink(tmp);
+                }
+            }
+        }
+    }
+#endif
+    return ok;
+}
+
+static bool build_threads_dir(const char *state_path, bool create, char *out, size_t cap) {
+    if (!state_path || !state_path[0] || !out || cap == 0) return false;
+    out[0] = '\0';
+    const char *slash = strrchr(state_path, '/');
+    const char *bslash = strrchr(state_path, '\\');
+    const char *sep = (bslash && (!slash || bslash > slash)) ? bslash : slash;
+    int n = 0;
+    if (sep && sep > state_path) {
+        n = snprintf(out, cap, "%.*s/threads", (int)(sep - state_path), state_path);
+    } else {
+        n = snprintf(out, cap, "threads");
+    }
+    if (n <= 0 || (size_t)n >= cap) return false;
+    if (create) {
+#ifdef _WIN32
+        (void)_mkdir(out);
+#else
+        (void)mkdir(out, 0700);
+#endif
+    }
+    return true;
+}
+
+static bool build_thread_file_path(const char *state_path, const char *thread_id,
+                                   bool create_dir, char *out, size_t cap) {
+    if (!thread_id || !thread_id[0] || !out || cap == 0) return false;
+    /* Reject path separators in thread_id */
+    for (const char *p = thread_id; *p; ++p) {
+        if (*p == '/' || *p == '\\' || *p == '.') return false;
+    }
+    char dir[MCODE_PATH_MAX];
+    if (!build_threads_dir(state_path, create_dir, dir, sizeof dir)) return false;
+    int n = snprintf(out, cap, "%s/%s.json", dir, thread_id);
+    return n > 0 && (size_t)n < cap;
+}
+
+static void load_turns_from_arr(mcode_thread *t, yyjson_val *turns) {
+    if (!t || !yyjson_is_arr(turns)) return;
+    size_t ti, tmax;
+    yyjson_val *trv;
+    yyjson_arr_foreach(turns, ti, tmax, trv) {
+        if (!yyjson_is_obj(trv)) continue;
+        mcode_turn *turn = mcode_thread_add_turn(t, jstr_or(trv, "prompt", ""));
+        if (!turn) break;
+        turn->created_at = (int64_t)jnum_or(trv, "created_at", 0);
+        turn->duration_sec = (float)jnum_or(trv, "duration_sec", 0.0);
+        turn->failed = jbool_or(trv, "failed", false);
+        turn->steered = jbool_or(trv, "steered", false);
+        turn->input_tokens = (int64_t)jnum_or(trv, "input_tokens", 0.0);
+        turn->output_tokens = (int64_t)jnum_or(trv, "output_tokens", 0.0);
+        turn->cached_tokens = (int64_t)jnum_or(trv, "cached_tokens", 0.0);
+        turn->context_tokens = (int64_t)jnum_or(trv, "context_tokens", 0.0);
+        turn->context_window = (int64_t)jnum_or(trv, "context_window", 0.0);
+        turn->cost_usd = jnum_or(trv, "cost_usd", 0.0);
+        snprintf(turn->checkpoint_tree, sizeof turn->checkpoint_tree, "%s",
+                 jstr_or(trv, "checkpoint_tree", ""));
+
+        yyjson_val *blocks = yyjson_obj_get(trv, "blocks");
+        if (yyjson_is_arr(blocks)) {
+            size_t bi, bmax;
+            yyjson_val *bv;
+            yyjson_arr_foreach(blocks, bi, bmax, bv) {
+                if (!yyjson_is_obj(bv)) continue;
+                int bk = jint_or(bv, "kind", MCODE_BLOCK_TEXT);
+                if (bk < MCODE_BLOCK_TEXT || bk > MCODE_BLOCK_NOTICE) bk = MCODE_BLOCK_TEXT;
+                mcode_block *b = mcode_turn_add_block(turn, (mcode_block_kind)bk);
+                if (!b) break;
+                mcode_str_set(&b->text, jstr_or(bv, "text", ""));
+                snprintf(b->tool_id, sizeof b->tool_id, "%s", jstr_or(bv, "tool_id", ""));
+                snprintf(b->tool_name, sizeof b->tool_name, "%s", jstr_or(bv, "tool_name", ""));
+                snprintf(b->tool_detail, sizeof b->tool_detail, "%s", jstr_or(bv, "tool_detail", ""));
+                snprintf(b->image_path, sizeof b->image_path, "%s", jstr_or(bv, "image_path", ""));
+                b->notice_tone = tone_from_json(bv, "notice_tone", CUI_TONE_NEUTRAL);
+                mcode_str_set(&b->input, jstr_or(bv, "input", ""));
+                mcode_str_set(&b->output, jstr_or(bv, "output", ""));
+                int bs = jint_or(bv, "status", CUI_TASK_DONE);
+                if (bs < CUI_TASK_PENDING || bs > CUI_TASK_SKIPPED) bs = CUI_TASK_DONE;
+                b->status = (cui_task_status)bs;
+                if (b->kind == MCODE_BLOCK_TOOL && b->status == CUI_TASK_FAILED &&
+                    mcode_tool_is_benign_probe_failure(b->tool_name,
+                                                       mcode_str_cstr(&b->input),
+                                                       mcode_str_cstr(&b->output),
+                                                       -1)) {
+                    b->status = CUI_TASK_DONE;
+                }
+                b->duration_sec = (float)jnum_or(bv, "duration_sec", 0.0);
+            }
+        }
+
+        snprintf(turn->plan_title, sizeof turn->plan_title, "%s",
+                 jstr_or(trv, "plan_title", ""));
+        yyjson_val *psteps = yyjson_obj_get(trv, "plan_steps");
+        if (yyjson_is_arr(psteps)) {
+            size_t pn = yyjson_arr_size(psteps);
+            if (pn > MCODE_MAX_PLAN_STEPS) pn = MCODE_MAX_PLAN_STEPS;
+            if (pn > 0) {
+                turn->plan_steps = calloc(pn, sizeof *turn->plan_steps);
+                if (turn->plan_steps) {
+                    size_t pi, pmax;
+                    yyjson_val *pv;
+                    int cnt = 0;
+                    yyjson_arr_foreach(psteps, pi, pmax, pv) {
+                        if (cnt >= (int)pn || !yyjson_is_obj(pv)) continue;
+                        const char *stitle = jstr_or(pv, "title", "");
+                        if (!stitle[0]) continue;
+                        snprintf(turn->plan_steps[cnt].title,
+                                 sizeof turn->plan_steps[cnt].title, "%s", stitle);
+                        snprintf(turn->plan_steps[cnt].detail,
+                                 sizeof turn->plan_steps[cnt].detail, "%s",
+                                 jstr_or(pv, "detail", ""));
+                        int ps = jint_or(pv, "status", CUI_TASK_PENDING);
+                        if (ps < CUI_TASK_PENDING || ps > CUI_TASK_SKIPPED) ps = CUI_TASK_PENDING;
+                        turn->plan_steps[cnt].status = (cui_task_status)ps;
+                        ++cnt;
+                    }
+                    turn->plan_step_count = cnt;
+                }
+            }
+        }
+    }
+}
+
+static yyjson_mut_val *serialize_turns_arr(yyjson_mut_doc *doc, const mcode_thread *t) {
+    yyjson_mut_val *turns = yyjson_mut_arr(doc);
+    for (int ti = 0; ti < t->turn_count; ++ti) {
+        const mcode_turn *tr = &t->turns[ti];
+        yyjson_mut_val *tro = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, tro, "prompt", mcode_str_cstr(&tr->prompt));
+        yyjson_mut_obj_add_sint(doc, tro, "created_at", tr->created_at);
+        yyjson_mut_obj_add_real(doc, tro, "duration_sec", tr->duration_sec);
+        yyjson_mut_obj_add_bool(doc, tro, "failed", tr->failed);
+        if (tr->steered) yyjson_mut_obj_add_bool(doc, tro, "steered", true);
+        yyjson_mut_obj_add_sint(doc, tro, "input_tokens", tr->input_tokens);
+        yyjson_mut_obj_add_sint(doc, tro, "output_tokens", tr->output_tokens);
+        if (tr->cached_tokens > 0) yyjson_mut_obj_add_sint(doc, tro, "cached_tokens", tr->cached_tokens);
+        if (tr->context_tokens > 0) yyjson_mut_obj_add_sint(doc, tro, "context_tokens", tr->context_tokens);
+        if (tr->context_window > 0) yyjson_mut_obj_add_sint(doc, tro, "context_window", tr->context_window);
+        yyjson_mut_obj_add_real(doc, tro, "cost_usd", tr->cost_usd);
+        if (tr->checkpoint_tree[0]) {
+            yyjson_mut_obj_add_str(doc, tro, "checkpoint_tree", tr->checkpoint_tree);
+        }
+
+        yyjson_mut_val *blocks = yyjson_mut_arr(doc);
+        for (int bi = 0; bi < tr->block_count; ++bi) {
+            const mcode_block *b = &tr->blocks[bi];
+            yyjson_mut_val *bo = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_int(doc, bo, "kind", (int)b->kind);
+            yyjson_mut_obj_add_str(doc, bo, "text", mcode_str_cstr(&b->text));
+            if (b->kind == MCODE_BLOCK_TOOL) {
+                yyjson_mut_obj_add_str(doc, bo, "tool_id", b->tool_id);
+                yyjson_mut_obj_add_str(doc, bo, "tool_name", b->tool_name);
+                yyjson_mut_obj_add_str(doc, bo, "tool_detail", b->tool_detail);
+                yyjson_mut_obj_add_str(doc, bo, "input", mcode_str_cstr(&b->input));
+                yyjson_mut_obj_add_str(doc, bo, "output", mcode_str_cstr(&b->output));
+                yyjson_mut_obj_add_int(doc, bo, "status", (int)b->status);
+            } else if (b->kind == MCODE_BLOCK_IMAGE && b->image_path[0]) {
+                yyjson_mut_obj_add_str(doc, bo, "image_path", b->image_path);
+            } else if (b->kind == MCODE_BLOCK_NOTICE) {
+                yyjson_mut_obj_add_str(doc, bo, "notice_tone", tone_to_str(b->notice_tone));
+            }
+            yyjson_mut_obj_add_real(doc, bo, "duration_sec", b->duration_sec);
+            yyjson_mut_arr_append(blocks, bo);
+        }
+        yyjson_mut_obj_add_val(doc, tro, "blocks", blocks);
+        if (tr->plan_step_count > 0 && tr->plan_steps) {
+            if (tr->plan_title[0]) {
+                yyjson_mut_obj_add_str(doc, tro, "plan_title", tr->plan_title);
+            }
+            yyjson_mut_val *parr = yyjson_mut_arr(doc);
+            for (int pi = 0; pi < tr->plan_step_count; ++pi) {
+                yyjson_mut_val *po = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_str(doc, po, "title", tr->plan_steps[pi].title);
+                if (tr->plan_steps[pi].detail[0]) {
+                    yyjson_mut_obj_add_str(doc, po, "detail", tr->plan_steps[pi].detail);
+                }
+                yyjson_mut_obj_add_int(doc, po, "status", (int)tr->plan_steps[pi].status);
+                yyjson_mut_arr_append(parr, po);
+            }
+            yyjson_mut_obj_add_val(doc, tro, "plan_steps", parr);
+        }
+        yyjson_mut_arr_append(turns, tro);
+    }
+    return turns;
+}
+
+static bool save_thread_turns_file(const char *state_path, const mcode_thread *t) {
+    char tpath[MCODE_PATH_MAX];
+    if (!build_thread_file_path(state_path, t->id, true, tpath, sizeof tpath)) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_int(doc, root, "version", 1);
+    yyjson_mut_obj_add_str(doc, root, "id", t->id);
+    yyjson_mut_obj_add_val(doc, root, "turns", serialize_turns_arr(doc, t));
+    bool ok = write_json_atomic(tpath, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+static void load_thread_turns_file(const char *state_path, mcode_thread *t) {
+    char tpath[MCODE_PATH_MAX];
+    if (!build_thread_file_path(state_path, t->id, false, tpath, sizeof tpath)) return;
+    FILE *f = fopen(tpath, "rb");
+    if (!f) return;
+    yyjson_doc *doc = yyjson_read_fp(f, YYJSON_READ_ALLOW_BOM, NULL, NULL);
+    fclose(f);
+    if (!doc) return;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (yyjson_is_obj(root)) {
+        load_turns_from_arr(t, yyjson_obj_get(root, "turns"));
+    }
+    yyjson_doc_free(doc);
+}
+
+void mcode_store_delete_thread_file(const char *state_path, const char *thread_id) {
+    char tpath[MCODE_PATH_MAX];
+    if (build_thread_file_path(state_path, thread_id, false, tpath, sizeof tpath)) {
+        (void)remove(tpath);
+    }
+}
+
 bool mcode_store_load(mcode_store *store, const char *path) {
     if (!store || !path || !path[0]) return false;
     FILE *f = fopen(path, "rb");
@@ -410,6 +680,11 @@ bool mcode_store_load(mcode_store *store, const char *path) {
             snprintf(p->remote_url, sizeof p->remote_url, "%s", jstr_or(pv, "remote_url", ""));
             p->is_git_repo = jbool_or(pv, "is_git_repo", false);
             p->collapsed = jbool_or(pv, "collapsed", false);
+            snprintf(p->custom_instructions, sizeof p->custom_instructions, "%s",
+                     jstr_or(pv, "custom_instructions", ""));
+            snprintf(p->env_vars, sizeof p->env_vars, "%s", jstr_or(pv, "env_vars", ""));
+            snprintf(p->mcp_config_path, sizeof p->mcp_config_path, "%s",
+                     jstr_or(pv, "mcp_config_path", ""));
 
             yyjson_val *acts = yyjson_obj_get(pv, "actions");
             if (yyjson_is_arr(acts)) {
@@ -473,6 +748,9 @@ bool mcode_store_load(mcode_store *store, const char *path) {
             }
             mcode_normalize_path(t->workdir, sizeof t->workdir, jstr_or(tv, "workdir", ""));
             snprintf(t->branch, sizeof t->branch, "%s", jstr_or(tv, "branch", ""));
+            t->is_worktree = jbool_or(tv, "is_worktree", false);
+            mcode_normalize_path(t->worktree_base, sizeof t->worktree_base,
+                                 jstr_or(tv, "worktree_base", ""));
             snprintf(t->session_id, sizeof t->session_id, "%s", jstr_or(tv, "session_id", ""));
             int st = jint_or(tv, "state", MCODE_THREAD_ACTIVE);
             if (st < MCODE_THREAD_ACTIVE || st > MCODE_THREAD_SETTLED) st = MCODE_THREAD_ACTIVE;
@@ -495,86 +773,12 @@ bool mcode_store_load(mcode_store *store, const char *path) {
 
             yyjson_val *turns = yyjson_obj_get(tv, "turns");
             if (yyjson_is_arr(turns)) {
-                size_t ti, tmax;
-                yyjson_val *trv;
-                yyjson_arr_foreach(turns, ti, tmax, trv) {
-                    if (!yyjson_is_obj(trv)) continue;
-                    mcode_turn *turn = mcode_thread_add_turn(t, jstr_or(trv, "prompt", ""));
-                    if (!turn) break;
-                    turn->created_at = (int64_t)jnum_or(trv, "created_at", 0);
-                    turn->duration_sec = (float)jnum_or(trv, "duration_sec", 0.0);
-                    turn->failed = jbool_or(trv, "failed", false);
-                    turn->steered = jbool_or(trv, "steered", false);
-                    turn->input_tokens = (int64_t)jnum_or(trv, "input_tokens", 0.0);
-                    turn->output_tokens = (int64_t)jnum_or(trv, "output_tokens", 0.0);
-                    turn->cached_tokens = (int64_t)jnum_or(trv, "cached_tokens", 0.0);
-                    turn->context_tokens = (int64_t)jnum_or(trv, "context_tokens", 0.0);
-                    turn->context_window = (int64_t)jnum_or(trv, "context_window", 0.0);
-                    turn->cost_usd = jnum_or(trv, "cost_usd", 0.0);
-
-                    yyjson_val *blocks = yyjson_obj_get(trv, "blocks");
-                    if (yyjson_is_arr(blocks)) {
-                        size_t bi, bmax;
-                        yyjson_val *bv;
-                        yyjson_arr_foreach(blocks, bi, bmax, bv) {
-                            if (!yyjson_is_obj(bv)) continue;
-                            int bk = jint_or(bv, "kind", MCODE_BLOCK_TEXT);
-                            if (bk < MCODE_BLOCK_TEXT || bk > MCODE_BLOCK_NOTICE) bk = MCODE_BLOCK_TEXT;
-                            mcode_block *b = mcode_turn_add_block(turn, (mcode_block_kind)bk);
-                            if (!b) break;
-                            mcode_str_set(&b->text, jstr_or(bv, "text", ""));
-                            snprintf(b->tool_id, sizeof b->tool_id, "%s", jstr_or(bv, "tool_id", ""));
-                            snprintf(b->tool_name, sizeof b->tool_name, "%s", jstr_or(bv, "tool_name", ""));
-                            snprintf(b->tool_detail, sizeof b->tool_detail, "%s", jstr_or(bv, "tool_detail", ""));
-                            snprintf(b->image_path, sizeof b->image_path, "%s", jstr_or(bv, "image_path", ""));
-                            b->notice_tone = tone_from_json(bv, "notice_tone", CUI_TONE_NEUTRAL);
-                            mcode_str_set(&b->input, jstr_or(bv, "input", ""));
-                            mcode_str_set(&b->output, jstr_or(bv, "output", ""));
-                            int bs = jint_or(bv, "status", CUI_TASK_DONE);
-                            if (bs < CUI_TASK_PENDING || bs > CUI_TASK_SKIPPED) bs = CUI_TASK_DONE;
-                            b->status = (cui_task_status)bs;
-                            if (b->kind == MCODE_BLOCK_TOOL && b->status == CUI_TASK_FAILED &&
-                                mcode_tool_is_benign_probe_failure(b->tool_name,
-                                                                   mcode_str_cstr(&b->input),
-                                                                   mcode_str_cstr(&b->output),
-                                                                   -1)) {
-                                b->status = CUI_TASK_DONE;
-                            }
-                            b->duration_sec = (float)jnum_or(bv, "duration_sec", 0.0);
-                        }
-                    }
-
-                    snprintf(turn->plan_title, sizeof turn->plan_title, "%s",
-                             jstr_or(trv, "plan_title", ""));
-                    yyjson_val *psteps = yyjson_obj_get(trv, "plan_steps");
-                    if (yyjson_is_arr(psteps)) {
-                        size_t pn = yyjson_arr_size(psteps);
-                        if (pn > MCODE_MAX_PLAN_STEPS) pn = MCODE_MAX_PLAN_STEPS;
-                        if (pn > 0) {
-                            turn->plan_steps = calloc(pn, sizeof *turn->plan_steps);
-                            if (turn->plan_steps) {
-                                size_t pi, pmax;
-                                yyjson_val *pv;
-                                int cnt = 0;
-                                yyjson_arr_foreach(psteps, pi, pmax, pv) {
-                                    if (cnt >= (int)pn || !yyjson_is_obj(pv)) continue;
-                                    const char *stitle = jstr_or(pv, "title", "");
-                                    if (!stitle[0]) continue;
-                                    snprintf(turn->plan_steps[cnt].title,
-                                             sizeof turn->plan_steps[cnt].title, "%s", stitle);
-                                    snprintf(turn->plan_steps[cnt].detail,
-                                             sizeof turn->plan_steps[cnt].detail, "%s",
-                                             jstr_or(pv, "detail", ""));
-                                    int ps = jint_or(pv, "status", CUI_TASK_PENDING);
-                                    if (ps < CUI_TASK_PENDING || ps > CUI_TASK_SKIPPED) ps = CUI_TASK_PENDING;
-                                    turn->plan_steps[cnt].status = (cui_task_status)ps;
-                                    ++cnt;
-                                }
-                                turn->plan_step_count = cnt;
-                            }
-                        }
-                    }
-                }
+                /* Legacy v1 inline turns: load and mark dirty to migrate to per-thread file. */
+                load_turns_from_arr(t, turns);
+                t->turns_dirty = true;
+            } else {
+                load_thread_turns_file(path, t);
+                t->turns_dirty = false;
             }
 
             yyjson_val *qmsgs = yyjson_obj_get(tv, "queued_messages");
@@ -604,7 +808,7 @@ bool mcode_store_load(mcode_store *store, const char *path) {
     return true;
 }
 
-bool mcode_store_save(const mcode_store *store, const char *path) {
+bool mcode_store_save(mcode_store *store, const char *path) {
     if (!store || !path || !path[0]) return false;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) return false;
@@ -628,7 +832,7 @@ bool mcode_store_save(const mcode_store *store, const char *path) {
         }
     }
 
-    yyjson_mut_obj_add_int(doc, root, "version", 1);
+    yyjson_mut_obj_add_int(doc, root, "version", 2);
     yyjson_mut_obj_add_str(doc, root, "selected_project_id", store->selected_project_id);
     yyjson_mut_obj_add_str(doc, root, "selected_thread_id", saved_sel_id);
     if (store->default_project_dir[0]) {
@@ -660,6 +864,15 @@ bool mcode_store_save(const mcode_store *store, const char *path) {
         yyjson_mut_obj_add_str(doc, po, "remote_url", p->remote_url);
         yyjson_mut_obj_add_bool(doc, po, "is_git_repo", p->is_git_repo);
         yyjson_mut_obj_add_bool(doc, po, "collapsed", p->collapsed);
+        if (p->custom_instructions[0]) {
+            yyjson_mut_obj_add_str(doc, po, "custom_instructions", p->custom_instructions);
+        }
+        if (p->env_vars[0]) {
+            yyjson_mut_obj_add_str(doc, po, "env_vars", p->env_vars);
+        }
+        if (p->mcp_config_path[0]) {
+            yyjson_mut_obj_add_str(doc, po, "mcp_config_path", p->mcp_config_path);
+        }
 
         yyjson_mut_val *acts = yyjson_mut_arr(doc);
         for (int j = 0; j < p->action_count; ++j) {
@@ -675,8 +888,25 @@ bool mcode_store_save(const mcode_store *store, const char *path) {
 
     yyjson_mut_val *threads = yyjson_mut_arr(doc);
     for (int i = 0; i < store->thread_count; ++i) {
-        const mcode_thread *t = &store->threads[i];
+        mcode_thread *t = &store->threads[i];
         if (t->is_draft) continue;
+
+        /* Persist turns into per-thread file only when dirty or missing on disk. */
+        bool need_thread_file = t->turns_dirty;
+        if (!need_thread_file && t->turn_count > 0) {
+            char tpath[MCODE_PATH_MAX];
+            struct stat st;
+            if (build_thread_file_path(path, t->id, false, tpath, sizeof tpath) &&
+                stat(tpath, &st) != 0) {
+                need_thread_file = true;
+            }
+        }
+        if (need_thread_file) {
+            if (save_thread_turns_file(path, t)) {
+                t->turns_dirty = false;
+            }
+        }
+
         yyjson_mut_val *to = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_str(doc, to, "id", t->id);
         yyjson_mut_obj_add_str(doc, to, "project_id", t->project_id);
@@ -699,6 +929,12 @@ bool mcode_store_save(const mcode_store *store, const char *path) {
         yyjson_mut_obj_add_str(doc, to, "permission_mode", pm_str);
         yyjson_mut_obj_add_str(doc, to, "workdir", t->workdir);
         yyjson_mut_obj_add_str(doc, to, "branch", t->branch);
+        if (t->is_worktree) {
+            yyjson_mut_obj_add_bool(doc, to, "is_worktree", true);
+            if (t->worktree_base[0]) {
+                yyjson_mut_obj_add_str(doc, to, "worktree_base", t->worktree_base);
+            }
+        }
         yyjson_mut_obj_add_str(doc, to, "session_id", t->session_id);
         yyjson_mut_obj_add_int(doc, to, "state", (int)t->state);
         yyjson_mut_obj_add_sint(doc, to, "created_at", t->created_at);
@@ -709,72 +945,6 @@ bool mcode_store_save(const mcode_store *store, const char *path) {
                 yyjson_mut_obj_add_bool(doc, to, "scroll_at_bottom", true);
             }
         }
-
-        yyjson_mut_val *turns = yyjson_mut_arr(doc);
-        for (int ti = 0; ti < t->turn_count; ++ti) {
-            const mcode_turn *tr = &t->turns[ti];
-            yyjson_mut_val *tro = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_str(doc, tro, "prompt", mcode_str_cstr(&tr->prompt));
-            yyjson_mut_obj_add_sint(doc, tro, "created_at", tr->created_at);
-            yyjson_mut_obj_add_real(doc, tro, "duration_sec", tr->duration_sec);
-            yyjson_mut_obj_add_bool(doc, tro, "failed", tr->failed);
-            if (tr->steered) {
-                yyjson_mut_obj_add_bool(doc, tro, "steered", true);
-            }
-            yyjson_mut_obj_add_sint(doc, tro, "input_tokens", tr->input_tokens);
-            yyjson_mut_obj_add_sint(doc, tro, "output_tokens", tr->output_tokens);
-            if (tr->cached_tokens > 0) {
-                yyjson_mut_obj_add_sint(doc, tro, "cached_tokens", tr->cached_tokens);
-            }
-            if (tr->context_tokens > 0) {
-                yyjson_mut_obj_add_sint(doc, tro, "context_tokens", tr->context_tokens);
-            }
-            if (tr->context_window > 0) {
-                yyjson_mut_obj_add_sint(doc, tro, "context_window", tr->context_window);
-            }
-            yyjson_mut_obj_add_real(doc, tro, "cost_usd", tr->cost_usd);
-
-            yyjson_mut_val *blocks = yyjson_mut_arr(doc);
-            for (int bi = 0; bi < tr->block_count; ++bi) {
-                const mcode_block *b = &tr->blocks[bi];
-                yyjson_mut_val *bo = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_int(doc, bo, "kind", (int)b->kind);
-                yyjson_mut_obj_add_str(doc, bo, "text", mcode_str_cstr(&b->text));
-                if (b->kind == MCODE_BLOCK_TOOL) {
-                    yyjson_mut_obj_add_str(doc, bo, "tool_id", b->tool_id);
-                    yyjson_mut_obj_add_str(doc, bo, "tool_name", b->tool_name);
-                    yyjson_mut_obj_add_str(doc, bo, "tool_detail", b->tool_detail);
-                    yyjson_mut_obj_add_str(doc, bo, "input", mcode_str_cstr(&b->input));
-                    yyjson_mut_obj_add_str(doc, bo, "output", mcode_str_cstr(&b->output));
-                    yyjson_mut_obj_add_int(doc, bo, "status", (int)b->status);
-                } else if (b->kind == MCODE_BLOCK_IMAGE && b->image_path[0]) {
-                    yyjson_mut_obj_add_str(doc, bo, "image_path", b->image_path);
-                } else if (b->kind == MCODE_BLOCK_NOTICE) {
-                    yyjson_mut_obj_add_str(doc, bo, "notice_tone", tone_to_str(b->notice_tone));
-                }
-                yyjson_mut_obj_add_real(doc, bo, "duration_sec", b->duration_sec);
-                yyjson_mut_arr_append(blocks, bo);
-            }
-            yyjson_mut_obj_add_val(doc, tro, "blocks", blocks);
-            if (tr->plan_step_count > 0 && tr->plan_steps) {
-                if (tr->plan_title[0]) {
-                    yyjson_mut_obj_add_str(doc, tro, "plan_title", tr->plan_title);
-                }
-                yyjson_mut_val *parr = yyjson_mut_arr(doc);
-                for (int pi = 0; pi < tr->plan_step_count; ++pi) {
-                    yyjson_mut_val *po = yyjson_mut_obj(doc);
-                    yyjson_mut_obj_add_str(doc, po, "title", tr->plan_steps[pi].title);
-                    if (tr->plan_steps[pi].detail[0]) {
-                        yyjson_mut_obj_add_str(doc, po, "detail", tr->plan_steps[pi].detail);
-                    }
-                    yyjson_mut_obj_add_int(doc, po, "status", (int)tr->plan_steps[pi].status);
-                    yyjson_mut_arr_append(parr, po);
-                }
-                yyjson_mut_obj_add_val(doc, tro, "plan_steps", parr);
-            }
-            yyjson_mut_arr_append(turns, tro);
-        }
-        yyjson_mut_obj_add_val(doc, to, "turns", turns);
         if (t->queued_count > 0) {
             yyjson_mut_val *qarr = yyjson_mut_arr(doc);
             for (int qi = 0; qi < t->queued_count; ++qi) {
@@ -791,37 +961,149 @@ bool mcode_store_save(const mcode_store *store, const char *path) {
     }
     yyjson_mut_obj_add_val(doc, root, "threads", threads);
 
-    bool ok = false;
-#ifdef _WIN32
-    FILE *f = fopen(path, "wb");
-    if (f) {
-        ok = yyjson_mut_write_fp(f, doc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL, NULL);
-        if (fclose(f) != 0) ok = false;
-    }
-#else
-    char tmp[MCODE_PATH_MAX + 32];
-    int n = snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
-    if (n > 0 && (size_t)n < sizeof tmp) {
-        int fd = mkstemp(tmp);
-        if (fd >= 0) {
-            FILE *f = fdopen(fd, "wb");
-            if (!f) {
-                close(fd);
-                unlink(tmp);
-            } else {
-                ok = yyjson_mut_write_fp(f, doc, YYJSON_WRITE_PRETTY_TWO_SPACES, NULL, NULL);
-                if (fclose(f) != 0) ok = false;
-                if (ok && rename(tmp, path) != 0) {
-                    ok = false;
-                    unlink(tmp);
-                } else if (!ok) {
-                    unlink(tmp);
-                }
-            }
-        }
-    }
-#endif
+    bool ok = write_json_atomic(path, doc);
     yyjson_mut_doc_free(doc);
     if (!ok) app_log_error("Could not save Mcode state to %s", path);
     return ok;
+}
+
+mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *src,
+                                      int max_turns, const char *title_override) {
+    if (!store || !src) return NULL;
+    /* Snapshot metadata before mcode_store_add_thread may realloc store->threads. */
+    mcode_thread meta = *src;
+    int copy_turns = src->turn_count;
+    if (max_turns >= 0 && max_turns < copy_turns) copy_turns = max_turns;
+
+    char title[MCODE_NAME_MAX];
+    if (title_override && title_override[0]) snprintf(title, sizeof title, "%s", title_override);
+    else snprintf(title, sizeof title, "%.140s (Fork)", meta.title[0] ? meta.title : "Thread");
+
+    const mcode_project *proj = mcode_store_find_project(store, meta.project_id);
+    mcode_thread *dst = mcode_store_add_thread(store, proj, title, meta.agent, meta.model,
+                                               meta.auto_approve, meta.workdir, meta.branch);
+    if (!dst) return NULL;
+    snprintf(dst->project_id, sizeof dst->project_id, "%s", meta.project_id);
+    snprintf(dst->reasoning_effort, sizeof dst->reasoning_effort, "%s", meta.reasoning_effort);
+    dst->speed_mode = meta.speed_mode;
+    dst->perm_mode = meta.perm_mode;
+    dst->is_worktree = meta.is_worktree;
+    snprintf(dst->worktree_base, sizeof dst->worktree_base, "%s", meta.worktree_base);
+    dst->session_id[0] = '\0'; /* Fork starts a clean provider session with copied transcript */
+
+    const mcode_thread *re_src = mcode_store_find_thread(store, meta.id);
+    if (re_src) {
+        for (int ti = 0; ti < copy_turns && ti < re_src->turn_count; ++ti) {
+            const mcode_turn *st = &re_src->turns[ti];
+            mcode_turn *dt = mcode_thread_add_turn(dst, mcode_str_cstr(&st->prompt));
+            if (!dt) break;
+            dt->created_at = st->created_at;
+            dt->duration_sec = st->duration_sec;
+            dt->failed = st->failed;
+            dt->steered = st->steered;
+            dt->input_tokens = st->input_tokens;
+            dt->output_tokens = st->output_tokens;
+            dt->cached_tokens = st->cached_tokens;
+            dt->context_tokens = st->context_tokens;
+            dt->context_window = st->context_window;
+            dt->cost_usd = st->cost_usd;
+            snprintf(dt->checkpoint_tree, sizeof dt->checkpoint_tree, "%s", st->checkpoint_tree);
+            snprintf(dt->plan_title, sizeof dt->plan_title, "%s", st->plan_title);
+            if (st->plan_step_count > 0 && st->plan_steps) {
+                dt->plan_steps = calloc((size_t)st->plan_step_count, sizeof *dt->plan_steps);
+                if (dt->plan_steps) {
+                    memcpy(dt->plan_steps, st->plan_steps,
+                           (size_t)st->plan_step_count * sizeof *dt->plan_steps);
+                    dt->plan_step_count = st->plan_step_count;
+                }
+            }
+            for (int bi = 0; bi < st->block_count; ++bi) {
+                const mcode_block *sb = &st->blocks[bi];
+                mcode_block *db = mcode_turn_add_block(dt, sb->kind);
+                if (!db) break;
+                mcode_str_set(&db->text, mcode_str_cstr(&sb->text));
+                snprintf(db->tool_id, sizeof db->tool_id, "%s", sb->tool_id);
+                snprintf(db->tool_name, sizeof db->tool_name, "%s", sb->tool_name);
+                snprintf(db->tool_detail, sizeof db->tool_detail, "%s", sb->tool_detail);
+                mcode_str_set(&db->input, mcode_str_cstr(&sb->input));
+                mcode_str_set(&db->output, mcode_str_cstr(&sb->output));
+                db->status = sb->status;
+                snprintf(db->image_path, sizeof db->image_path, "%s", sb->image_path);
+                db->notice_tone = sb->notice_tone;
+                db->duration_sec = sb->duration_sec;
+            }
+        }
+    }
+    dst->turns_dirty = true;
+    return dst;
+}
+
+bool mcode_store_truncate_turns(mcode_thread *thread, int keep_turns) {
+    if (!thread || keep_turns < 0 || keep_turns > thread->turn_count) return false;
+    for (int i = keep_turns; i < thread->turn_count; ++i) mcode_turn_free(&thread->turns[i]);
+    thread->turn_count = keep_turns;
+    thread->session_id[0] = '\0'; /* Reset CLI session since transcript diverged */
+    thread->turns_dirty = true;
+    thread->updated_at = mcode_now_epoch();
+    return true;
+}
+
+char *mcode_store_export_thread_markdown(const mcode_thread *thread, const mcode_project *proj) {
+    if (!thread) return NULL;
+    mcode_str md;
+    mcode_str_init(&md);
+    char hdr[512];
+    snprintf(hdr, sizeof hdr, "# %s\n\n- **Agent:** %s%s%s%s\n- **Project:** %s\n- **Branch:** %s\n\n---\n\n",
+             thread->title[0] ? thread->title : "Untitled Thread",
+             mcode_agent_label(thread->agent),
+             thread->model[0] ? " (`" : "", thread->model, thread->model[0] ? "`)" : "",
+             proj ? proj->name : (thread->workdir[0] ? thread->workdir : "None"),
+             thread->branch[0] ? thread->branch : "HEAD");
+    mcode_str_append_cstr(&md, hdr);
+
+    for (int ti = 0; ti < thread->turn_count; ++ti) {
+        const mcode_turn *tr = &thread->turns[ti];
+        mcode_str_append_cstr(&md, "## User\n\n");
+        mcode_str_append_cstr(&md, mcode_str_cstr(&tr->prompt));
+        mcode_str_append_cstr(&md, "\n\n## Assistant\n\n");
+
+        for (int bi = 0; bi < tr->block_count; ++bi) {
+            const mcode_block *b = &tr->blocks[bi];
+            if (b->kind == MCODE_BLOCK_TEXT || b->kind == MCODE_BLOCK_PLAN) {
+                const char *txt = mcode_str_cstr(&b->text);
+                if (txt[0]) {
+                    if (b->kind == MCODE_BLOCK_PLAN) mcode_str_append_cstr(&md, "### Proposed Plan\n\n");
+                    mcode_str_append_cstr(&md, txt);
+                    mcode_str_append_cstr(&md, "\n\n");
+                }
+            } else if (b->kind == MCODE_BLOCK_TOOL) {
+                char tline[512];
+                snprintf(tline, sizeof tline, "- Tool `%s`%s%s\n",
+                         b->tool_name[0] ? b->tool_name : "tool",
+                         b->tool_detail[0] ? ": " : "", b->tool_detail);
+                mcode_str_append_cstr(&md, tline);
+            } else if (b->kind == MCODE_BLOCK_ERROR || b->kind == MCODE_BLOCK_STEER) {
+                mcode_str_append_cstr(&md, b->kind == MCODE_BLOCK_ERROR ? "> **Error:** " : "> **Steered:** ");
+                mcode_str_append_cstr(&md, mcode_str_cstr(&b->text));
+                mcode_str_append_cstr(&md, "\n\n");
+            }
+        }
+        if (tr->plan_step_count > 0 && tr->plan_steps) {
+            mcode_str_append_cstr(&md, "### Plan Steps\n\n");
+            for (int pi = 0; pi < tr->plan_step_count; ++pi) {
+                char sline[320];
+                snprintf(sline, sizeof sline, "- %s %s\n",
+                         tr->plan_steps[pi].status == CUI_TASK_DONE ? "[x]" : "[ ]",
+                         tr->plan_steps[pi].title);
+                mcode_str_append_cstr(&md, sline);
+            }
+            mcode_str_append_cstr(&md, "\n");
+        }
+        mcode_str_append_cstr(&md, "---\n\n");
+    }
+
+    char *out = md.data ? md.data : strdup("");
+    md.data = NULL;
+    mcode_str_free(&md);
+    return out;
 }

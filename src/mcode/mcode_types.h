@@ -47,6 +47,9 @@ typedef struct {
     bool collapsed;
     mcode_quick_action actions[MCODE_MAX_QUICK_ACTIONS];
     int action_count;
+    char custom_instructions[2048];
+    char env_vars[2048];
+    char mcp_config_path[MCODE_PATH_MAX];
 } mcode_project;
 
 typedef enum {
@@ -121,6 +124,9 @@ typedef struct {
     mcode_plan_step *plan_steps;
     int plan_step_count;
     char plan_title[160];
+
+    /* Optional Git tree hash captured before this turn for file checkpoint/rewind */
+    char checkpoint_tree[64];
 } mcode_turn;
 
 enum {
@@ -186,6 +192,7 @@ typedef struct {
     bool untracked;
     bool staged;
     bool unstaged;
+    bool conflicted;
 } mcode_diff_file;
 
 typedef enum {
@@ -269,6 +276,8 @@ typedef struct {
     bool auto_approve;
     char workdir[MCODE_PATH_MAX];
     char branch[MCODE_BRANCH_MAX];
+    bool is_worktree;
+    char worktree_base[MCODE_PATH_MAX];
     char session_id[MCODE_SESSION_MAX];
     mcode_thread_state state;
     int64_t created_at;
@@ -277,6 +286,7 @@ typedef struct {
     mcode_turn *turns;
     int turn_count;
     int turn_cap;
+    bool turns_dirty;
 
     /* Queued follow-up messages (FIFO, persisted) */
     mcode_queued_msg *queued_msgs;

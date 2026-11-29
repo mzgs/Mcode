@@ -109,7 +109,7 @@ elseif(WIN32)
     target_link_libraries(app_platform PRIVATE advapi32 user32 winhttp shell32 ole32 windowscodecs)
 else()
     add_library(app_platform STATIC src/platform/platform_x11.c)
-    target_link_libraries(app_platform PRIVATE cui::cui)
+    target_link_libraries(app_platform PRIVATE cui::cui ${CMAKE_DL_LIBS})
 endif()
 target_include_directories(app_platform PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/platform")
 target_link_libraries(app_platform PRIVATE app_common)
@@ -243,6 +243,31 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(mcode_tests tests/mcode_tests.c)
+    target_link_libraries(mcode_tests PRIVATE app_mcode app_chrome app_common)
+    add_test(NAME mcode_tests COMMAND mcode_tests)
+    set_tests_properties(mcode_tests PROPERTIES TIMEOUT 60)
+
+    add_executable(ui_tests tests/ui_tests.c)
+    target_link_libraries(ui_tests PRIVATE app_mcode app_chrome app_common)
+    add_test(NAME ui_tests COMMAND ui_tests)
+    set_tests_properties(ui_tests PROPERTIES TIMEOUT 60)
+
+    add_executable(settings_tests tests/settings_tests.c)
+    target_link_libraries(settings_tests PRIVATE app_settings app_common)
+    add_test(NAME settings_tests COMMAND settings_tests)
+    set_tests_properties(settings_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(updater_tests tests/updater_tests.c)
+    target_link_libraries(updater_tests PRIVATE app_chrome app_common)
+    add_test(NAME updater_tests COMMAND updater_tests)
+    set_tests_properties(updater_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(log_tests tests/log_tests.c)
+    target_link_libraries(log_tests PRIVATE app_log app_common)
+    add_test(NAME log_tests COMMAND log_tests)
+    set_tests_properties(log_tests PROPERTIES TIMEOUT 15)
+
     add_test(NAME window_smoke COMMAND ${CMAKE_COMMAND} -E env
         "CUI_SCREENSHOT=${CMAKE_CURRENT_BINARY_DIR}/window-smoke.png"
         CUI_SCREENSHOT_FRAMES=1

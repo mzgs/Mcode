@@ -298,7 +298,7 @@ typedef struct mcode_cli_check_job {
     char cached_latest_tag[64];
     char cached_release_url[512];
 
-    pthread_t thread;
+    mcode_thread_handle thread;
     bool thread_started;
 
     /* Guarded by owner->mu */
@@ -311,9 +311,9 @@ typedef struct mcode_cli_check_job {
 static bool check_should_abort(void *user) {
     mcode_cli_updates *u = (mcode_cli_updates *)user;
     if (!u) return true;
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     bool ab = u->abort_requested;
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
     return ab;
 }
 
@@ -321,11 +321,11 @@ static void on_ver_proc_bytes(const char *data, size_t len, bool is_stderr, void
     (void)is_stderr;
     mcode_cli_check_job *job = (mcode_cli_check_job *)user;
     if (!job || !job->owner || !data || len == 0) return;
-    pthread_mutex_lock(&job->owner->mu);
+    mcode_mutex_lock(&job->owner->mu);
     if (job->ver_buf.len < 4096) {
         mcode_str_append(&job->ver_buf, data, len);
     }
-    pthread_mutex_unlock(&job->owner->mu);
+    mcode_mutex_unlock(&job->owner->mu);
 }
 
 static void on_ver_proc_exit(int exit_code, bool killed, void *user) {
@@ -333,9 +333,9 @@ static void on_ver_proc_exit(int exit_code, bool killed, void *user) {
     (void)killed;
     mcode_cli_check_job *job = (mcode_cli_check_job *)user;
     if (!job || !job->owner) return;
-    pthread_mutex_lock(&job->owner->mu);
+    mcode_mutex_lock(&job->owner->mu);
     job->ver_proc_done = true;
-    pthread_mutex_unlock(&job->owner->mu);
+    mcode_mutex_unlock(&job->owner->mu);
 }
 
 static bool run_version_probe(mcode_cli_check_job *job, char *ver_out, size_t ver_cap) {
@@ -344,10 +344,10 @@ static bool run_version_probe(mcode_cli_check_job *job, char *ver_out, size_t ve
     if (check_should_abort(u)) return false;
 
     const char *argv[] = { job->bin_path, "--version", NULL };
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     job->ver_proc_done = false;
     mcode_str_clear(&job->ver_buf);
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
 
     mcode_proc *proc = mcode_proc_spawn(&(mcode_proc_desc){
         .argv = argv,
@@ -360,10 +360,10 @@ static bool run_version_probe(mcode_cli_check_job *job, char *ver_out, size_t ve
     });
     if (!proc) return false;
 
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     job->ver_proc = proc;
     bool aborted = u->abort_requested;
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
     if (aborted) {
         mcode_proc_kill(proc);
     }
@@ -371,10 +371,10 @@ static bool run_version_probe(mcode_cli_check_job *job, char *ver_out, size_t ve
     double started = mcode_now_mono();
     bool timed_out = false;
     for (;;) {
-        pthread_mutex_lock(&u->mu);
+        mcode_mutex_lock(&u->mu);
         bool done = job->ver_proc_done;
         bool ab = u->abort_requested;
-        pthread_mutex_unlock(&u->mu);
+        mcode_mutex_unlock(&u->mu);
         if (done) break;
         if (ab) {
             mcode_proc_kill(proc);
@@ -387,20 +387,20 @@ static bool run_version_probe(mcode_cli_check_job *job, char *ver_out, size_t ve
         sleep_short_ms(15);
     }
 
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     job->ver_proc = NULL;
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
 
     mcode_proc_destroy_timeout(proc, 0);
 
     if (check_should_abort(u) || timed_out) return false;
 
     char raw[512] = "";
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     if (job->ver_buf.len > 0) {
         snprintf(raw, sizeof raw, "%s", mcode_str_cstr(&job->ver_buf));
     }
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
 
     return mcode_cli_extract_version(raw, ver_out, ver_cap);
 }
@@ -461,7 +461,7 @@ static void *check_worker_main(void *arg) {
         }
     }
 
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     if (!u->abort_requested) {
         mcode_cli_update_info *info = &u->items[ag];
         info->checking = false;
@@ -539,14 +539,14 @@ static void *check_worker_main(void *arg) {
         u->dirty = true;
     }
     job->finished = true;
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
     return NULL;
 }
 
 static void check_job_destroy(mcode_cli_check_job *job) {
     if (!job) return;
     if (job->thread_started) {
-        (void)pthread_join(job->thread, NULL);
+        mcode_thread_join(job->thread);
         job->thread_started = false;
     }
     mcode_str_free(&job->ver_buf);
@@ -599,24 +599,24 @@ static void on_install_bytes(const char *data, size_t len, bool is_stderr, void 
     extract_last_nonempty_line(data, len, line, sizeof line);
     if (!line[0]) return;
 
-    pthread_mutex_lock(&job->owner->mu);
+    mcode_mutex_lock(&job->owner->mu);
     snprintf(job->last_line, sizeof job->last_line, "%s", line);
     snprintf(job->owner->items[job->agent].status_line,
              sizeof job->owner->items[job->agent].status_line, "%s", line);
     job->owner->dirty = true;
-    pthread_mutex_unlock(&job->owner->mu);
+    mcode_mutex_unlock(&job->owner->mu);
 }
 
 static void on_install_exit(int exit_code, bool killed, void *user) {
     mcode_cli_install_job *job = (mcode_cli_install_job *)user;
     if (!job || !job->owner) return;
 
-    pthread_mutex_lock(&job->owner->mu);
+    mcode_mutex_lock(&job->owner->mu);
     job->exit_code = exit_code;
     job->killed = killed;
     job->finished = true;
     job->owner->dirty = true;
-    pthread_mutex_unlock(&job->owner->mu);
+    mcode_mutex_unlock(&job->owner->mu);
 }
 
 static void install_job_destroy(mcode_cli_install_job *job, int grace_ms) {
@@ -633,7 +633,7 @@ static void install_job_destroy(mcode_cli_install_job *job, int grace_ms) {
 void mcode_cli_updates_init(mcode_cli_updates *u) {
     if (!u) return;
     memset(u, 0, sizeof *u);
-    pthread_mutex_init(&u->mu, NULL);
+    mcode_mutex_init(&u->mu);
     u->initialized = true;
 }
 
@@ -642,7 +642,7 @@ void mcode_cli_updates_begin_shutdown(mcode_cli_updates *u) {
     mcode_proc *procs_to_kill[APP_AGENT_COUNT * 2];
     int kill_count = 0;
 
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     u->abort_requested = true;
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         if (u->check_jobs[i] && u->check_jobs[i]->ver_proc) {
@@ -652,7 +652,7 @@ void mcode_cli_updates_begin_shutdown(mcode_cli_updates *u) {
             procs_to_kill[kill_count++] = u->install_jobs[i]->proc;
         }
     }
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
 
     for (int i = 0; i < kill_count; ++i) {
         mcode_proc_kill(procs_to_kill[i]);
@@ -672,7 +672,7 @@ void mcode_cli_updates_free(mcode_cli_updates *u) {
             u->install_jobs[i] = NULL;
         }
     }
-    pthread_mutex_destroy(&u->mu);
+    mcode_mutex_destroy(&u->mu);
     u->initialized = false;
 }
 
@@ -681,9 +681,9 @@ static void start_check_job(mcode_cli_updates *u, app_agent_kind agent,
                             bool post_update_verify) {
     if (!u || !u->initialized || agent < 0 || agent >= APP_AGENT_COUNT) return;
 
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     if (u->abort_requested) {
-        pthread_mutex_unlock(&u->mu);
+        mcode_mutex_unlock(&u->mu);
         return;
     }
     if (!bin_path || !bin_path[0]) {
@@ -693,7 +693,7 @@ static void start_check_job(mcode_cli_updates *u, app_agent_kind agent,
             memset(info, 0, sizeof *info);
             u->dirty = true;
         }
-        pthread_mutex_unlock(&u->mu);
+        mcode_mutex_unlock(&u->mu);
         return;
     }
 
@@ -704,19 +704,19 @@ static void start_check_job(mcode_cli_updates *u, app_agent_kind agent,
             old_done = u->check_jobs[agent];
             u->check_jobs[agent] = NULL;
         } else {
-            pthread_mutex_unlock(&u->mu);
+            mcode_mutex_unlock(&u->mu);
             return;
         }
     }
     if (u->install_jobs[agent] && !post_update_verify) {
-        pthread_mutex_unlock(&u->mu);
+        mcode_mutex_unlock(&u->mu);
         check_job_destroy(old_done);
         return;
     }
 
     mcode_cli_check_job *job = calloc(1, sizeof *job);
     if (!job) {
-        pthread_mutex_unlock(&u->mu);
+        mcode_mutex_unlock(&u->mu);
         check_job_destroy(old_done);
         return;
     }
@@ -740,7 +740,7 @@ static void start_check_job(mcode_cli_updates *u, app_agent_kind agent,
     }
     u->check_jobs[agent] = job;
 
-    if (pthread_create(&job->thread, NULL, check_worker_main, job) == 0) {
+    if (mcode_thread_create(&job->thread, check_worker_main, job)) {
         job->thread_started = true;
     } else {
         u->check_jobs[agent] = NULL;
@@ -748,7 +748,7 @@ static void start_check_job(mcode_cli_updates *u, app_agent_kind agent,
         mcode_str_free(&job->ver_buf);
         free(job);
     }
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
 
     check_job_destroy(old_done);
 }
@@ -829,15 +829,15 @@ bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_statu
     char cmd_disp[256] = "";
     mcode_cli_format_update_cmd(agent, bin, real_bin, cmd_disp, sizeof cmd_disp);
 
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     if (u->abort_requested || u->install_jobs[agent] != NULL) {
-        pthread_mutex_unlock(&u->mu);
+        mcode_mutex_unlock(&u->mu);
         return false;
     }
 
     mcode_cli_install_job *job = calloc(1, sizeof *job);
     if (!job) {
-        pthread_mutex_unlock(&u->mu);
+        mcode_mutex_unlock(&u->mu);
         return false;
     }
     job->owner = u;
@@ -853,7 +853,7 @@ bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_statu
     snprintf(u->items[agent].status_line, sizeof u->items[agent].status_line,
              "Running `%s`...", cmd_disp);
     u->dirty = true;
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
 
     job->proc = mcode_proc_spawn(&(mcode_proc_desc){
         .argv = argv,
@@ -865,7 +865,7 @@ bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_statu
         .user = job,
     });
     if (!job->proc) {
-        pthread_mutex_lock(&u->mu);
+        mcode_mutex_lock(&u->mu);
         u->install_jobs[agent] = NULL;
         u->items[agent].updating = false;
         u->items[agent].state = u->items[agent].update_available
@@ -874,7 +874,7 @@ bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_statu
         snprintf(u->items[agent].error, sizeof u->items[agent].error,
                  "Could not start `%s`.", cmd_disp);
         u->dirty = true;
-        pthread_mutex_unlock(&u->mu);
+        mcode_mutex_unlock(&u->mu);
         free(job);
         return false;
     }
@@ -892,7 +892,7 @@ bool mcode_cli_updates_poll(mcode_cli_updates *u, const mcode_cli_status *clis) 
     char verify_bins[APP_AGENT_COUNT][APP_CLI_PATH_MAX];
     memset(verify_bins, 0, sizeof verify_bins);
 
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     bool changed = u->dirty;
     u->dirty = false;
 
@@ -941,7 +941,7 @@ bool mcode_cli_updates_poll(mcode_cli_updates *u, const mcode_cli_status *clis) 
             snprintf(verify_bins[i], sizeof verify_bins[i], "%s", u->pending_post_bin[i]);
         }
     }
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
 
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         if (done_checks[i]) check_job_destroy(done_checks[i]);
@@ -956,7 +956,7 @@ bool mcode_cli_updates_poll(mcode_cli_updates *u, const mcode_cli_status *clis) 
 bool mcode_cli_updates_take_result(mcode_cli_updates *u, mcode_cli_update_result *out) {
     if (!u) return false;
     bool found = false;
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         if (u->finished_result_ready[i]) {
             u->finished_result_ready[i] = false;
@@ -965,7 +965,7 @@ bool mcode_cli_updates_take_result(mcode_cli_updates *u, mcode_cli_update_result
             break;
         }
     }
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
     return found;
 }
 
@@ -974,7 +974,7 @@ void mcode_cli_updates_snapshot_get(mcode_cli_updates *u, mcode_cli_updates_snap
     memset(out, 0, sizeof *out);
     if (!u) return;
 
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         out->items[i] = u->items[i];
         if (u->items[i].installed && u->items[i].update_available) {
@@ -983,12 +983,12 @@ void mcode_cli_updates_snapshot_get(mcode_cli_updates *u, mcode_cli_updates_snap
         if (u->items[i].checking) out->checking_count++;
         if (u->items[i].updating) out->updating_count++;
     }
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
 }
 
 bool mcode_cli_updates_is_busy(mcode_cli_updates *u) {
     if (!u) return false;
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     bool busy = false;
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         if (u->check_jobs[i] || u->install_jobs[i] || u->pending_post_verify[i]) {
@@ -996,17 +996,17 @@ bool mcode_cli_updates_is_busy(mcode_cli_updates *u) {
             break;
         }
     }
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
     return busy;
 }
 
 int mcode_cli_updates_available_count(mcode_cli_updates *u) {
     if (!u) return 0;
-    pthread_mutex_lock(&u->mu);
+    mcode_mutex_lock(&u->mu);
     int n = 0;
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         if (u->items[i].installed && u->items[i].update_available) ++n;
     }
-    pthread_mutex_unlock(&u->mu);
+    mcode_mutex_unlock(&u->mu);
     return n;
 }

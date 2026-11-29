@@ -19,8 +19,29 @@ bool app_os_info(char *out, size_t capacity);
  * (e.g. "Show in Finder", "Show in Explorer", "Show in File Manager"). */
 const char *app_reveal_in_file_manager_label(void);
 
+/* Platform-appropriate label for opening a folder in the OS file manager
+ * (e.g. "Open Folder in Finder", "Open Folder in Explorer", "Open Folder in File Manager"). */
+const char *app_open_folder_label(void);
+
 /* Reveal and select `path` in the OS file manager. */
 bool app_reveal_in_file_manager(const char *path);
+
+/* True when the application window currently has OS input focus. */
+bool app_window_is_focused(void *native_window, const char *backend);
+
+/* Poll platform hooks on backends without async event callbacks (e.g. X11). */
+void app_window_poll_hooks(void *native_window, const char *backend);
+
+/* Save any image currently in the OS clipboard as PNG to `dest_png_path`.
+ * Returns true if the clipboard contained an image and it was written to disk. */
+bool app_clipboard_save_image(const char *dest_png_path);
+
+/* Read local file paths currently in the OS clipboard (e.g. files copied in Finder/Explorer).
+ * Writes up to max_paths NUL-terminated UTF-8 paths and returns the count. */
+int app_clipboard_get_file_paths(char (*out_paths)[4096], int max_paths);
+
+/* Fire a native OS desktop notification and/or subtle alert sound (non-blocking). */
+void app_notify_os(const char *title, const char *body, bool play_sound);
 
 /* Native window helpers (backend is cui_app_backend(NULL)). */
 bool app_window_is_normal(void *native_window, const char *backend);
@@ -52,6 +73,8 @@ void app_window_set_hooks(void *native_window, const char *backend, const app_wi
 #ifdef __APPLE__
 /* Resolve the default per-user macOS settings.json path. */
 bool macos_settings_path(char *path, size_t capacity);
+/* Test helper: round-trip a Finder-style fileReferenceURL + filename string through an isolated NSPasteboard. */
+bool macos_test_pasteboard_file_url_roundtrip(const char *file_path, char *out_path, size_t out_cap);
 #endif
 
 /* Callback polled by the updater before swapping installed files on disk. */

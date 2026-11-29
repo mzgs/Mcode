@@ -8,14 +8,21 @@
 #include "mcode_git.h"
 #include "mcode_proc.h"
 #include "mcode_store.h"
+#include "mcode_thread.h"
 #include <cui/cui_vterm.h>
-#include <pthread.h>
 #include <stdbool.h>
 
 enum {
     MCODE_MAX_DISCOVERED_REPOS = 32,
     MCODE_NAV_HISTORY_MAX = 64,
     MCODE_IMAGE_CACHE_MAX = 40,
+    MCODE_MAX_INSPECTOR_TABS = 12,
+    MCODE_MAX_TERM_TABS = 8,
+    MCODE_MAX_GIT_BRANCHES = 64,
+    MCODE_MAX_GIT_STASHES = 32,
+    MCODE_MAX_GIT_COMMITS = 40,
+    MCODE_MAX_GIT_WORKTREES = 32,
+    MCODE_MAX_SEARCH_HITS = 200,
 };
 
 typedef struct {
@@ -47,10 +54,65 @@ typedef enum {
 } mcode_project_dialog_mode;
 
 typedef enum {
-    MCODE_INSPECTOR_CHAT = 0,
-    MCODE_INSPECTOR_DIFF,
-    MCODE_INSPECTOR_FILE,
-} mcode_inspector_mode;
+    MCODE_TAB_DIFF = 0,
+    MCODE_TAB_FILE,
+    MCODE_TAB_COMMIT,
+} mcode_tab_kind;
+
+typedef struct {
+    int id;
+    mcode_tab_kind kind;
+    char title[128];
+    char workdir[MCODE_PATH_MAX];
+    char rel_path[512];
+    bool staged;
+
+    /* Editable file text (MCODE_TAB_FILE) or commit patch (MCODE_TAB_COMMIT) */
+    char *text;
+    size_t buf_cap;
+    bool dirty;
+    bool is_binary;
+    bool truncated;
+    int64_t file_size;
+    int pending_goto_line;
+
+    /* Image preview & visual before/after image diff */
+    cui_image_view img_view;
+    cui_image_view img_old_view;
+    char img_path[MCODE_PATH_MAX];
+    char img_old_path[MCODE_PATH_MAX];
+    char img_loaded_key[600];
+    int img_diff_gen;
+
+    /* Diff state (MCODE_TAB_DIFF) */
+    char *diff_old;
+    char *diff_new;
+    char diff_status[4];
+    bool diff_untracked;
+    bool diff_conflicted;
+    int diff_added;
+    int diff_removed;
+    int diff_change_idx;
+    int diff_change_count;
+
+    /* Commit state (MCODE_TAB_COMMIT) */
+    char commit_hash[48];
+} mcode_inspector_tab;
+
+typedef struct {
+    int id;
+    cui_vterm_session *session;
+    char cwd[MCODE_PATH_MAX];
+    char label[64];
+    char project_id[MCODE_ID_MAX];
+} mcode_term_tab;
+
+typedef enum {
+    MCODE_FS_MODAL_NEW_FILE = 0,
+    MCODE_FS_MODAL_NEW_FOLDER,
+    MCODE_FS_MODAL_RENAME,
+    MCODE_FS_MODAL_DELETE,
+} mcode_fs_modal_kind;
 
 typedef enum {
     MCODE_FILE_CTX_NONE = 0,
@@ -132,7 +194,7 @@ typedef struct {
 
     /* Async git clone state */
     mcode_proc *clone_proc;
-    pthread_mutex_t clone_mu;
+    mcode_mutex clone_mu;
     char clone_dest[MCODE_PATH_MAX];
     char clone_status[256];
     char clone_last_error[256];
@@ -158,6 +220,65 @@ typedef struct {
     char new_thread_model[APP_MODEL_NAME_MAX];
     bool new_thread_custom_model;
     bool new_thread_auto_approve;
+    bool new_thread_use_worktree;
+    char new_thread_worktree_branch[MCODE_BRANCH_MAX];
+
+    /* Git Tools modal (Branches, Stashes, History, Worktrees) */
+    bool git_tools_open;
+    int git_tools_tab;
+    char git_tools_workdir[MCODE_PATH_MAX];
+    mcode_git_branch git_branches[MCODE_MAX_GIT_BRANCHES];
+    int git_branch_count;
+    char new_branch_name[MCODE_BRANCH_MAX];
+    mcode_git_stash_entry git_stashes[MCODE_MAX_GIT_STASHES];
+    int git_stash_count;
+    char new_stash_msg[160];
+    bool new_stash_untracked;
+    mcode_git_commit git_commits[MCODE_MAX_GIT_COMMITS];
+    int git_commit_count;
+    mcode_git_worktree git_worktrees[MCODE_MAX_GIT_WORKTREES];
+    int git_worktree_count;
+    char git_tools_err[256];
+
+    /* File Explorer CRUD modal */
+    bool fs_modal_open;
+    bool fs_modal_want_focus;
+    mcode_fs_modal_kind fs_modal_kind;
+    char fs_modal_workdir[MCODE_PATH_MAX];
+    char fs_modal_target[512];
+    char fs_modal_input[512];
+    char fs_modal_err[256];
+
+    /* Quick Open (Cmd+P) & Project Text Search & cached project file index */
+    char (*cached_project_files)[512];
+    int cached_project_file_count;
+    char cached_project_files_root[MCODE_PATH_MAX];
+
+    bool quick_open_open;
+    bool quick_open_want_focus;
+    char quick_open_query[160];
+    int quick_open_selected;
+
+    bool project_search_open;
+    bool project_search_want_focus;
+    char project_search_query[160];
+    char project_search_last_query[160];
+    bool project_search_case;
+    mcode_search_hit project_search_hits[MCODE_MAX_SEARCH_HITS];
+    int project_search_hit_count;
+
+    /* Find in Chat & composer autocomplete */
+    bool chat_find_open;
+    bool chat_find_want_focus;
+    bool chat_find_scroll_pending;
+    int chat_find_scroll_turn;
+    char chat_find_query[128];
+    int chat_find_match_idx;
+    int chat_autocomplete_idx;
+    bool chat_autocomplete_open;
+    char chat_autocomplete_dismissed[128];
+    char chat_autocomplete_last_query[128];
+    bool composer_cursor_to_end;
 
     /* Commit / PR dialog state */
     bool git_dialog_open;
@@ -173,7 +294,7 @@ typedef struct {
     int discard_dialog_untracked_count;
     int discard_dialog_staged_count;
 
-    /* Right sidebar (Source Control + Project Files Tree) & Center Inspector */
+    /* Right sidebar (Source Control + Project Files Tree) & Center Multi-Tab Inspector */
     mcode_file_tree file_tree;
     char git_workdir[MCODE_PATH_MAX];
     mcode_diff_file *git_files;
@@ -184,12 +305,6 @@ typedef struct {
     mcode_git_sync_status git_sync;
     mcode_git_op *git_op;
     bool git_op_was_commit_followup;
-    char *git_diff_old_text;
-    char *git_diff_new_text;
-    char git_diff_loaded_path[512];
-    bool git_diff_loaded_staged;
-    int git_diff_change_idx;
-    int git_diff_change_count;
     bool staged_expanded;
     uint64_t last_focus_generation;
     double last_focus_refresh_at;
@@ -199,18 +314,11 @@ typedef struct {
     mcode_commit_gen_target commit_gen_target;
     char commit_gen_workdir[MCODE_PATH_MAX];
     mcode_commit_gen_target commit_gen_focus_target;
-    bool inspector_open;
-    mcode_inspector_mode inspector_mode;
-    bool inspector_showing_chat;
-    char preview_rel_path[512];
-    char preview_workdir[MCODE_PATH_MAX];
-    char *preview_text;
-    size_t preview_buf_cap;
-    bool preview_is_binary;
-    bool preview_truncated;
-    int64_t preview_file_size;
-    cui_image_view preview_image_view;
-    char preview_image_path[MCODE_PATH_MAX];
+
+    mcode_inspector_tab tabs[MCODE_MAX_INSPECTOR_TABS];
+    int tab_count;
+    int active_tab; /* -1 = Chat, 0..tab_count-1 = inspector tab */
+    int tab_next_id;
 
     /* Compact mouse-positioned context menu for file browser & changes list */
     bool file_ctx_open;
@@ -223,18 +331,22 @@ typedef struct {
     bool file_ctx_is_expanded;
     bool file_ctx_is_staged;
     bool file_ctx_is_deleted;
+    bool file_ctx_is_untracked;
+    bool file_ctx_is_conflicted;
     char file_ctx_workdir[MCODE_PATH_MAX];
     char file_ctx_rel_path[512];
 
-    /* Project Quick Actions dialog */
+    /* Project Quick Actions & Per-Project Agent Config dialog */
     bool actions_dialog_open;
     char actions_project_id[MCODE_ID_MAX];
     char qa_new_name[64];
     char qa_new_cmd[MCODE_CMD_MAX];
 
-    /* Integrated terminal (Better-C-UI cui::vterm) */
-    cui_vterm_session *term;
-    char term_cwd[MCODE_PATH_MAX];
+    /* Multi-tab integrated terminal (Better-C-UI cui::vterm) */
+    mcode_term_tab terms[MCODE_MAX_TERM_TABS];
+    int term_count;
+    int active_term;
+    int term_next_num;
     bool composer_want_focus;
     bool term_want_focus;
     bool term_search_open;
@@ -261,5 +373,12 @@ void mcode_app_action_create_pr(cui_ctx *ui, void *user);
 void mcode_app_action_refresh_diff(cui_ctx *ui, void *user);
 void mcode_app_action_project_actions(cui_ctx *ui, void *user);
 void mcode_app_action_open_folder(cui_ctx *ui, void *user);
+void mcode_app_action_quick_open(cui_ctx *ui, void *user);
+void mcode_app_action_project_search(cui_ctx *ui, void *user);
+void mcode_app_action_git_tools(cui_ctx *ui, void *user);
+void mcode_app_action_find_in_chat(cui_ctx *ui, void *user);
+void mcode_app_action_fork_thread(cui_ctx *ui, void *user);
+void mcode_app_action_export_markdown(cui_ctx *ui, void *user);
+void mcode_app_action_close_tab(cui_ctx *ui, void *user);
 
 #endif

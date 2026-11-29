@@ -12,6 +12,7 @@ typedef void (*mcode_proc_exit_fn)(int exit_code, bool killed, void *user);
 typedef struct {
     const char *const *argv;   /* NULL-terminated argument vector */
     const char *cwd;           /* Optional working directory */
+    const char *const *env;    /* Optional NULL-terminated "KEY=VALUE" overrides */
     bool merge_stderr;         /* Redirect stderr to stdout pipe */
     bool open_stdin;           /* Keep a writable stdin pipe open instead of /dev/null */
     mcode_proc_bytes_fn on_bytes;
@@ -48,9 +49,12 @@ void mcode_proc_destroy(mcode_proc *proc);
 /* Destroy with an explicit graceful-SIGTERM wait budget in ms (0 = immediate SIGKILL). */
 void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms);
 
-/* Run a command synchronously and capture stdout (and optionally stderr).
+/* Run a command synchronously and capture stdout (and optionally stderr) with optional env overrides.
  * Returns true if the process ran; *out_exit receives exit code.
  * Caller frees *out_buf (if non-NULL). */
+bool mcode_proc_run_capture_env(const char *const *argv, const char *cwd,
+                                const char *const *env, bool merge_stderr,
+                                int *out_exit, char **out_buf, size_t *out_len);
 bool mcode_proc_run_capture(const char *const *argv, const char *cwd,
                             bool merge_stderr, int *out_exit,
                             char **out_buf, size_t *out_len);

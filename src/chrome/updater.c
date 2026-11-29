@@ -517,8 +517,29 @@ bool app_updater_is_busy(app_updater *updater) {
 
 bool app_updater_relaunch(const char *relaunch_path) {
 #ifdef _WIN32
-    (void)relaunch_path;
-    return false;
+    if (!relaunch_path || !relaunch_path[0]) return false;
+    wchar_t wpath[2048];
+    if (MultiByteToWideChar(CP_UTF8, 0, relaunch_path, -1, wpath, 2048) <= 0) return false;
+    wchar_t wcmd[2200];
+    size_t len = wcslen(wpath);
+    bool is_cmd = (len >= 4 && _wcsicmp(wpath + len - 4, L".cmd") == 0);
+    if (is_cmd) {
+        swprintf(wcmd, 2200, L"cmd.exe /c \"%ls\"", wpath);
+    } else {
+        swprintf(wcmd, 2200, L"\"%ls\"", wpath);
+    }
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si);
+    ZeroMemory(&pi, sizeof pi);
+    si.cb = sizeof si;
+    if (!CreateProcessW(NULL, wcmd, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
 #else
     if (!relaunch_path || !relaunch_path[0]) return false;
     char pid_str[32];

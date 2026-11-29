@@ -3,54 +3,587 @@
 #endif
 
 #include "mcode_proc.h"
+#include "mcode_thread.h"
 #include "mcode_types.h"
 #include "app_log.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
-/* Minimal Win32 stubs so non-POSIX builds still compile cleanly. */
+
+#include <wchar.h>
+
 struct mcode_proc {
-    int dummy;
+    HANDLE process;
+    HANDLE job;
+    HANDLE stdin_wr;
+    HANDLE stdout_rd;
+    HANDLE stderr_rd;
+    mcode_proc_bytes_fn on_bytes;
+    mcode_proc_exit_fn on_exit;
+    void *user;
+
+    mcode_thread_handle out_thread;
+    bool out_thread_started;
+    mcode_thread_handle err_thread;
+    bool err_thread_started;
+    mcode_thread_handle wait_thread;
+    bool wait_thread_started;
+
+    mcode_mutex mu;
+    mcode_cond done_cond;
+    mcode_mutex write_mu;
+    bool running;
+    bool stop_requested;
+    bool abort_io;
 };
-mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) { (void)desc; return NULL; }
-bool mcode_proc_write(mcode_proc *proc, const char *data, size_t len) {
-    (void)proc; (void)data; (void)len; return false;
+
+static wchar_t *win32_utf8_to_wide(const char *s) {
+    if (!s) return NULL;
+    int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (need <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, need) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
 }
-void mcode_proc_close_stdin(mcode_proc *proc) { (void)proc; }
+
+static bool win32_wide_to_utf8(const wchar_t *w, char *out, size_t cap) {
+    if (!w || !out || cap == 0) return false;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+    return n > 0 && (size_t)n <= cap;
+}
+
+static bool win32_is_file(const wchar_t *path) {
+    if (!path || !path[0]) return false;
+    DWORD attr = GetFileAttributesW(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static bool win32_probe_with_exts(const wchar_t *base, char *out, size_t cap) {
+    static const wchar_t *const exts[] = { L"", L".exe", L".cmd", L".bat", L".com" };
+    for (size_t i = 0; i < sizeof exts / sizeof exts[0]; ++i) {
+        wchar_t cand[4096];
+        int n = swprintf(cand, sizeof cand / sizeof cand[0], L"%ls%ls", base, exts[i]);
+        if (n > 0 && (size_t)n < sizeof cand / sizeof cand[0] && win32_is_file(cand)) {
+            return win32_wide_to_utf8(cand, out, cap);
+        }
+    }
+    return false;
+}
+
+bool mcode_find_executable(const char *name_or_path, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!name_or_path || !name_or_path[0]) return false;
+
+    char expanded[MCODE_PATH_MAX];
+    const char *target = name_or_path;
+    if (name_or_path[0] == '~' && (name_or_path[1] == '/' || name_or_path[1] == '\\')) {
+        const char *home = getenv("USERPROFILE");
+        if (!home || !home[0]) home = getenv("HOME");
+        if (home && home[0]) {
+            snprintf(expanded, sizeof expanded, "%s%s", home, name_or_path + 1);
+            target = expanded;
+        }
+    }
+
+    wchar_t *wtarget = win32_utf8_to_wide(target);
+    if (!wtarget) return false;
+    for (wchar_t *p = wtarget; *p; ++p) {
+        if (*p == L'/') *p = L'\\';
+    }
+
+    if (wcschr(wtarget, L'\\') || wcschr(wtarget, L':')) {
+        bool ok = win32_probe_with_exts(wtarget, out, cap);
+        free(wtarget);
+        return ok;
+    }
+
+    /* SearchPathW checks PATH and applies PATHEXT automatically if extension omitted */
+    static const wchar_t *const search_exts[] = { NULL, L".exe", L".cmd", L".bat", L".com" };
+    for (size_t i = 0; i < sizeof search_exts / sizeof search_exts[0]; ++i) {
+        wchar_t found[4096];
+        DWORD n = SearchPathW(NULL, wtarget, search_exts[i],
+                              (DWORD)(sizeof found / sizeof found[0]), found, NULL);
+        if (n > 0 && n < sizeof found / sizeof found[0]) {
+            bool ok = win32_wide_to_utf8(found, out, cap);
+            free(wtarget);
+            return ok;
+        }
+    }
+
+    /* Check common Windows user install directories */
+    static const struct { const char *env; const char *suffix; } k_win_dirs[] = {
+        { "USERPROFILE",  "\\.local\\bin" },
+        { "USERPROFILE",  "\\.cargo\\bin" },
+        { "USERPROFILE",  "\\.gemini\\bin" },
+        { "USERPROFILE",  "\\.antigravity\\bin" },
+        { "USERPROFILE",  "\\bin" },
+        { "APPDATA",      "\\npm" },
+        { "LOCALAPPDATA", "\\Programs\\Git\\cmd" },
+        { "LOCALAPPDATA", "\\pnpm" },
+    };
+    for (size_t i = 0; i < sizeof k_win_dirs / sizeof k_win_dirs[0]; ++i) {
+        const char *root = getenv(k_win_dirs[i].env);
+        if (!root || !root[0]) continue;
+        char cand_u8[MCODE_PATH_MAX];
+        snprintf(cand_u8, sizeof cand_u8, "%s%s\\%s", root, k_win_dirs[i].suffix, name_or_path);
+        wchar_t *wc = win32_utf8_to_wide(cand_u8);
+        if (wc) {
+            bool ok = win32_probe_with_exts(wc, out, cap);
+            free(wc);
+            if (ok) { free(wtarget); return true; }
+        }
+    }
+
+    free(wtarget);
+    return false;
+}
+
+static void win32_append_quoted_arg(mcode_str *cmd, const char *arg) {
+    if (cmd->len > 0) mcode_str_append_cstr(cmd, " ");
+    if (!arg || !arg[0]) {
+        mcode_str_append_cstr(cmd, "\"\"");
+        return;
+    }
+    bool need_quotes = false;
+    for (const char *p = arg; *p; ++p) {
+        if (*p == ' ' || *p == '\t' || *p == '"' || *p == '\n' || *p == '\v') {
+            need_quotes = true;
+            break;
+        }
+    }
+    if (!need_quotes) {
+        mcode_str_append_cstr(cmd, arg);
+        return;
+    }
+    mcode_str_append(cmd, "\"", 1);
+    size_t backslashes = 0;
+    for (const char *p = arg; *p; ++p) {
+        if (*p == '\\') {
+            ++backslashes;
+        } else if (*p == '"') {
+            for (size_t i = 0; i < backslashes * 2 + 1; ++i) mcode_str_append(cmd, "\\", 1);
+            mcode_str_append(cmd, "\"", 1);
+            backslashes = 0;
+        } else {
+            for (size_t i = 0; i < backslashes; ++i) mcode_str_append(cmd, "\\", 1);
+            backslashes = 0;
+            mcode_str_append(cmd, p, 1);
+        }
+    }
+    for (size_t i = 0; i < backslashes * 2; ++i) mcode_str_append(cmd, "\\", 1);
+    mcode_str_append(cmd, "\"", 1);
+}
+
+static bool win32_env_append(wchar_t **block, size_t *used, size_t *cap, const wchar_t *entry) {
+    size_t len = wcslen(entry) + 1;
+    if (*used + len + 2 >= *cap) {
+        size_t ncap = *cap;
+        while (*used + len + 2 >= ncap) ncap *= 2;
+        wchar_t *grown = (wchar_t *)realloc(*block, ncap * sizeof(wchar_t));
+        if (!grown) return false;
+        *block = grown;
+        *cap = ncap;
+    }
+    memcpy(*block + *used, entry, len * sizeof(wchar_t));
+    *used += len;
+    return true;
+}
+
+static wchar_t *win32_build_env_block(const char *const *overrides) {
+    if (!overrides || !overrides[0]) return NULL;
+    wchar_t *cur = GetEnvironmentStringsW();
+    if (!cur) return NULL;
+
+    size_t ov_count = 0;
+    while (overrides[ov_count]) ++ov_count;
+    wchar_t **wov = (wchar_t **)calloc(ov_count, sizeof(wchar_t *));
+    size_t cap = 4096, used = 0;
+    wchar_t *block = wov ? (wchar_t *)malloc(cap * sizeof(wchar_t)) : NULL;
+    if (!block) {
+        free(wov);
+        FreeEnvironmentStringsW(cur);
+        return NULL;
+    }
+    for (size_t i = 0; i < ov_count; ++i) wov[i] = win32_utf8_to_wide(overrides[i]);
+
+    for (const wchar_t *p = cur; *p; p += wcslen(p) + 1) {
+        const wchar_t *eq = wcschr(p, L'=');
+        bool replaced = false;
+        if (eq && eq > p) {
+            size_t klen = (size_t)(eq - p);
+            for (size_t i = 0; i < ov_count && !replaced; ++i) {
+                const wchar_t *oeq = wov[i] ? wcschr(wov[i], L'=') : NULL;
+                if (oeq && (size_t)(oeq - wov[i]) == klen && _wcsnicmp(p, wov[i], klen) == 0) {
+                    replaced = true;
+                }
+            }
+        }
+        if (!replaced && !win32_env_append(&block, &used, &cap, p)) break;
+    }
+    FreeEnvironmentStringsW(cur);
+
+    for (size_t i = 0; i < ov_count; ++i) {
+        if (wov[i] && wcschr(wov[i], L'=')) (void)win32_env_append(&block, &used, &cap, wov[i]);
+        free(wov[i]);
+    }
+    free(wov);
+    block[used] = L'\0';
+    return block;
+}
+
+typedef struct {
+    mcode_proc *proc;
+    HANDLE pipe;
+    bool is_stderr;
+} win32_pipe_reader;
+
+static void *win32_reader_main(void *arg) {
+    win32_pipe_reader *r = (win32_pipe_reader *)arg;
+    mcode_proc *proc = r->proc;
+    HANDLE pipe = r->pipe;
+    bool is_stderr = r->is_stderr;
+    free(r);
+
+    char buf[4096];
+    for (;;) {
+        mcode_mutex_lock(&proc->mu);
+        bool aborted = proc->abort_io;
+        mcode_mutex_unlock(&proc->mu);
+        if (aborted) break;
+
+        DWORD got = 0;
+        BOOL ok = ReadFile(pipe, buf, sizeof buf, &got, NULL);
+        if (!ok || got == 0) break;
+
+        mcode_mutex_lock(&proc->mu);
+        aborted = proc->abort_io;
+        mcode_mutex_unlock(&proc->mu);
+        if (aborted) break;
+
+        if (proc->on_bytes) proc->on_bytes(buf, (size_t)got, is_stderr, proc->user);
+    }
+    CloseHandle(pipe);
+    return NULL;
+}
+
+static void *win32_waiter_main(void *arg) {
+    mcode_proc *proc = (mcode_proc *)arg;
+    WaitForSingleObject(proc->process, INFINITE);
+
+    if (proc->out_thread_started) {
+        mcode_thread_join(proc->out_thread);
+        proc->out_thread_started = false;
+    }
+    if (proc->err_thread_started) {
+        mcode_thread_join(proc->err_thread);
+        proc->err_thread_started = false;
+    }
+
+    DWORD code = (DWORD)-1;
+    GetExitCodeProcess(proc->process, &code);
+
+    mcode_mutex_lock(&proc->mu);
+    bool skip_cb = proc->abort_io;
+    bool killed = proc->stop_requested;
+    proc->running = false;
+    mcode_cond_broadcast(&proc->done_cond);
+    mcode_mutex_unlock(&proc->mu);
+
+    if (!skip_cb && proc->on_exit) proc->on_exit((int)code, killed, proc->user);
+    return NULL;
+}
+
+static void win32_start_reader(mcode_proc *proc, HANDLE *pipe_slot, bool is_stderr,
+                               mcode_thread_handle *thread_slot, bool *started_slot) {
+    if (!*pipe_slot) return;
+    win32_pipe_reader *r = (win32_pipe_reader *)malloc(sizeof *r);
+    if (!r) return;
+    *r = (win32_pipe_reader){ .proc = proc, .pipe = *pipe_slot, .is_stderr = is_stderr };
+    if (mcode_thread_create(thread_slot, win32_reader_main, r)) {
+        *started_slot = true;
+        *pipe_slot = NULL;
+    } else {
+        free(r);
+    }
+}
+
+mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
+    if (!desc || !desc->argv || !desc->argv[0] || !desc->argv[0][0]) return NULL;
+
+    /* Resolve executable if needed (important for .cmd/.bat shims like npm-installed CLIs). */
+    char resolved[MCODE_PATH_MAX] = "";
+    const char *exe = desc->argv[0];
+    if (mcode_find_executable(exe, resolved, sizeof resolved) && resolved[0]) exe = resolved;
+    size_t elen = strlen(exe);
+    bool is_batch = (elen >= 4 &&
+                     (_stricmp(exe + elen - 4, ".cmd") == 0 ||
+                      _stricmp(exe + elen - 4, ".bat") == 0));
+
+    mcode_str cmdline;
+    mcode_str_init(&cmdline);
+    if (is_batch) mcode_str_append_cstr(&cmdline, "cmd.exe /d /s /c \"");
+    win32_append_quoted_arg(&cmdline, exe);
+    for (size_t i = 1; desc->argv[i]; ++i) win32_append_quoted_arg(&cmdline, desc->argv[i]);
+    if (is_batch) mcode_str_append_cstr(&cmdline, "\"");
+    wchar_t *wcmd = win32_utf8_to_wide(mcode_str_cstr(&cmdline));
+    mcode_str_free(&cmdline);
+    if (!wcmd) return NULL;
+
+    wchar_t *wcwd = (desc->cwd && desc->cwd[0]) ? win32_utf8_to_wide(desc->cwd) : NULL;
+    wchar_t *wenv = win32_build_env_block(desc->env);
+
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE in_rd = NULL, in_wr = NULL;
+    HANDLE out_rd = NULL, out_wr = NULL;
+    HANDLE err_rd = NULL, err_wr = NULL;
+
+    bool ok = true;
+    if (desc->open_stdin) {
+        if (!CreatePipe(&in_rd, &in_wr, &sa, 0) ||
+            !SetHandleInformation(in_wr, HANDLE_FLAG_INHERIT, 0)) {
+            ok = false;
+        }
+    } else {
+        in_rd = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    if (ok && (!CreatePipe(&out_rd, &out_wr, &sa, 0) ||
+               !SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0))) {
+        ok = false;
+    }
+    if (ok && !desc->merge_stderr) {
+        if (!CreatePipe(&err_rd, &err_wr, &sa, 0) ||
+            !SetHandleInformation(err_rd, HANDLE_FLAG_INHERIT, 0)) {
+            ok = false;
+        }
+    }
+    if (!ok) {
+        if (in_rd) CloseHandle(in_rd);
+        if (in_wr) CloseHandle(in_wr);
+        if (out_rd) CloseHandle(out_rd);
+        if (out_wr) CloseHandle(out_wr);
+        if (err_rd) CloseHandle(err_rd);
+        if (err_wr) CloseHandle(err_wr);
+        free(wcmd); free(wcwd); free(wenv);
+        return NULL;
+    }
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_rd;
+    si.hStdOutput = out_wr;
+    si.hStdError = desc->merge_stderr ? out_wr : err_wr;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof pi);
+    DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+    BOOL created = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, flags, wenv, wcwd, &si, &pi);
+    free(wcmd); free(wcwd); free(wenv);
+
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+    if (err_wr) CloseHandle(err_wr);
+
+    if (!created) {
+        if (in_wr) CloseHandle(in_wr);
+        CloseHandle(out_rd);
+        if (err_rd) CloseHandle(err_rd);
+        return NULL;
+    }
+
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        ZeroMemory(&jeli, sizeof jeli);
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof jeli);
+        if (!AssignProcessToJobObject(job, pi.hProcess)) {
+            CloseHandle(job);
+            job = NULL;
+        }
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    mcode_proc *proc = (mcode_proc *)calloc(1, sizeof *proc);
+    if (!proc) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+        if (job) CloseHandle(job);
+        if (in_wr) CloseHandle(in_wr);
+        CloseHandle(out_rd);
+        if (err_rd) CloseHandle(err_rd);
+        return NULL;
+    }
+    proc->process = pi.hProcess;
+    proc->job = job;
+    proc->stdin_wr = in_wr;
+    proc->stdout_rd = out_rd;
+    proc->stderr_rd = err_rd;
+    proc->on_bytes = desc->on_bytes;
+    proc->on_exit = desc->on_exit;
+    proc->user = desc->user;
+    proc->running = true;
+    mcode_mutex_init(&proc->mu);
+    mcode_cond_init(&proc->done_cond);
+    mcode_mutex_init(&proc->write_mu);
+
+    win32_start_reader(proc, &proc->stdout_rd, false, &proc->out_thread, &proc->out_thread_started);
+    win32_start_reader(proc, &proc->stderr_rd, true, &proc->err_thread, &proc->err_thread_started);
+    if (!mcode_thread_create(&proc->wait_thread, win32_waiter_main, proc)) {
+        mcode_proc_kill(proc);
+        if (proc->out_thread_started) mcode_thread_join(proc->out_thread);
+        if (proc->err_thread_started) mcode_thread_join(proc->err_thread);
+        if (proc->stdout_rd) CloseHandle(proc->stdout_rd);
+        if (proc->stderr_rd) CloseHandle(proc->stderr_rd);
+        if (proc->stdin_wr) CloseHandle(proc->stdin_wr);
+        if (proc->job) CloseHandle(proc->job);
+        CloseHandle(proc->process);
+        mcode_mutex_destroy(&proc->write_mu);
+        mcode_cond_destroy(&proc->done_cond);
+        mcode_mutex_destroy(&proc->mu);
+        free(proc);
+        return NULL;
+    }
+    proc->wait_thread_started = true;
+    return proc;
+}
+
+bool mcode_proc_write(mcode_proc *proc, const char *data, size_t len) {
+    if (!proc || !data || len == 0) return false;
+    mcode_mutex_lock(&proc->write_mu);
+    HANDLE h = proc->stdin_wr;
+    if (!h) {
+        mcode_mutex_unlock(&proc->write_mu);
+        return false;
+    }
+    const char *p = data;
+    size_t rem = len;
+    bool ok = true;
+    while (rem > 0) {
+        DWORD chunk = rem > 65536 ? 65536 : (DWORD)rem;
+        DWORD written = 0;
+        if (!WriteFile(h, p, chunk, &written, NULL) || written == 0) {
+            ok = false;
+            break;
+        }
+        p += written;
+        rem -= written;
+    }
+    mcode_mutex_unlock(&proc->write_mu);
+    return ok;
+}
+
+void mcode_proc_close_stdin(mcode_proc *proc) {
+    if (!proc) return;
+    mcode_mutex_lock(&proc->write_mu);
+    if (proc->stdin_wr) {
+        CloseHandle(proc->stdin_wr);
+        proc->stdin_wr = NULL;
+    }
+    mcode_mutex_unlock(&proc->write_mu);
+}
+
 mcode_proc *mcode_proc_spawn_shell(const char *command, const char *cwd,
                                    mcode_proc_bytes_fn on_bytes,
                                    mcode_proc_exit_fn on_exit, void *user) {
-    (void)command; (void)cwd; (void)on_bytes; (void)on_exit; (void)user;
-    return NULL;
+    if (!command || !command[0]) return NULL;
+    const char *comspec = getenv("COMSPEC");
+    if (!comspec || !comspec[0]) comspec = "cmd.exe";
+    const char *argv[] = { comspec, "/c", command, NULL };
+    return mcode_proc_spawn(&(mcode_proc_desc){
+        .argv = argv,
+        .cwd = cwd,
+        .merge_stderr = true,
+        .on_bytes = on_bytes,
+        .on_exit = on_exit,
+        .user = user,
+    });
 }
-void mcode_proc_stop(mcode_proc *proc) { (void)proc; }
-void mcode_proc_kill(mcode_proc *proc) { (void)proc; }
-bool mcode_proc_is_running(const mcode_proc *proc) { (void)proc; return false; }
-void mcode_proc_destroy(mcode_proc *proc) { free(proc); }
-void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms) { (void)grace_ms; free(proc); }
-bool mcode_proc_run_capture(const char *const *argv, const char *cwd,
-                            bool merge_stderr, int *out_exit,
-                            char **out_buf, size_t *out_len) {
-    (void)argv; (void)cwd; (void)merge_stderr; (void)out_exit; (void)out_buf; (void)out_len;
-    return false;
+
+static void win32_terminate_proc(mcode_proc *proc, bool abort_io) {
+    if (!proc) return;
+    mcode_proc_close_stdin(proc);
+    mcode_mutex_lock(&proc->mu);
+    bool running = proc->running;
+    proc->stop_requested = true;
+    if (abort_io) proc->abort_io = true;
+    mcode_mutex_unlock(&proc->mu);
+    if (running) {
+        if (proc->job) TerminateJobObject(proc->job, 1);
+        else if (proc->process) TerminateProcess(proc->process, 1);
+    }
 }
-bool mcode_find_executable(const char *name_or_path, char *out, size_t cap) {
-    (void)name_or_path; if (out && cap) out[0] = '\0'; return false;
+
+void mcode_proc_stop(mcode_proc *proc) { win32_terminate_proc(proc, false); }
+void mcode_proc_kill(mcode_proc *proc) { win32_terminate_proc(proc, true); }
+
+bool mcode_proc_is_running(const mcode_proc *proc) {
+    if (!proc) return false;
+    mcode_proc *mp = (mcode_proc *)proc;
+    mcode_mutex_lock(&mp->mu);
+    bool r = mp->running;
+    mcode_mutex_unlock(&mp->mu);
+    return r;
 }
+
+void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms) {
+    if (!proc) return;
+    mcode_proc_close_stdin(proc);
+    mcode_mutex_lock(&proc->mu);
+    bool running = proc->running;
+    bool already_killing = proc->abort_io;
+    mcode_mutex_unlock(&proc->mu);
+    if (running && !already_killing) {
+        if (grace_ms > 0) {
+            mcode_proc_stop(proc);
+            mcode_mutex_lock(&proc->mu);
+            if (proc->running) {
+                (void)mcode_cond_timedwait_ms(&proc->done_cond, &proc->mu, grace_ms);
+            }
+            mcode_mutex_unlock(&proc->mu);
+        }
+        if (mcode_proc_is_running(proc)) {
+            mcode_proc_kill(proc);
+        }
+    }
+    if (proc->wait_thread_started) {
+        mcode_thread_join(proc->wait_thread);
+        proc->wait_thread_started = false;
+    }
+    if (proc->stdout_rd) CloseHandle(proc->stdout_rd);
+    if (proc->stderr_rd) CloseHandle(proc->stderr_rd);
+    if (proc->job) CloseHandle(proc->job);
+    if (proc->process) CloseHandle(proc->process);
+    mcode_mutex_destroy(&proc->write_mu);
+    mcode_cond_destroy(&proc->done_cond);
+    mcode_mutex_destroy(&proc->mu);
+    free(proc);
+}
+
+void mcode_proc_destroy(mcode_proc *proc) {
+    mcode_proc_destroy_timeout(proc, 150);
+}
+
 #else
 
 #include <fcntl.h>
 #include <poll.h>
-#include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 struct mcode_proc {
@@ -63,11 +596,11 @@ struct mcode_proc {
     mcode_proc_exit_fn on_exit;
     void *user;
 
-    pthread_t thread;
+    mcode_thread_handle thread;
     bool thread_started;
-    pthread_mutex_t mu;
-    pthread_cond_t done_cond;
-    pthread_mutex_t write_mu;
+    mcode_mutex mu;
+    mcode_cond done_cond;
+    mcode_mutex write_mu;
     bool running;
     bool stop_requested;
     bool abort_io;
@@ -207,9 +740,9 @@ static void proc_wake(mcode_proc *proc) {
 static void proc_drain_fd(mcode_proc *proc, int *fd_p, bool is_stderr) {
     char buf[4096];
     while (*fd_p >= 0) {
-        pthread_mutex_lock(&proc->mu);
+        mcode_mutex_lock(&proc->mu);
         bool aborted = proc->abort_io;
-        pthread_mutex_unlock(&proc->mu);
+        mcode_mutex_unlock(&proc->mu);
         if (aborted) return;
 
         ssize_t n = read(*fd_p, buf, sizeof buf);
@@ -238,9 +771,9 @@ static void *proc_reader_main(void *arg) {
     bool reaped = false;
 
     while (fd_out >= 0 || fd_err >= 0) {
-        pthread_mutex_lock(&proc->mu);
+        mcode_mutex_lock(&proc->mu);
         bool aborted = proc->abort_io;
-        pthread_mutex_unlock(&proc->mu);
+        mcode_mutex_unlock(&proc->mu);
         if (aborted) break;
 
         struct pollfd pfds[3];
@@ -267,14 +800,12 @@ static void *proc_reader_main(void *arg) {
         if (idx_wake >= 0 && (pfds[idx_wake].revents & (POLLIN | POLLHUP | POLLERR))) {
             char discard[64];
             while (read(fd_wake, discard, sizeof discard) > 0) {}
-            pthread_mutex_lock(&proc->mu);
+            mcode_mutex_lock(&proc->mu);
             aborted = proc->abort_io;
-            pthread_mutex_unlock(&proc->mu);
+            mcode_mutex_unlock(&proc->mu);
             if (aborted) break;
         }
         if (ready == 0) {
-            /* If the direct child already exited while a detached grandchild keeps
-             * stdout/stderr open, drain any buffered output and finish cleanly. */
             if (!reaped && proc->pid > 0) {
                 pid_t w = waitpid(proc->pid, &status, WNOHANG);
                 if (w == proc->pid) {
@@ -341,13 +872,13 @@ static void *proc_reader_main(void *arg) {
         killed = true;
     }
 
-    pthread_mutex_lock(&proc->mu);
+    mcode_mutex_lock(&proc->mu);
     bool skip_cb = proc->abort_io;
     if (proc->stop_requested) killed = true;
     proc->pid = -1;
     proc->running = false;
-    pthread_cond_broadcast(&proc->done_cond);
-    pthread_mutex_unlock(&proc->mu);
+    mcode_cond_broadcast(&proc->done_cond);
+    mcode_mutex_unlock(&proc->mu);
 
     if (!skip_cb && proc->on_exit) proc->on_exit(exit_code, killed, proc->user);
     return NULL;
@@ -403,7 +934,6 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
     set_nonblock(wake_pipe[0]);
     set_nonblock(wake_pipe[1]);
 
-    /* Copy argv into mutable array before fork for execvp */
     size_t argc = 0;
     while (desc->argv[argc]) ++argc;
     char **child_argv = calloc(argc + 1, sizeof(char *));
@@ -417,12 +947,27 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
     for (size_t i = 0; i < argc; ++i) {
         child_argv[i] = strdup(desc->argv[i]);
     }
+    size_t envc = 0;
+    if (desc->env) {
+        while (desc->env[envc]) ++envc;
+    }
+    char **child_env = NULL;
+    if (envc > 0) {
+        child_env = calloc(envc + 1, sizeof(char *));
+        if (child_env) {
+            for (size_t i = 0; i < envc; ++i) child_env[i] = strdup(desc->env[i]);
+        }
+    }
     char *child_cwd = (desc->cwd && desc->cwd[0]) ? strdup(desc->cwd) : NULL;
 
     pid_t pid = fork();
     if (pid < 0) {
         for (size_t i = 0; i < argc; ++i) free(child_argv[i]);
         free(child_argv);
+        if (child_env) {
+            for (size_t i = 0; i < envc; ++i) free(child_env[i]);
+            free(child_env);
+        }
         free(child_cwd);
         if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
         close(out_pipe[0]); close(out_pipe[1]);
@@ -432,7 +977,6 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
     }
 
     if (pid == 0) {
-        /* Child process */
         setpgid(0, 0);
         if (in_pipe[0] >= 0) {
             if (in_pipe[0] != STDIN_FILENO) dup2(in_pipe[0], STDIN_FILENO);
@@ -466,13 +1010,26 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
         }
         augment_child_path();
         setenv("TERM", "xterm-256color", 0);
+        if (child_env) {
+            for (size_t i = 0; i < envc; ++i) {
+                if (!child_env[i]) continue;
+                char *eq = strchr(child_env[i], '=');
+                if (eq && eq > child_env[i]) {
+                    *eq = '\0';
+                    setenv(child_env[i], eq + 1, 1);
+                }
+            }
+        }
         execvp(child_argv[0], child_argv);
         _exit(127);
     }
 
-    /* Parent */
     for (size_t i = 0; i < argc; ++i) free(child_argv[i]);
     free(child_argv);
+    if (child_env) {
+        for (size_t i = 0; i < envc; ++i) free(child_env[i]);
+        free(child_env);
+    }
     free(child_cwd);
 
     if (in_pipe[0] >= 0) close(in_pipe[0]);
@@ -500,11 +1057,11 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
     proc->on_exit = desc->on_exit;
     proc->user = desc->user;
     proc->running = true;
-    pthread_mutex_init(&proc->mu, NULL);
-    pthread_cond_init(&proc->done_cond, NULL);
-    pthread_mutex_init(&proc->write_mu, NULL);
+    mcode_mutex_init(&proc->mu);
+    mcode_cond_init(&proc->done_cond);
+    mcode_mutex_init(&proc->write_mu);
 
-    if (pthread_create(&proc->thread, NULL, proc_reader_main, proc) != 0) {
+    if (!mcode_thread_create(&proc->thread, proc_reader_main, proc)) {
         if (proc->stdin_fd >= 0) close(proc->stdin_fd);
         close(proc->stdout_fd);
         if (proc->stderr_fd >= 0) close(proc->stderr_fd);
@@ -512,9 +1069,9 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
         close(proc->wake_pipe[1]);
         kill(-pid, SIGKILL);
         waitpid(pid, NULL, 0);
-        pthread_mutex_destroy(&proc->write_mu);
-        pthread_cond_destroy(&proc->done_cond);
-        pthread_mutex_destroy(&proc->mu);
+        mcode_mutex_destroy(&proc->write_mu);
+        mcode_cond_destroy(&proc->done_cond);
+        mcode_mutex_destroy(&proc->mu);
         free(proc);
         return NULL;
     }
@@ -524,10 +1081,10 @@ mcode_proc *mcode_proc_spawn(const mcode_proc_desc *desc) {
 
 bool mcode_proc_write(mcode_proc *proc, const char *data, size_t len) {
     if (!proc || !data || len == 0) return false;
-    pthread_mutex_lock(&proc->write_mu);
+    mcode_mutex_lock(&proc->write_mu);
     int fd = proc->stdin_fd;
     if (fd < 0) {
-        pthread_mutex_unlock(&proc->write_mu);
+        mcode_mutex_unlock(&proc->write_mu);
         return false;
     }
     const char *p = data;
@@ -545,18 +1102,18 @@ bool mcode_proc_write(mcode_proc *proc, const char *data, size_t len) {
             break;
         }
     }
-    pthread_mutex_unlock(&proc->write_mu);
+    mcode_mutex_unlock(&proc->write_mu);
     return ok;
 }
 
 void mcode_proc_close_stdin(mcode_proc *proc) {
     if (!proc) return;
-    pthread_mutex_lock(&proc->write_mu);
+    mcode_mutex_lock(&proc->write_mu);
     if (proc->stdin_fd >= 0) {
         close(proc->stdin_fd);
         proc->stdin_fd = -1;
     }
-    pthread_mutex_unlock(&proc->write_mu);
+    mcode_mutex_unlock(&proc->write_mu);
 }
 
 mcode_proc *mcode_proc_spawn_shell(const char *command, const char *cwd,
@@ -580,11 +1137,11 @@ mcode_proc *mcode_proc_spawn_shell(const char *command, const char *cwd,
 void mcode_proc_stop(mcode_proc *proc) {
     if (!proc) return;
     mcode_proc_close_stdin(proc);
-    pthread_mutex_lock(&proc->mu);
+    mcode_mutex_lock(&proc->mu);
     bool running = proc->running;
     proc->stop_requested = true;
     pid_t pid = proc->pid;
-    pthread_mutex_unlock(&proc->mu);
+    mcode_mutex_unlock(&proc->mu);
     if (running && pid > 0) {
         kill(-pid, SIGTERM);
         kill(pid, SIGTERM);
@@ -594,12 +1151,12 @@ void mcode_proc_stop(mcode_proc *proc) {
 void mcode_proc_kill(mcode_proc *proc) {
     if (!proc) return;
     mcode_proc_close_stdin(proc);
-    pthread_mutex_lock(&proc->mu);
+    mcode_mutex_lock(&proc->mu);
     bool running = proc->running;
     proc->stop_requested = true;
     proc->abort_io = true;
     pid_t pid = proc->pid;
-    pthread_mutex_unlock(&proc->mu);
+    mcode_mutex_unlock(&proc->mu);
     if (running && pid > 0) {
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
@@ -610,29 +1167,19 @@ void mcode_proc_kill(mcode_proc *proc) {
 bool mcode_proc_is_running(const mcode_proc *proc) {
     if (!proc) return false;
     mcode_proc *mp = (mcode_proc *)proc;
-    pthread_mutex_lock(&mp->mu);
+    mcode_mutex_lock(&mp->mu);
     bool r = mp->running;
-    pthread_mutex_unlock(&mp->mu);
+    mcode_mutex_unlock(&mp->mu);
     return r;
 }
 
 static void proc_wait_exit(mcode_proc *proc, int timeout_ms) {
     if (!proc || timeout_ms <= 0) return;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += timeout_ms / 1000;
-    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (ts.tv_nsec >= 1000000000L) {
-        ts.tv_sec += 1;
-        ts.tv_nsec -= 1000000000L;
+    mcode_mutex_lock(&proc->mu);
+    if (proc->running) {
+        (void)mcode_cond_timedwait_ms(&proc->done_cond, &proc->mu, timeout_ms);
     }
-    pthread_mutex_lock(&proc->mu);
-    while (proc->running) {
-        int rc = pthread_cond_timedwait(&proc->done_cond, &proc->mu, &ts);
-        if (rc == ETIMEDOUT) break;
-        if (rc != 0 && rc != EINTR) break;
-    }
-    pthread_mutex_unlock(&proc->mu);
+    mcode_mutex_unlock(&proc->mu);
 }
 
 static void proc_free_resources(mcode_proc *proc) {
@@ -640,19 +1187,19 @@ static void proc_free_resources(mcode_proc *proc) {
     mcode_proc_close_stdin(proc);
     if (proc->wake_pipe[0] >= 0) close(proc->wake_pipe[0]);
     if (proc->wake_pipe[1] >= 0) close(proc->wake_pipe[1]);
-    pthread_mutex_destroy(&proc->write_mu);
-    pthread_cond_destroy(&proc->done_cond);
-    pthread_mutex_destroy(&proc->mu);
+    mcode_mutex_destroy(&proc->write_mu);
+    mcode_cond_destroy(&proc->done_cond);
+    mcode_mutex_destroy(&proc->mu);
     free(proc);
 }
 
 void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms) {
     if (!proc) return;
     mcode_proc_close_stdin(proc);
-    pthread_mutex_lock(&proc->mu);
+    mcode_mutex_lock(&proc->mu);
     bool running = proc->running;
     bool already_killing = proc->abort_io;
-    pthread_mutex_unlock(&proc->mu);
+    mcode_mutex_unlock(&proc->mu);
     if (running && !already_killing) {
         if (grace_ms > 0) {
             mcode_proc_stop(proc);
@@ -663,7 +1210,7 @@ void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms) {
         }
     }
     if (proc->thread_started) {
-        pthread_join(proc->thread, NULL);
+        mcode_thread_join(proc->thread);
         proc->thread_started = false;
     }
     proc_free_resources(proc);
@@ -673,69 +1220,78 @@ void mcode_proc_destroy(mcode_proc *proc) {
     mcode_proc_destroy_timeout(proc, 150);
 }
 
+#endif
+
 typedef struct {
     mcode_str buf;
-    pthread_mutex_t mu;
+    mcode_mutex mu;
+    mcode_cond cond;
+    bool done;
     int exit_code;
 } capture_ctx;
 
 static void capture_bytes(const char *data, size_t len, bool is_stderr, void *user) {
     (void)is_stderr;
     capture_ctx *ctx = (capture_ctx *)user;
-    pthread_mutex_lock(&ctx->mu);
+    mcode_mutex_lock(&ctx->mu);
     mcode_str_append(&ctx->buf, data, len);
-    pthread_mutex_unlock(&ctx->mu);
+    mcode_mutex_unlock(&ctx->mu);
 }
 
 static void capture_exit(int exit_code, bool killed, void *user) {
     (void)killed;
     capture_ctx *ctx = (capture_ctx *)user;
-    pthread_mutex_lock(&ctx->mu);
+    mcode_mutex_lock(&ctx->mu);
     ctx->exit_code = exit_code;
-    pthread_mutex_unlock(&ctx->mu);
+    ctx->done = true;
+    mcode_cond_broadcast(&ctx->cond);
+    mcode_mutex_unlock(&ctx->mu);
 }
 
-bool mcode_proc_run_capture(const char *const *argv, const char *cwd,
-                            bool merge_stderr, int *out_exit,
-                            char **out_buf, size_t *out_len) {
+bool mcode_proc_run_capture_env(const char *const *argv, const char *cwd,
+                                const char *const *env, bool merge_stderr,
+                                int *out_exit, char **out_buf, size_t *out_len) {
     if (out_exit) *out_exit = -1;
     if (out_buf) *out_buf = NULL;
     if (out_len) *out_len = 0;
 
     capture_ctx ctx;
     mcode_str_init(&ctx.buf);
-    pthread_mutex_init(&ctx.mu, NULL);
+    mcode_mutex_init(&ctx.mu);
+    mcode_cond_init(&ctx.cond);
+    ctx.done = false;
     ctx.exit_code = -1;
 
     mcode_proc *proc = mcode_proc_spawn(&(mcode_proc_desc){
         .argv = argv,
         .cwd = cwd,
+        .env = env,
         .merge_stderr = merge_stderr,
         .on_bytes = capture_bytes,
         .on_exit = capture_exit,
         .user = &ctx,
     });
     if (!proc) {
-        pthread_mutex_destroy(&ctx.mu);
+        mcode_cond_destroy(&ctx.cond);
+        mcode_mutex_destroy(&ctx.mu);
         mcode_str_free(&ctx.buf);
         return false;
     }
 
-    if (proc->thread_started) {
-        pthread_join(proc->thread, NULL);
-        proc->thread_started = false;
+    mcode_mutex_lock(&ctx.mu);
+    while (!ctx.done) {
+        (void)mcode_cond_timedwait_ms(&ctx.cond, &ctx.mu, -1);
     }
-    proc_free_resources(proc);
-    pthread_mutex_destroy(&ctx.mu);
+    mcode_mutex_unlock(&ctx.mu);
+
+    mcode_proc_destroy(proc);
+    mcode_cond_destroy(&ctx.cond);
+    mcode_mutex_destroy(&ctx.mu);
 
     if (out_exit) *out_exit = ctx.exit_code;
     if (out_buf) {
-        if (!ctx.buf.data) {
-            *out_buf = strdup("");
-        } else {
-            *out_buf = ctx.buf.data;
-            ctx.buf.data = NULL;
-        }
+        *out_buf = ctx.buf.data ? ctx.buf.data : strdup("");
+        ctx.buf.data = NULL;
     } else {
         mcode_str_free(&ctx.buf);
     }
@@ -743,4 +1299,8 @@ bool mcode_proc_run_capture(const char *const *argv, const char *cwd,
     return true;
 }
 
-#endif
+bool mcode_proc_run_capture(const char *const *argv, const char *cwd,
+                            bool merge_stderr, int *out_exit,
+                            char **out_buf, size_t *out_len) {
+    return mcode_proc_run_capture_env(argv, cwd, NULL, merge_stderr, out_exit, out_buf, out_len);
+}

@@ -1,4 +1,5 @@
 #include "mcode_ui_internal.h"
+#include "platform.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
@@ -26,7 +27,22 @@ static bool rect_contains(cui_rect r, cui_vec2 p) {
 static bool thread_matches_query(mcode_app *app, const mcode_thread *t, const mcode_project *p) {
     if (!app->thread_search[0]) return true;
     if (contains_icase(t->title, app->thread_search)) return true;
+    if (t->branch[0] && contains_icase(t->branch, app->thread_search)) return true;
     if (p && contains_icase(p->name, app->thread_search)) return true;
+    /* Full-text match across turn prompts and assistant text blocks */
+    for (int i = 0; i < t->turn_count; ++i) {
+        const mcode_turn *turn = &t->turns[i];
+        if (turn->prompt.len > 0 && contains_icase(mcode_str_cstr(&turn->prompt), app->thread_search)) {
+            return true;
+        }
+        for (int b = 0; b < turn->block_count; ++b) {
+            if (turn->blocks[b].kind == MCODE_BLOCK_TEXT &&
+                turn->blocks[b].text.len > 0 &&
+                contains_icase(mcode_str_cstr(&turn->blocks[b].text), app->thread_search)) {
+                return true;
+            }
+        }
+    }
     return false;
 }
 
@@ -78,7 +94,10 @@ static void draw_thread_status_glyph(cui_ctx *ui, const mcode_thread *t,
 
 /* Returns false if the thread was deleted during this frame. */
 static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_project_name) {
+    if (idx < 0 || idx >= app->store.thread_count) return false;
     mcode_thread *t = &app->store.threads[idx];
+    char tid_copy[MCODE_ID_MAX];
+    snprintf(tid_copy, sizeof tid_copy, "%s", t->id);
     const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
     bool is_selected = strcmp(app->store.selected_thread_id, t->id) == 0;
     bool running = (t->active_run != NULL);
@@ -173,8 +192,13 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
     /* Optional second line: cleanly indented under the title text */
     char meta[192] = "";
     if (show_project_name && p) {
-        snprintf(meta, sizeof meta, "%s%s",
+        snprintf(meta, sizeof meta, "%s%s%s",
                  p->name,
+                 (t->is_worktree && t->branch[0]) ? " · worktree" : "",
+                 (t->state == MCODE_THREAD_SNOOZED) ? " · snoozed" : "");
+    } else if (t->is_worktree && t->branch[0]) {
+        snprintf(meta, sizeof meta, "%s%s",
+                 t->branch,
                  (t->state == MCODE_THREAD_SNOOZED) ? " · snoozed" : "");
     } else if (t->state == MCODE_THREAD_SNOOZED) {
         snprintf(meta, sizeof meta, "Snoozed");
@@ -229,25 +253,31 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
             }
         }
         cui_menu_separator(ui);
-        if (cui_menu_item(ui, "Open Folder in Finder", .icon = CUI_ICON_FOLDER_OPEN)) {
+        if (cui_menu_item(ui, "Fork Thread", .icon = CUI_ICON_COPY)) {
+            mcode_ui_fork_thread(app, ui, tid_copy, -1);
+            t = mcode_store_find_thread(&app->store, tid_copy);
+        }
+        if (t && cui_menu_item(ui, "Export as Markdown...", .icon = CUI_ICON_DOWNLOAD)) {
+            mcode_ui_export_thread_markdown(app, ui, t);
+        }
+        if (t && cui_menu_item(ui, app_open_folder_label(), .icon = CUI_ICON_FOLDER_OPEN)) {
             if (t->workdir[0] && !cui_app_open_url(t->workdir)) {
                 app_chrome_notify(app->chrome, ui, "Could not open folder.", CUI_TONE_DANGER);
             }
         }
-        if (cui_menu_item(ui, "Refresh Diff", .icon = CUI_ICON_REFRESH_CW)) {
+        if (t && cui_menu_item(ui, "Refresh Diff", .icon = CUI_ICON_REFRESH_CW)) {
             mcode_ui_refresh_thread_diff(t);
         }
-        if (cui_menu_item(ui, "Delete Thread",
+        if (t && cui_menu_item(ui, "Delete Thread",
                           .icon = CUI_ICON_TRASH_2, .danger = true)) {
-            char del_id[MCODE_ID_MAX];
-            snprintf(del_id, sizeof del_id, "%s", t->id);
-            mcode_ui_delete_thread(app, ui, del_id);
+            mcode_ui_delete_thread(app, ui, tid_copy);
             deleted = true;
+            t = NULL;
         }
     }
 
     if (clicked && !deleted) {
-        mcode_ui_select_thread(app, t->id);
+        mcode_ui_select_thread(app, tid_copy);
     }
     cui_pop_id(ui);
     return !deleted;
@@ -365,7 +395,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                     if (cur) mcode_ui_open_new_thread_dialog(app, cur);
                 }
                 cui_menu_separator(ui);
-                if (cui_menu_item(ui, "Open Folder in Finder", .icon = CUI_ICON_FOLDER_OPEN)) {
+                if (cui_menu_item(ui, app_open_folder_label(), .icon = CUI_ICON_FOLDER_OPEN)) {
                     mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                     if (cur && cur->path[0] && !cui_app_open_url(cur->path)) {
                         app_chrome_notify(app->chrome, ui, "Could not open folder.", CUI_TONE_DANGER);
@@ -457,9 +487,8 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                         mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                         if (!proj_name_matches && !thread_matches_query(app, t, cur)) continue;
                         ++drawn;
-                        if (!draw_thread_row(app, ui, i, false)) {
-                            if (i > app->store.thread_count) i = app->store.thread_count;
-                        }
+                        (void)draw_thread_row(app, ui, i, false);
+                        if (i > app->store.thread_count) i = app->store.thread_count;
                     }
                     if (drawn == 0 && !searching) {
                         cui_id nid = cui_make_id(ui, "empty-new-thr");
@@ -555,7 +584,11 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
             folder_plus_paint fpp = { ahov, ahov && cui_mouse_down(ui, CUI_MOUSE_LEFT) };
             cui_canvas_result acr = cui_canvas(ui, "add-project-btn", CUI_PX(30), CUI_PX(30),
                                                paint_folder_plus_btn, &fpp, sizeof fpp);
+#ifdef __APPLE__
             cui_tooltip(ui, "Open, create, or clone a project  (Cmd Shift O)");
+#else
+            cui_tooltip(ui, "Open, create, or clone a project  (Ctrl Shift O)");
+#endif
             if (acr.clicked) {
                 mcode_ui_open_project_dialog(app, MCODE_PROJ_DIALOG_OPEN);
             }
@@ -615,9 +648,8 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                     if (mcode_store_find_project(&app->store, t->project_id)) continue;
                     if (!thread_matches_query(app, t, NULL)) continue;
                     any_visible = true;
-                    if (!draw_thread_row(app, ui, i, true)) {
-                        if (i > app->store.thread_count) i = app->store.thread_count;
-                    }
+                    (void)draw_thread_row(app, ui, i, true);
+                    if (i > app->store.thread_count) i = app->store.thread_count;
                 }
             }
 
@@ -683,9 +715,8 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                                     if (t->state != MCODE_THREAD_SETTLED) continue;
                                     const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
                                     if (!thread_matches_query(app, t, p)) continue;
-                                    if (!draw_thread_row(app, ui, i, true)) {
-                                        if (i > app->store.thread_count) i = app->store.thread_count;
-                                    }
+                                    (void)draw_thread_row(app, ui, i, true);
+                                    if (i > app->store.thread_count) i = app->store.thread_count;
                                 }
                             }
                         }

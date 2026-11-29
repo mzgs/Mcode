@@ -508,6 +508,16 @@ bool app_settings_load(app_settings *settings, const char *override) {
             loaded.mcode.auto_approve_permissions = yyjson_get_bool(aa);
             applied = true;
         }
+        yyjson_val *nu = yyjson_obj_get(mcode, "notify_when_unfocused");
+        if (yyjson_is_bool(nu)) {
+            loaded.mcode.notify_when_unfocused = yyjson_get_bool(nu);
+            applied = true;
+        }
+        yyjson_val *ns = yyjson_obj_get(mcode, "notify_sound");
+        if (yyjson_is_bool(ns)) {
+            loaded.mcode.notify_sound = yyjson_get_bool(ns);
+            applied = true;
+        }
         size_t len = 0;
         const char *text = json_cstr(yyjson_obj_get(mcode, "claude_bin"), &len);
         if (text && len < sizeof loaded.mcode.claude_bin) {
@@ -537,6 +547,21 @@ bool app_settings_load(app_settings *settings, const char *override) {
         text = json_cstr(yyjson_obj_get(mcode, "default_agy_model"), &len);
         if (text && len < sizeof loaded.mcode.default_agy_model) {
             memcpy(loaded.mcode.default_agy_model, text, len + 1);
+            applied = true;
+        }
+        text = json_cstr(yyjson_obj_get(mcode, "custom_instructions"), &len);
+        if (text && len < sizeof loaded.mcode.custom_instructions) {
+            memcpy(loaded.mcode.custom_instructions, text, len + 1);
+            applied = true;
+        }
+        text = json_cstr(yyjson_obj_get(mcode, "env_vars"), &len);
+        if (text && len < sizeof loaded.mcode.env_vars) {
+            memcpy(loaded.mcode.env_vars, text, len + 1);
+            applied = true;
+        }
+        text = json_cstr(yyjson_obj_get(mcode, "mcp_config_path"), &len);
+        if (text && len < sizeof loaded.mcode.mcp_config_path) {
+            memcpy(loaded.mcode.mcp_config_path, text, len + 1);
             applied = true;
         }
     }
@@ -666,12 +691,17 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         yyjson_mut_obj_add_str(doc, mcode, "default_agent", agent_name) &&
         yyjson_mut_obj_add_str(doc, mcode, "busy_submit_mode", busy_mode_name) &&
         yyjson_mut_obj_add_bool(doc, mcode, "auto_approve_permissions", settings->mcode.auto_approve_permissions) &&
+        yyjson_mut_obj_add_bool(doc, mcode, "notify_when_unfocused", settings->mcode.notify_when_unfocused) &&
+        yyjson_mut_obj_add_bool(doc, mcode, "notify_sound", settings->mcode.notify_sound) &&
         yyjson_mut_obj_add_str(doc, mcode, "claude_bin", settings->mcode.claude_bin) &&
         yyjson_mut_obj_add_str(doc, mcode, "codex_bin", settings->mcode.codex_bin) &&
         yyjson_mut_obj_add_str(doc, mcode, "agy_bin", settings->mcode.agy_bin) &&
         yyjson_mut_obj_add_str(doc, mcode, "default_claude_model", settings->mcode.default_claude_model) &&
         yyjson_mut_obj_add_str(doc, mcode, "default_codex_model", settings->mcode.default_codex_model) &&
         yyjson_mut_obj_add_str(doc, mcode, "default_agy_model", settings->mcode.default_agy_model) &&
+        yyjson_mut_obj_add_str(doc, mcode, "custom_instructions", settings->mcode.custom_instructions) &&
+        yyjson_mut_obj_add_str(doc, mcode, "env_vars", settings->mcode.env_vars) &&
+        yyjson_mut_obj_add_str(doc, mcode, "mcp_config_path", settings->mcode.mcp_config_path) &&
         yyjson_mut_obj_add_val(doc, root, "mcode", mcode);
 
     const char *theme_name = (settings->appearance.theme_mode >= 0 &&

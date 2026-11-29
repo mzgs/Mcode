@@ -272,10 +272,10 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
 
             if (cloning) {
                 char status[256] = "";
-                pthread_mutex_lock(&app->clone_mu);
+                mcode_mutex_lock(&app->clone_mu);
                 snprintf(status, sizeof status, "%s",
                          app->clone_status[0] ? app->clone_status : "Cloning repository...");
-                pthread_mutex_unlock(&app->clone_mu);
+                mcode_mutex_unlock(&app->clone_mu);
                 cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
                     cui_spinner(ui, 14);
                     cui_text(ui, status, .font = CUI_FONT_MONO, .size = 12,
@@ -456,6 +456,19 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
 
             cui_switch(ui, "Auto-approve permissions", &app->new_thread_auto_approve,
                        .description = "Skip interactive permission prompts for unattended runs");
+
+            mcode_project *sel_p = &app->store.projects[app->new_thread_project_idx];
+            if (sel_p->is_git_repo) {
+                cui_switch(ui, "Isolate in Git worktree", &app->new_thread_use_worktree,
+                           .description = "Create a separate Git worktree & branch so parallel agents don't collide");
+                if (app->new_thread_use_worktree) {
+                    cui_input(ui, "nt-wt-branch", app->new_thread_worktree_branch,
+                              sizeof app->new_thread_worktree_branch,
+                              .label = "Worktree branch (optional)",
+                              .placeholder = "Leave blank to auto-name (e.g. feat/refactor-auth)",
+                              .width = CUI_FILL);
+                }
+            }
         } else {
             cui_secondary(ui, "Add a project folder first to create a thread.");
         }
@@ -468,11 +481,13 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
                            .icon = CUI_ICON_PLUS, .disabled = app->store.project_count == 0)) {
                 mcode_project *p = &app->store.projects[app->new_thread_project_idx];
                 p->collapsed = false;
-                mcode_ui_create_thread(app, ui, p,
-                                       app->new_thread_title,
-                                       (app_agent_kind)app->new_thread_agent,
-                                       app->new_thread_model,
-                                       app->new_thread_auto_approve);
+                mcode_ui_create_thread_ex(app, ui, p,
+                                          app->new_thread_title,
+                                          (app_agent_kind)app->new_thread_agent,
+                                          app->new_thread_model,
+                                          app->new_thread_auto_approve,
+                                          app->new_thread_use_worktree,
+                                          app->new_thread_worktree_branch);
                 app->new_thread_open = false;
             }
         }
@@ -606,71 +621,114 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
 
     cui_dialog(ui, "Project Quick Actions", &app->actions_dialog_open,
                .description = proj_name[0] ? proj_name : NULL,
-               .width = 520) {
+               .width = 540) {
         if (proj) {
-            char short_p[MCODE_PATH_MAX];
-            mcode_git_shorten_home_path(proj->path, short_p, sizeof short_p);
-            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-                cui_icon(ui, CUI_ICON_FOLDER, 14, CUI_COLOR_TEXT_MUTED);
-                cui_text(ui, short_p, .font = CUI_FONT_MONO, .size = 12,
-                         .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL, .nowrap = true);
-                if (proj->is_git_repo) {
-                    cui_badge(ui, proj->default_branch[0] ? proj->default_branch : "Git",
-                              .icon = CUI_ICON_GIT_BRANCH, .tone = CUI_TONE_SUCCESS,
-                              .size = CUI_SIZE_SM);
-                } else {
-                    if (cui_button(ui, "Init Git", .variant = CUI_BUTTON_OUTLINE,
-                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_GIT_BRANCH)) {
-                        mcode_ui_init_project_git(app, ui, proj);
-                        proj = mcode_store_find_project(&app->store, proj_id);
-                    }
-                }
-            }
-
-            if (proj) {
-                cui_separator(ui);
-                cui_text(ui, "Quick Actions", .font = CUI_FONT_MEDIUM);
-
-                int remove_idx = -1;
-                for (int i = 0; i < proj->action_count; ++i) {
-                    cui_push_id_int(ui, i);
-                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-                        cui_badge(ui, proj->actions[i].name, .size = CUI_SIZE_SM);
-                        cui_text(ui, proj->actions[i].command, .font = CUI_FONT_MONO, .size = 12,
-                                 .width = CUI_FILL, .nowrap = true);
-                        if (cui_icon_button(ui, CUI_ICON_TRASH_2, .tooltip = "Remove action")) {
-                            remove_idx = i;
+            cui_scroll(ui, .id = "proj-actions-scroll", .width = CUI_FILL,
+                       .height = CUI_PX(430), .gap = 10) {
+                char short_p[MCODE_PATH_MAX];
+                mcode_git_shorten_home_path(proj->path, short_p, sizeof short_p);
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_icon(ui, CUI_ICON_FOLDER, 14, CUI_COLOR_TEXT_MUTED);
+                    cui_text(ui, short_p, .font = CUI_FONT_MONO, .size = 12,
+                             .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL, .nowrap = true);
+                    if (proj->is_git_repo) {
+                        cui_badge(ui, proj->default_branch[0] ? proj->default_branch : "Git",
+                                  .icon = CUI_ICON_GIT_BRANCH, .tone = CUI_TONE_SUCCESS,
+                                  .size = CUI_SIZE_SM);
+                    } else {
+                        if (cui_button(ui, "Init Git", .variant = CUI_BUTTON_OUTLINE,
+                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_GIT_BRANCH)) {
+                            mcode_ui_init_project_git(app, ui, proj);
+                            proj = mcode_store_find_project(&app->store, proj_id);
                         }
                     }
-                    cui_pop_id(ui);
-                }
-                if (remove_idx >= 0) {
-                    if (remove_idx + 1 < proj->action_count) {
-                        memmove(&proj->actions[remove_idx], &proj->actions[remove_idx + 1],
-                                (size_t)(proj->action_count - remove_idx - 1) * sizeof proj->actions[0]);
-                    }
-                    proj->action_count--;
-                    mcode_ui_promote_project(app, proj_id);
-                    proj = mcode_store_find_project(&app->store, proj_id);
-                    mcode_ui_mark_dirty(app);
                 }
 
-                if (proj && proj->action_count < MCODE_MAX_QUICK_ACTIONS) {
-                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_END) {
-                        cui_input(ui, "qa-name", app->qa_new_name, sizeof app->qa_new_name,
-                                  .label = "Label", .placeholder = "Lint", .width = CUI_PX(120));
-                        cui_input(ui, "qa-cmd", app->qa_new_cmd, sizeof app->qa_new_cmd,
-                                  .label = "Shell command", .placeholder = "npm run lint", .width = CUI_FILL);
-                        if (cui_button(ui, "Add", .variant = CUI_BUTTON_SECONDARY,
-                                       .disabled = !app->qa_new_name[0] || !app->qa_new_cmd[0])) {
-                            mcode_quick_action *a = &proj->actions[proj->action_count++];
-                            snprintf(a->name, sizeof a->name, "%s", app->qa_new_name);
-                            snprintf(a->command, sizeof a->command, "%s", app->qa_new_cmd);
-                            app->qa_new_name[0] = '\0';
-                            app->qa_new_cmd[0] = '\0';
-                            mcode_ui_promote_project(app, proj_id);
-                            proj = mcode_store_find_project(&app->store, proj_id);
+                if (proj) {
+                    cui_separator(ui);
+                    cui_text(ui, "Quick Actions", .font = CUI_FONT_MEDIUM);
+
+                    int remove_idx = -1;
+                    for (int i = 0; i < proj->action_count; ++i) {
+                        cui_push_id_int(ui, i);
+                        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                            cui_badge(ui, proj->actions[i].name, .size = CUI_SIZE_SM);
+                            cui_text(ui, proj->actions[i].command, .font = CUI_FONT_MONO, .size = 12,
+                                     .width = CUI_FILL, .nowrap = true);
+                            if (cui_icon_button(ui, CUI_ICON_TRASH_2, .tooltip = "Remove action")) {
+                                remove_idx = i;
+                            }
+                        }
+                        cui_pop_id(ui);
+                    }
+                    if (remove_idx >= 0) {
+                        if (remove_idx + 1 < proj->action_count) {
+                            memmove(&proj->actions[remove_idx], &proj->actions[remove_idx + 1],
+                                    (size_t)(proj->action_count - remove_idx - 1) * sizeof proj->actions[0]);
+                        }
+                        proj->action_count--;
+                        mcode_ui_promote_project(app, proj_id);
+                        proj = mcode_store_find_project(&app->store, proj_id);
+                        mcode_ui_mark_dirty(app);
+                    }
+
+                    if (proj && proj->action_count < MCODE_MAX_QUICK_ACTIONS) {
+                        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_END) {
+                            cui_input(ui, "qa-name", app->qa_new_name, sizeof app->qa_new_name,
+                                      .label = "Label", .placeholder = "Lint", .width = CUI_PX(120));
+                            cui_input(ui, "qa-cmd", app->qa_new_cmd, sizeof app->qa_new_cmd,
+                                      .label = "Shell command", .placeholder = "npm run lint", .width = CUI_FILL);
+                            if (cui_button(ui, "Add", .variant = CUI_BUTTON_SECONDARY,
+                                           .disabled = !app->qa_new_name[0] || !app->qa_new_cmd[0])) {
+                                mcode_quick_action *a = &proj->actions[proj->action_count++];
+                                snprintf(a->name, sizeof a->name, "%s", app->qa_new_name);
+                                snprintf(a->command, sizeof a->command, "%s", app->qa_new_cmd);
+                                app->qa_new_name[0] = '\0';
+                                app->qa_new_cmd[0] = '\0';
+                                mcode_ui_promote_project(app, proj_id);
+                                proj = mcode_store_find_project(&app->store, proj_id);
+                                mcode_ui_mark_dirty(app);
+                            }
+                        }
+                    }
+
+                    if (proj) {
+                        cui_separator(ui);
+                        cui_text(ui, "Project Agent Overrides", .font = CUI_FONT_MEDIUM);
+                        if (cui_textarea(ui, "proj-inst", proj->custom_instructions,
+                                         sizeof proj->custom_instructions,
+                                         .label = "Custom Instructions (appended to global)",
+                                         .placeholder = "Project-specific coding conventions or context...",
+                                         .height = 68, .width = CUI_FILL) & CUI_CHANGED) {
                             mcode_ui_mark_dirty(app);
+                        }
+                        if (cui_textarea(ui, "proj-env", proj->env_vars,
+                                         sizeof proj->env_vars,
+                                         .label = "Environment Variables (KEY=VALUE per line)",
+                                         .placeholder = "API_BASE_URL=...\nNODE_ENV=development",
+                                         .height = 60, .width = CUI_FILL) & CUI_CHANGED) {
+                            mcode_ui_mark_dirty(app);
+                        }
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_END) {
+                            if (cui_input(ui, "proj-mcp", proj->mcp_config_path,
+                                          sizeof proj->mcp_config_path,
+                                          .label = "MCP Config File (optional)",
+                                          .placeholder = "/path/to/mcp.json",
+                                          .width = CUI_FILL) & CUI_CHANGED) {
+                                mcode_ui_mark_dirty(app);
+                            }
+                            if (cui_button(ui, "Browse", .variant = CUI_BUTTON_SECONDARY,
+                                           .size = CUI_SIZE_SM)) {
+                                char picked[MCODE_PATH_MAX] = "";
+                                cui_file_dialog_opts opts = {
+                                    .kind = CUI_FILE_OPEN,
+                                    .title = "Select MCP Config File",
+                                };
+                                if (cui_app_file_dialog(NULL, &opts, picked, sizeof picked) && picked[0]) {
+                                    snprintf(proj->mcp_config_path, sizeof proj->mcp_config_path, "%s", picked);
+                                    mcode_ui_mark_dirty(app);
+                                }
+                            }
                         }
                     }
                 }
@@ -735,17 +793,6 @@ static void draw_discard_all_dialog(mcode_app *app, cui_ctx *ui) {
     }
 }
 
-static void format_image_file_size(int64_t bytes, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    if (bytes < 1024) {
-        snprintf(out, cap, "%lld B", (long long)bytes);
-    } else if (bytes < 1024 * 1024) {
-        snprintf(out, cap, "%.1f KB", (double)bytes / 1024.0);
-    } else {
-        snprintf(out, cap, "%.1f MB", (double)bytes / (1024.0 * 1024.0));
-    }
-}
-
 static void draw_image_lightbox_dialog(mcode_app *app, cui_ctx *ui) {
     cui_vec2 vp = cui_viewport_size(ui);
     float dlg_w = (vp.x > 0.0f) ? (vp.x - 96.0f) : 760.0f;
@@ -766,7 +813,7 @@ static void draw_image_lightbox_dialog(mcode_app *app, cui_ctx *ui) {
         mcode_git_shorten_home_path(app->image_lightbox_path, short_p, sizeof short_p);
         if (img) {
             char sz_buf[32];
-            format_image_file_size(img->file_size, sz_buf, sizeof sz_buf);
+            mcode_ui_format_file_size(img->file_size, sz_buf, sizeof sz_buf);
             snprintf(desc, sizeof desc, "%s · %d×%d · %s",
                      short_p, img->width, img->height, sz_buf);
         } else {
@@ -822,6 +869,474 @@ static void draw_image_lightbox_dialog(mcode_app *app, cui_ctx *ui) {
     cui_pop_id(ui);
 }
 
+static void dlg_handle_escape(cui_ctx *ui, bool *open) {
+    if (*open && cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
+        *open = false;
+        cui_key_consume(ui, CUI_KEY_ESCAPE);
+    }
+}
+
+static void dlg_focus_last(cui_ctx *ui, bool *want_focus) {
+    cui_id id = cui_last_id(ui);
+    if (*want_focus && id != 0) {
+        cui_set_focus(ui, id);
+        *want_focus = false;
+    }
+}
+
+static void git_tools_finish(mcode_app *app, cui_ctx *ui, bool ok,
+                             const char *err, const char *fallback,
+                             const char *ok_msg, cui_tone ok_tone,
+                             bool refresh_tools, bool refresh_ws) {
+    if (ok) {
+        app->git_tools_err[0] = '\0';
+        if (refresh_tools) mcode_ui_refresh_git_tools(app);
+        if (refresh_ws) mcode_ui_refresh_workspace_git(app);
+        if (ok_msg) app_chrome_notify(app->chrome, ui, ok_msg, ok_tone);
+    } else {
+        snprintf(app->git_tools_err, sizeof app->git_tools_err, "%s",
+                 (err && err[0]) ? err : fallback);
+    }
+}
+
+static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
+    char short_wd[MCODE_PATH_MAX] = "";
+    if (app->git_tools_workdir[0]) {
+        mcode_git_shorten_home_path(app->git_tools_workdir, short_wd, sizeof short_wd);
+    }
+
+    cui_dialog(ui, "Git Repository Tools", &app->git_tools_open,
+               .description = short_wd[0] ? short_wd : NULL, .width = 620) {
+        dlg_handle_escape(ui, &app->git_tools_open);
+        static const char *const tabs[] = { "Branches", "Stashes", "History", "Worktrees" };
+        cui_segmented(ui, "git-tools-tabs", tabs, 4, &app->git_tools_tab, .full_width = true);
+        if (app->git_tools_err[0]) cui_alert(ui, app->git_tools_err, .tone = CUI_TONE_DANGER);
+
+        const char *wd = app->git_tools_workdir;
+        char err[256] = "";
+
+        if (app->git_tools_tab == 0) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_END) {
+                int fl = cui_input(ui, "gt-new-br", app->new_branch_name, sizeof app->new_branch_name,
+                                   .label = "Create & checkout new branch",
+                                   .placeholder = "feat/my-branch", .width = CUI_FILL);
+                bool do_create = ((fl & CUI_SUBMITTED) && app->new_branch_name[0]) ||
+                    cui_button(ui, "Create", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_PLUS,
+                               .disabled = !app->new_branch_name[0]);
+                if (do_create) {
+                    bool ok = mcode_git_create_branch(wd, app->new_branch_name, NULL, err, sizeof err);
+                    if (ok) app->new_branch_name[0] = '\0';
+                    git_tools_finish(app, ui, ok, err, "Could not create branch.",
+                                     "Created and switched branch.", CUI_TONE_SUCCESS, true, true);
+                }
+            }
+
+            char checkout_name[MCODE_BRANCH_MAX] = "", delete_name[MCODE_BRANCH_MAX] = "";
+            cui_scroll(ui, .id = "gt-branches-scroll", .width = CUI_FILL, .height = CUI_PX(280), .gap = 4) {
+                if (app->git_branch_count == 0) {
+                    cui_muted(ui, "No local branches found (repository may have no commits yet).");
+                }
+                for (int i = 0; i < app->git_branch_count; ++i) {
+                    const mcode_git_branch *b = &app->git_branches[i];
+                    cui_push_id_int(ui, i);
+                    cui_row(ui, .width = CUI_FILL, .pad_x = 8, .pad_y = 6, .gap = 8,
+                            .radius = 6.0f, .bg = CUI_COLOR_SURFACE, .align = CUI_ALIGN_CENTER) {
+                        cui_icon(ui, CUI_ICON_GIT_BRANCH, 13,
+                                 b->is_current ? CUI_COLOR_ACCENT : CUI_COLOR_TEXT_MUTED);
+                        cui_column(ui, .width = CUI_FILL, .gap = 1) {
+                            cui_text(ui, b->name, .font = b->is_current ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                                     .size = 13.0f, .nowrap = true);
+                            if (b->upstream[0]) {
+                                cui_text(ui, b->upstream, .font = CUI_FONT_MONO, .size = 11.0f,
+                                         .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                            }
+                        }
+                        if (b->is_current) {
+                            cui_badge(ui, "Current", .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+                        } else {
+                            if (cui_button(ui, "Checkout", .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+                                snprintf(checkout_name, sizeof checkout_name, "%s", b->name);
+                            }
+                            if (cui_icon_button(ui, CUI_ICON_TRASH_2, .size = CUI_SIZE_SM, .tooltip = "Delete Branch")) {
+                                snprintf(delete_name, sizeof delete_name, "%s", b->name);
+                            }
+                        }
+                    }
+                    cui_pop_id(ui);
+                }
+            }
+            if (checkout_name[0]) {
+                bool ok = mcode_git_checkout_branch(wd, checkout_name, err, sizeof err);
+                git_tools_finish(app, ui, ok, err, "Checkout failed.", "Switched branch.", CUI_TONE_SUCCESS, true, true);
+            } else if (delete_name[0]) {
+                bool ok = mcode_git_delete_branch(wd, delete_name, false, err, sizeof err);
+                git_tools_finish(app, ui, ok, err, "Could not delete branch.", "Branch deleted.", CUI_TONE_INFO, true, false);
+            }
+        } else if (app->git_tools_tab == 1) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_END) {
+                int sfl = cui_input(ui, "gt-stash-msg", app->new_stash_msg, sizeof app->new_stash_msg,
+                                    .label = "Stash current changes",
+                                    .placeholder = "Optional stash message...", .width = CUI_FILL);
+                bool do_stash = ((sfl & CUI_SUBMITTED) != 0) ||
+                    cui_button(ui, "Stash Push", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_ARCHIVE);
+                if (do_stash) {
+                    bool ok = mcode_git_stash_push(wd, app->new_stash_msg, app->new_stash_untracked, err, sizeof err);
+                    if (ok) app->new_stash_msg[0] = '\0';
+                    git_tools_finish(app, ui, ok, err, "Nothing to stash.",
+                                     "Saved changes to stash.", CUI_TONE_SUCCESS, true, true);
+                }
+            }
+            cui_checkbox(ui, "Include untracked files (-u)", &app->new_stash_untracked);
+
+            int stash_op = 0; /* 1=pop, 2=apply, 3=drop */
+            char stash_ref[32] = "";
+            cui_scroll(ui, .id = "gt-stashes-scroll", .width = CUI_FILL, .height = CUI_PX(250), .gap = 4) {
+                if (app->git_stash_count == 0) cui_muted(ui, "No stashes in this repository.");
+                for (int i = 0; i < app->git_stash_count; ++i) {
+                    const mcode_git_stash_entry *st = &app->git_stashes[i];
+                    cui_push_id_int(ui, i);
+                    cui_row(ui, .width = CUI_FILL, .pad_x = 8, .pad_y = 6, .gap = 8,
+                            .radius = 6.0f, .bg = CUI_COLOR_SURFACE, .align = CUI_ALIGN_CENTER) {
+                        cui_column(ui, .width = CUI_FILL, .gap = 2) {
+                            cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                                cui_badge(ui, st->ref, .size = CUI_SIZE_SM);
+                                cui_text(ui, st->date, .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED);
+                            }
+                            cui_text(ui, st->message, .size = 12.5f, .nowrap = true);
+                        }
+                        int op = 0;
+                        if (cui_button(ui, "Pop", .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) op = 1;
+                        if (cui_button(ui, "Apply", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) op = 2;
+                        if (cui_icon_button(ui, CUI_ICON_TRASH_2, .size = CUI_SIZE_SM, .tooltip = "Drop Stash")) op = 3;
+                        if (op) { stash_op = op; snprintf(stash_ref, sizeof stash_ref, "%s", st->ref); }
+                    }
+                    cui_pop_id(ui);
+                }
+            }
+            if (stash_op == 1 && stash_ref[0]) {
+                bool ok = mcode_git_stash_pop(wd, stash_ref, err, sizeof err);
+                git_tools_finish(app, ui, ok, err, "Could not pop stash.", "Popped stash.", CUI_TONE_SUCCESS, true, true);
+            } else if (stash_op == 2 && stash_ref[0]) {
+                bool ok = mcode_git_stash_apply(wd, stash_ref, err, sizeof err);
+                git_tools_finish(app, ui, ok, err, "Could not apply stash.", "Applied stash.", CUI_TONE_SUCCESS, false, true);
+            } else if (stash_op == 3 && stash_ref[0]) {
+                bool ok = mcode_git_stash_drop(wd, stash_ref, err, sizeof err);
+                git_tools_finish(app, ui, ok, err, "Could not drop stash.", NULL, CUI_TONE_INFO, true, false);
+            }
+        } else if (app->git_tools_tab == 2) {
+            char open_hash[64] = "", open_subj[256] = "";
+            cui_scroll(ui, .id = "gt-commits-scroll", .width = CUI_FILL, .height = CUI_PX(320), .gap = 4) {
+                if (app->git_commit_count == 0) cui_muted(ui, "No commits yet.");
+                for (int i = 0; i < app->git_commit_count; ++i) {
+                    const mcode_git_commit *c = &app->git_commits[i];
+                    cui_push_id_int(ui, i);
+                    bool clk = cui_card_begin(ui, &(cui_card_opts){
+                        .id = "gt-commit-row", .dir = CUI_ROW, .width = CUI_FILL,
+                        .pad_x = 10, .pad_y = 6, .gap = 8, .align = CUI_ALIGN_CENTER,
+                        .hoverable = true, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
+                    });
+                    cui_badge(ui, c->short_hash, .size = CUI_SIZE_SM);
+                    cui_column(ui, .width = CUI_FILL, .gap = 1) {
+                        cui_text(ui, c->subject, .font = CUI_FONT_MEDIUM, .size = 12.5f, .nowrap = true);
+                        char meta[192];
+                        snprintf(meta, sizeof meta, "%s · %s", c->author, c->date);
+                        cui_text(ui, meta, .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                    }
+                    cui_icon(ui, CUI_ICON_CHEVRON_RIGHT, 13, CUI_COLOR_TEXT_MUTED);
+                    cui_card_end(ui);
+                    if (clk) {
+                        snprintf(open_hash, sizeof open_hash, "%s", c->hash);
+                        snprintf(open_subj, sizeof open_subj, "%s", c->subject);
+                    }
+                    cui_pop_id(ui);
+                }
+            }
+            if (open_hash[0]) {
+                mcode_ui_open_commit_tab(app, ui, wd, open_hash, open_subj);
+                app->git_tools_open = false;
+            }
+        } else {
+            cui_muted(ui, "Use New Thread (Custom Options) with \"Isolate in Git worktree\" to spin up parallel workspaces.");
+            char remove_wt_path[MCODE_PATH_MAX] = "";
+            cui_scroll(ui, .id = "gt-wt-scroll", .width = CUI_FILL, .height = CUI_PX(280), .gap = 4) {
+                if (app->git_worktree_count == 0) cui_muted(ui, "No worktrees found.");
+                for (int i = 0; i < app->git_worktree_count; ++i) {
+                    const mcode_git_worktree *wt = &app->git_worktrees[i];
+                    cui_push_id_int(ui, i);
+                    cui_row(ui, .width = CUI_FILL, .pad_x = 8, .pad_y = 6, .gap = 8,
+                            .radius = 6.0f, .bg = CUI_COLOR_SURFACE, .align = CUI_ALIGN_CENTER) {
+                        cui_column(ui, .width = CUI_FILL, .gap = 2) {
+                            cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                                cui_text(ui, wt->branch[0] ? wt->branch : "(detached)",
+                                         .font = CUI_FONT_MEDIUM, .size = 12.5f);
+                                if (wt->is_main) cui_badge(ui, "Main", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                            }
+                            char sp[MCODE_PATH_MAX];
+                            mcode_git_shorten_home_path(wt->path, sp, sizeof sp);
+                            cui_text(ui, sp, .font = CUI_FONT_MONO, .size = 11.0f,
+                                     .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                        }
+                        if (!wt->is_main &&
+                            cui_icon_button(ui, CUI_ICON_TRASH_2, .size = CUI_SIZE_SM, .tooltip = "Remove Worktree")) {
+                            snprintf(remove_wt_path, sizeof remove_wt_path, "%s", wt->path);
+                        }
+                    }
+                    cui_pop_id(ui);
+                }
+            }
+            if (remove_wt_path[0]) {
+                bool ok = mcode_git_worktree_remove(wd, remove_wt_path, false, err, sizeof err);
+                git_tools_finish(app, ui, ok, err, "Could not remove worktree.",
+                                 "Worktree removed.", CUI_TONE_INFO, true, false);
+            }
+        }
+
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "Refresh", .variant = CUI_BUTTON_GHOST, .icon = CUI_ICON_REFRESH_CW)) {
+                mcode_ui_refresh_git_tools(app);
+            }
+            if (cui_button(ui, "Close", .variant = CUI_BUTTON_PRIMARY)) app->git_tools_open = false;
+        }
+    }
+}
+
+static void draw_fs_modal_dialog(mcode_app *app, cui_ctx *ui) {
+    bool is_delete = (app->fs_modal_kind == MCODE_FS_MODAL_DELETE);
+    const char *title = (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FOLDER) ? "New Folder"
+                      : (app->fs_modal_kind == MCODE_FS_MODAL_RENAME)     ? "Rename"
+                      : is_delete                                         ? "Delete Item?" : "New File";
+    const char *btn_lbl = (app->fs_modal_kind == MCODE_FS_MODAL_RENAME) ? "Rename"
+                        : is_delete ? "Delete" : "Create";
+
+    cui_dialog(ui, title, &app->fs_modal_open,
+               .description = is_delete ? app->fs_modal_target : NULL, .width = 430) {
+        dlg_handle_escape(ui, &app->fs_modal_open);
+        if (app->fs_modal_err[0]) cui_alert(ui, app->fs_modal_err, .tone = CUI_TONE_DANGER);
+
+        bool submit = false;
+        if (is_delete) {
+            cui_alert(ui, "This permanently deletes the file or folder from disk.", .tone = CUI_TONE_DANGER);
+        } else {
+            const char *lbl = (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FOLDER) ? "Relative folder path"
+                            : (app->fs_modal_kind == MCODE_FS_MODAL_RENAME)     ? "New relative path"
+                                                                                : "Relative file path";
+            int fl = cui_input(ui, "fs-modal-inp", app->fs_modal_input, sizeof app->fs_modal_input,
+                               .label = lbl, .placeholder = "src/example.c", .width = CUI_FILL);
+            dlg_focus_last(ui, &app->fs_modal_want_focus);
+            if ((fl & CUI_SUBMITTED) && app->fs_modal_input[0]) submit = true;
+        }
+
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "Cancel")) app->fs_modal_open = false;
+            if (cui_button(ui, btn_lbl, .variant = is_delete ? CUI_BUTTON_DANGER : CUI_BUTTON_PRIMARY,
+                           .disabled = !is_delete && !app->fs_modal_input[0])) {
+                submit = true;
+            }
+        }
+
+        if (submit) {
+            char err[256] = "";
+            bool ok = false;
+            if (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FILE) {
+                ok = mcode_file_create(app->fs_modal_workdir, app->fs_modal_input, err, sizeof err);
+                if (ok) {
+                    mcode_ui_refresh_workspace_git(app);
+                    mcode_ui_open_file_preview(app, ui, app->fs_modal_workdir, app->fs_modal_input);
+                }
+            } else if (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FOLDER) {
+                ok = mcode_dir_create(app->fs_modal_workdir, app->fs_modal_input, err, sizeof err);
+                if (ok) mcode_ui_refresh_workspace_git(app);
+            } else if (app->fs_modal_kind == MCODE_FS_MODAL_RENAME) {
+                ok = mcode_file_rename(app->fs_modal_workdir, app->fs_modal_target,
+                                       app->fs_modal_input, err, sizeof err);
+                if (ok) {
+                    for (int t = 0; t < app->tab_count; ++t) {
+                        if (app->tabs[t].kind == MCODE_TAB_FILE &&
+                            strcmp(app->tabs[t].rel_path, app->fs_modal_target) == 0) {
+                            snprintf(app->tabs[t].rel_path, sizeof app->tabs[t].rel_path, "%s", app->fs_modal_input);
+                            const char *b = strrchr(app->fs_modal_input, '/');
+                            snprintf(app->tabs[t].title, sizeof app->tabs[t].title, "%s",
+                                     b ? b + 1 : app->fs_modal_input);
+                        }
+                    }
+                    mcode_ui_refresh_workspace_git(app);
+                }
+            } else if (is_delete) {
+                ok = mcode_file_delete(app->fs_modal_workdir, app->fs_modal_target, err, sizeof err);
+                if (ok) {
+                    for (int t = app->tab_count - 1; t >= 0; --t) {
+                        if (app->tabs[t].kind == MCODE_TAB_FILE &&
+                            strcmp(app->tabs[t].rel_path, app->fs_modal_target) == 0) {
+                            mcode_ui_close_inspector_tab(app, t);
+                        }
+                    }
+                    mcode_ui_refresh_workspace_git(app);
+                }
+            }
+            if (ok) app->fs_modal_open = false;
+            else snprintf(app->fs_modal_err, sizeof app->fs_modal_err, "%s", err[0] ? err : "Operation failed.");
+        }
+    }
+}
+
+typedef struct { int idx; int score; } qo_match;
+
+static int cmp_qo_match(const void *a, const void *b) {
+    const qo_match *ma = (const qo_match *)a, *mb = (const qo_match *)b;
+    return (mb->score != ma->score) ? (mb->score - ma->score) : (ma->idx - mb->idx);
+}
+
+static void draw_quick_open_dialog(mcode_app *app, cui_ctx *ui) {
+    cui_dialog(ui, "Quick Open File", &app->quick_open_open, .width = 560) {
+        dlg_handle_escape(ui, &app->quick_open_open);
+        int fl = cui_search(ui, "qo-search", app->quick_open_query, sizeof app->quick_open_query,
+                            .placeholder = "Type file name or path...", .width = CUI_FILL);
+        dlg_focus_last(ui, &app->quick_open_want_focus);
+        if (fl & CUI_CHANGED) app->quick_open_selected = 0;
+
+        qo_match matches[64];
+        int mcount = 0;
+        for (int i = 0; i < app->cached_project_file_count; ++i) {
+            int sc = 0;
+            if (!mcode_ui_score_path_match(app->cached_project_files[i], app->quick_open_query, &sc)) continue;
+            if (mcount < 64) {
+                matches[mcount++] = (qo_match){ i, sc };
+            } else if (app->quick_open_query[0]) {
+                int worst = 0;
+                for (int j = 1; j < mcount; ++j) if (matches[j].score < matches[worst].score) worst = j;
+                if (sc > matches[worst].score) matches[worst] = (qo_match){ i, sc };
+            }
+        }
+        if (mcount > 1 && app->quick_open_query[0]) {
+            qsort(matches, (size_t)mcount, sizeof matches[0], cmp_qo_match);
+        }
+        if (app->quick_open_selected >= mcount) app->quick_open_selected = mcount > 0 ? mcount - 1 : 0;
+        if (app->quick_open_selected < 0) app->quick_open_selected = 0;
+
+        if (mcount > 0 && cui_key_pressed(ui, CUI_KEY_DOWN)) {
+            app->quick_open_selected = (app->quick_open_selected + 1) % mcount;
+            cui_key_consume(ui, CUI_KEY_DOWN);
+        } else if (mcount > 0 && cui_key_pressed(ui, CUI_KEY_UP)) {
+            app->quick_open_selected = (app->quick_open_selected + mcount - 1) % mcount;
+            cui_key_consume(ui, CUI_KEY_UP);
+        }
+
+        int open_idx = -1;
+        if (mcount > 0 && ((fl & CUI_SUBMITTED) || cui_key_pressed(ui, CUI_KEY_ENTER))) {
+            cui_key_consume(ui, CUI_KEY_ENTER);
+            open_idx = matches[app->quick_open_selected].idx;
+        }
+
+        bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+        cui_color sel_tint = app_theme_has_accent(ui)
+            ? cui_color_of(ui, CUI_COLOR_ACCENT) : cui_color_of(ui, CUI_COLOR_FOREGROUND);
+        cui_color sel_bg = cui_alpha(sel_tint, dark ? 0.20f : 0.12f);
+        cui_color sel_bdr = cui_alpha(sel_tint, dark ? 0.42f : 0.26f);
+
+        cui_scroll(ui, .id = "qo-list", .width = CUI_FILL, .height = CUI_PX(320), .gap = 2) {
+            if (mcount == 0) cui_muted(ui, "No matching files.");
+            for (int i = 0; i < mcount; ++i) {
+                const char *rel = app->cached_project_files[matches[i].idx];
+                bool sel = (i == app->quick_open_selected);
+                cui_push_id_int(ui, i);
+                bool clk = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "qo-row", .dir = CUI_ROW, .width = CUI_FILL,
+                    .pad_x = 10, .pad_y = 6, .gap = 8, .align = CUI_ALIGN_CENTER,
+                    .hoverable = true, .radius = 6.0f,
+                    .border = sel ? 1.0f : -1.0f, .border_color = sel_bdr,
+                    .bg = sel ? sel_bg : CUI_RGBA(0x00000001u),
+                });
+                cui_icon(ui, CUI_ICON_FILE_TEXT, 13, sel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY);
+                cui_text(ui, rel, .font = sel ? CUI_FONT_MEDIUM : CUI_FONT_MONO, .size = 12.5f,
+                         .color = sel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
+                         .width = CUI_FILL, .nowrap = true);
+                cui_card_end(ui);
+                if (clk) open_idx = matches[i].idx;
+                cui_pop_id(ui);
+            }
+        }
+
+        if (open_idx >= 0 && open_idx < app->cached_project_file_count) {
+            mcode_ui_open_file_preview(app, ui, app->cached_project_files_root,
+                                       app->cached_project_files[open_idx]);
+            app->quick_open_open = false;
+        }
+    }
+}
+
+static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
+    mcode_thread *sel = mcode_store_selected_thread(&app->store);
+    mcode_project *proj = sel ? mcode_store_find_project(&app->store, sel->project_id) : NULL;
+    if (!proj && app->store.selected_project_id[0]) {
+        proj = mcode_store_find_project(&app->store, app->store.selected_project_id);
+    }
+    if (!proj && app->store.project_count > 0) proj = &app->store.projects[0];
+    const char *root = (sel && sel->workdir[0]) ? sel->workdir : (proj ? proj->path : "");
+    bool is_git = proj ? proj->is_git_repo : false;
+
+    cui_dialog(ui, "Search in Project", &app->project_search_open, .width = 660) {
+        dlg_handle_escape(ui, &app->project_search_open);
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+            int fl = cui_search(ui, "ps-query", app->project_search_query, sizeof app->project_search_query,
+                                .placeholder = "Search text across files (Enter to run)...", .width = CUI_FILL);
+            dlg_focus_last(ui, &app->project_search_want_focus);
+            bool case_ch = cui_checkbox(ui, "Case", &app->project_search_case);
+            bool run_now = ((fl & CUI_SUBMITTED) != 0) ||
+                           (case_ch && app->project_search_query[0] != '\0') ||
+                           cui_button(ui, "Search", .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
+                                      .icon = CUI_ICON_SEARCH, .disabled = !app->project_search_query[0]);
+            if (run_now && root[0] && app->project_search_query[0]) {
+                app->project_search_hit_count = mcode_project_search_text(
+                    root, is_git, app->project_search_query, app->project_search_case,
+                    app->project_search_hits, MCODE_MAX_SEARCH_HITS);
+                snprintf(app->project_search_last_query, sizeof app->project_search_last_query,
+                         "%s", app->project_search_query);
+            }
+        }
+
+        if (app->project_search_last_query[0]) {
+            char summary[96];
+            snprintf(summary, sizeof summary, "%d match%s for \"%s\"",
+                     app->project_search_hit_count, app->project_search_hit_count == 1 ? "" : "es",
+                     app->project_search_last_query);
+            cui_muted(ui, summary);
+        }
+
+        cui_scroll(ui, .id = "ps-hits", .width = CUI_FILL, .height = CUI_PX(340), .gap = 4) {
+            if (app->project_search_hit_count == 0) {
+                cui_muted(ui, app->project_search_last_query[0]
+                    ? "No matches found."
+                    : "Enter text and press Enter to search across project files.");
+            }
+            for (int i = 0; i < app->project_search_hit_count; ++i) {
+                const mcode_search_hit *h = &app->project_search_hits[i];
+                cui_push_id_int(ui, i);
+                bool clk = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "ps-hit", .dir = CUI_COLUMN, .width = CUI_FILL,
+                    .pad_x = 10, .pad_y = 6, .gap = 2,
+                    .hoverable = true, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
+                });
+                char loc[560];
+                snprintf(loc, sizeof loc, "%s:%d", h->rel_path, h->line);
+                cui_text(ui, loc, .font = CUI_FONT_MEDIUM, .size = 12.0f,
+                         .color = CUI_COLOR_ACCENT, .nowrap = true);
+                cui_text(ui, h->snippet, .font = CUI_FONT_MONO, .size = 11.5f,
+                         .color = CUI_COLOR_TEXT_SECONDARY, .nowrap = true);
+                cui_card_end(ui);
+                if (clk && root[0]) {
+                    mcode_ui_open_file_at_line(app, ui, root, h->rel_path, h->line);
+                    app->project_search_open = false;
+                }
+                cui_pop_id(ui);
+            }
+        }
+
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "Close", .variant = CUI_BUTTON_PRIMARY)) app->project_search_open = false;
+        }
+    }
+}
+
 void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui) {
     draw_project_dialog(app, ui);
     draw_rename_project_dialog(app, ui);
@@ -830,4 +1345,8 @@ void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui) {
     draw_project_actions_dialog(app, ui);
     draw_discard_all_dialog(app, ui);
     draw_image_lightbox_dialog(app, ui);
+    draw_git_tools_dialog(app, ui);
+    draw_fs_modal_dialog(app, ui);
+    draw_quick_open_dialog(app, ui);
+    draw_project_search_dialog(app, ui);
 }

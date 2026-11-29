@@ -9,6 +9,7 @@ typedef struct {
     int *settings_section;
     int about_section;
     bool *palette_open;
+    bool *app_modal_open;
     void *user;
     void (*on_action)(int action_index, void *user);
     void (*on_edit_key)(cui_key key, void *user);

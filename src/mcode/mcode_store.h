@@ -50,8 +50,18 @@ mcode_thread *mcode_store_add_thread(mcode_store *store, const mcode_project *pr
                                      const char *workdir, const char *branch);
 bool mcode_store_remove_thread(mcode_store *store, const char *id);
 
-/* Atomic JSON persistence to <settings_dir>/mcode-state.json (or explicit path). */
+/* Atomic JSON persistence to <settings_dir>/mcode-state.json + per-thread files
+ * under <settings_dir>/threads/<thread_id>.json. */
 bool mcode_store_load(mcode_store *store, const char *path);
-bool mcode_store_save(const mcode_store *store, const char *path);
+bool mcode_store_save(mcode_store *store, const char *path);
+void mcode_store_delete_thread_file(const char *state_path, const char *thread_id);
+
+/* Fork an existing thread (up to `max_turns`, or all turns when < 0). */
+mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *src,
+                                      int max_turns, const char *title_override);
+/* Truncate a thread's turns to `keep_turns` (for edit/rewind). */
+bool mcode_store_truncate_turns(mcode_thread *thread, int keep_turns);
+/* Export a thread transcript to Markdown (caller frees returned buffer). */
+char *mcode_store_export_thread_markdown(const mcode_thread *thread, const mcode_project *proj);
 
 #endif

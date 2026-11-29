@@ -6,6 +6,7 @@
 #include "mcode_proc.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,7 +14,9 @@
 #ifndef _WIN32
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #else
+#include <direct.h>
 #include <windows.h>
 #include <sys/stat.h>
 #endif
@@ -512,4 +515,484 @@ bool mcode_file_read_preview(const char *root_path, const char *rel_path,
     if (out_is_binary) *out_is_binary = is_binary;
     if (out_truncated) *out_truncated = truncated;
     return true;
+}
+
+static bool fs_rel_safe(const char *rel) {
+    if (!rel || !rel[0] || rel[0] == '/' || rel[0] == '\\') return false;
+    for (const char *p = rel; *p; ++p) {
+        if (p[0] == '.' && p[1] == '.' &&
+            (p[2] == '\0' || p[2] == '/' || p[2] == '\\') &&
+            (p == rel || p[-1] == '/' || p[-1] == '\\')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool fs_resolve_safe(const char *root_path, const char *rel_path,
+                            char *full, size_t full_cap,
+                            const char *bad_msg, char *err, size_t err_cap) {
+    if (!root_path || !root_path[0] || !fs_rel_safe(rel_path)) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", bad_msg);
+        return false;
+    }
+    int n = snprintf(full, full_cap, "%s/%s", root_path, rel_path);
+    if (n <= 0 || (size_t)n >= full_cap) {
+        if (err && err_cap) snprintf(err, err_cap, "Path is too long.");
+        return false;
+    }
+    return true;
+}
+
+static bool fs_mkdir_p(const char *path) {
+    if (!path || !path[0]) return false;
+    char buf[MCODE_PATH_MAX + 512];
+    int n = snprintf(buf, sizeof buf, "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof buf) return false;
+#ifdef _WIN32
+    for (char *p = buf; *p; ++p) if (*p == '/') *p = '\\';
+    char *start = buf;
+    if (isalpha((unsigned char)buf[0]) && buf[1] == ':') start = buf + (buf[2] == '\\' ? 3 : 2);
+    else if (*start == '\\') ++start;
+    for (char *p = start; *p; ++p) {
+        if (*p == '\\') { *p = '\0'; if (buf[0]) (void)_mkdir(buf); *p = '\\'; }
+    }
+    return _mkdir(buf) == 0 || errno == EEXIST;
+#else
+    for (char *p = buf + 1; *p; ++p) {
+        if (*p == '/') { *p = '\0'; (void)mkdir(buf, 0755); *p = '/'; }
+    }
+    return mkdir(buf, 0755) == 0 || errno == EEXIST;
+#endif
+}
+
+static bool fs_ensure_parent(const char *full_path) {
+    char parent[MCODE_PATH_MAX + 512];
+    snprintf(parent, sizeof parent, "%s", full_path);
+    char *slash = strrchr(parent, '/');
+#ifdef _WIN32
+    char *bs = strrchr(parent, '\\');
+    if (bs && (!slash || bs > slash)) slash = bs;
+#endif
+    if (!slash || slash <= parent) return true;
+    *slash = '\0';
+    return fs_mkdir_p(parent);
+}
+
+bool mcode_file_write(const char *root_path, const char *rel_path,
+                      const char *data, size_t len,
+                      char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    char full[MCODE_PATH_MAX + 512], tmp[MCODE_PATH_MAX + 544];
+    if (!fs_resolve_safe(root_path, rel_path, full, sizeof full, "Invalid file path.", err, err_cap)) {
+        return false;
+    }
+    if (!fs_ensure_parent(full)) {
+        if (err && err_cap) snprintf(err, err_cap, "Could not create parent folder.");
+        return false;
+    }
+    int tn = snprintf(tmp, sizeof tmp, "%s.mcode.tmp", full);
+    if (tn <= 0 || (size_t)tn >= sizeof tmp) {
+        if (err && err_cap) snprintf(err, err_cap, "Temporary path is too long.");
+        return false;
+    }
+
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        if (err && err_cap) snprintf(err, err_cap, "Could not open file for writing: %s", strerror(errno));
+        return false;
+    }
+    bool ok = (len == 0 || fwrite(data, 1, len, f) == len) && fflush(f) == 0;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+        (void)remove(tmp);
+        if (err && err_cap) snprintf(err, err_cap, "Write failed: %s", strerror(errno));
+        return false;
+    }
+#ifdef _WIN32
+    bool moved = MoveFileExA(tmp, full, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    bool moved = rename(tmp, full) == 0;
+#endif
+    if (!moved) {
+        (void)remove(tmp);
+        if (err && err_cap) snprintf(err, err_cap, "Could not save file: %s", strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+bool mcode_file_create(const char *root_path, const char *rel_path,
+                       char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    char full[MCODE_PATH_MAX + 512];
+    if (!fs_resolve_safe(root_path, rel_path, full, sizeof full,
+                         "Enter a valid relative file path.", err, err_cap)) {
+        return false;
+    }
+    struct stat st;
+    if (stat(full, &st) == 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Path already exists: %s", rel_path);
+        return false;
+    }
+    if (!fs_ensure_parent(full)) {
+        if (err && err_cap) snprintf(err, err_cap, "Could not create parent folder.");
+        return false;
+    }
+    FILE *f = fopen(full, "wb");
+    if (!f) {
+        if (err && err_cap) snprintf(err, err_cap, "Could not create file: %s", strerror(errno));
+        return false;
+    }
+    fclose(f);
+    return true;
+}
+
+bool mcode_dir_create(const char *root_path, const char *rel_path,
+                      char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    char full[MCODE_PATH_MAX + 512];
+    if (!fs_resolve_safe(root_path, rel_path, full, sizeof full,
+                         "Enter a valid folder name.", err, err_cap)) {
+        return false;
+    }
+    struct stat st;
+    if (stat(full, &st) == 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Folder already exists: %s", rel_path);
+        return false;
+    }
+    if (!fs_mkdir_p(full)) {
+        if (err && err_cap) snprintf(err, err_cap, "Could not create folder: %s", strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+bool mcode_file_rename(const char *root_path, const char *old_rel,
+                       const char *new_rel, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    char old_full[MCODE_PATH_MAX + 512], new_full[MCODE_PATH_MAX + 512];
+    if (!fs_resolve_safe(root_path, old_rel, old_full, sizeof old_full, "Invalid path.", err, err_cap) ||
+        !fs_resolve_safe(root_path, new_rel, new_full, sizeof new_full, "Invalid path.", err, err_cap)) {
+        return false;
+    }
+    struct stat st;
+    if (stat(new_full, &st) == 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Destination already exists: %s", new_rel);
+        return false;
+    }
+    if (!fs_ensure_parent(new_full)) {
+        if (err && err_cap) snprintf(err, err_cap, "Could not create destination parent folder.");
+        return false;
+    }
+    if (rename(old_full, new_full) != 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Rename failed: %s", strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+static bool remove_recursive(const char *path, int depth) {
+    if (!path || !path[0] || depth > 48) return false;
+    struct stat st;
+#ifdef _WIN32
+    if (stat(path, &st) != 0) return false;
+    if ((st.st_mode & S_IFMT) == S_IFDIR) {
+        char pattern[MCODE_PATH_MAX + 520];
+        snprintf(pattern, sizeof pattern, "%s\\*", path);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pattern, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+                char child[MCODE_PATH_MAX + 768];
+                snprintf(child, sizeof child, "%s/%s", path, fd.cFileName);
+                remove_recursive(child, depth + 1);
+            } while (FindNextFileA(h, &fd));
+            FindClose(h);
+        }
+        return _rmdir(path) == 0;
+    }
+    return remove(path) == 0;
+#else
+    if (lstat(path, &st) != 0) return false;
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                char child[MCODE_PATH_MAX + 768];
+                int n = snprintf(child, sizeof child, "%s/%s", path, de->d_name);
+                if (n > 0 && (size_t)n < sizeof child) remove_recursive(child, depth + 1);
+            }
+            closedir(d);
+        }
+        return rmdir(path) == 0;
+    }
+    return unlink(path) == 0;
+#endif
+}
+
+bool mcode_file_delete(const char *root_path, const char *rel_path,
+                       char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    char full[MCODE_PATH_MAX + 512];
+    if (!fs_resolve_safe(root_path, rel_path, full, sizeof full, "Invalid path.", err, err_cap)) {
+        return false;
+    }
+    if (!remove_recursive(full, 0)) {
+        if (err && err_cap) snprintf(err, err_cap, "Delete failed: %s", strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+static bool should_skip_walk_dir(const char *name) {
+    static const char *const k_skip[] = {
+        ".git", ".mcode-worktrees", "node_modules", "build", "dist", "target",
+        ".venv", "venv", "__pycache__", ".next", ".cache", ".gradle", "DerivedData"
+    };
+    for (size_t i = 0; i < sizeof k_skip / sizeof k_skip[0]; ++i) {
+        if (strcmp(name, k_skip[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool push_rel_path(char (**list)[512], int *count, int *cap, int max_files,
+                          const char *rel, size_t len) {
+    if (len == 0 || len >= 512 || *count >= max_files) return true;
+    if (*count >= *cap) {
+        int ncap = *cap ? *cap * 2 : 128;
+        if (ncap > max_files) ncap = max_files;
+        char (*grown)[512] = realloc(*list, (size_t)ncap * sizeof *grown);
+        if (!grown) return false;
+        *list = grown;
+        *cap = ncap;
+    }
+    memcpy((*list)[*count], rel, len);
+    (*list)[*count][len] = '\0';
+    (*count)++;
+    return true;
+}
+
+static void walk_project_files_rec(const char *root, const char *rel_prefix, int depth,
+                                   char (**list)[512], int *count, int *cap, int max_files) {
+    if (depth > 16 || *count >= max_files) return;
+    char dir_path[MCODE_PATH_MAX + 512];
+    if (rel_prefix && rel_prefix[0]) snprintf(dir_path, sizeof dir_path, "%s/%s", root, rel_prefix);
+    else snprintf(dir_path, sizeof dir_path, "%s", root);
+
+#ifdef _WIN32
+    char pattern[MCODE_PATH_MAX + 520];
+    snprintf(pattern, sizeof pattern, "%s\\*", dir_path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (*count >= max_files) break;
+        const char *ename = fd.cFileName;
+        if (strcmp(ename, ".") == 0 || strcmp(ename, "..") == 0) continue;
+        bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && *count < max_files) {
+        const char *ename = de->d_name;
+        if (strcmp(ename, ".") == 0 || strcmp(ename, "..") == 0) continue;
+        bool is_dir = false;
+#ifdef DT_DIR
+        if (de->d_type == DT_DIR) is_dir = true;
+        else if (de->d_type == DT_UNKNOWN) {
+            char full[MCODE_PATH_MAX + 768];
+            snprintf(full, sizeof full, "%s/%s", dir_path, ename);
+            struct stat st;
+            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
+        }
+#else
+        char full[MCODE_PATH_MAX + 768];
+        snprintf(full, sizeof full, "%s/%s", dir_path, ename);
+        struct stat st;
+        if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
+#endif
+#endif
+        char rel[512];
+        int rn = (rel_prefix && rel_prefix[0])
+            ? snprintf(rel, sizeof rel, "%s/%s", rel_prefix, ename)
+            : snprintf(rel, sizeof rel, "%s", ename);
+        if (rn > 0 && (size_t)rn < sizeof rel) {
+            if (is_dir) {
+                if (!should_skip_walk_dir(ename)) {
+                    walk_project_files_rec(root, rel, depth + 1, list, count, cap, max_files);
+                }
+            } else if (!push_rel_path(list, count, cap, max_files, rel, (size_t)rn)) {
+                break;
+            }
+        }
+#ifdef _WIN32
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    }
+    closedir(d);
+#endif
+}
+
+int mcode_project_list_files(const char *root_path, bool is_git_repo,
+                             char (**out_paths)[512], int max_files) {
+    if (out_paths) *out_paths = NULL;
+    if (!root_path || !root_path[0] || !out_paths) return 0;
+    if (max_files <= 0) max_files = 4096;
+
+    char (*list)[512] = NULL;
+    int count = 0, cap = 0;
+
+    if (is_git_repo) {
+        const char *argv[] = {
+            "git", "ls-files", "--cached", "--others", "--exclude-standard", NULL
+        };
+        int rc = -1;
+        char *text = NULL;
+        if (mcode_proc_run_capture(argv, root_path, false, &rc, &text, NULL) && rc == 0 && text) {
+            for (char *p = text, *eol; *p && count < max_files; p = eol ? eol + 1 : p + strlen(p)) {
+                eol = strchr(p, '\n');
+                size_t len = eol ? (size_t)(eol - p) : strlen(p);
+                while (len > 0 && p[len - 1] == '\r') --len;
+                if (!push_rel_path(&list, &count, &cap, max_files, p, len)) break;
+                if (!eol) break;
+            }
+            free(text);
+            *out_paths = list;
+            return count;
+        }
+        free(text);
+    }
+
+    walk_project_files_rec(root_path, "", 0, &list, &count, &cap, max_files);
+    *out_paths = list;
+    return count;
+}
+
+static bool run_grep_tool(const char *const *argv, const char *root_path, bool has_col,
+                          mcode_search_hit *out, int max_hits, int *out_count) {
+    int rc = -1;
+    char *text = NULL;
+    if (!mcode_proc_run_capture(argv, root_path, false, &rc, &text, NULL) ||
+        (rc != 0 && rc != 1) || !text) {
+        free(text);
+        return false;
+    }
+    int count = 0;
+    for (char *p = text, *eol; *p && count < max_hits; p = eol ? eol + 1 : p + strlen(p)) {
+        eol = strchr(p, '\n');
+        if (eol) *eol = '\0';
+        size_t len = strlen(p);
+        while (len > 0 && p[len - 1] == '\r') p[--len] = '\0';
+
+        char *c1 = strchr(p, ':');
+        char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        char *c3 = (has_col && c2) ? strchr(c2 + 1, ':') : NULL;
+        if (c1 && c2 && (!has_col || c3)) {
+            *c1 = *c2 = '\0';
+            if (has_col) *c3 = '\0';
+            const char *path = p;
+            if (path[0] == '.' && (path[1] == '/' || path[1] == '\\')) path += 2;
+            int line = atoi(c1 + 1), col = has_col ? atoi(c2 + 1) : 1;
+            const char *snip = has_col ? (c3 + 1) : (c2 + 1);
+            while (*snip == ' ' || *snip == '\t') ++snip;
+            if (path[0] && line > 0) {
+                mcode_search_hit *h = &out[count++];
+                memset(h, 0, sizeof *h);
+                snprintf(h->rel_path, sizeof h->rel_path, "%s", path);
+                h->line = line;
+                h->col = col > 0 ? col : 1;
+                snprintf(h->snippet, sizeof h->snippet, "%s", snip);
+            }
+        }
+        if (!eol) break;
+    }
+    free(text);
+    *out_count = count;
+    return true;
+}
+
+static const char *find_substr_mode(const char *hay, const char *needle, bool case_sensitive) {
+    if (!hay || !needle || !needle[0]) return NULL;
+    if (case_sensitive) return strstr(hay, needle);
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) ++i;
+        if (i == nlen) return p;
+    }
+    return NULL;
+}
+
+int mcode_project_search_text(const char *root_path, bool is_git_repo,
+                              const char *query, bool case_sensitive,
+                              mcode_search_hit *out, int max_hits) {
+    if (!root_path || !root_path[0] || !query || !query[0] || !out || max_hits <= 0) return 0;
+
+    int count = 0;
+    char rg_bin[512];
+    if (mcode_find_executable("rg", rg_bin, sizeof rg_bin)) {
+        const char *argv[14];
+        int n = 0;
+        argv[n++] = rg_bin;
+        argv[n++] = "--vimgrep";
+        argv[n++] = "--fixed-strings";
+        argv[n++] = "--no-heading";
+        argv[n++] = "--max-count";     argv[n++] = "12";
+        argv[n++] = "--max-filesize";  argv[n++] = "512K";
+        if (!case_sensitive) argv[n++] = "-i";
+        argv[n++] = "--"; argv[n++] = query; argv[n++] = "."; argv[n] = NULL;
+        if (run_grep_tool(argv, root_path, true, out, max_hits, &count)) return count;
+    }
+    if (is_git_repo) {
+        const char *argv[10];
+        int n = 0;
+        argv[n++] = "git"; argv[n++] = "grep"; argv[n++] = "-n"; argv[n++] = "-I"; argv[n++] = "-F";
+        if (!case_sensitive) argv[n++] = "-i";
+        argv[n++] = "-e"; argv[n++] = query; argv[n] = NULL;
+        if (run_grep_tool(argv, root_path, false, out, max_hits, &count)) return count;
+    }
+
+    /* Portable C fallback: scan project files */
+    char (*files)[512] = NULL;
+    int fcount = mcode_project_list_files(root_path, is_git_repo, &files, 2048);
+    int hits = 0;
+    for (int i = 0; i < fcount && hits < max_hits; ++i) {
+        char full[MCODE_PATH_MAX + 512];
+        snprintf(full, sizeof full, "%s/%s", root_path, files[i]);
+        FILE *f = fopen(full, "rb");
+        if (!f) continue;
+        unsigned char probe[512];
+        size_t pn = fread(probe, 1, sizeof probe, f);
+        if (pn > 0 && memchr(probe, '\0', pn) != NULL) { fclose(f); continue; }
+        rewind(f);
+        char line[1024];
+        for (int lineno = 1, file_hits = 0;
+             fgets(line, sizeof line, f) && hits < max_hits && file_hits < 12; ++lineno) {
+            const char *m = find_substr_mode(line, query, case_sensitive);
+            if (!m) continue;
+            mcode_search_hit *h = &out[hits++];
+            memset(h, 0, sizeof *h);
+            snprintf(h->rel_path, sizeof h->rel_path, "%s", files[i]);
+            h->line = lineno;
+            h->col = (int)(m - line) + 1;
+            const char *s = line;
+            while (*s == ' ' || *s == '\t') ++s;
+            size_t slen = strlen(s);
+            while (slen > 0 && (s[slen - 1] == '\n' || s[slen - 1] == '\r')) --slen;
+            if (slen >= sizeof h->snippet) slen = sizeof h->snippet - 1;
+            memcpy(h->snippet, s, slen);
+            h->snippet[slen] = '\0';
+            file_hits++;
+        }
+        fclose(f);
+    }
+    free(files);
+    return hits;
 }

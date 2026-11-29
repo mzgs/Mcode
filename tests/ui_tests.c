@@ -1,0 +1,797 @@
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include <cui/cui.h>
+#include <cui/cui_render.h>
+#include "app_chrome.h"
+#include "mcode_files.h"
+#include "mcode_git.h"
+#include "mcode_proc.h"
+#include "mcode_store.h"
+#include "mcode_ui.h"
+#include "mcode_ui_internal.h"
+#include "platform.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#include <process.h>
+#define getpid _getpid
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+static int g_failures = 0;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); g_failures++; } \
+} while (0)
+
+#define CHECK_STR(got, want) do { \
+    const char *_g = (got), *_w = (want); \
+    if (!_g || !_w || strcmp(_g, _w) != 0) { \
+        fprintf(stderr, "FAIL %s:%d: got '%s', want '%s'\n", \
+                __FILE__, __LINE__, _g ? _g : "(null)", _w ? _w : "(null)"); \
+        g_failures++; \
+    } \
+} while (0)
+
+typedef struct {
+    app_chrome chrome;
+    mcode_app mcode;
+    cui_sw_renderer *sw;
+    cui_ctx *ui;
+    uint8_t *pixels;
+    int width, height;
+    const char *screenshot_dir;
+} ui_harness;
+
+static void make_dir_p(const char *path) {
+#ifdef _WIN32
+    (void)_mkdir(path);
+#else
+    (void)mkdir(path, 0755);
+#endif
+}
+
+static void make_temp_dir(char *out, size_t cap, const char *tag) {
+    static int seq = 0;
+    const char *base = getenv("TMPDIR");
+#ifdef _WIN32
+    if (!base || !base[0]) base = getenv("TEMP");
+    if (!base || !base[0]) base = ".";
+#else
+    if (!base || !base[0]) base = "/tmp";
+#endif
+    size_t blen = strlen(base);
+    while (blen > 1 && (base[blen - 1] == '/' || base[blen - 1] == '\\')) --blen;
+    snprintf(out, cap, "%.*s/mcode-ui-%s-%d-%d", (int)blen, base, tag, (int)getpid(), ++seq);
+    make_dir_p(out);
+}
+
+static void write_text_file(const char *path, const char *content) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    size_t n = strlen(content);
+    if (n > 0) (void)fwrite(content, 1, n, f);
+    fclose(f);
+}
+
+static char *read_text_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    fseek(f, 0, SEEK_SET);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static void check_file_contains(const char *dir, const char *rel, const char *needle) {
+    char full[MCODE_PATH_MAX];
+    snprintf(full, sizeof full, "%s/%s", dir, rel);
+    char *text = read_text_file(full);
+    CHECK(text != NULL && strstr(text, needle) != NULL);
+    free(text);
+}
+
+static bool run_git(const char *cwd, const char *const *argv) {
+    int rc = -1;
+    char *out = NULL;
+    bool ok = mcode_proc_run_capture(argv, cwd, true, &rc, &out, NULL) && rc == 0;
+    free(out);
+    return ok;
+}
+
+static void write_test_png(const char *path, uint8_t r1, uint8_t g1, uint8_t b1,
+                           uint8_t r2, uint8_t g2, uint8_t b2) {
+    enum { W = 96, H = 96 };
+    uint8_t rgba[W * H * 4];
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            bool inner = (x >= 18 && x < W - 18 && y >= 18 && y < H - 18);
+            bool diag = ((x + y) / 12) % 2 == 0;
+            uint8_t *p = rgba + (y * W + x) * 4;
+            p[0] = inner ? r2 : (diag ? r1 : (uint8_t)(r1 / 2));
+            p[1] = inner ? g2 : (diag ? g1 : (uint8_t)(g1 / 2));
+            p[2] = inner ? b2 : (diag ? b1 : (uint8_t)(b1 / 2));
+            p[3] = 255;
+        }
+    }
+    (void)cui_write_png(path, rgba, W, H, W * 4);
+}
+
+static void step_frame(ui_harness *h) {
+    cui_begin_frame(h->ui, 1.0f / 60.0f);
+    app_chrome_begin_frame(&h->chrome, h->ui);
+    mcode_app_frame(&h->mcode, h->ui);
+    app_chrome_end_frame(&h->chrome, h->ui);
+    cui_end_frame(h->ui);
+}
+
+static void step_frames(ui_harness *h, int count) {
+    for (int i = 0; i < count; ++i) step_frame(h);
+}
+
+static void press_key(ui_harness *h, cui_key key, int mods) {
+    cui_input_key(h->ui, key, true, mods);
+    step_frame(h);
+    cui_input_key(h->ui, key, false, 0);
+    step_frame(h);
+}
+
+static void type_text(ui_harness *h, const char *utf8) {
+    cui_input_text(h->ui, utf8);
+    step_frame(h);
+}
+
+static void click_rect_center(ui_harness *h, cui_rect r) {
+    cui_input_mouse_move(h->ui, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
+    step_frame(h);
+    cui_input_mouse_button(h->ui, CUI_MOUSE_LEFT, true);
+    step_frame(h);
+    cui_input_mouse_button(h->ui, CUI_MOUSE_LEFT, false);
+    step_frame(h);
+}
+
+static void focus_composer_and_type(ui_harness *h, mcode_thread *t, const char *txt) {
+    t->composer_draft[0] = '\0';
+    mcode_ui_focus_composer(&h->mcode, h->ui);
+    step_frames(h, 2);
+    if (txt && txt[0]) {
+        type_text(h, txt);
+        step_frames(h, 2);
+    }
+}
+
+static cui_id get_indexed_id(cui_ctx *ui, int idx, const char *name, cui_rect *out_rect) {
+    cui_push_id_int(ui, idx);
+    cui_id id = cui_make_id(ui, name);
+    if (out_rect) *out_rect = cui_get_rect(ui, id);
+    cui_pop_id(ui);
+    return id;
+}
+
+static void check_shortcut_modal_cycle(ui_harness *h, cui_key key, int mods, bool *open_flag) {
+    mcode_ui_focus_composer(&h->mcode, h->ui);
+    step_frames(h, 2);
+    CHECK(cui_wants_keyboard(h->ui));
+    press_key(h, key, mods);
+    CHECK(*open_flag);
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    CHECK(!*open_flag);
+}
+
+static const char *s_fake_clip_text = "";
+static const char *fake_get_clipboard(void *user) { (void)user; return s_fake_clip_text; }
+
+static void save_screenshot(ui_harness *h, const char *name) {
+    if (!h->screenshot_dir || !h->screenshot_dir[0]) return;
+    step_frames(h, 12);
+    const cui_draw_data *dd = cui_get_draw_data(h->ui);
+    if (!dd) return;
+    cui_sw_render(h->sw, dd, h->pixels, h->width, h->height, h->width * 4, CUI_SW_RGBA);
+    char path[MCODE_PATH_MAX];
+    snprintf(path, sizeof path, "%s/%s", h->screenshot_dir, name);
+    CHECK(cui_write_png(path, h->pixels, h->width, h->height, h->width * 4));
+}
+
+static void setup_test_repo(const char *repo_dir) {
+    char p[MCODE_PATH_MAX];
+    static const char *const k_dirs[] = { "src", "src/platform", "docs", "assets" };
+    for (size_t i = 0; i < sizeof k_dirs / sizeof k_dirs[0]; ++i) {
+        snprintf(p, sizeof p, "%s/%s", repo_dir, k_dirs[i]);
+        make_dir_p(p);
+    }
+
+    const char *init_argv[] = { "git", "init", NULL };
+    const char *u1[] = { "git", "config", "user.name", "Mcode Test", NULL };
+    const char *u2[] = { "git", "config", "user.email", "test@mcode.local", NULL };
+    CHECK(run_git(repo_dir, init_argv) && run_git(repo_dir, u1) && run_git(repo_dir, u2));
+
+    /* Create 80 files so Quick Open must rank past index 64 */
+    for (int i = 0; i < 80; ++i) {
+        snprintf(p, sizeof p, "%s/src/file_%02d.c", repo_dir, i);
+        char body[128];
+        snprintf(body, sizeof body, "/* File %02d */\nint fn_%02d(void) { return %d; }\n", i, i, i);
+        write_text_file(p, body);
+    }
+
+    static const char *k_target_v1 =
+        "#include <stdio.h>\n\nstatic int helper_a(int x) {\n    return x + 1;\n}\n\n"
+        "static int helper_b(int x) {\n    return x * 2;\n}\n\n"
+        "int target_entry(void) { /* UNIQUE_SEARCH_TOKEN_42 */\n    return helper_a(helper_b(20));\n}\n";
+    static const char *k_target_v2 =
+        "#include <stdio.h>\n\nstatic int helper_a(int x) {\n    return x + 2;\n}\n\n"
+        "static int helper_b(int x) {\n    return x * 2;\n}\n\n"
+        "int target_entry(void) { /* UNIQUE_SEARCH_TOKEN_42 */\n    return helper_a(helper_b(20));\n}\n";
+
+    snprintf(p, sizeof p, "%s/src/z_target_needle.c", repo_dir);           write_text_file(p, k_target_v1);
+    snprintf(p, sizeof p, "%s/main.c", repo_dir);                          write_text_file(p, "int main(void) { return 0; }\n");
+    snprintf(p, sizeof p, "%s/src/platform/platform_win32.c", repo_dir);   write_text_file(p, "/* win32 platform */\n");
+    snprintf(p, sizeof p, "%s/docs/guide.md", repo_dir);                   write_text_file(p, "# Mcode Guide\n\nThis is a test workspace for UI verification.\n");
+    snprintf(p, sizeof p, "%s/assets/logo.png", repo_dir);                 write_test_png(p, 40, 100, 220, 240, 245, 255);
+
+    const char *add_all[] = { "git", "add", ".", NULL };
+    const char *commit1[] = { "git", "commit", "-m", "Initial workspace commit", NULL };
+    const char *br_feat[] = { "git", "branch", "feat/ui-polish", NULL };
+    CHECK(run_git(repo_dir, add_all) && run_git(repo_dir, commit1) && run_git(repo_dir, br_feat));
+
+    /* Create a real stash entry */
+    snprintf(p, sizeof p, "%s/docs/guide.md", repo_dir);
+    write_text_file(p, "# Mcode Guide\n\nTemporary stashed note.\n");
+    const char *stash_push[] = { "git", "stash", "push", "-m", "WIP docs tweak", NULL };
+    CHECK(run_git(repo_dir, stash_push));
+
+    /* Create live working tree diffs (text + PNG image) */
+    snprintf(p, sizeof p, "%s/src/z_target_needle.c", repo_dir); write_text_file(p, k_target_v2);
+    snprintf(p, sizeof p, "%s/assets/logo.png", repo_dir);       write_test_png(p, 20, 175, 110, 255, 210, 60);
+}
+
+static void register_all_actions(app_chrome *chrome, mcode_app *mcode) {
+    static app_action_desc actions[] = {
+        { .id = "new_thread", .title = "New Thread", .icon = CUI_ICON_PLUS, .group = "Threads",
+          .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_N }, .on_trigger = mcode_app_action_new_thread },
+        { .id = "add_project", .title = "Add or Create Project...", .icon = CUI_ICON_FOLDER_OPEN, .group = "Projects",
+          .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_O }, .on_trigger = mcode_app_action_add_project },
+        { .id = "open_folder", .title = "Open Folder", .icon = CUI_ICON_FOLDER_OPEN, .group = "Projects",
+          .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_F }, .on_trigger = mcode_app_action_open_folder },
+        { .id = "project_actions", .title = "Project Quick Actions...", .icon = CUI_ICON_SLIDERS_HORIZONTAL, .group = "Projects",
+          .menu = APP_MENU_FILE, .on_trigger = mcode_app_action_project_actions },
+        { .id = "commit", .title = "Commit Changes...", .icon = CUI_ICON_CHECK, .group = "Git",
+          .menu = APP_MENU_EDIT, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_C }, .on_trigger = mcode_app_action_commit },
+        { .id = "create_pr", .title = "Push & Create Pull Request...", .icon = CUI_ICON_ARROW_UP_RIGHT, .group = "Git",
+          .menu = APP_MENU_EDIT, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_P }, .on_trigger = mcode_app_action_create_pr },
+        { .id = "refresh_diff", .title = "Refresh Diff", .icon = CUI_ICON_REFRESH_CW, .group = "Git",
+          .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_R }, .on_trigger = mcode_app_action_refresh_diff },
+        { .id = "toggle_sidebar", .title = "Toggle Sidebar", .icon = CUI_ICON_PANEL_LEFT, .group = "View",
+          .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_B }, .checked = true, .on_trigger = mcode_app_action_toggle_sidebar },
+        { .id = "toggle_diff", .title = "Toggle Changes & Files", .icon = CUI_ICON_LAYERS, .group = "View",
+          .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_D }, .checked = true, .on_trigger = mcode_app_action_toggle_diff },
+        { .id = "toggle_terminal", .title = "Toggle Integrated Terminal", .icon = CUI_ICON_SQUARE_TERMINAL, .group = "View",
+          .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_J }, .on_trigger = mcode_app_action_toggle_terminal },
+        { .id = "quick_open", .title = "Quick Open File...", .icon = CUI_ICON_FILE_TEXT, .group = "Navigation",
+          .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_P }, .on_trigger = mcode_app_action_quick_open },
+        { .id = "project_search", .title = "Search in Project...", .icon = CUI_ICON_SEARCH, .group = "Navigation",
+          .menu = APP_MENU_EDIT, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_G }, .on_trigger = mcode_app_action_project_search },
+        { .id = "find_in_chat", .title = "Find in Chat...", .icon = CUI_ICON_SEARCH, .group = "Navigation",
+          .menu = APP_MENU_EDIT, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_F }, .on_trigger = mcode_app_action_find_in_chat },
+        { .id = "git_tools", .title = "Git Branches, Stash & History...", .icon = CUI_ICON_GIT_BRANCH, .group = "Git",
+          .menu = APP_MENU_EDIT, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_B }, .on_trigger = mcode_app_action_git_tools },
+        { .id = "fork_thread", .title = "Fork Current Thread", .icon = CUI_ICON_COPY, .group = "Threads",
+          .menu = APP_MENU_FILE, .on_trigger = mcode_app_action_fork_thread },
+        { .id = "export_markdown", .title = "Export Thread as Markdown...", .icon = CUI_ICON_DOWNLOAD, .group = "Threads",
+          .menu = APP_MENU_FILE, .on_trigger = mcode_app_action_export_markdown },
+        { .id = "close_tab", .title = "Close Tab", .icon = CUI_ICON_X, .group = "Navigation",
+          .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_W }, .disabled = true, .on_trigger = mcode_app_action_close_tab },
+    };
+    app_chrome_register_actions(chrome, actions, sizeof actions / sizeof actions[0], mcode);
+    app_chrome_set_palette_provider(chrome, mcode_app_palette_provider, mcode);
+}
+
+static void populate_thread_turns(mcode_thread *t, const char *repo_dir) {
+    t->is_draft = false;
+    snprintf(t->title, sizeof t->title, "Polish Mcode UI & Verification");
+    snprintf(t->session_id, sizeof t->session_id, "sess_ui_test_123");
+    for (int i = 0; i < 6; ++i) {
+        mcode_turn *turn = mcode_thread_add_turn(t, "prompt");
+        if (!turn) continue;
+        char pbuf[192], abuf[512];
+        snprintf(pbuf, sizeof pbuf, "Turn %d request: inspect module %d and check FINDME_TURN_%d", i, i, i);
+        mcode_str_set(&turn->prompt, pbuf);
+        turn->running = false;
+        turn->duration_sec = 2.4f + (float)i * 0.3f;
+        mcode_block *b = mcode_turn_add_block(turn, MCODE_BLOCK_TEXT);
+        if (b) {
+            snprintf(abuf, sizeof abuf,
+                     "Completed review for turn %d.\n\n- Verified `src/z_target_needle.c` behavior\n"
+                     "- Confirmed marker `FINDME_TURN_%d` renders cleanly\n"
+                     "- Checked layout spacing and interactive bindings\n", i, i);
+            mcode_str_set(&b->text, abuf);
+        }
+        if (i == 5) {
+            char tree[64] = "";
+            if (mcode_git_capture_tree(repo_dir, tree, sizeof tree)) {
+                snprintf(turn->checkpoint_tree, sizeof turn->checkpoint_tree, "%s", tree);
+            }
+        }
+    }
+}
+
+static void test_store_v1_migration(const char *tmp_base) {
+    char dir[MCODE_PATH_MAX], state_path[MCODE_PATH_MAX];
+    snprintf(dir, sizeof dir, "%s/mig-v1", tmp_base);
+    make_dir_p(dir);
+    snprintf(state_path, sizeof state_path, "%s/mcode-state.json", dir);
+    write_text_file(state_path,
+        "{\"version\":1,\"selected_project_id\":\"p_mig\",\"selected_thread_id\":\"t_mig\","
+        "\"projects\":[{\"id\":\"p_mig\",\"name\":\"Legacy\",\"path\":\"/tmp\",\"is_git_repo\":false}],"
+        "\"threads\":[{\"id\":\"t_mig\",\"project_id\":\"p_mig\",\"title\":\"Legacy Thread\","
+        "\"agent\":\"claude\",\"workdir\":\"/tmp\",\"state\":\"active\","
+        "\"turns\":[{\"prompt\":\"hello from v1\",\"completed\":true,"
+        "\"blocks\":[{\"kind\":\"text\",\"text\":\"reply from v1\"}]}]}]}\n");
+
+    mcode_store s;
+    mcode_store_init(&s);
+    CHECK(mcode_store_load(&s, state_path) && s.project_count == 1 && s.thread_count == 1);
+    if (s.thread_count == 1 && s.threads[0].turn_count == 1) {
+        CHECK_STR(mcode_str_cstr(&s.threads[0].turns[0].prompt), "hello from v1");
+    } else {
+        CHECK(false);
+    }
+    CHECK(mcode_store_save(&s, state_path));
+    check_file_contains(dir, "threads/t_mig.json", "hello from v1");
+    mcode_store_free(&s);
+}
+
+int main(int argc, char **argv) {
+    const char *screenshot_dir = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--screenshots") == 0 && i + 1 < argc) screenshot_dir = argv[++i];
+    }
+    if (screenshot_dir && screenshot_dir[0]) make_dir_p(screenshot_dir);
+
+    char tmp_base[MCODE_PATH_MAX], repo_dir[MCODE_PATH_MAX], settings_dir[MCODE_PATH_MAX], settings_path[MCODE_PATH_MAX];
+    make_temp_dir(tmp_base, sizeof tmp_base, "root");
+    snprintf(repo_dir, sizeof repo_dir, "%s/repo", tmp_base);
+    snprintf(settings_dir, sizeof settings_dir, "%s/cfg", tmp_base);
+    snprintf(settings_path, sizeof settings_path, "%s/settings.json", settings_dir);
+    make_dir_p(repo_dir);
+    make_dir_p(settings_dir);
+
+    setup_test_repo(repo_dir);
+    test_store_v1_migration(tmp_base);
+
+    ui_harness h = { .width = 1280, .height = 800, .screenshot_dir = screenshot_dir };
+    h.pixels = calloc((size_t)h.width * (size_t)h.height, 4);
+    CHECK(h.pixels != NULL);
+
+    char *fake_argv[] = { "mcode_ui_tests", "--settings", settings_path, NULL };
+    int exit_code = 0;
+    CHECK(app_chrome_init(&h.chrome, 3, fake_argv, &exit_code));
+    h.chrome.env_screenshot_mode = true;
+    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+    h.chrome.settings.appearance.accent = CUI_ACCENT_BLUE;
+    h.chrome.settings.appearance.reduced_motion = true;
+
+    mcode_app_init(&h.mcode, &h.chrome);
+    register_all_actions(&h.chrome, &h.mcode);
+
+    h.sw = cui_sw_create();
+    h.ui = cui_create(&(cui_ctx_desc){ .renderer = cui_sw_iface(h.sw), .theme = CUI_THEME_DARK, .accent = CUI_ACCENT_BLUE });
+    CHECK(h.sw != NULL && h.ui != NULL);
+    cui_set_platform(h.ui, &(cui_platform_iface){ .get_clipboard = fake_get_clipboard });
+    cui_set_viewport(h.ui, (float)h.width, (float)h.height, 1.0f);
+
+    mcode_project *proj = mcode_ui_add_project_and_open(&h.mcode, h.ui, repo_dir, "demo-repo");
+    CHECK(proj != NULL);
+    if (proj) {
+        proj->action_count = 1;
+        snprintf(proj->actions[0].name, sizeof proj->actions[0].name, "Test");
+        snprintf(proj->actions[0].command, sizeof proj->actions[0].command, "echo ok");
+    }
+    mcode_thread *thread = mcode_store_selected_thread(&h.mcode.store);
+    CHECK(thread != NULL);
+    if (thread) populate_thread_turns(thread, repo_dir);
+    mcode_ui_refresh_workspace_git(&h.mcode);
+    h.mcode.store.show_sidebar = true;
+    h.mcode.store.show_diff_panel = true;
+    h.mcode.store.show_terminal_panel = false;
+    mcode_ui_focus_composer(&h.mcode, h.ui);
+    step_frames(&h, 4);
+
+    /* TEST 1: Global shortcuts while composer focused + modal guard + reopen */
+    CHECK(cui_wants_keyboard(h.ui));
+    press_key(&h, CUI_KEY_P, CUI_MOD_PRIMARY);
+    CHECK(h.mcode.quick_open_open);
+    press_key(&h, CUI_KEY_B, CUI_MOD_PRIMARY | CUI_MOD_SHIFT); /* Blocked by modal guard */
+    CHECK(!h.mcode.git_tools_open && h.mcode.quick_open_open);
+    press_key(&h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h.mcode.quick_open_open);
+
+    check_shortcut_modal_cycle(&h, CUI_KEY_G, CUI_MOD_PRIMARY | CUI_MOD_SHIFT, &h.mcode.project_search_open);
+    check_shortcut_modal_cycle(&h, CUI_KEY_B, CUI_MOD_PRIMARY | CUI_MOD_SHIFT, &h.mcode.git_tools_open);
+    press_key(&h, CUI_KEY_B, CUI_MOD_PRIMARY | CUI_MOD_SHIFT); /* Second reopen */
+    CHECK(h.mcode.git_tools_open);
+    press_key(&h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h.mcode.git_tools_open);
+    check_shortcut_modal_cycle(&h, CUI_KEY_K, CUI_MOD_PRIMARY, &h.chrome.palette_open);
+
+    mcode_ui_focus_composer(&h.mcode, h.ui);
+    step_frames(&h, 2);
+    press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY);
+    CHECK(h.mcode.store.show_terminal_panel);
+    press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY);
+    CHECK(!h.mcode.store.show_terminal_panel);
+
+    /* TEST 2: Quick Open ranking (>64 files) + Enter opens editable file tab */
+    mcode_ui_focus_composer(&h.mcode, h.ui);
+    step_frames(&h, 2);
+    press_key(&h, CUI_KEY_P, CUI_MOD_PRIMARY);
+    CHECK(h.mcode.quick_open_open && h.mcode.cached_project_file_count >= 80);
+    type_text(&h, "z_target_needle");
+    step_frames(&h, 2);
+    save_screenshot(&h, "01_quick_open.png");
+    press_key(&h, CUI_KEY_ENTER, 0);
+    CHECK(!h.mcode.quick_open_open && h.mcode.tab_count == 1 && h.mcode.active_tab == 0);
+    if (h.mcode.tab_count == 1) {
+        CHECK(h.mcode.tabs[0].kind == MCODE_TAB_FILE && !h.mcode.tabs[0].dirty);
+        CHECK_STR(h.mcode.tabs[0].rel_path, "src/z_target_needle.c");
+    }
+
+    /* TEST 3: Code editor typing, Primary+S, Primary+F, Primary+Shift+G, multi-tab, image diff, Primary+W */
+    mcode_ui_open_file_at_line(&h.mcode, h.ui, repo_dir, "src/z_target_needle.c", 1);
+    step_frames(&h, 3);
+    type_text(&h, "/* EDITED_IN_UI */ ");
+    step_frames(&h, 2);
+    CHECK(h.mcode.tabs[0].dirty && h.mcode.tabs[0].text && strstr(h.mcode.tabs[0].text, "EDITED_IN_UI"));
+    press_key(&h, CUI_KEY_S, CUI_MOD_PRIMARY);
+    CHECK(!h.mcode.tabs[0].dirty);
+    check_file_contains(repo_dir, "src/z_target_needle.c", "EDITED_IN_UI");
+
+    press_key(&h, CUI_KEY_F, CUI_MOD_PRIMARY);
+    CHECK(!h.mcode.chat_find_open && h.mcode.active_tab == 0);
+    press_key(&h, CUI_KEY_ESCAPE, 0);
+    press_key(&h, CUI_KEY_G, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+    CHECK(h.mcode.project_search_open);
+    press_key(&h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h.mcode.project_search_open);
+
+    int txt_diff_idx = -1, img_diff_idx = -1;
+    for (int i = 0; i < h.mcode.git_file_count; ++i) {
+        if (strcmp(h.mcode.git_files[i].path, "src/z_target_needle.c") == 0) txt_diff_idx = i;
+        if (strcmp(h.mcode.git_files[i].path, "assets/logo.png") == 0) img_diff_idx = i;
+    }
+    CHECK(txt_diff_idx >= 0 && img_diff_idx >= 0);
+    if (txt_diff_idx >= 0) mcode_ui_open_diff_file(&h.mcode, txt_diff_idx);
+    mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "docs/guide.md");
+    step_frames(&h, 2);
+    h.mcode.active_tab = 0;
+    step_frames(&h, 2);
+    save_screenshot(&h, "02_multitab_editor.png");
+
+    if (img_diff_idx >= 0) {
+        mcode_ui_open_diff_file(&h.mcode, img_diff_idx);
+        step_frames(&h, 4);
+        CHECK(h.mcode.active_tab >= 0 && h.mcode.tabs[h.mcode.active_tab].img_old_path[0] != '\0');
+        CHECK(h.mcode.active_tab >= 0 && h.mcode.tabs[h.mcode.active_tab].img_path[0] != '\0');
+        save_screenshot(&h, "03_visual_image_diff.png");
+    }
+
+    int tabs_before_close = h.mcode.tab_count;
+    press_key(&h, CUI_KEY_W, CUI_MOD_PRIMARY);
+    CHECK(h.mcode.tab_count == tabs_before_close - 1);
+
+    /* TEST 4: Project Search -> hit list & line check */
+    press_key(&h, CUI_KEY_G, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+    CHECK(h.mcode.project_search_open);
+    type_text(&h, "UNIQUE_SEARCH_TOKEN_42");
+    press_key(&h, CUI_KEY_ENTER, 0);
+    CHECK(h.mcode.project_search_hit_count >= 1);
+    if (h.mcode.project_search_hit_count >= 1) {
+        CHECK_STR(h.mcode.project_search_hits[0].rel_path, "src/z_target_needle.c");
+        CHECK(h.mcode.project_search_hits[0].line >= 10);
+    }
+    save_screenshot(&h, "04_project_search.png");
+    press_key(&h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h.mcode.project_search_open);
+
+    /* TEST 5: Git Repository Tools + commit diff tab */
+    mcode_ui_open_git_tools(&h.mcode, h.ui, 0);
+    step_frames(&h, 3);
+    CHECK(h.mcode.git_tools_open && h.mcode.git_branch_count >= 2 &&
+          h.mcode.git_stash_count >= 1 && h.mcode.git_commit_count >= 1 && h.mcode.git_worktree_count >= 1);
+    save_screenshot(&h, "05_git_tools.png");
+    if (h.mcode.git_commit_count >= 1) {
+        mcode_ui_open_commit_tab(&h.mcode, h.ui, repo_dir,
+                                 h.mcode.git_commits[0].hash, h.mcode.git_commits[0].subject);
+        h.mcode.git_tools_open = false;
+        step_frames(&h, 2);
+        CHECK(h.mcode.active_tab >= 0 && h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_COMMIT);
+    }
+
+    /* TEST 6: File Explorer CRUD modal (New File, Rename, Delete Escape) */
+    mcode_ui_open_fs_modal(&h.mcode, MCODE_FS_MODAL_NEW_FILE, repo_dir, "");
+    step_frames(&h, 2);
+    CHECK(h.mcode.fs_modal_open);
+    type_text(&h, "src/created_via_ui.c");
+    press_key(&h, CUI_KEY_ENTER, 0);
+    CHECK(!h.mcode.fs_modal_open);
+    check_file_contains(repo_dir, "src/created_via_ui.c", "");
+    CHECK(h.mcode.active_tab >= 0 && strcmp(h.mcode.tabs[h.mcode.active_tab].rel_path, "src/created_via_ui.c") == 0);
+
+    mcode_ui_open_fs_modal(&h.mcode, MCODE_FS_MODAL_RENAME, repo_dir, "src/created_via_ui.c");
+    step_frames(&h, 2);
+    snprintf(h.mcode.fs_modal_input, sizeof h.mcode.fs_modal_input, "src/renamed_via_ui.c");
+    press_key(&h, CUI_KEY_ENTER, 0);
+    CHECK(!h.mcode.fs_modal_open && h.mcode.active_tab >= 0 &&
+          strcmp(h.mcode.tabs[h.mcode.active_tab].rel_path, "src/renamed_via_ui.c") == 0);
+
+    mcode_ui_open_fs_modal(&h.mcode, MCODE_FS_MODAL_DELETE, repo_dir, "src/renamed_via_ui.c");
+    step_frames(&h, 2);
+    CHECK(h.mcode.fs_modal_open);
+    press_key(&h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h.mcode.fs_modal_open);
+
+    /* TEST 7: Find in Chat */
+    mcode_ui_close_inspector(&h.mcode);
+    mcode_ui_focus_composer(&h.mcode, h.ui);
+    step_frames(&h, 3);
+    press_key(&h, CUI_KEY_F, CUI_MOD_PRIMARY);
+    CHECK(h.mcode.chat_find_open);
+    type_text(&h, "FINDME_TURN_2");
+    step_frames(&h, 2);
+    press_key(&h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h.mcode.chat_find_open);
+
+    /* TEST 8: Composer `/` slash & `@` file mention autocomplete + Multi-tab Terminal */
+    press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY);
+    step_frames(&h, 2);
+    CHECK(h.mcode.store.show_terminal_panel && h.mcode.term_count == 1);
+    CHECK(mcode_ui_add_terminal_tab(&h.mcode, repo_dir, proj ? proj->id : "") && h.mcode.term_count == 2);
+    int term1_id = h.mcode.terms[1].id;
+    CHECK(term1_id > h.mcode.terms[0].id);
+
+    thread = mcode_store_selected_thread(&h.mcode.store);
+    focus_composer_and_type(&h, thread, "/pl");
+    CHECK(h.mcode.chat_autocomplete_open);
+    save_screenshot(&h, "06_chat_autocomplete_terminal.png");
+    press_key(&h, CUI_KEY_TAB, 0);
+    CHECK_STR(thread->composer_draft, "/plan");
+    press_key(&h, CUI_KEY_ENTER, 0);
+    CHECK(thread->perm_mode == MCODE_PERM_PLAN);
+    CHECK_STR(thread->composer_draft, "");
+
+    type_text(&h, "inspect @z_target");
+    step_frames(&h, 2);
+    CHECK(h.mcode.chat_autocomplete_open);
+    press_key(&h, CUI_KEY_TAB, 0);
+    CHECK(strstr(thread->composer_draft, "@src/z_target_needle.c ") != NULL);
+    type_text(&h, "please");
+    CHECK(strstr(thread->composer_draft, "@src/z_target_needle.c please") != NULL);
+
+    /* @main + Enter regression cases A–I */
+    {
+        int turns_before = thread->turn_count;
+        /* Case A: Normal focused composer, type "@main", Enter completes @main.c */
+        focus_composer_and_type(&h, thread, "@main");
+        CHECK(h.mcode.chat_autocomplete_open);
+        save_screenshot(&h, "06b_chat_file_autocomplete_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "06c_chat_file_autocomplete_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+        press_key(&h, CUI_KEY_ENTER, 0);
+        CHECK(thread->turn_count == turns_before && !h.mcode.chat_autocomplete_open);
+        CHECK_STR(thread->composer_draft, "@main.c ");
+        type_text(&h, "explain");
+        CHECK_STR(thread->composer_draft, "@main.c explain");
+
+        /* Case B: composer_want_focus pending + Enter in the same frame */
+        focus_composer_and_type(&h, thread, "@main");
+        CHECK(h.mcode.chat_autocomplete_open);
+        cui_set_focus(h.ui, 0);
+        h.mcode.composer_want_focus = true;
+        press_key(&h, CUI_KEY_ENTER, 0);
+        CHECK(thread->turn_count == turns_before);
+        CHECK_STR(thread->composer_draft, "@main.c ");
+
+        /* Case C: Down + Enter arriving in the same frame */
+        focus_composer_and_type(&h, thread, "@main");
+        CHECK(h.mcode.chat_autocomplete_open);
+        cui_input_key(h.ui, CUI_KEY_DOWN, true, 0);
+        cui_input_key(h.ui, CUI_KEY_ENTER, true, 0);
+        step_frame(&h);
+        cui_input_key(h.ui, CUI_KEY_DOWN, false, 0);
+        cui_input_key(h.ui, CUI_KEY_ENTER, false, 0);
+        step_frame(&h);
+        CHECK(thread->turn_count == turns_before);
+        CHECK_STR(thread->composer_draft, "@src/platform/platform_win32.c ");
+
+        /* Case D: Click fac-row 0 (main.c) with mouse */
+        focus_composer_and_type(&h, thread, "@main");
+        CHECK(h.mcode.chat_autocomplete_open);
+        cui_rect fac_r = { 0 };
+        get_indexed_id(h.ui, 0, "fac-row", &fac_r);
+        CHECK(fac_r.w > 0.0f && fac_r.h > 0.0f);
+        if (fac_r.w > 0.0f) {
+            click_rect_center(&h, fac_r);
+            CHECK(thread->turn_count == turns_before);
+            CHECK_STR(thread->composer_draft, "@main.c ");
+        }
+
+        /* Case E: fac-row focused + Enter must complete, NOT send */
+        focus_composer_and_type(&h, thread, "@main");
+        CHECK(h.mcode.chat_autocomplete_open);
+        cui_id fac0_id = get_indexed_id(h.ui, 0, "fac-row", &fac_r);
+        cui_input_mouse_move(h.ui, fac_r.x + fac_r.w * 0.5f, fac_r.y + fac_r.h * 0.5f);
+        cui_set_focus(h.ui, fac0_id);
+        step_frame(&h);
+        press_key(&h, CUI_KEY_ENTER, 0);
+        CHECK(thread->turn_count == turns_before);
+        CHECK_STR(thread->composer_draft, "@main.c ");
+
+        /* Case F: Fast typing (text_in + Enter in same frame) must not append stray char */
+        focus_composer_and_type(&h, thread, "@mai");
+        CHECK(h.mcode.chat_autocomplete_open);
+        cui_input_text(h.ui, "n");
+        cui_input_key(h.ui, CUI_KEY_ENTER, true, 0);
+        step_frame(&h);
+        cui_input_key(h.ui, CUI_KEY_ENTER, false, 0);
+        step_frame(&h);
+        CHECK(thread->turn_count == turns_before);
+        CHECK_STR(thread->composer_draft, "@main.c ");
+
+        /* Case G: Exact verbatim file path "@main.c" closes popup cleanly */
+        focus_composer_and_type(&h, thread, "@main.c");
+        CHECK(!h.mcode.chat_autocomplete_open);
+
+        /* Case H: Immediate Tab on the very next frame after typing "@main" */
+        focus_composer_and_type(&h, thread, NULL);
+        type_text(&h, "@main");
+        press_key(&h, CUI_KEY_TAB, 0);
+        CHECK(thread->turn_count == turns_before);
+        CHECK_STR(thread->composer_draft, "@main.c ");
+
+        /* Case I: fac-row focused -> Down -> Enter selects 2nd match without sending */
+        focus_composer_and_type(&h, thread, "@main");
+        CHECK(h.mcode.chat_autocomplete_open);
+        cui_set_focus(h.ui, get_indexed_id(h.ui, 0, "fac-row", NULL));
+        step_frame(&h);
+        press_key(&h, CUI_KEY_DOWN, 0);
+        press_key(&h, CUI_KEY_ENTER, 0);
+        CHECK(thread->turn_count == turns_before);
+        CHECK_STR(thread->composer_draft, "@src/platform/platform_win32.c ");
+    }
+
+    /* Click slash autocomplete row with mouse */
+    focus_composer_and_type(&h, thread, "/full");
+    CHECK(h.mcode.chat_autocomplete_open);
+    cui_rect ac_row_rect = { 0 };
+    get_indexed_id(h.ui, 0, "sac-row", &ac_row_rect);
+    CHECK(ac_row_rect.w > 0.0f && ac_row_rect.h > 0.0f);
+    if (ac_row_rect.w > 0.0f) {
+        click_rect_center(&h, ac_row_rect);
+        CHECK(thread->perm_mode == MCODE_PERM_FULL_ACCESS);
+        CHECK_STR(thread->composer_draft, "");
+    }
+
+    /* TEST 9: Multi-tab terminal close tab 0 + terminal find bar Escape */
+    mcode_ui_close_terminal_tab(&h.mcode, 0);
+    step_frames(&h, 2);
+    CHECK(h.mcode.term_count == 1 && h.mcode.terms[0].id == term1_id);
+    h.mcode.term_search_open = true;
+    h.mcode.term_search_want_focus = true;
+    step_frames(&h, 2);
+    press_key(&h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h.mcode.term_search_open);
+
+    /* TEST 10: Turn Rewind (checkpoint restore) & Thread Fork (no UAF) */
+    thread = mcode_store_selected_thread(&h.mcode.store);
+    CHECK(thread != NULL && thread->turn_count == 6);
+    {
+        char target_full[MCODE_PATH_MAX];
+        snprintf(target_full, sizeof target_full, "%s/src/z_target_needle.c", repo_dir);
+        write_text_file(target_full, "/* CORRUPTED AFTER CHECKPOINT */\n");
+        mcode_ui_rewind_turn(&h.mcode, h.ui, thread, 5, true);
+        step_frames(&h, 2);
+        CHECK(thread->turn_count == 5 && thread->session_id[0] == '\0' &&
+              strstr(thread->composer_draft, "Turn 5 request") != NULL);
+        check_file_contains(repo_dir, "src/z_target_needle.c", "UNIQUE_SEARCH_TOKEN_42");
+    }
+
+    int count_before_fork = h.mcode.store.thread_count;
+    char orig_tid[MCODE_ID_MAX];
+    snprintf(orig_tid, sizeof orig_tid, "%s", thread->id);
+    mcode_ui_fork_thread(&h.mcode, h.ui, orig_tid, -1);
+    step_frames(&h, 3);
+    mcode_thread *forked = mcode_store_selected_thread(&h.mcode.store);
+    CHECK(h.mcode.store.thread_count == count_before_fork + 1 &&
+          forked != NULL && strcmp(forked->id, orig_tid) != 0 &&
+          forked->turn_count == 5 && forked->session_id[0] == '\0');
+
+    /* TEST 11: Copy image file from Desktop -> Cmd+V paste into chat composer */
+    {
+        char desktop_dir[MCODE_PATH_MAX], desktop_img[MCODE_PATH_MAX];
+        snprintf(desktop_dir, sizeof desktop_dir, "%s/Desktop", tmp_base);
+        make_dir_p(desktop_dir);
+        snprintf(desktop_img, sizeof desktop_img, "%s/my image(1).jpg", desktop_dir);
+        write_test_png(desktop_img, 215, 75, 120, 250, 225, 110);
+
+#ifdef __APPLE__
+        char resolved_pb[MCODE_PATH_MAX] = "";
+        CHECK(macos_test_pasteboard_file_url_roundtrip(desktop_img, resolved_pb, sizeof resolved_pb));
+        CHECK(strstr(resolved_pb, "my image(1).jpg") != NULL && strcmp(resolved_pb, "my image(1).jpg") != 0);
+#endif
+
+        s_fake_clip_text = "my image(1).jpg";
+        const char *clip_paths[] = { desktop_img };
+        mcode_ui_set_test_clipboard_files(clip_paths, 1);
+
+        h.mcode.active_tab = -1;
+        h.mcode.store.show_terminal_panel = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        mcode_thread *ct = mcode_store_selected_thread(&h.mcode.store);
+        CHECK(ct != NULL);
+        if (ct) {
+            focus_composer_and_type(&h, ct, NULL);
+            press_key(&h, CUI_KEY_V, CUI_MOD_PRIMARY);
+            step_frames(&h, 3);
+            CHECK(strcmp(ct->composer_draft, "my image(1).jpg") != 0);
+            char expected_tok[MCODE_PATH_MAX + 16];
+            snprintf(expected_tok, sizeof expected_tok, "@\"%s\" ", desktop_img);
+            CHECK_STR(ct->composer_draft, expected_tok);
+            type_text(&h, "describe this image");
+            CHECK(strstr(ct->composer_draft, "describe this image") != NULL &&
+                  strstr(ct->composer_draft, expected_tok) == ct->composer_draft);
+
+            step_frames(&h, 4);
+            cui_rect thumb_r = cui_get_rect(h.ui, cui_make_id(h.ui, "draft-img-0"));
+            CHECK(thumb_r.w > 40.0f && thumb_r.h > 40.0f);
+            save_screenshot(&h, "08_pasted_desktop_image_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 4);
+            save_screenshot(&h, "09_pasted_desktop_image_light.png");
+
+            const char *no_files[] = { NULL };
+            mcode_ui_set_test_clipboard_files(no_files, 0);
+            s_fake_clip_text = "plain pasted text";
+            focus_composer_and_type(&h, ct, NULL);
+            press_key(&h, CUI_KEY_V, CUI_MOD_PRIMARY);
+            CHECK_STR(ct->composer_draft, "plain pasted text");
+        }
+        mcode_ui_set_test_clipboard_files(NULL, -1);
+    }
+
+    /* TEST 12: Light Mode editor visual check */
+    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+    h.mcode.store.show_terminal_panel = false;
+    mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/z_target_needle.c");
+    step_frames(&h, 4);
+    save_screenshot(&h, "07_light_mode.png");
+
+    mcode_app_shutdown(&h.mcode);
+    cui_destroy(h.ui);
+    cui_sw_destroy(h.sw);
+    app_chrome_shutdown(&h.chrome);
+    free(h.pixels);
+
+    if (g_failures > 0) {
+        fprintf(stderr, "ui_tests: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    printf("ui_tests: all interactive UI checks passed\n");
+    return 0;
+}

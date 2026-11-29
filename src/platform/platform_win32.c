@@ -50,6 +50,139 @@ const char *app_reveal_in_file_manager_label(void) {
     return "Show in Explorer";
 }
 
+const char *app_open_folder_label(void) {
+    return "Open Folder in Explorer";
+}
+
+bool app_window_is_focused(void *native_window, const char *backend) {
+    if (!native_window || !backend || strcmp(backend, "win32") != 0) return true;
+    return GetForegroundWindow() == (HWND)native_window;
+}
+
+void app_window_poll_hooks(void *native_window, const char *backend) {
+    (void)native_window;
+    (void)backend;
+}
+
+int app_clipboard_get_file_paths(char (*out_paths)[4096], int max_paths) {
+    if (!out_paths || max_paths <= 0) return 0;
+    if (!IsClipboardFormatAvailable(CF_HDROP)) return 0;
+    if (!OpenClipboard(NULL)) return 0;
+    int count = 0;
+    HDROP hdrop = (HDROP)GetClipboardData(CF_HDROP);
+    if (hdrop) {
+        UINT total = DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0);
+        for (UINT i = 0; i < total && count < max_paths; ++i) {
+            wchar_t wpath[4096];
+            UINT n = DragQueryFileW(hdrop, i, wpath, 4096);
+            if (n == 0 || n >= 4096) continue;
+            int u8 = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, out_paths[count], 4096, NULL, NULL);
+            if (u8 > 1 && GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES) {
+                count++;
+            }
+        }
+    }
+    CloseClipboard();
+    return count;
+}
+
+bool app_clipboard_save_image(const char *dest_png_path) {
+    if (!dest_png_path || !dest_png_path[0]) return false;
+    wchar_t wdst[4096];
+    if (MultiByteToWideChar(CP_UTF8, 0, dest_png_path, -1, wdst, 4096) <= 0) return false;
+    if (!OpenClipboard(NULL)) return false;
+
+    bool ok = false;
+    UINT png_fmt = RegisterClipboardFormatW(L"PNG");
+    if (png_fmt && IsClipboardFormatAvailable(png_fmt)) {
+        HANDLE h = GetClipboardData(png_fmt);
+        if (h) {
+            SIZE_T sz = GlobalSize(h);
+            const void *ptr = GlobalLock(h);
+            if (ptr && sz >= 16) {
+                FILE *f = _wfopen(wdst, L"wb");
+                if (f) {
+                    ok = (fwrite(ptr, 1, (size_t)sz, f) == (size_t)sz);
+                    if (fclose(f) != 0) ok = false;
+                }
+            }
+            if (ptr) GlobalUnlock(h);
+        }
+    }
+    if (!ok && IsClipboardFormatAvailable(CF_BITMAP)) {
+        HBITMAP hbmp = (HBITMAP)GetClipboardData(CF_BITMAP);
+        if (hbmp) {
+            HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+            bool com_inited = (hr == S_OK || hr == S_FALSE);
+            IWICImagingFactory *fac = NULL;
+            IWICBitmap *wbmp = NULL;
+            IWICStream *stream = NULL;
+            IWICBitmapEncoder *enc = NULL;
+            IWICBitmapFrameEncode *frame = NULL;
+            do {
+                if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+                                            &IID_IWICImagingFactory, (void **)&fac)) || !fac) break;
+                if (FAILED(IWICImagingFactory_CreateBitmapFromHBITMAP(
+                        fac, hbmp, NULL, WICBitmapIgnoreAlpha, &wbmp)) || !wbmp) break;
+                if (FAILED(IWICImagingFactory_CreateStream(fac, &stream)) || !stream) break;
+                if (FAILED(IWICStream_InitializeFromFilename(stream, wdst, GENERIC_WRITE))) break;
+                if (FAILED(IWICImagingFactory_CreateEncoder(
+                        fac, &GUID_ContainerFormatPng, NULL, &enc)) || !enc) break;
+                if (FAILED(IWICBitmapEncoder_Initialize(enc, (IStream *)stream,
+                                                        WICBitmapEncoderNoCache))) break;
+                if (FAILED(IWICBitmapEncoder_CreateNewFrame(enc, &frame, NULL)) || !frame) break;
+                if (FAILED(IWICBitmapFrameEncode_Initialize(frame, NULL))) break;
+                if (FAILED(IWICBitmapFrameEncode_WriteSource(frame, (IWICBitmapSource *)wbmp, NULL))) break;
+                if (FAILED(IWICBitmapFrameEncode_Commit(frame))) break;
+                if (FAILED(IWICBitmapEncoder_Commit(enc))) break;
+                ok = true;
+            } while (0);
+            if (frame) IWICBitmapFrameEncode_Release(frame);
+            if (enc) IWICBitmapEncoder_Release(enc);
+            if (stream) IWICStream_Release(stream);
+            if (wbmp) IWICBitmap_Release(wbmp);
+            if (fac) IWICImagingFactory_Release(fac);
+            if (com_inited) CoUninitialize();
+        }
+    }
+    CloseClipboard();
+    if (!ok) DeleteFileW(wdst);
+    return ok;
+}
+
+static void win32_sanitize_ps(const char *src, char *dst, size_t cap) {
+    size_t w = 0;
+    for (; src && *src && w + 1 < cap; ++src) {
+        char c = *src;
+        dst[w++] = (c == '\'' || c == '"' || c == '\r' || c == '\n' || c == '`') ? ' ' : c;
+    }
+    dst[w] = '\0';
+}
+
+void app_notify_os(const char *title, const char *body, bool play_sound) {
+    if (play_sound) MessageBeep(MB_OK);
+    if ((!title || !title[0]) && (!body || !body[0])) return;
+    char clean_t[160], clean_b[256], cmd_u8[1024];
+    win32_sanitize_ps((title && title[0]) ? title : APP_NAME, clean_t, sizeof clean_t);
+    win32_sanitize_ps(body ? body : "", clean_b, sizeof clean_b);
+    snprintf(cmd_u8, sizeof cmd_u8,
+             "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "
+             "\"Add-Type -AssemblyName System.Windows.Forms;"
+             "$n=New-Object System.Windows.Forms.NotifyIcon;"
+             "$n.Icon=[System.Drawing.SystemIcons]::Information;$n.Visible=$true;"
+             "$n.ShowBalloonTip(4000,'%s','%s',[System.Windows.Forms.ToolTipIcon]::Info);"
+             "Start-Sleep -Seconds 5;$n.Dispose()\"", clean_t, clean_b);
+    wchar_t wcmd[1024];
+    if (MultiByteToWideChar(CP_UTF8, 0, cmd_u8, -1, wcmd, 1024) > 0) {
+        STARTUPINFOW si = { .cb = sizeof si };
+        PROCESS_INFORMATION pi = { 0 };
+        if (CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+}
+
 bool app_reveal_in_file_manager(const char *path) {
     if (!path || !path[0]) return false;
     wchar_t wide[4096];
@@ -134,16 +267,46 @@ bool app_window_get_bounds(void *native_window, const char *backend,
                            bool *fullscreen, bool *normal,
                            int *width, int *height,
                            bool *has_pos, int *x, int *y) {
-    (void)native_window;
-    (void)backend;
-    (void)fullscreen;
-    (void)normal;
-    (void)width;
-    (void)height;
-    (void)has_pos;
-    (void)x;
-    (void)y;
-    return false;
+    if (!native_window || !backend || strcmp(backend, "win32") != 0) return false;
+    HWND hwnd = (HWND)native_window;
+    RECT wr, cr;
+    if (!GetWindowRect(hwnd, &wr) || !GetClientRect(hwnd, &cr)) return false;
+
+    bool is_full = false;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { .cbSize = sizeof mi };
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+        bool borderless = (style & WS_OVERLAPPEDWINDOW) == 0;
+        if (borderless &&
+            wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
+            wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom) {
+            is_full = true;
+        }
+    }
+    bool is_norm = !is_full && !IsIconic(hwnd) && !IsZoomed(hwnd);
+    if (fullscreen) *fullscreen = is_full;
+    if (normal) *normal = is_norm;
+
+    /* Convert client pixels to logical points using system DPI when available. */
+    UINT dpi = 96;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+        PFN_GetDpiForWindow fn = (PFN_GetDpiForWindow)(void *)GetProcAddress(u32, "GetDpiForWindow");
+        if (fn) {
+            UINT d = fn(hwnd);
+            if (d >= 48 && d <= 480) dpi = d;
+        }
+    }
+    int cw = (int)(((double)(cr.right - cr.left) * 96.0) / (double)dpi + 0.5);
+    int ch = (int)(((double)(cr.bottom - cr.top) * 96.0) / (double)dpi + 0.5);
+    if (width) *width = cw;
+    if (height) *height = ch;
+    if (has_pos) *has_pos = is_norm;
+    if (x) *x = (int)wr.left;
+    if (y) *y = (int)wr.top;
+    return true;
 }
 
 bool app_window_set_pos(void *native_window, const char *backend, int x, int y) {
@@ -552,20 +715,164 @@ bool app_image_decode_file_rgba(const char *path, int max_dim,
     return ok;
 }
 
+static const char *win32_release_arch(void) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return "arm64";
+#elif defined(_M_X64) || defined(__x86_64__)
+    return "x64";
+#else
+    return NULL;
+#endif
+}
+
+static bool win32_exe_paths(wchar_t *exe_path, size_t exe_cap,
+                            wchar_t *parent_dir, size_t parent_cap) {
+    DWORD n = GetModuleFileNameW(NULL, exe_path, (DWORD)exe_cap);
+    if (n == 0 || n >= exe_cap) return false;
+    wcsncpy(parent_dir, exe_path, parent_cap - 1);
+    parent_dir[parent_cap - 1] = L'\0';
+    wchar_t *slash = wcsrchr(parent_dir, L'\\');
+    if (!slash) return false;
+    *slash = L'\0';
+    return true;
+}
+
 bool app_updater_can_self_update(void) {
-    return false;
+    if (!win32_release_arch()) return false;
+    wchar_t exe[MAX_PATH], dir[MAX_PATH], probe[MAX_PATH];
+    if (!win32_exe_paths(exe, MAX_PATH, dir, MAX_PATH)) return false;
+    if (!GetTempFileNameW(dir, L"upd", 0, probe)) return false;
+    DeleteFileW(probe);
+    return true;
+}
+
+static bool win32_run_hidden(const wchar_t *cmdline, app_updater_abort_fn should_abort,
+                             void *abort_user) {
+    wchar_t buf[2048];
+    wcsncpy(buf, cmdline, 2047);
+    buf[2047] = L'\0';
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si);
+    ZeroMemory(&pi, sizeof pi);
+    si.cb = sizeof si;
+    if (!CreateProcessW(NULL, buf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        return false;
+    }
+    bool aborted = false;
+    for (;;) {
+        DWORD wr = WaitForSingleObject(pi.hProcess, 50);
+        if (wr == WAIT_OBJECT_0) break;
+        if (should_abort && should_abort(abort_user)) {
+            aborted = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1000);
+            break;
+        }
+    }
+    DWORD ec = 1;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return !aborted && ec == 0;
 }
 
 bool app_updater_install_release(const char *repo, const char *tag,
                                  char *relaunch_path, size_t relaunch_cap,
                                  app_updater_abort_fn should_abort, void *abort_user,
                                  char *err, size_t err_cap) {
-    (void)repo;
-    (void)tag;
-    (void)relaunch_path;
-    (void)relaunch_cap;
-    (void)should_abort;
-    (void)abort_user;
-    win32_set_err(err, err_cap, "In-place update is not supported on Windows.");
-    return false;
+    if (!repo || !tag || !app_updater_can_self_update()) {
+        win32_set_err(err, err_cap, "In-place update is unavailable for this installation.");
+        return false;
+    }
+    const char *slash = strchr(repo, '/');
+    const char *arch = win32_release_arch();
+    if (!slash || !slash[1] || !arch) {
+        win32_set_err(err, err_cap, "Invalid repository or architecture.");
+        return false;
+    }
+
+    wchar_t cur_exe[MAX_PATH], cur_dir[MAX_PATH], tmp_root[MAX_PATH];
+    if (!win32_exe_paths(cur_exe, MAX_PATH, cur_dir, MAX_PATH) ||
+        GetTempPathW(MAX_PATH, tmp_root) == 0) {
+        win32_set_err(err, err_cap, "Could not resolve installation paths.");
+        return false;
+    }
+
+    wchar_t work_dir[MAX_PATH], zip_w[MAX_PATH], ext_w[MAX_PATH], script_w[MAX_PATH];
+    DWORD pid = GetCurrentProcessId();
+    swprintf(work_dir, MAX_PATH, L"%lsapp-update-%lu", tmp_root, (unsigned long)pid);
+    CreateDirectoryW(work_dir, NULL);
+    swprintf(zip_w, MAX_PATH, L"%ls\\update.zip", work_dir);
+    swprintf(ext_w, MAX_PATH, L"%ls\\extract", work_dir);
+    CreateDirectoryW(ext_w, NULL);
+    swprintf(script_w, MAX_PATH, L"%ls\\apply_update.cmd", work_dir);
+
+    char zip_u8[1024];
+    if (WideCharToMultiByte(CP_UTF8, 0, zip_w, -1, zip_u8, (int)sizeof zip_u8, NULL, NULL) <= 0) {
+        win32_set_err(err, err_cap, "Temporary path error.");
+        return false;
+    }
+
+    char url[1024];
+    snprintf(url, sizeof url,
+             "https://github.com/%s/releases/download/%s/%s-%s-windows-%s.zip",
+             repo, tag, slash + 1, tag, arch);
+    if (!app_http_download_file(url, zip_u8, 256u * 1024u * 1024u, should_abort, abort_user)) {
+        win32_set_err(err, err_cap, "Could not download the Windows release archive.");
+        return false;
+    }
+
+    wchar_t extract_cmd[2048];
+    swprintf(extract_cmd, 2048,
+             L"powershell.exe -NoProfile -NonInteractive -Command "
+             L"\"Expand-Archive -Force -Path '%ls' -DestinationPath '%ls'\"",
+             zip_w, ext_w);
+    if (!win32_run_hidden(extract_cmd, should_abort, abort_user)) {
+        win32_set_err(err, err_cap, "Could not extract the Windows update archive.");
+        return false;
+    }
+
+    /* Locate extracted .exe */
+    wchar_t search[MAX_PATH], new_exe[MAX_PATH] = L"";
+    swprintf(search, MAX_PATH, L"%ls\\*.exe", ext_w);
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileW(search, &fd);
+    if (fh != INVALID_HANDLE_VALUE) {
+        swprintf(new_exe, MAX_PATH, L"%ls\\%ls", ext_w, fd.cFileName);
+        FindClose(fh);
+    }
+    if (!new_exe[0]) {
+        win32_set_err(err, err_cap, "Downloaded archive does not contain an executable.");
+        return false;
+    }
+
+    FILE *sf = _wfopen(script_w, L"wb");
+    if (!sf) {
+        win32_set_err(err, err_cap, "Could not stage update script.");
+        return false;
+    }
+    char cur_u8[1024], new_u8[1024], work_u8[1024];
+    WideCharToMultiByte(CP_UTF8, 0, cur_exe, -1, cur_u8, (int)sizeof cur_u8, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, new_exe, -1, new_u8, (int)sizeof new_u8, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, work_dir, -1, work_u8, (int)sizeof work_u8, NULL, NULL);
+    fprintf(sf,
+            "@echo off\r\n"
+            "setlocal\r\n"
+            "for /L %%%%i in (1,1,60) do (\r\n"
+            "  tasklist /FI \"PID eq %lu\" 2>NUL | find \"%lu\" >NUL\r\n"
+            "  if errorlevel 1 goto :swap\r\n"
+            "  timeout /t 1 /nobreak >NUL\r\n"
+            ")\r\n"
+            ":swap\r\n"
+            "move /Y \"%s\" \"%s\" >NUL\r\n"
+            "start \"\" \"%s\"\r\n"
+            "rd /S /Q \"%s\" >NUL 2>&1\r\n",
+            (unsigned long)pid, (unsigned long)pid, new_u8, cur_u8, cur_u8, work_u8);
+    fclose(sf);
+
+    if (relaunch_path && relaunch_cap > 0) {
+        WideCharToMultiByte(CP_UTF8, 0, script_w, -1, relaunch_path, (int)relaunch_cap, NULL, NULL);
+    }
+    return true;
 }

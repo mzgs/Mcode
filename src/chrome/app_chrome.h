@@ -91,6 +91,7 @@ typedef struct {
     /* Chrome UI state */
     bool settings_open;
     bool palette_open;
+    bool app_modal_open;
     int settings_section;
     char keybinding_filter[128];
 
@@ -169,6 +170,7 @@ void app_chrome_end_frame(app_chrome *chrome, cui_ctx *ui);
 void app_chrome_shutdown(app_chrome *chrome);
 
 void app_chrome_notify(app_chrome *chrome, cui_ctx *ui, const char *message, cui_tone tone);
+void app_chrome_set_modal_open(app_chrome *chrome, bool open);
 const app_settings *app_chrome_settings(const app_chrome *chrome);
 
 #endif

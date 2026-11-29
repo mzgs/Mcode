@@ -495,6 +495,168 @@ const char *app_reveal_in_file_manager_label(void) {
     return "Show in Finder";
 }
 
+const char *app_open_folder_label(void) {
+    return "Open Folder in Finder";
+}
+
+bool app_window_is_focused(void *native_window, const char *backend) {
+    if (!native_window || !backend || strcmp(backend, "cocoa") != 0) return true;
+    @autoreleasepool {
+        NSWindow *win = (__bridge NSWindow *)native_window;
+        return NSApp && NSApp.isActive && win.isKeyWindow;
+    }
+}
+
+void app_window_poll_hooks(void *native_window, const char *backend) {
+    (void)native_window;
+    (void)backend;
+}
+
+static int macos_read_pasteboard_file_paths(NSPasteboard *pb,
+                                            char (*out_paths)[4096], int max_paths) {
+    if (!pb || !out_paths || max_paths <= 0) return 0;
+    int count = 0;
+    NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey: @YES };
+    NSArray<NSURL *> *urls = [pb readObjectsForClasses:@[ [NSURL class] ] options:opts];
+    for (NSURL *url in urls) {
+        if (count >= max_paths) break;
+        if (!url.isFileURL) continue;
+        NSURL *resolved = url.filePathURL ?: url;
+        const char *fs = resolved.fileSystemRepresentation;
+        if (!fs || !fs[0] || access(fs, R_OK) != 0) continue;
+        size_t len = strlen(fs);
+        if (len >= 4096) continue;
+        memcpy(out_paths[count], fs, len + 1);
+        count++;
+    }
+    if (count == 0) {
+        for (NSPasteboardItem *item in pb.pasteboardItems) {
+            if (count >= max_paths) break;
+            NSString *urlStr = [item stringForType:NSPasteboardTypeFileURL];
+            if (!urlStr.length) continue;
+            NSURL *url = [NSURL URLWithString:urlStr];
+            if (!url || !url.isFileURL) continue;
+            NSURL *resolved = url.filePathURL ?: url;
+            const char *fs = resolved.fileSystemRepresentation;
+            if (!fs || !fs[0] || access(fs, R_OK) != 0) continue;
+            size_t len = strlen(fs);
+            if (len >= 4096) continue;
+            memcpy(out_paths[count], fs, len + 1);
+            count++;
+        }
+    }
+    return count;
+}
+
+int app_clipboard_get_file_paths(char (*out_paths)[4096], int max_paths) {
+    if (!out_paths || max_paths <= 0) return 0;
+    @autoreleasepool {
+        return macos_read_pasteboard_file_paths([NSPasteboard generalPasteboard],
+                                                out_paths, max_paths);
+    }
+}
+
+bool macos_test_pasteboard_file_url_roundtrip(const char *file_path, char *out_path, size_t out_cap) {
+    if (!file_path || !file_path[0] || !out_path || out_cap == 0) return false;
+    out_path[0] = '\0';
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+        if (!pb) return false;
+        NSString *nsPath = [NSString stringWithUTF8String:file_path];
+        NSURL *fileUrl = nsPath.length ? [NSURL fileURLWithPath:nsPath] : nil;
+        NSURL *refUrl = fileUrl.fileReferenceURL ?: fileUrl;
+        if (!refUrl) {
+            [pb releaseGlobally];
+            return false;
+        }
+        /* Emulate macOS Finder Cmd+C: file-reference URL + bare filename string. */
+        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+        [item setString:refUrl.absoluteString forType:NSPasteboardTypeFileURL];
+        [item setString:nsPath.lastPathComponent forType:NSPasteboardTypeString];
+        [pb writeObjects:@[ item ]];
+
+        char got[4][4096];
+        int n = macos_read_pasteboard_file_paths(pb, got, 4);
+        [pb releaseGlobally];
+        if (n != 1) return false;
+        snprintf(out_path, out_cap, "%s", got[0]);
+        return true;
+    }
+}
+
+bool app_clipboard_save_image(const char *dest_png_path) {
+    if (!dest_png_path || !dest_png_path[0]) return false;
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) return false;
+
+        NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
+        if (!pngData) {
+            /* Avoid grabbing Finder file icons when the user copied a non-image file URL. */
+            NSData *fileUrlData = [pb dataForType:NSPasteboardTypeFileURL];
+            if (!fileUrlData) {
+                NSData *tiffData = [pb dataForType:NSPasteboardTypeTIFF];
+                if (tiffData) {
+                    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiffData];
+                    if (rep) {
+                        pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                    }
+                }
+                if (!pngData) {
+                    /* Handle JPEG, WebP, HEIC, or PDF image representations copied from browsers/apps. */
+                    NSImage *img = [[NSImage alloc] initWithPasteboard:pb];
+                    if (img) {
+                        NSData *convertedTiff = [img TIFFRepresentation];
+                        if (convertedTiff) {
+                            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:convertedTiff];
+                            if (rep) {
+                                pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!pngData || pngData.length < 16) return false;
+        NSString *dst = [NSString stringWithUTF8String:dest_png_path];
+        if (!dst.length) return false;
+        return [pngData writeToFile:dst atomically:YES] == YES;
+    }
+}
+
+void app_notify_os(const char *title, const char *body, bool play_sound) {
+    @autoreleasepool {
+        if (play_sound) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSSound *snd = [NSSound soundNamed:@"Glass"];
+                if (snd) [snd play];
+                else NSBeep();
+            });
+        }
+        if ((!title || !title[0]) && (!body || !body[0])) return;
+        NSString *nsTitle = (title && title[0]) ? [NSString stringWithUTF8String:title] : @APP_NAME;
+        NSString *nsBody = (body && body[0]) ? [NSString stringWithUTF8String:body] : @"";
+        if (!nsTitle) nsTitle = @APP_NAME;
+        if (!nsBody) nsBody = @"";
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+                NSTask *task = [[NSTask alloc] init];
+                task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+                task.arguments = @[
+                    @"-e", @"on run argv",
+                    @"-e", @"display notification (item 2 of argv) with title (item 1 of argv)",
+                    @"-e", @"end run",
+                    @"--", nsTitle, nsBody,
+                ];
+                NSFileHandle *devnull = [NSFileHandle fileHandleWithNullDevice];
+                task.standardOutput = devnull;
+                task.standardError = devnull;
+                (void)[task launchAndReturnError:nil];
+            }
+        });
+    }
+}
+
 bool app_reveal_in_file_manager(const char *path) {
     if (!path || !path[0]) return false;
     @autoreleasepool {

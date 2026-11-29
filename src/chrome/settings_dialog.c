@@ -35,6 +35,20 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
         changed = true;
     }
 
+    if (cui_switch(ui, "OS notifications when unfocused",
+                   &chrome->settings.mcode.notify_when_unfocused,
+                   .description = "Notify when a turn finishes, fails, or needs approval while Mcode is in the background")) {
+        changed = true;
+    }
+
+    if (chrome->settings.mcode.notify_when_unfocused) {
+        if (cui_switch(ui, "Notification alert sound",
+                       &chrome->settings.mcode.notify_sound,
+                       .description = "Play a subtle system sound with background notifications")) {
+            changed = true;
+        }
+    }
+
     static const char *const busy_submit_labels[APP_BUSY_SUBMIT_COUNT] = {
         "Queue", "Steer"
     };
@@ -108,6 +122,51 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
                          .placeholder = "CLI default (e.g. gemini-4-neon-high)", .width = CUI_FILL);
     if (f_am & CUI_CHANGED) chrome->settings_dirty = true;
     if (chrome->settings_dirty && (f_am & (CUI_SUBMITTED | CUI_BLURRED))) changed = true;
+    cui_box_end(ui);
+
+    cui_separator(ui);
+    cui_text(ui, "Agent Context, Environment & MCP", .font = CUI_FONT_MEDIUM);
+
+    int f_ci = cui_textarea(ui, "global-custom-instructions",
+                            chrome->settings.mcode.custom_instructions,
+                            sizeof chrome->settings.mcode.custom_instructions,
+                            .label = "Global Custom Instructions",
+                            .placeholder = "Default system instructions appended for all projects...",
+                            .height = 76, .width = CUI_FILL);
+    if (f_ci & CUI_CHANGED) chrome->settings_dirty = true;
+    if (chrome->settings_dirty && (f_ci & CUI_BLURRED)) changed = true;
+
+    int f_ev = cui_textarea(ui, "global-env-vars",
+                            chrome->settings.mcode.env_vars,
+                            sizeof chrome->settings.mcode.env_vars,
+                            .label = "Agent Environment Variables (KEY=VALUE per line)",
+                            .placeholder = "HTTP_PROXY=...\nANTHROPIC_BASE_URL=...",
+                            .height = 68, .width = CUI_FILL);
+    if (f_ev & CUI_CHANGED) chrome->settings_dirty = true;
+    if (chrome->settings_dirty && (f_ev & CUI_BLURRED)) changed = true;
+
+    setting_row_begin(ui, "MCP config file", compact, false);
+    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+        int f_mcp = cui_input(ui, "global-mcp-config",
+                              chrome->settings.mcode.mcp_config_path,
+                              sizeof chrome->settings.mcode.mcp_config_path,
+                              .placeholder = "/path/to/mcp.json (optional)", .width = CUI_FILL);
+        if (f_mcp & CUI_CHANGED) chrome->settings_dirty = true;
+        if (chrome->settings_dirty && (f_mcp & (CUI_SUBMITTED | CUI_BLURRED))) changed = true;
+        if (cui_button(ui, "Browse", .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM)) {
+            char path[APP_CLI_PATH_MAX] = "";
+            if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+                    .kind = CUI_FILE_OPEN,
+                    .title = "Select MCP Config JSON",
+                    .filter_name = "JSON",
+                    .filter = "json",
+                }, path, sizeof path) && path[0]) {
+                snprintf(chrome->settings.mcode.mcp_config_path,
+                         sizeof chrome->settings.mcode.mcp_config_path, "%s", path);
+                changed = true;
+            }
+        }
+    }
     cui_box_end(ui);
 
     cui_separator(ui);

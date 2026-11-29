@@ -90,6 +90,7 @@ static void sync_combo_item(NSMenuItem *item, cui_key_combo prev, cui_key_combo 
 @property(nonatomic, assign) int *settingsSection;
 @property(nonatomic, assign) int aboutSection;
 @property(nonatomic, assign) bool *paletteOpen;
+@property(nonatomic, assign) bool *appModalOpen;
 @property(nonatomic, assign) void *user;
 @property(nonatomic, assign) void (*onAction)(int action_index, void *user);
 @property(nonatomic, assign) void (*onEditKey)(cui_key key, void *user);
@@ -132,6 +133,7 @@ static void sync_combo_item(NSMenuItem *item, cui_key_combo prev, cui_key_combo 
     self.settingsSection = hooks->settings_section;
     self.aboutSection = hooks->about_section;
     self.paletteOpen = hooks->palette_open;
+    self.appModalOpen = hooks->app_modal_open;
     self.user = hooks->user;
     self.onAction = hooks->on_action;
     self.onEditKey = hooks->on_edit_key;
@@ -193,15 +195,18 @@ static void sync_combo_item(NSMenuItem *item, cui_key_combo prev, cui_key_combo 
     bool isKeyEvent = (NSApp.currentEvent.type == NSEventTypeKeyDown);
     cui_ctx *ui = cui_app_ui(NULL);
     bool modalOpen = (self.settingsOpen && *self.settingsOpen) ||
-                     (self.paletteOpen && *self.paletteOpen);
+                     (self.paletteOpen && *self.paletteOpen) ||
+                     (self.appModalOpen && *self.appModalOpen);
 
     if (item.action == @selector(triggerPalette:)) {
-        if (isKeyEvent && (modalOpen || (ui && cui_wants_keyboard(ui)))) return NO;
+        if (isKeyEvent && modalOpen) return NO;
         return YES;
     }
     if (item.action == @selector(triggerAction:)) {
         if (modalOpen) return NO;
-        if (isKeyEvent && ui && cui_wants_keyboard(ui)) return NO;
+        bool allowWhileTyping = [item.keyEquivalent isEqualToString:@"w"] &&
+                                ((item.keyEquivalentModifierMask & NSEventModifierFlagCommand) != 0);
+        if (isKeyEvent && !allowWhileTyping && ui && cui_wants_keyboard(ui)) return NO;
         int tag = (int)item.tag;
         for (int i = 0; i < _cachedActionCount; ++i) {
             if (_cachedActions[i].action_index == tag) {
@@ -218,6 +223,7 @@ static void sync_combo_item(NSMenuItem *item, cui_key_combo prev, cui_key_combo 
     self.settingsSection = NULL;
     self.aboutSection = 0;
     self.paletteOpen = NULL;
+    self.appModalOpen = NULL;
     self.user = NULL;
     self.onAction = NULL;
     self.onEditKey = NULL;

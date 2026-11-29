@@ -8,10 +8,21 @@ or dependencies.
 
 - `main.c`: user-facing entry point (`app_state`, `app_chrome_register_actions()`, `frame()`, `main()`).
 - `resources/`: app icons (`app.png`, `app.icns`, `app.ico`, `generate_icons.sh`) and OS metadata templates (`Info.plist.in`, `app.rc.in`, `app.desktop.in`).
-- `src/chrome/`: app chrome (`app_chrome.{h,c}`, `settings_dialog.c`, `command_palette.c`).
+- `src/chrome/`: app chrome (`app_chrome.{h,c}`, `app_theme.{h,c}`, `settings_dialog.c`, `command_palette.c`, `updater.{h,c}`).
+- `src/mcode/`: core control plane and UI panels:
+  - `mcode_types.{h,c}`: data models (projects, threads, turns, blocks, diffs, quotas).
+  - `mcode_thread.h`: portable C99 threading primitives (Win32 + POSIX).
+  - `mcode_proc.{h,c}`: cross-platform async subprocesses (POSIX + Win32) with env overrides and process-tree kill.
+  - `mcode_agent.{h,c}`: Claude Code, Codex, and Antigravity CLI streaming adapters, usage trackers, model catalog, title & commit-msg generators.
+  - `mcode_git.{h,c}`: Git status/diff/stage/commit/push/sync/PR, branches, worktrees, stash, log, checkpoints, and binary ref extraction.
+  - `mcode_files.{h,c}`: lazy file explorer tree, file CRUD, atomic saves, project file listing, and text search.
+  - `mcode_store.{h,c}`: split per-thread JSON persistence (`mcode-state.json` + `threads/<id>.json`), v1 migration, thread fork/rewind/Markdown export.
+  - `mcode_cli_updates.{h,c}`: async CLI version checking and updates.
+  - `mcode_ui*.{h,c}`: main layout, sidebar, chat & composer, multi-tab editable inspector & diffs, multi-tab terminal, image cache, usage/updates popovers, and dialogs.
 - `src/log/`: thread-safe, size-capped file logging and crash signal handlers (`app_log.{h,c}`).
 - `src/settings/`: JSON persistence, atomic writes, and keybinding helpers (`settings.{h,c}`).
-- `src/platform/`: OS-specific dark mode, window positioning, and macOS native menu bar (`platform.h`, `platform_*.{c,m}`, `app_menu.h`, `app_menu_macos.m`).
+- `src/platform/`: OS-specific dark mode, window positioning, clipboard images, OS notifications, image decoding, and macOS native menu bar (`platform.h`, `platform_*.{c,m}`, `app_menu.h`, `app_menu_macos.m`).
+- `tests/`: unit and interactive UI tests (`mcode_tests.c`, `ui_tests.c`, `settings_tests.c`, `updater_tests.c`, `log_tests.c`).
 
 ## Library reference
 
@@ -53,9 +64,16 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-CTest runs `window_smoke` and (on macOS) `run_script_smoke`. The smoke tests need a graphical desktop, save
+CTest runs `mcode_tests`, `ui_tests`, `settings_tests`, `updater_tests`, `log_tests`, `window_smoke`, and (on macOS) `run_script_smoke`. The smoke tests need a graphical desktop, save
 `build/window-smoke.png`, and check startup, rendering, and exit.
-For UI changes, also run the app and exercise the changed interactions,
-keyboard navigation, resizing, and light/dark themes. On macOS launch with
-`./run.sh` to build changed files and run; see `README.md` for other platforms.
-Report checks performed and any platform or interaction left untested.
+
+### Mandatory verification for new features & UI changes
+
+Never treat a feature as complete based on compilation or backend unit tests alone:
+
+- Audit Better-C-UI's widget internals in `build/_deps/cui-src/src/` alongside every newly added or changed UI feature (focus handling, key consumption, Tab/Escape routing, modal lifecycle, scroll and layout behavior).
+- Check and fix all interactive, layout, shortcut, and memory-safety issues (such as use-after-free when actions mutate or reallocate arrays/tabs/threads mid-frame).
+- Add or extend automated multi-frame UI interaction tests in `tests/ui_tests.c` driving real `cui_ctx` + `app_chrome` + `mcode_app` frames with synthetic keyboard, text, and mouse input.
+- Render screenshots with `./build/ui_tests --screenshots build/ui-screenshots` and visually inspect the rendered PNGs across both dark and light themes for clipping, overlap, contrast, and alignment.
+- Also run the app when needed to exercise live interactions, keyboard navigation, resizing, and light/dark themes. On macOS launch with `./run.sh` to build changed files and run; see `README.md` for other platforms.
+- Report all checks performed and any platform or interaction left untested.

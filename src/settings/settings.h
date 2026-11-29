@@ -72,12 +72,17 @@ typedef struct {
         app_agent_kind default_agent;
         app_busy_submit_mode busy_submit_mode;
         bool auto_approve_permissions;
+        bool notify_when_unfocused;
+        bool notify_sound;
         char claude_bin[APP_CLI_PATH_MAX];
         char codex_bin[APP_CLI_PATH_MAX];
         char agy_bin[APP_CLI_PATH_MAX];
         char default_claude_model[APP_MODEL_NAME_MAX];
         char default_codex_model[APP_MODEL_NAME_MAX];
         char default_agy_model[APP_MODEL_NAME_MAX];
+        char custom_instructions[2048];
+        char env_vars[2048];
+        char mcp_config_path[APP_CLI_PATH_MAX];
     } mcode;
 
     /* Persisted appearance preferences. */

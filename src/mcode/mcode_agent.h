@@ -162,6 +162,9 @@ const char *mcode_agent_icon(app_agent_kind kind);
  * Appends a new running mcode_turn to `thread` and returns its live run handle. */
 mcode_agent_run *mcode_agent_start(mcode_thread *thread, const app_settings *settings,
                                    const char *prompt, char *err, size_t err_cap);
+mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *settings,
+                                      const mcode_project *project,
+                                      const char *prompt, char *err, size_t err_cap);
 
 /* Poll queued streaming events from `run` into `thread` on the UI thread.
  * Returns true if any new state arrived (or the run completed).

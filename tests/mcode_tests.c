@@ -1,0 +1,411 @@
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "mcode_agent.h"
+#include "mcode_cli_updates.h"
+#include "mcode_files.h"
+#include "mcode_git.h"
+#include "mcode_proc.h"
+#include "mcode_store.h"
+#include "mcode_ui_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#include <process.h>
+#define getpid _getpid
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+static int g_failures = 0;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        g_failures++; \
+    } \
+} while (0)
+
+#define CHECK_STR(got, want) do { \
+    const char *_g = (got); \
+    const char *_w = (want); \
+    if (!_g || !_w || strcmp(_g, _w) != 0) { \
+        fprintf(stderr, "FAIL %s:%d: got '%s', want '%s'\n", \
+                __FILE__, __LINE__, _g ? _g : "(null)", _w ? _w : "(null)"); \
+        g_failures++; \
+    } \
+} while (0)
+
+static void make_temp_dir(char *out, size_t cap, const char *tag) {
+    static int seq = 0;
+    const char *base = getenv("TMPDIR");
+#ifdef _WIN32
+    if (!base || !base[0]) base = getenv("TEMP");
+    if (!base || !base[0]) base = ".";
+#else
+    if (!base || !base[0]) base = "/tmp";
+#endif
+    size_t blen = strlen(base);
+    while (blen > 1 && (base[blen - 1] == '/' || base[blen - 1] == '\\')) --blen;
+    snprintf(out, cap, "%.*s/mcode-test-%s-%d-%d",
+             (int)blen, base, tag, (int)getpid(), ++seq);
+#ifdef _WIN32
+    (void)_mkdir(out);
+#else
+    (void)mkdir(out, 0755);
+#endif
+}
+
+static void test_agent_parsers(void) {
+    /* 1. Codex rate limits */
+    const char *rl_json =
+        "{\"rateLimits\":{\"planType\":\"plus\","
+        "\"primary\":{\"usedPercent\":42,\"windowDurationMins\":300,\"resetsAt\":1800000000},"
+        "\"secondary\":{\"usedPercent\":17,\"windowDurationMins\":10080,\"resetsAt\":1800500000},"
+        "\"credits\":{\"hasCredits\":true,\"unlimited\":false,\"balance\":\"12.50\"}}}";
+    mcode_provider_quota q;
+    memset(&q, 0, sizeof q);
+    CHECK(mcode_agent_parse_codex_rate_limits_json(rl_json, strlen(rl_json), &q));
+    CHECK(q.available);
+    CHECK_STR(q.plan, "plus");
+    CHECK(q.primary.available && q.primary.used_percent == 42 && q.primary.window_mins == 300);
+    CHECK(q.secondary.available && q.secondary.used_percent == 17);
+    CHECK(q.has_credits && !q.unlimited_credits);
+    CHECK_STR(q.credits_balance, "12.50");
+
+    /* 2. Codex reset consume outcomes */
+    char err[160] = "";
+    const char *rc_ok = "{\"result\":{\"outcome\":\"reset\"}}";
+    CHECK(mcode_agent_parse_codex_reset_consume_json(rc_ok, strlen(rc_ok), err, sizeof err) ==
+          MCODE_RESET_OUTCOME_RESET);
+    const char *rc_none = "{\"result\":{\"outcome\":\"noCredit\"}}";
+    CHECK(mcode_agent_parse_codex_reset_consume_json(rc_none, strlen(rc_none), err, sizeof err) ==
+          MCODE_RESET_OUTCOME_NO_CREDIT);
+
+    /* 3. Claude auth JSON */
+    const char *cl_auth = "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\"}";
+    memset(&q, 0, sizeof q);
+    CHECK(mcode_agent_parse_claude_auth_json(cl_auth, strlen(cl_auth), &q));
+    CHECK(q.auth_checked && q.logged_in);
+    CHECK_STR(q.auth_method, "claude.ai");
+    CHECK_STR(q.plan, "max");
+
+    /* 4. Codex models JSON */
+    const char *cm_json =
+        "{\"models\":[{\"slug\":\"gpt-5-codex\",\"display_name\":\"GPT-5 Codex\","
+        "\"visibility\":\"list\",\"context_window\":256000,"
+        "\"default_reasoning_level\":\"high\","
+        "\"supported_reasoning_levels\":[{\"effort\":\"medium\"},{\"effort\":\"high\"}]}]}";
+    mcode_model_option opts[8];
+    int n = mcode_agent_parse_codex_models_json(cm_json, strlen(cm_json), opts, 8);
+    CHECK(n == 1);
+    if (n == 1) {
+        CHECK_STR(opts[0].id, "gpt-5-codex");
+        CHECK_STR(opts[0].label, "GPT-5 Codex");
+        CHECK(opts[0].context_window == 256000);
+        CHECK(opts[0].effort_count == 2);
+    }
+
+    /* 5. Codex config TOML */
+    const char *toml = "model = \"gpt-5-codex\"\nmodel_reasoning_effort = \"xhigh\"\nservice_tier = \"fast\"\n";
+    char m_out[64] = "", e_out[32] = "";
+    bool fast_out = false;
+    mcode_agent_parse_codex_config_toml(toml, m_out, sizeof m_out, e_out, sizeof e_out, &fast_out);
+    CHECK_STR(m_out, "gpt-5-codex");
+    CHECK_STR(e_out, "xhigh");
+    CHECK(fast_out);
+
+    /* 6. Claude settings JSON */
+    const char *cs_json = "{\"model\":\"claude-opus-4-6\",\"effortLevel\":\"high\"}";
+    m_out[0] = '\0'; e_out[0] = '\0';
+    mcode_agent_parse_claude_settings_json(cs_json, strlen(cs_json), m_out, sizeof m_out, e_out, sizeof e_out);
+    CHECK_STR(m_out, "claude-opus-4-6");
+    CHECK_STR(e_out, "high");
+
+    /* 7. Title & commit message sanitization */
+    char title[128] = "";
+    CHECK(mcode_agent_sanitize_title("  \"Fix auth token refresh.\"  \nsecond line", title, sizeof title));
+    CHECK_STR(title, "Fix auth token refresh");
+
+    char cmsg[128] = "";
+    CHECK(mcode_agent_sanitize_commit_msg("```\nfeat: add worktree support\n```", cmsg, sizeof cmsg));
+    CHECK_STR(cmsg, "feat: add worktree support");
+
+    /* 8. Benign probe exit classification */
+    CHECK(mcode_command_is_benign_probe_exit("rg foo src/", "", 1));
+    CHECK(!mcode_command_is_benign_probe_exit("cmake --build build", "error: syntax", 2));
+
+    /* 9. Streaming line parser: AGY ACP interactive question & text chunk */
+    mcode_thread thr;
+    memset(&thr, 0, sizeof thr);
+    snprintf(thr.id, sizeof thr.id, "t_test");
+    thr.agent = APP_AGENT_AGY;
+    mcode_turn *turn = mcode_thread_add_turn(&thr, "hello");
+    CHECK(turn != NULL);
+    const char *agy_q =
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/ask_user\","
+        "\"params\":{\"question\":\"Pick a test framework\",\"options\":[\"CTest\",\"Catch2\"]}}";
+    mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, agy_q, false);
+    CHECK(thr.pending_question.active);
+    CHECK(thr.pending_question.count == 1);
+    CHECK_STR(thr.pending_question.items[0].question, "Pick a test framework");
+    CHECK(thr.pending_question.items[0].option_count == 2);
+    CHECK_STR(thr.pending_question.items[0].options[0].label, "CTest");
+    mcode_thread_free(&thr);
+}
+
+static void test_cli_updates_helpers(void) {
+    char ver[64] = "";
+    CHECK(mcode_cli_extract_version("2.1.45 (Claude Code)", ver, sizeof ver));
+    CHECK_STR(ver, "2.1.45");
+    CHECK(mcode_cli_extract_version("codex-cli v0.42.0-beta.1", ver, sizeof ver));
+    CHECK_STR(ver, "0.42.0-beta.1");
+
+    char tag[64] = "";
+    CHECK(mcode_cli_parse_release_redirect(
+        "https://github.com/openai/codex/releases/tag/rust-v0.45.0",
+        tag, sizeof tag, ver, sizeof ver));
+    CHECK_STR(tag, "rust-v0.45.0");
+    CHECK_STR(ver, "0.45.0");
+
+    char cmd[256] = "";
+    mcode_cli_format_update_cmd(APP_AGENT_CLAUDE, "/opt/homebrew/bin/claude",
+                                "/opt/homebrew/Cellar/claude/1.0/bin/claude", cmd, sizeof cmd);
+    CHECK(cmd[0] != '\0');
+}
+
+static void test_store_split_v2_and_migration(void) {
+    char dir[MCODE_PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "store");
+    char state_path[MCODE_PATH_MAX];
+    snprintf(state_path, sizeof state_path, "%s/mcode-state.json", dir);
+
+    /* Create store with project + thread + 2 turns, save in v2 split format */
+    mcode_store s1;
+    mcode_store_init(&s1);
+    mcode_project *p = mcode_store_add_project(&s1, dir, "DemoProj");
+    CHECK(p != NULL);
+    snprintf(p->custom_instructions, sizeof p->custom_instructions, "Use C99.");
+    snprintf(p->env_vars, sizeof p->env_vars, "FOO=bar");
+    snprintf(p->mcp_config_path, sizeof p->mcp_config_path, "/tmp/mcp.json");
+
+    mcode_thread *t = mcode_store_add_thread(&s1, p, "Initial Thread",
+                                             APP_AGENT_CLAUDE, "sonnet", false, dir, "main");
+    CHECK(t != NULL);
+    mcode_turn *t0 = mcode_thread_add_turn(t, "Explain main.c");
+    mcode_block *b0 = mcode_turn_add_block(t0, MCODE_BLOCK_TEXT);
+    mcode_str_set(&b0->text, "main.c initializes CUI.");
+    snprintf(t0->checkpoint_tree, sizeof t0->checkpoint_tree, "deadbeef1234567890deadbeef1234567890dead");
+
+    mcode_turn *t1 = mcode_thread_add_turn(t, "Add tests");
+    mcode_block *b1 = mcode_turn_add_block(t1, MCODE_BLOCK_TEXT);
+    mcode_str_set(&b1->text, "Added tests/mcode_tests.c.");
+
+    CHECK(mcode_store_save(&s1, state_path));
+    CHECK(!t->turns_dirty);
+
+    /* Verify split thread file exists */
+    char thr_file[MCODE_PATH_MAX];
+    snprintf(thr_file, sizeof thr_file, "%s/threads/%s.json", dir, t->id);
+    FILE *tf = fopen(thr_file, "rb");
+    CHECK(tf != NULL);
+    if (tf) fclose(tf);
+
+    /* Reload into fresh store and verify roundtrip */
+    mcode_store s2;
+    mcode_store_init(&s2);
+    CHECK(mcode_store_load(&s2, state_path));
+    CHECK(s2.project_count == 1);
+    CHECK_STR(s2.projects[0].custom_instructions, "Use C99.");
+    CHECK_STR(s2.projects[0].env_vars, "FOO=bar");
+    CHECK_STR(s2.projects[0].mcp_config_path, "/tmp/mcp.json");
+    CHECK(s2.thread_count == 1);
+    CHECK(s2.threads[0].turn_count == 2);
+    CHECK_STR(mcode_str_cstr(&s2.threads[0].turns[0].prompt), "Explain main.c");
+    CHECK_STR(s2.threads[0].turns[0].checkpoint_tree, "deadbeef1234567890deadbeef1234567890dead");
+    CHECK_STR(mcode_str_cstr(&s2.threads[0].turns[1].blocks[0].text), "Added tests/mcode_tests.c.");
+
+    /* Fork up to first turn only */
+    mcode_thread *forked = mcode_store_fork_thread(&s2, &s2.threads[0], 1, "Forked");
+    CHECK(forked != NULL);
+    CHECK(forked->turn_count == 1);
+    CHECK(forked->session_id[0] == '\0');
+    CHECK_STR(forked->title, "Forked");
+
+    /* Markdown export */
+    char *md = mcode_store_export_thread_markdown(&s2.threads[0], &s2.projects[0]);
+    CHECK(md != NULL);
+    if (md) {
+        CHECK(strstr(md, "Initial Thread") != NULL);
+        CHECK(strstr(md, "Explain main.c") != NULL);
+        CHECK(strstr(md, "Added tests/mcode_tests.c.") != NULL);
+        free(md);
+    }
+
+    /* Truncate turns */
+    mcode_store_truncate_turns(&s2.threads[0], 1);
+    CHECK(s2.threads[0].turn_count == 1);
+    CHECK(s2.threads[0].turns_dirty);
+
+    /* Delete thread file */
+    char tid_copy[MCODE_ID_MAX];
+    snprintf(tid_copy, sizeof tid_copy, "%s", s2.threads[0].id);
+    mcode_store_delete_thread_file(state_path, tid_copy);
+    tf = fopen(thr_file, "rb");
+    CHECK(tf == NULL);
+    if (tf) fclose(tf);
+
+    mcode_store_free(&s1);
+    mcode_store_free(&s2);
+}
+
+static void test_files_crud_and_search(void) {
+    char dir[MCODE_PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "files");
+    char err[256] = "";
+
+    CHECK(mcode_dir_create(dir, "sub", err, sizeof err));
+    CHECK(mcode_file_create(dir, "sub/hello.c", err, sizeof err));
+    const char *src = "int answer(void) {\n    return 42;\n}\n";
+    CHECK(mcode_file_write(dir, "sub/hello.c", src, strlen(src), err, sizeof err));
+
+    char *buf = NULL;
+    size_t cap = 0;
+    bool is_bin = false, trunc = false;
+    int64_t fsz = 0;
+    CHECK(mcode_file_read_preview(dir, "sub/hello.c", &buf, &cap, &is_bin, &trunc, &fsz));
+    CHECK(!is_bin && !trunc && fsz == (int64_t)strlen(src));
+    CHECK_STR(buf, src);
+    free(buf);
+
+    /* Path traversal rejected */
+    CHECK(!mcode_file_write(dir, "../escape.txt", "x", 1, err, sizeof err));
+
+    /* Rename */
+    CHECK(mcode_file_rename(dir, "sub/hello.c", "sub/world.c", err, sizeof err));
+
+    /* List files */
+    char (*paths)[512] = NULL;
+    int fcount = mcode_project_list_files(dir, false, &paths, 128);
+    CHECK(fcount == 1);
+    if (fcount == 1) CHECK_STR(paths[0], "sub/world.c");
+    free(paths);
+
+    /* Project text search */
+    mcode_search_hit hits[16];
+    int nhits = mcode_project_search_text(dir, false, "return 42", false, hits, 16);
+    CHECK(nhits == 1);
+    if (nhits == 1) {
+        CHECK_STR(hits[0].rel_path, "sub/world.c");
+        CHECK(hits[0].line == 2);
+    }
+
+    /* Delete */
+    CHECK(mcode_file_delete(dir, "sub", err, sizeof err));
+}
+
+static void check_file_eq(const char *root, const char *rel, const char *want) {
+    char *txt = NULL;
+    CHECK(mcode_file_read_preview(root, rel, &txt, NULL, NULL, NULL, NULL));
+    CHECK_STR(txt, want);
+    free(txt);
+}
+
+static void test_git_workflows(void) {
+    char name[128] = "", pr_url[512] = "";
+    mcode_git_repo_name_from_url("git@github.com:mzgs/Mcode.git", name, sizeof name);
+    CHECK_STR(name, "Mcode");
+    CHECK(mcode_git_build_pr_url("git@github.com:mzgs/Mcode.git", "main", "feat/wt", "Add WT", pr_url, sizeof pr_url));
+    CHECK(strstr(pr_url, "https://github.com/mzgs/Mcode/compare/main...feat%2Fwt") != NULL);
+
+    char repo[MCODE_PATH_MAX], err[256] = "";
+    make_temp_dir(repo, sizeof repo, "git");
+    if (!mcode_git_init_repo(repo, err, sizeof err)) return;
+
+    int rc = 0;
+    const char *cfg_name[] = { "git", "config", "user.name", "Mcode Test", NULL };
+    const char *cfg_mail[] = { "git", "config", "user.email", "test@mcode.local", NULL };
+    (void)mcode_proc_run_capture(cfg_name, repo, true, &rc, NULL, NULL);
+    (void)mcode_proc_run_capture(cfg_mail, repo, true, &rc, NULL, NULL);
+
+    CHECK(mcode_file_write(repo, "a.txt", "hello\n", 6, err, sizeof err));
+    CHECK(mcode_git_commit_all(repo, "initial commit", err, sizeof err));
+
+    CHECK(mcode_git_create_branch(repo, "feat/demo", NULL, err, sizeof err));
+    mcode_git_branch branches[16];
+    int bcnt = mcode_git_list_branches(repo, branches, 16);
+    bool found_feat = false;
+    for (int i = 0; i < bcnt; ++i) {
+        if (strcmp(branches[i].name, "feat/demo") == 0 && branches[i].is_current) found_feat = true;
+    }
+    CHECK(bcnt >= 2 && found_feat);
+
+    char tree_hash[64] = "";
+    CHECK(mcode_git_capture_tree(repo, tree_hash, sizeof tree_hash) && strlen(tree_hash) >= 40);
+    CHECK(mcode_file_write(repo, "a.txt", "mutated\n", 8, err, sizeof err));
+    CHECK(mcode_git_restore_tree(repo, tree_hash, err, sizeof err));
+    check_file_eq(repo, "a.txt", "hello\n");
+
+    CHECK(mcode_file_write(repo, "a.txt", "changed\n", 8, err, sizeof err));
+    CHECK(mcode_git_discard_file(repo, "a.txt", false, err, sizeof err));
+    check_file_eq(repo, "a.txt", "hello\n");
+
+    CHECK(mcode_file_write(repo, "a.txt", "stashed\n", 8, err, sizeof err));
+    CHECK(mcode_git_stash_push(repo, "wip test", false, err, sizeof err));
+    mcode_git_stash_entry stashes[8];
+    CHECK(mcode_git_stash_list(repo, stashes, 8) == 1);
+    CHECK(mcode_git_stash_pop(repo, "stash@{0}", err, sizeof err));
+    check_file_eq(repo, "a.txt", "stashed\n");
+    CHECK(mcode_git_discard_file(repo, "a.txt", false, err, sizeof err));
+
+    mcode_git_commit commits[8];
+    CHECK(mcode_git_log(repo, 8, commits) >= 1);
+    CHECK_STR(commits[0].subject, "initial commit");
+    char *patch = NULL;
+    CHECK(mcode_git_show_commit(repo, commits[0].hash, 65536, &patch));
+    CHECK(patch && strstr(patch, "initial commit") != NULL);
+    free(patch);
+
+    char wt_path[MCODE_PATH_MAX] = "", wt_branch[MCODE_BRANCH_MAX] = "";
+    CHECK(mcode_git_worktree_add(repo, "wt/parallel", wt_path, sizeof wt_path,
+                                 wt_branch, sizeof wt_branch, err, sizeof err));
+    CHECK_STR(wt_branch, "wt/parallel");
+    mcode_git_worktree wts[8];
+    CHECK(mcode_git_list_worktrees(repo, wts, 8) >= 2);
+    CHECK(mcode_git_worktree_remove(repo, wt_path, false, err, sizeof err));
+}
+
+static void test_image_cache_eviction(void) {
+    char dir[MCODE_PATH_MAX], path[MCODE_PATH_MAX], block[1024];
+    make_temp_dir(dir, sizeof dir, "imgcache");
+    memset(block, 'X', sizeof block);
+    static const char *const k_names[] = { "a.png", "b.png", "c.png" };
+    for (int i = 0; i < 3; ++i) {
+        snprintf(path, sizeof path, "%s/%s", dir, k_names[i]);
+        FILE *f = fopen(path, "wb");
+        if (f) { fwrite(block, 1, sizeof block, f); fclose(f); }
+    }
+    CHECK(mcode_images_prune_dir(dir, 1500, 0) >= 2);
+}
+
+int main(void) {
+    test_agent_parsers();
+    test_cli_updates_helpers();
+    test_store_split_v2_and_migration();
+    test_files_crud_and_search();
+    test_git_workflows();
+    test_image_cache_eviction();
+
+    if (g_failures > 0) {
+        fprintf(stderr, "mcode_tests: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    printf("mcode_tests: all passed\n");
+    return 0;
+}

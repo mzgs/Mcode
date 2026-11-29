@@ -13,6 +13,9 @@
 #ifndef S_ISREG
 #define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
 #endif
+#else
+#include <dirent.h>
+#include <unistd.h>
 #endif
 
 enum {
@@ -37,7 +40,7 @@ typedef struct {
 } rfetch_slot;
 
 struct mcode_remote_image_loader {
-    pthread_mutex_t mu;
+    mcode_mutex mu;
     int refcount;
     int active_workers;
     bool shutting_down;
@@ -322,20 +325,20 @@ static void cache_entry_load(mcode_image_cache_entry *e, cui_ctx *ui, const char
 
 static void rloader_release(mcode_remote_image_loader *L) {
     if (!L) return;
-    pthread_mutex_lock(&L->mu);
+    mcode_mutex_lock(&L->mu);
     bool drop = (--L->refcount <= 0);
-    pthread_mutex_unlock(&L->mu);
+    mcode_mutex_unlock(&L->mu);
     if (drop) {
-        pthread_mutex_destroy(&L->mu);
+        mcode_mutex_destroy(&L->mu);
         free(L);
     }
 }
 
 static bool rloader_should_abort(void *user) {
     mcode_remote_image_loader *L = (mcode_remote_image_loader *)user;
-    pthread_mutex_lock(&L->mu);
+    mcode_mutex_lock(&L->mu);
     bool stop = L->shutting_down;
-    pthread_mutex_unlock(&L->mu);
+    mcode_mutex_unlock(&L->mu);
     return stop;
 }
 
@@ -344,7 +347,7 @@ static void *rloader_worker(void *arg) {
     for (;;) {
         int idx = -1;
         char url[MCODE_PATH_MAX] = "", dst[MCODE_PATH_MAX] = "";
-        pthread_mutex_lock(&L->mu);
+        mcode_mutex_lock(&L->mu);
         if (!L->shutting_down) {
             for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
                 if (L->slots[i].state == RFETCH_PENDING) {
@@ -358,10 +361,10 @@ static void *rloader_worker(void *arg) {
         }
         if (idx < 0) {
             if (L->active_workers > 0) L->active_workers--;
-            pthread_mutex_unlock(&L->mu);
+            mcode_mutex_unlock(&L->mu);
             break;
         }
-        pthread_mutex_unlock(&L->mu);
+        mcode_mutex_unlock(&L->mu);
 
         char tmp[MCODE_PATH_MAX + 32];
         snprintf(tmp, sizeof tmp, "%s.tmp.%d", dst, idx);
@@ -376,32 +379,148 @@ static void *rloader_worker(void *arg) {
             if (!ok) (void)remove(tmp);
         }
 
-        pthread_mutex_lock(&L->mu);
+        mcode_mutex_lock(&L->mu);
         L->slots[idx].state = ok ? RFETCH_DONE : RFETCH_FAILED;
         L->completed_flag = true;
-        pthread_mutex_unlock(&L->mu);
+        mcode_mutex_unlock(&L->mu);
     }
     rloader_release(L);
     return NULL;
 }
 
+typedef struct {
+    char path[MCODE_PATH_MAX];
+    int64_t size;
+    int64_t mtime;
+} cache_prune_item;
+
+static int cmp_prune_oldest(const void *va, const void *vb) {
+    const cache_prune_item *a = (const cache_prune_item *)va;
+    const cache_prune_item *b = (const cache_prune_item *)vb;
+    if (a->mtime != b->mtime) return (a->mtime < b->mtime) ? -1 : 1;
+    return strcmp(a->path, b->path);
+}
+
+int mcode_images_prune_dir(const char *dir, size_t max_bytes, int64_t max_age_sec) {
+    if (!dir || !dir[0]) return 0;
+    int cap = 64, count = 0;
+    cache_prune_item *items = calloc((size_t)cap, sizeof *items);
+    if (!items) return 0;
+
+    int removed = 0;
+    int64_t now_epoch = mcode_now_epoch();
+    size_t total_bytes = 0;
+
+#ifdef _WIN32
+    char pattern[MCODE_PATH_MAX + 8];
+    snprintf(pattern, sizeof pattern, "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.cFileName[0] == '.' || (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            const char *name = fd.cFileName;
+#else
+    DIR *d = opendir(dir);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            const char *name = ent->d_name;
+#endif
+            char full[MCODE_PATH_MAX];
+            int n = snprintf(full, sizeof full, "%s/%s", dir, name);
+            if (n <= 0 || (size_t)n >= sizeof full) continue;
+            struct stat st;
+            if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            int64_t mt = (int64_t)st.st_mtime;
+            if (max_age_sec > 0 && now_epoch > mt && (now_epoch - mt) > max_age_sec) {
+                if (remove(full) == 0) ++removed;
+                continue;
+            }
+            if (count >= cap) {
+                int ncap = cap * 2;
+                cache_prune_item *grown = realloc(items, (size_t)ncap * sizeof *grown);
+                if (!grown) break;
+                items = grown;
+                cap = ncap;
+            }
+            snprintf(items[count].path, sizeof items[count].path, "%s", full);
+            items[count].size = (int64_t)st.st_size;
+            items[count].mtime = mt;
+            if (st.st_size > 0) total_bytes += (size_t)st.st_size;
+            ++count;
+#ifdef _WIN32
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+        }
+        closedir(d);
+    }
+#endif
+
+    if (max_bytes > 0 && total_bytes > max_bytes && count > 0) {
+        qsort(items, (size_t)count, sizeof items[0], cmp_prune_oldest);
+        for (int i = 0; i < count && total_bytes > max_bytes; ++i) {
+            if (remove(items[i].path) == 0) {
+                ++removed;
+                size_t sz = items[i].size > 0 ? (size_t)items[i].size : 0;
+                total_bytes = (sz >= total_bytes) ? 0 : (total_bytes - sz);
+            }
+        }
+    }
+    free(items);
+    return removed;
+}
+
+static void resolve_cache_subdir(mcode_app *app, const char *subdir, char *out, size_t cap) {
+    char base[MCODE_PATH_MAX] = "";
+    const char *sp = (app && app->chrome) ? app->chrome->cli.settings_path : NULL;
+    if (app_settings_dir(base, sizeof base, sp, true) && base[0]) {
+        snprintf(out, cap, "%s/%s", base, subdir);
+    } else {
+        const char *tmp = getenv("TMPDIR");
+        snprintf(out, cap, "%s/mcode-%s", (tmp && tmp[0]) ? tmp : "/tmp", subdir);
+    }
+#ifdef _WIN32
+    (void)_mkdir(out);
+#else
+    (void)mkdir(out, 0700);
+#endif
+}
+
+void mcode_ui_images_prune_cache(mcode_app *app) {
+    if (!app) return;
+    char dir[MCODE_PATH_MAX] = "";
+    resolve_cache_subdir(app, "remote_images", dir, sizeof dir);
+    /* Cap remote image cache at 100 MiB and 30 days */
+    (void)mcode_images_prune_dir(dir, 100u * 1024u * 1024u, 30LL * 24LL * 3600LL);
+    char pasted_dir[MCODE_PATH_MAX] = "";
+    resolve_cache_subdir(app, "pasted_images", pasted_dir, sizeof pasted_dir);
+    (void)mcode_images_prune_dir(pasted_dir, 100u * 1024u * 1024u, 90LL * 24LL * 3600LL);
+}
+
+bool mcode_ui_paste_clipboard_image(mcode_app *app, char *out_path, size_t out_cap) {
+    if (out_path && out_cap > 0) out_path[0] = '\0';
+    if (!app || !out_path || out_cap == 0) return false;
+    char dir[MCODE_PATH_MAX] = "";
+    resolve_cache_subdir(app, "pasted_images", dir, sizeof dir);
+    char id[MCODE_ID_MAX];
+    mcode_gen_id(id, sizeof id, "paste");
+    char dst[MCODE_PATH_MAX];
+    int n = snprintf(dst, sizeof dst, "%s/%s.png", dir, id);
+    if (n <= 0 || (size_t)n >= sizeof dst) return false;
+    if (!app_clipboard_save_image(dst)) return false;
+    snprintf(out_path, out_cap, "%s", dst);
+    return true;
+}
+
 static void remote_cache_path(mcode_app *app, const char *url, char *out, size_t cap) {
     if (!app->image_cache.remote_cache_dir[0]) {
-        char base[MCODE_PATH_MAX] = "";
-        const char *sp = app->chrome ? app->chrome->cli.settings_path : NULL;
-        if (app_settings_dir(base, sizeof base, sp, true) && base[0]) {
-            snprintf(app->image_cache.remote_cache_dir, sizeof app->image_cache.remote_cache_dir,
-                     "%s/remote_images", base);
-        } else {
-            const char *tmp = getenv("TMPDIR");
-            snprintf(app->image_cache.remote_cache_dir, sizeof app->image_cache.remote_cache_dir,
-                     "%s/mcode-remote-images", (tmp && tmp[0]) ? tmp : "/tmp");
-        }
-#ifdef _WIN32
-        (void)_mkdir(app->image_cache.remote_cache_dir);
-#else
-        (void)mkdir(app->image_cache.remote_cache_dir, 0700);
-#endif
+        resolve_cache_subdir(app, "remote_images",
+                             app->image_cache.remote_cache_dir,
+                             sizeof app->image_cache.remote_cache_dir);
     }
     uint64_t h1 = 14695981039346656037ULL, h2 = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
     for (const unsigned char *p = (const unsigned char *)url; *p; ++p) {
@@ -429,13 +548,13 @@ bool mcode_ui_resolve_remote_image(mcode_app *app, const char *url,
     if (!L) {
         L = calloc(1, sizeof *L);
         if (!L) return false;
-        pthread_mutex_init(&L->mu, NULL);
+        mcode_mutex_init(&L->mu);
         L->refcount = 1;
         app->image_cache.remote_loader = L;
     }
 
     bool ready = false, loading = false;
-    pthread_mutex_lock(&L->mu);
+    mcode_mutex_lock(&L->mu);
     int found = -1, empty = -1, reusable = -1;
     for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
         if (L->slots[i].state == RFETCH_EMPTY) {
@@ -461,12 +580,12 @@ bool mcode_ui_resolve_remote_image(mcode_app *app, const char *url,
         if (L->active_workers < MCODE_REMOTE_MAX_WORKERS) {
             L->refcount++;
             L->active_workers++;
-            pthread_t tid;
-            if (pthread_create(&tid, NULL, rloader_worker, L) == 0) pthread_detach(tid);
-            else { L->active_workers--; L->refcount--; }
+            if (!mcode_thread_create(NULL, rloader_worker, L)) {
+                L->active_workers--; L->refcount--;
+            }
         }
     }
-    pthread_mutex_unlock(&L->mu);
+    mcode_mutex_unlock(&L->mu);
 
     if (ready && out_path && out_cap > 0) snprintf(out_path, out_cap, "%s", cpath);
     if (out_loading) *out_loading = loading;
@@ -477,11 +596,11 @@ bool mcode_ui_images_poll(mcode_app *app, bool *out_loading) {
     if (out_loading) *out_loading = false;
     if (!app || !app->image_cache.remote_loader) return false;
     mcode_remote_image_loader *L = app->image_cache.remote_loader;
-    pthread_mutex_lock(&L->mu);
+    mcode_mutex_lock(&L->mu);
     bool updated = L->completed_flag;
     L->completed_flag = false;
     bool loading = (L->active_workers > 0);
-    pthread_mutex_unlock(&L->mu);
+    mcode_mutex_unlock(&L->mu);
     if (out_loading) *out_loading = loading;
     return updated;
 }
@@ -490,9 +609,9 @@ void mcode_ui_images_shutdown(mcode_app *app) {
     if (!app || !app->image_cache.remote_loader) return;
     mcode_remote_image_loader *L = app->image_cache.remote_loader;
     app->image_cache.remote_loader = NULL;
-    pthread_mutex_lock(&L->mu);
+    mcode_mutex_lock(&L->mu);
     L->shutting_down = true;
-    pthread_mutex_unlock(&L->mu);
+    mcode_mutex_unlock(&L->mu);
     rloader_release(L);
 }
 
