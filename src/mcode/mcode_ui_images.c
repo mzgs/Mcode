@@ -909,10 +909,17 @@ bool mcode_ui_draw_image_preview_card_ex(mcode_app *app, cui_ctx *ui, const char
 
     cui_card_end(ui);
 
-    char tip[320];
-    snprintf(tip, sizeof tip, "Click to inspect · %s (%d×%d)",
-             label, img->width, img->height);
-    cui_tooltip(ui, tip);
+    bool rclick = cui_last_hovered(ui) && cui_mouse_clicked(ui, CUI_MOUSE_RIGHT) &&
+                  !mcode_ui_any_modal_open(app);
+    if (!app->file_ctx_open) {
+        char tip[320];
+        snprintf(tip, sizeof tip, "Click to inspect · %s (%d×%d)",
+                 label, img->width, img->height);
+        cui_tooltip(ui, tip);
+    }
+    if (rclick) {
+        (void)mcode_ui_open_chat_file_context_menu(app, ui, abs_path, NULL, 0, true, label);
+    }
 
     if (out_removed) {
         cui_push_id(ui, card_id_str);
@@ -953,9 +960,9 @@ bool mcode_ui_draw_image_preview_card_ex(mcode_app *app, cui_ctx *ui, const char
         cui_box_end(ui);
     }
 
-    if (removed) {
+    if (removed && !app->file_ctx_open && !app->file_ctx_swallow_left) {
         if (out_removed) *out_removed = true;
-    } else if (clicked) {
+    } else if (clicked && !app->file_ctx_open && !app->file_ctx_swallow_left) {
         mcode_ui_open_image_lightbox(app, abs_path, label);
     }
     return true;

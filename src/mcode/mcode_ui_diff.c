@@ -1,11 +1,17 @@
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+
 #include "mcode_ui_internal.h"
 #include "mcode_files.h"
 #include "mcode_git.h"
 #include "platform.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static bool rect_contains(cui_rect r, cui_vec2 p) {
     return r.w > 0.0f && r.h > 0.0f &&
@@ -267,9 +273,9 @@ static bool draw_commit_menu_item(cui_ctx *ui, const char *id, const char *icon,
 
 static float context_menu_width(void) {
 #if defined(__APPLE__) || defined(_WIN32)
-    return 176.0f;
+    return 184.0f;
 #else
-    return 192.0f;
+    return 196.0f;
 #endif
 }
 
@@ -325,11 +331,14 @@ static void open_file_context_menu(mcode_app *app, cui_ctx *ui, mcode_file_ctx_k
     cui_vec2 mp = cui_mouse_pos(ui);
     app->file_ctx_open = true;
     app->file_ctx_opened_this_frame = true;
+    app->file_ctx_swallow_left = false;
     app->file_ctx_kind = kind;
     app->file_ctx_x = mp.x;
     app->file_ctx_y = mp.y;
     app->file_ctx_index = index;
+    app->file_ctx_line = 0;
     app->file_ctx_is_dir = is_dir;
+    app->file_ctx_is_image = false;
     app->file_ctx_is_expanded = is_expanded;
     app->file_ctx_is_staged = is_staged;
     app->file_ctx_is_deleted = is_deleted;
@@ -339,6 +348,118 @@ static void open_file_context_menu(mcode_app *app, cui_ctx *ui, mcode_file_ctx_k
              workdir ? workdir : "");
     snprintf(app->file_ctx_rel_path, sizeof app->file_ctx_rel_path, "%s",
              rel_path ? rel_path : "");
+    app->file_ctx_full_path[0] = '\0';
+    app->file_ctx_label[0] = '\0';
+}
+
+static bool match_rel_prefix(const char *full, const char *root, char *rel_out, size_t rel_cap) {
+    size_t rlen = strlen(root);
+    if (rlen == 0) return false;
+    if (strncmp(full, root, rlen) != 0) return false;
+    if (full[rlen] != '/' && full[rlen] != '\\') return false;
+    const char *tail = full + rlen + 1;
+    if (!tail[0]) return false;
+    size_t len = strlen(tail);
+    if (len >= rel_cap) return false;
+    for (size_t i = 0; i < len; ++i) {
+        rel_out[i] = (tail[i] == '\\') ? '/' : tail[i];
+    }
+    rel_out[len] = '\0';
+    if (!mcode_rel_path_is_safe(rel_out)) {
+        rel_out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static bool extract_rel_under_workdir(const char *full_path, const char *workdir,
+                                      char *rel_out, size_t rel_cap) {
+    if (rel_out && rel_cap > 0) rel_out[0] = '\0';
+    if (!full_path || !full_path[0] || !workdir || !workdir[0] || !rel_out || rel_cap == 0) {
+        return false;
+    }
+    char norm_wd[MCODE_PATH_MAX];
+    char norm_full[MCODE_PATH_MAX];
+    mcode_normalize_path(norm_wd, sizeof norm_wd, workdir);
+    mcode_normalize_path(norm_full, sizeof norm_full, full_path);
+    if (match_rel_prefix(norm_full, norm_wd, rel_out, rel_cap)) return true;
+#ifndef _WIN32
+    char real_wd[PATH_MAX];
+    char real_full[PATH_MAX];
+    if (realpath(norm_wd, real_wd) && realpath(norm_full, real_full)) {
+        mcode_normalize_path(real_wd, sizeof real_wd, real_wd);
+        mcode_normalize_path(real_full, sizeof real_full, real_full);
+        if (match_rel_prefix(real_full, real_wd, rel_out, rel_cap)) return true;
+    }
+#endif
+    return false;
+}
+
+bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,
+                                          const char *full_path, const char *workdir,
+                                          int line, bool is_image, const char *label) {
+    if (!app || !ui || !full_path || !full_path[0]) return false;
+
+    char norm_full[MCODE_PATH_MAX];
+    mcode_normalize_path(norm_full, sizeof norm_full, full_path);
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(norm_full, &st) != 0) return false;
+    bool is_dir = (st.st_mode & _S_IFMT) == _S_IFDIR;
+#else
+    struct stat st;
+    if (stat(norm_full, &st) != 0) return false;
+    bool is_dir = S_ISDIR(st.st_mode);
+#endif
+
+    const char *wd = (workdir && workdir[0]) ? workdir : NULL;
+    if (!wd) {
+        const mcode_thread *t = mcode_store_selected_thread(&app->store);
+        if (t && t->workdir[0]) wd = t->workdir;
+        else if (app->git_workdir[0]) wd = app->git_workdir;
+    }
+    char norm_wd[MCODE_PATH_MAX] = "";
+    char rel[512] = "";
+    if (wd && wd[0]) {
+        mcode_normalize_path(norm_wd, sizeof norm_wd, wd);
+        (void)extract_rel_under_workdir(norm_full, norm_wd, rel, sizeof rel);
+    }
+
+    open_file_context_menu(app, ui, MCODE_FILE_CTX_CHAT,
+                           -1, is_dir, false, false, false, false, false,
+                           rel[0] ? norm_wd : "", rel);
+    app->file_ctx_is_image = !is_dir && is_image;
+    app->file_ctx_line = line > 0 ? line : 0;
+    snprintf(app->file_ctx_full_path, sizeof app->file_ctx_full_path, "%s", norm_full);
+    snprintf(app->file_ctx_label, sizeof app->file_ctx_label, "%s", label ? label : "");
+    return true;
+}
+
+static void open_chat_file_in_editor(mcode_app *app, cui_ctx *ui,
+                                     const char *full_path, const char *workdir,
+                                     const char *rel_path, int line) {
+    if (!app || !full_path || !full_path[0]) return;
+    if (workdir && workdir[0] && rel_path && rel_path[0]) {
+        mcode_ui_open_file_at_line(app, ui, workdir, rel_path, line);
+        return;
+    }
+    const char *slash = strrchr(full_path, '/');
+    const char *bslash = strrchr(full_path, '\\');
+    const char *sep = (bslash && (!slash || bslash > slash)) ? bslash : slash;
+    if (!sep || !sep[1] || !mcode_rel_path_is_safe(sep + 1)) {
+        cui_app_open_url(full_path);
+        return;
+    }
+    char dir[MCODE_PATH_MAX];
+    if (sep == full_path) {
+        snprintf(dir, sizeof dir, "/");
+    } else {
+        size_t dlen = (size_t)(sep - full_path);
+        if (dlen >= sizeof dir) dlen = sizeof dir - 1;
+        memcpy(dir, full_path, dlen);
+        dir[dlen] = '\0';
+    }
+    mcode_ui_open_file_at_line(app, ui, dir, sep + 1, line);
 }
 
 static void promote_project_for_workdir(mcode_app *app, const char *workdir) {
@@ -1127,7 +1248,7 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
                 }
             }
 
-            if (clicked && !mutated) {
+            if (clicked && !mutated && !app->file_ctx_open && !app->file_ctx_swallow_left) {
                 mcode_ui_open_diff_file(app, i);
             }
         }
@@ -1388,7 +1509,7 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
                                    false, false, workdir, node.rel_path);
         }
 
-        if (clicked) {
+        if (clicked && !app->file_ctx_open && !app->file_ctx_swallow_left) {
             if (node.is_dir) {
                 mcode_file_tree_toggle(&app->file_tree, idx);
             } else {
@@ -1553,7 +1674,17 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
 }
 
 void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
-    if (!app || !ui || !app->file_ctx_open) return;
+    if (!app || !ui) return;
+    if (!app->file_ctx_open) {
+        if (app->file_ctx_swallow_left && !cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
+            app->file_ctx_swallow_left = false;
+        }
+        return;
+    }
+    if (mcode_ui_any_modal_open(app)) {
+        app->file_ctx_open = false;
+        return;
+    }
 
     bool just_opened = app->file_ctx_opened_this_frame;
     app->file_ctx_opened_this_frame = false;
@@ -1565,20 +1696,30 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     if (!just_opened) {
         if (cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
             app->file_ctx_open = false;
+            cui_key_consume(ui, CUI_KEY_ESCAPE);
             return;
         }
-        if ((cui_mouse_clicked(ui, CUI_MOUSE_LEFT) || cui_mouse_clicked(ui, CUI_MOUSE_RIGHT)) &&
-            !rect_contains(menu_rect, mp)) {
+        bool lclick_out = cui_mouse_clicked(ui, CUI_MOUSE_LEFT) && !rect_contains(menu_rect, mp);
+        bool rclick_out = cui_mouse_clicked(ui, CUI_MOUSE_RIGHT) && !rect_contains(menu_rect, mp);
+        if (lclick_out || rclick_out) {
             app->file_ctx_open = false;
+            if (lclick_out && cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
+                app->file_ctx_swallow_left = true;
+            }
             return;
         }
     }
 
     const char *workdir = app->file_ctx_workdir;
     const char *rel_path = app->file_ctx_rel_path;
+    const char *full_path = app->file_ctx_full_path;
     bool has_workdir = (workdir[0] != '\0');
+    bool has_rel = (has_workdir && rel_path[0] != '\0');
     int tree_diff_idx = -1;
     if (app->file_ctx_kind == MCODE_FILE_CTX_TREE && !app->file_ctx_is_dir) {
+        tree_diff_idx = find_diff_index_for_path(app, rel_path);
+    } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT && !app->file_ctx_is_dir &&
+               has_rel && app->git_workdir[0] && strcmp(workdir, app->git_workdir) == 0) {
         tree_diff_idx = find_diff_index_for_path(app, rel_path);
     }
 
@@ -1601,6 +1742,14 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_FILES_HDR) {
         item_count = 2 + (has_workdir ? 3 : 0);
         sep_count = has_workdir ? 1 : 0;
+    } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT) {
+        if (!app->file_ctx_is_dir) {
+            item_count += 1 + (tree_diff_idx >= 0 ? 1 : 0);
+            sep_count += 1;
+        }
+        item_count += 2;
+        sep_count += 1;
+        item_count += 1 + (has_rel ? 1 : 0);
     }
 
     float w = context_menu_width();
@@ -1817,6 +1966,56 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                     if (draw_context_menu_item(ui, "exp-hdr-ref", CUI_ICON_REFRESH_CW,
                                                "Refresh", false)) {
                         mcode_ui_refresh_workspace_git(app);
+                        close_now = true;
+                    }
+                } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT && full_path[0]) {
+                    if (!app->file_ctx_is_dir) {
+                        if (app->file_ctx_is_image) {
+                            if (draw_context_menu_item(ui, "chat-preview", CUI_ICON_MAXIMIZE_2,
+                                                       "Preview Image", false)) {
+                                mcode_ui_open_image_lightbox(
+                                    app, full_path,
+                                    app->file_ctx_label[0] ? app->file_ctx_label : NULL);
+                                close_now = true;
+                            }
+                        } else {
+                            if (draw_context_menu_item(ui, "chat-open", CUI_ICON_FILE_TEXT,
+                                                       "Open / Edit", false)) {
+                                open_chat_file_in_editor(app, ui, full_path, workdir, rel_path,
+                                                         app->file_ctx_line);
+                                close_now = true;
+                            }
+                        }
+                        if (tree_diff_idx >= 0 &&
+                            draw_context_menu_item(ui, "chat-diff", CUI_ICON_LAYERS,
+                                                   "View Diff", false)) {
+                            mcode_ui_open_diff_file(app, tree_diff_idx);
+                            close_now = true;
+                        }
+                        draw_context_menu_sep(ui);
+                    }
+                    if (draw_context_menu_item(ui, "chat-reveal", CUI_ICON_FOLDER_OPEN,
+                                               app_reveal_in_file_manager_label(), false)) {
+                        reveal_in_file_manager(app, ui, full_path);
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "chat-ext", CUI_ICON_EXTERNAL_LINK,
+                                               "Open Externally", false)) {
+                        cui_app_open_url(full_path);
+                        close_now = true;
+                    }
+                    draw_context_menu_sep(ui);
+                    if (draw_context_menu_item(ui, "chat-copy-path", CUI_ICON_COPY,
+                                               "Copy Path", false)) {
+                        cui_clipboard_set(ui, full_path);
+                        app_chrome_notify(app->chrome, ui, "Copied path.", CUI_TONE_INFO);
+                        close_now = true;
+                    }
+                    if (has_rel &&
+                        draw_context_menu_item(ui, "chat-copy-rel", CUI_ICON_COPY,
+                                               "Copy Relative Path", false)) {
+                        cui_clipboard_set(ui, rel_path);
+                        app_chrome_notify(app->chrome, ui, "Copied relative path.", CUI_TONE_INFO);
                         close_now = true;
                     }
                 }
@@ -2238,7 +2437,8 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                             }
                         }
                     }
-                    if (cur && cur->kind == MCODE_TAB_FILE) {
+                    if (cur && cur->kind == MCODE_TAB_FILE &&
+                        app->git_workdir[0] && strcmp(cur->workdir, app->git_workdir) == 0) {
                         int diff_idx = find_diff_index_for_path(app, cur->rel_path);
                         if (diff_idx >= 0) {
                             if (cui_button(ui, "Diff", .variant = CUI_BUTTON_GHOST,

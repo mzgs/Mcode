@@ -3104,6 +3104,12 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     app_chrome_set_action_enabled(app->chrome, "export_markdown", thread != NULL && !thread->is_draft);
     app_chrome_set_action_enabled(app->chrome, "close_tab", app->active_tab >= 0);
 
+    if (app->file_ctx_open && !app->file_ctx_opened_this_frame &&
+        cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
+        app->file_ctx_open = false;
+        cui_key_consume(ui, CUI_KEY_ESCAPE);
+    }
+
     cui_box(ui, .id = "mcode-root-stack", .dir = CUI_STACK, .width = CUI_FILL, .height = CUI_FILL) {
         cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 0) {
             cui_box(ui, .width = CUI_FILL, .height = CUI_FILL) {

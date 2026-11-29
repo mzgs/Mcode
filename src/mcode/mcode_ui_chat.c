@@ -79,6 +79,83 @@ static bool has_non_file_uri_scheme(const char *s) {
     return (p[0] == ':' && p[1] == '/' && p[2] == '/');
 }
 
+static int parse_positive_int_prefix(const char *s, const char **end_out) {
+    if (!s || !isdigit((unsigned char)s[0])) return 0;
+    long val = 0;
+    const char *p = s;
+    while (*p && isdigit((unsigned char)*p)) {
+        if (val < 10000000L) val = val * 10L + (*p - '0');
+        ++p;
+    }
+    if (end_out) *end_out = p;
+    return (val > 0 && val < 10000000L) ? (int)val : 0;
+}
+
+static bool is_line_range_suffix(const char *s) {
+    if (!s || !isdigit((unsigned char)s[0])) return false;
+    bool saw_dash = false;
+    for (const char *p = s; *p; ++p) {
+        if (isdigit((unsigned char)*p)) continue;
+        if (*p == '-' && !saw_dash && isdigit((unsigned char)p[1])) {
+            saw_dash = true;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static int parse_link_line_number(const char *raw_link) {
+    if (!raw_link) return 0;
+    while (*raw_link == ' ' || *raw_link == '\t') ++raw_link;
+    size_t len = strlen(raw_link);
+    while (len > 0 && isspace((unsigned char)raw_link[len - 1])) --len;
+    if (len >= 2 && raw_link[0] == '<' && raw_link[len - 1] == '>') {
+        ++raw_link;
+        len -= 2;
+        while (len > 0 && isspace((unsigned char)raw_link[0])) { ++raw_link; --len; }
+        while (len > 0 && isspace((unsigned char)raw_link[len - 1])) --len;
+    }
+    if (len == 0) return 0;
+
+    char buf[MCODE_PATH_MAX];
+    if (len >= sizeof buf) len = sizeof buf - 1;
+    memcpy(buf, raw_link, len);
+    buf[len] = '\0';
+
+    char *hash = strchr(buf, '#');
+    if (hash) {
+        const char *p = hash + 1;
+        if (*p == 'L' || *p == 'l') {
+            const char *end = NULL;
+            int line = parse_positive_int_prefix(p + 1, &end);
+            if (line > 0 && end &&
+                (*end == '\0' || *end == '-' || *end == ':' || *end == 'C' || *end == 'c')) {
+                return line;
+            }
+        }
+        return 0;
+    }
+
+    char *q = strchr(buf, '?');
+    if (q) *q = '\0';
+
+    int line = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        const char *slash = strrchr(buf, '/');
+        const char *bslash = strrchr(buf, '\\');
+        const char *sep = (bslash && (!slash || bslash > slash)) ? bslash : slash;
+        char *colon = strrchr(buf, ':');
+        if (!colon) break;
+        if (sep && colon < sep) break;
+        if (colon == buf + 1 && isalpha((unsigned char)buf[0])) break;
+        if (!is_line_range_suffix(colon + 1)) break;
+        line = parse_positive_int_prefix(colon + 1, NULL);
+        *colon = '\0';
+    }
+    return line;
+}
+
 static void open_markdown_link(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
                                const char *raw_link) {
     if (!raw_link || !raw_link[0]) return;
@@ -101,6 +178,31 @@ static void open_markdown_link(mcode_app *app, cui_ctx *ui, const mcode_thread *
             cui_app_open_url(resolved);
         }
     } else if (app && ui) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "File not found: %s", resolved[0] ? resolved : raw_link);
+        app_chrome_notify(app->chrome, ui, msg, CUI_TONE_WARNING);
+    }
+}
+
+static void open_markdown_link_context_menu(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
+                                            const char *raw_link) {
+    if (!app || !ui || !raw_link || !raw_link[0]) return;
+    while (*raw_link == ' ' || *raw_link == '\t') ++raw_link;
+    if (!raw_link[0]) return;
+
+    bool is_file_uri = link_starts_with_icase(raw_link, "file://");
+    if (!is_file_uri && has_non_file_uri_scheme(raw_link)) {
+        return;
+    }
+
+    char resolved[MCODE_PATH_MAX] = "";
+    const char *workdir = (thread && thread->workdir[0]) ? thread->workdir : NULL;
+    if (mcode_ui_resolve_local_path(raw_link, workdir, true, resolved, sizeof resolved)) {
+        int line = parse_link_line_number(raw_link);
+        bool is_img = mcode_image_has_supported_ext(resolved) &&
+                      mcode_ui_image_get(app, ui, resolved) != NULL;
+        (void)mcode_ui_open_chat_file_context_menu(app, ui, resolved, workdir, line, is_img, NULL);
+    } else {
         char msg[256];
         snprintf(msg, sizeof msg, "File not found: %s", resolved[0] ? resolved : raw_link);
         app_chrome_notify(app->chrome, ui, msg, CUI_TONE_WARNING);
@@ -695,7 +797,12 @@ static void draw_markdown_slice(mcode_app *app, cui_ctx *ui, const mcode_thread 
     if (!has_md_rect && fallback_md_w > 0.0f) {
         cui_request_redraw(ui);
     }
-    if (mr.link && mr.link[0]) {
+    if (mr.hovered_link && mr.hovered_link[0] &&
+        cui_mouse_clicked(ui, CUI_MOUSE_RIGHT) &&
+        !mcode_ui_any_modal_open(app)) {
+        open_markdown_link_context_menu(app, ui, thread, mr.hovered_link);
+    } else if (mr.link && mr.link[0] &&
+               !app->file_ctx_open && !app->file_ctx_swallow_left) {
         open_markdown_link(app, ui, thread, mr.link);
     }
 }

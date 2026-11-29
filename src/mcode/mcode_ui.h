@@ -124,6 +124,7 @@ typedef enum {
     MCODE_FILE_CTX_TREE,
     MCODE_FILE_CTX_CHANGE,
     MCODE_FILE_CTX_FILES_HDR,
+    MCODE_FILE_CTX_CHAT,
 } mcode_file_ctx_kind;
 
 typedef enum {
@@ -361,14 +362,17 @@ typedef struct {
     int active_tab; /* -1 = Chat, 0..tab_count-1 = inspector tab */
     int tab_next_id;
 
-    /* Compact mouse-positioned context menu for file browser & changes list */
+    /* Compact mouse-positioned context menu for file browser, changes list & chat files */
     bool file_ctx_open;
     bool file_ctx_opened_this_frame;
+    bool file_ctx_swallow_left;
     mcode_file_ctx_kind file_ctx_kind;
     float file_ctx_x;
     float file_ctx_y;
     int file_ctx_index;
+    int file_ctx_line;
     bool file_ctx_is_dir;
+    bool file_ctx_is_image;
     bool file_ctx_is_expanded;
     bool file_ctx_is_staged;
     bool file_ctx_is_deleted;
@@ -376,6 +380,8 @@ typedef struct {
     bool file_ctx_is_conflicted;
     char file_ctx_workdir[MCODE_PATH_MAX];
     char file_ctx_rel_path[512];
+    char file_ctx_full_path[MCODE_PATH_MAX];
+    char file_ctx_label[160];
 
     /* Project Quick Actions & Per-Project Agent Config dialog */
     bool actions_dialog_open;

@@ -166,6 +166,15 @@ static void click_rect_center(ui_harness *h, cui_rect r) {
     step_frame(h);
 }
 
+static void right_click_point(ui_harness *h, float x, float y) {
+    cui_input_mouse_move(h->ui, x, y);
+    step_frame(h);
+    cui_input_mouse_button(h->ui, CUI_MOUSE_RIGHT, true);
+    step_frame(h);
+    cui_input_mouse_button(h->ui, CUI_MOUSE_RIGHT, false);
+    step_frame(h);
+}
+
 static void focus_composer_and_type(ui_harness *h, mcode_thread *t, const char *txt) {
     t->composer_draft[0] = '\0';
     mcode_ui_focus_composer(&h->mcode, h->ui);
@@ -205,7 +214,12 @@ static void check_shortcut_modal_cycle(ui_harness *h, cui_key key, int mods, boo
 }
 
 static const char *s_fake_clip_text = "";
+static char s_fake_clip_set_buf[MCODE_PATH_MAX] = "";
 static const char *fake_get_clipboard(void *user) { (void)user; return s_fake_clip_text; }
+static void fake_set_clipboard(void *user, const char *utf8) {
+    (void)user;
+    snprintf(s_fake_clip_set_buf, sizeof s_fake_clip_set_buf, "%s", utf8 ? utf8 : "");
+}
 
 static void save_screenshot(ui_harness *h, const char *name) {
     if (!h->screenshot_dir || !h->screenshot_dir[0]) return;
@@ -375,7 +389,10 @@ int main(int argc, char **argv) {
     h.sw = cui_sw_create();
     h.ui = cui_create(&(cui_ctx_desc){ .renderer = cui_sw_iface(h.sw), .theme = CUI_THEME_DARK, .accent = CUI_ACCENT_BLUE });
     CHECK(h.sw != NULL && h.ui != NULL);
-    cui_set_platform(h.ui, &(cui_platform_iface){ .get_clipboard = fake_get_clipboard });
+    cui_set_platform(h.ui, &(cui_platform_iface){
+        .get_clipboard = fake_get_clipboard,
+        .set_clipboard = fake_set_clipboard,
+    });
     cui_set_viewport(h.ui, (float)h.width, (float)h.height, 1.0f);
 
     mcode_project *proj = mcode_ui_add_project_and_open(&h.mcode, h.ui, repo_dir, "demo-repo");
@@ -1415,6 +1432,246 @@ int main(int argc, char **argv) {
             CHECK(strstr(mcode_str_cstr(&found->turns[0].prompt), "FTS5_ARCHIVE_NEEDLE_99") != NULL);
             h.mcode.thread_search[0] = '\0';
             step_frames(&h, 2);
+        }
+    }
+
+    /* TEST 16: Chat file context menu on markdown file links and inline image cards */
+    {
+        char outside_file[MCODE_PATH_MAX];
+        snprintf(outside_file, sizeof outside_file, "%s/outside_note.txt", tmp_base);
+        write_text_file(outside_file, "line 1\nline 2 external note\nline 3\n");
+
+        char repo_file_abs[MCODE_PATH_MAX];
+        snprintf(repo_file_abs, sizeof repo_file_abs, "%s/src/z_target_needle.c", repo_dir);
+        write_text_file(repo_file_abs,
+                        "int z_target_needle(int x) {\n"
+                        "    return x + 99; /* CHAT_CTX_MOD */\n"
+                        "}\n");
+
+        mcode_project *p0 = mcode_store_find_project_by_path(&h.mcode.store, repo_dir);
+        CHECK(p0 != NULL);
+        mcode_thread *ct = p0 ? mcode_store_add_thread(&h.mcode.store, p0, "Chat file context menu",
+                                                       APP_AGENT_CLAUDE, "", false, p0->path, "main") : NULL;
+        CHECK(ct != NULL);
+        if (ct) {
+            ct->is_draft = false;
+            mcode_turn *tr = mcode_thread_add_turn(ct, "Show project files and image");
+            CHECK(tr != NULL);
+            if (tr) {
+                tr->running = false;
+
+                /* Block 0: modified workspace file link with #L2-L4 */
+                mcode_block *b0 = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+                char md0[MCODE_PATH_MAX + 128];
+                snprintf(md0, sizeof md0, "[src/z_target_needle.c](file://%s#L2-L4)", repo_file_abs);
+                if (b0) mcode_str_set(&b0->text, md0);
+
+                /* Block 1: inline image preview card */
+                mcode_block *b1 = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+                if (b1) mcode_str_set(&b1->text, "![Logo preview](assets/logo.png)");
+
+                /* Block 2: external file outside workspace with :2 suffix */
+                mcode_block *b2 = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+                char md2[MCODE_PATH_MAX + 128];
+                snprintf(md2, sizeof md2, "[outside_note.txt](%s:2)", outside_file);
+                if (b2) mcode_str_set(&b2->text, md2);
+
+                /* Block 3: remote web URL (must NOT open local file context menu) */
+                mcode_block *b3 = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+                if (b3) mcode_str_set(&b3->text, "[Example Docs](https://example.com/docs)");
+            }
+
+            mcode_ui_select_thread(&h.mcode, ct->id);
+            h.mcode.active_tab = -1;
+            h.mcode.store.show_diff_panel = false;
+            h.mcode.store.show_terminal_panel = false;
+            mcode_ui_refresh_workspace_git(&h.mcode);
+            step_frames(&h, 6);
+
+            /* Helper macro to refresh transcript block rects after layout shifts */
+            cui_rect md0_r, img_r, md2_r, md3_r;
+#define REFRESH_CHAT_CTX_RECTS() do { \
+                cui_push_id(h.ui, "thread-transcript"); \
+                cui_push_id(h.ui, ct->id); \
+                cui_push_id_int(h.ui, 0); \
+                md0_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0")); \
+                img_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-1-img-0")); \
+                md2_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-2")); \
+                md3_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-3")); \
+                cui_pop_id(h.ui); \
+                cui_pop_id(h.ui); \
+                cui_pop_id(h.ui); \
+            } while (0)
+
+            REFRESH_CHAT_CTX_RECTS();
+            CHECK(md0_r.w > 40.0f && md0_r.h > 10.0f);
+            CHECK(img_r.w > 40.0f && img_r.h > 40.0f);
+            CHECK(md2_r.w > 40.0f && md2_r.h > 10.0f);
+            CHECK(md3_r.w > 40.0f && md3_r.h > 10.0f);
+
+            /* 16a. Right-click workspace markdown file link -> opens MCODE_FILE_CTX_CHAT */
+            right_click_point(&h, md0_r.x + 24.0f, md0_r.y + md0_r.h * 0.5f);
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_CHAT);
+            CHECK(!h.mcode.file_ctx_is_dir && !h.mcode.file_ctx_is_image);
+            CHECK(h.mcode.file_ctx_line == 2);
+            CHECK_STR(h.mcode.file_ctx_rel_path, "src/z_target_needle.c");
+
+            cui_rect ctx_open_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-open"));
+            cui_rect ctx_diff_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-diff"));
+            cui_rect ctx_reveal_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-reveal"));
+            cui_rect ctx_ext_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-ext"));
+            cui_rect ctx_copy_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-copy-path"));
+            cui_rect ctx_copy_rel_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-copy-rel"));
+            CHECK(ctx_open_r.w > 100.0f && ctx_open_r.h > 16.0f);
+            CHECK(ctx_diff_r.w > 100.0f && ctx_diff_r.h > 16.0f);
+            CHECK(ctx_reveal_r.w > 100.0f && ctx_reveal_r.h > 16.0f);
+            CHECK(ctx_ext_r.w > 100.0f && ctx_ext_r.h > 16.0f);
+            CHECK(ctx_copy_r.w > 100.0f && ctx_copy_r.h > 16.0f);
+            CHECK(ctx_copy_rel_r.w > 100.0f && ctx_copy_rel_r.h > 16.0f);
+
+            /* Visual inspection of workspace chat file context menu (dark & light) */
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            save_screenshot(&h, "22_chat_file_ctx_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "23_chat_file_ctx_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* 16b. Copy Path copies full path and closes menu */
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, ctx_copy_r);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK(strstr(s_fake_clip_set_buf, "src/z_target_needle.c") != NULL &&
+                  strcmp(s_fake_clip_set_buf, "src/z_target_needle.c") != 0);
+
+            /* 16c. Re-open and test Copy Relative Path */
+            REFRESH_CHAT_CTX_RECTS();
+            right_click_point(&h, md0_r.x + 24.0f, md0_r.y + md0_r.h * 0.5f);
+            CHECK(h.mcode.file_ctx_open);
+            ctx_copy_rel_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-copy-rel"));
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, ctx_copy_rel_r);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK_STR(s_fake_clip_set_buf, "src/z_target_needle.c");
+
+            /* 16d. Escape closes context menu without closing Find in Chat bar */
+            h.mcode.chat_find_open = true;
+            step_frames(&h, 2);
+            REFRESH_CHAT_CTX_RECTS();
+            right_click_point(&h, md0_r.x + 24.0f, md0_r.y + md0_r.h * 0.5f);
+            CHECK(h.mcode.file_ctx_open);
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK(h.mcode.chat_find_open);
+            h.mcode.chat_find_open = false;
+            step_frames(&h, 2);
+
+            /* 16e. Open / Edit from context menu opens the file tab inside Mcode */
+            REFRESH_CHAT_CTX_RECTS();
+            right_click_point(&h, md0_r.x + 24.0f, md0_r.y + md0_r.h * 0.5f);
+            CHECK(h.mcode.file_ctx_open);
+            ctx_open_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-open"));
+            click_rect_center(&h, ctx_open_r);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+            if (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count) {
+                CHECK(h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_FILE);
+                CHECK_STR(h.mcode.tabs[h.mcode.active_tab].rel_path, "src/z_target_needle.c");
+            }
+            h.mcode.active_tab = -1;
+            step_frames(&h, 3);
+
+            /* 16f. View Diff from context menu opens the diff tab */
+            REFRESH_CHAT_CTX_RECTS();
+            right_click_point(&h, md0_r.x + 24.0f, md0_r.y + md0_r.h * 0.5f);
+            CHECK(h.mcode.file_ctx_open);
+            ctx_diff_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-diff"));
+            click_rect_center(&h, ctx_diff_r);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+            if (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count) {
+                CHECK(h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_DIFF);
+                CHECK_STR(h.mcode.tabs[h.mcode.active_tab].rel_path, "src/z_target_needle.c");
+            }
+            h.mcode.active_tab = -1;
+            step_frames(&h, 3);
+
+            /* 16g. Right-click inline image card -> Preview Image, outside click does not click-through */
+            REFRESH_CHAT_CTX_RECTS();
+            right_click_point(&h, img_r.x + img_r.w * 0.5f, img_r.y + img_r.h * 0.5f);
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_CHAT);
+            CHECK(h.mcode.file_ctx_is_image && !h.mcode.file_ctx_is_dir);
+            CHECK_STR(h.mcode.file_ctx_rel_path, "assets/logo.png");
+            cui_rect ctx_prev_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-preview"));
+            CHECK(ctx_prev_r.w > 100.0f && ctx_prev_r.h > 16.0f);
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            save_screenshot(&h, "24_chat_img_ctx_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "25_chat_img_ctx_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Left-clicking the image card outside the menu dismisses menu WITHOUT opening lightbox */
+            cui_rect menu_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            float safe_x = img_r.x + 8.0f;
+            float safe_y = img_r.y + 8.0f;
+            if (safe_x >= menu_r.x && safe_x <= menu_r.x + menu_r.w &&
+                safe_y >= menu_r.y && safe_y <= menu_r.y + menu_r.h) {
+                safe_x = img_r.x + img_r.w - 8.0f;
+                safe_y = img_r.y + 8.0f;
+            }
+            cui_input_mouse_move(h.ui, safe_x, safe_y);
+            step_frame(&h);
+            cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+            step_frame(&h);
+            cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK(!h.mcode.image_lightbox_open);
+
+            /* Re-open image context menu and click Preview Image -> opens lightbox */
+            right_click_point(&h, img_r.x + img_r.w * 0.5f, img_r.y + img_r.h * 0.5f);
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_is_image);
+            ctx_prev_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-preview"));
+            click_rect_center(&h, ctx_prev_r);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK(h.mcode.image_lightbox_open);
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            CHECK(!h.mcode.image_lightbox_open);
+
+            /* 16h. External file link (outside workspace): no Copy Relative Path, Open / Edit works */
+            REFRESH_CHAT_CTX_RECTS();
+            right_click_point(&h, md2_r.x + 24.0f, md2_r.y + md2_r.h * 0.5f);
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_CHAT);
+            CHECK(h.mcode.file_ctx_line == 2);
+            CHECK_STR(h.mcode.file_ctx_rel_path, "");
+            ctx_open_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-open"));
+            ctx_copy_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-copy-path"));
+            menu_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            CHECK(ctx_open_r.w > 100.0f);
+            /* Copy Path must be the last item (no Copy Relative Path below it) */
+            CHECK(ctx_copy_r.w > 100.0f &&
+                  (menu_r.y + menu_r.h) - (ctx_copy_r.y + ctx_copy_r.h) < 10.0f);
+            click_rect_center(&h, ctx_open_r);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+            if (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count) {
+                CHECK(h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_FILE);
+                CHECK_STR(h.mcode.tabs[h.mcode.active_tab].rel_path, "outside_note.txt");
+            }
+            h.mcode.active_tab = -1;
+            step_frames(&h, 3);
+
+            /* 16i. Remote web URL link does NOT open local file context menu */
+            REFRESH_CHAT_CTX_RECTS();
+            right_click_point(&h, md3_r.x + 24.0f, md3_r.y + md3_r.h * 0.5f);
+            CHECK(!h.mcode.file_ctx_open);
+#undef REFRESH_CHAT_CTX_RECTS
         }
     }
 
