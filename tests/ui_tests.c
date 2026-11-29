@@ -2348,6 +2348,200 @@ int main(int argc, char **argv) {
 #endif
     }
 
+    /* Interactive Git Sync & Refresh notifications: Publish, Push, Pull/Update, Up-to-date, Refresh */
+    {
+        char bare_dir[MCODE_PATH_MAX], sync_local[MCODE_PATH_MAX], sync_peer[MCODE_PATH_MAX];
+        char err[256] = "";
+        make_temp_dir(bare_dir, sizeof bare_dir, "ui-sync-bare");
+        make_temp_dir(sync_local, sizeof sync_local, "ui-sync-local");
+        make_temp_dir(sync_peer, sizeof sync_peer, "ui-sync-peer");
+
+        const char *init_bare[] = { "git", "init", "--bare", NULL };
+        const char *set_main[] = { "git", "checkout", "-B", "main", NULL };
+        const char *cfg_name[] = { "git", "config", "user.name", "Mcode UI Test", NULL };
+        const char *cfg_mail[] = { "git", "config", "user.email", "ui@mcode.local", NULL };
+        const char *cfg_rebase[] = { "git", "config", "pull.rebase", "false", NULL };
+        const char *add_origin[] = { "git", "remote", "add", "origin", bare_dir, NULL };
+        CHECK(run_git(bare_dir, init_bare));
+        CHECK(mcode_git_init_repo(sync_local, err, sizeof err));
+        CHECK(run_git(sync_local, set_main));
+        CHECK(run_git(sync_local, cfg_name));
+        CHECK(run_git(sync_local, cfg_mail));
+        CHECK(run_git(sync_local, cfg_rebase));
+        CHECK(run_git(sync_local, add_origin));
+        CHECK(mcode_file_write(sync_local, "hello.txt", "initial\n", 8, err, sizeof err));
+        CHECK(mcode_git_commit_all(sync_local, "initial", err, sizeof err));
+
+        h.mcode.store.show_diff_panel = true;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        CHECK(mcode_ui_add_project_and_open(&h.mcode, h.ui, sync_local, NULL) != NULL);
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 3);
+
+        /* Expire "Added project" toast so sync toasts stand alone */
+        for (int ti = 0; ti < 10; ++ti) {
+            cui_begin_frame(h.ui, 1.0f);
+            app_chrome_begin_frame(&h.chrome, h.ui);
+            mcode_app_frame(&h.mcode, h.ui);
+            app_chrome_end_frame(&h.chrome, h.ui);
+            cui_end_frame(h.ui);
+        }
+
+        /* 1. Click primary "Publish Branch" button -> notifies published branch & remote */
+        cui_rect sync_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
+        CHECK(sync_btn_r.w > 120.0f && sync_btn_r.h > 20.0f);
+        uint64_t seq0 = h.chrome.last_notify_seq;
+        if (sync_btn_r.w > 120.0f && sync_btn_r.h > 20.0f) {
+            click_rect_center(&h, sync_btn_r);
+            for (int w = 0; w < 300 && (h.mcode.git_op != NULL || h.chrome.last_notify_seq == seq0); ++w) {
+#ifdef _WIN32
+                Sleep(10);
+#else
+                usleep(10000);
+#endif
+                step_frame(&h);
+            }
+            CHECK(h.mcode.git_op == NULL);
+            CHECK(h.chrome.last_notify_seq > seq0);
+            CHECK_STR(h.chrome.last_notify_message, "Published branch main to origin.");
+            CHECK(h.chrome.last_notify_tone == CUI_TONE_SUCCESS);
+            step_frames(&h, 4);
+            cui_rect toast_r = cui_get_rect(h.ui, 0x70A57u);
+            CHECK(toast_r.w > 120.0f && toast_r.h > 30.0f);
+        }
+
+        /* Expire toast before push test */
+        for (int ti = 0; ti < 10; ++ti) {
+            cui_begin_frame(h.ui, 1.0f);
+            app_chrome_begin_frame(&h.chrome, h.ui);
+            mcode_app_frame(&h.mcode, h.ui);
+            app_chrome_end_frame(&h.chrome, h.ui);
+            cui_end_frame(h.ui);
+        }
+
+        /* 2. Make 1 local commit -> click "Sync Changes 1↑" -> notifies pushed commit */
+        CHECK(mcode_file_write(sync_local, "pushed.txt", "push me\n", 8, err, sizeof err));
+        CHECK(mcode_git_commit_all(sync_local, "local feature", err, sizeof err));
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 3);
+        CHECK(h.mcode.git_sync.valid && h.mcode.git_sync.has_upstream && h.mcode.git_sync.ahead == 1);
+
+        sync_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
+        CHECK(sync_btn_r.w > 120.0f && sync_btn_r.h > 20.0f);
+        seq0 = h.chrome.last_notify_seq;
+        if (sync_btn_r.w > 120.0f && sync_btn_r.h > 20.0f) {
+            click_rect_center(&h, sync_btn_r);
+            for (int w = 0; w < 300 && (h.mcode.git_op != NULL || h.chrome.last_notify_seq == seq0); ++w) {
+#ifdef _WIN32
+                Sleep(10);
+#else
+                usleep(10000);
+#endif
+                step_frame(&h);
+            }
+            CHECK(h.mcode.git_op == NULL);
+            CHECK(h.chrome.last_notify_seq > seq0);
+            CHECK_STR(h.chrome.last_notify_message, "Pushed 1 commit to origin/main.");
+            CHECK(h.chrome.last_notify_tone == CUI_TONE_SUCCESS);
+            /* Move mouse away from toast so hover does not distort screenshot */
+            cui_input_mouse_move(h.ui, 40.0f, 40.0f);
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            save_screenshot(&h, "42_git_sync_pushed_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            save_screenshot(&h, "43_git_sync_pushed_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        }
+
+        /* Expire toast before pull/update test */
+        for (int ti = 0; ti < 10; ++ti) {
+            cui_begin_frame(h.ui, 1.0f);
+            app_chrome_begin_frame(&h.chrome, h.ui);
+            mcode_app_frame(&h.mcode, h.ui);
+            app_chrome_end_frame(&h.chrome, h.ui);
+            cui_end_frame(h.ui);
+        }
+
+        /* 3. Peer pushes 1 remote commit -> fetch -> click "Sync Changes 1↓" -> notifies updated */
+        const char *clone_peer[] = { "git", "clone", bare_dir, sync_peer, NULL };
+        const char *peer_co[] = { "git", "checkout", "main", NULL };
+        const char *peer_push[] = { "git", "push", "origin", "main", NULL };
+        const char *local_fetch[] = { "git", "fetch", NULL };
+        CHECK(run_git(bare_dir, clone_peer));
+        CHECK(run_git(sync_peer, cfg_name));
+        CHECK(run_git(sync_peer, cfg_mail));
+        CHECK(run_git(sync_peer, peer_co));
+        CHECK(mcode_file_write(sync_peer, "remote.txt", "from peer\n", 10, err, sizeof err));
+        CHECK(mcode_git_commit_all(sync_peer, "remote update", err, sizeof err));
+        CHECK(run_git(sync_peer, peer_push));
+        CHECK(run_git(sync_local, local_fetch));
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 3);
+        CHECK(h.mcode.git_sync.valid && h.mcode.git_sync.behind == 1 && h.mcode.git_sync.ahead == 0);
+
+        sync_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
+        CHECK(sync_btn_r.w > 120.0f && sync_btn_r.h > 20.0f);
+        seq0 = h.chrome.last_notify_seq;
+        if (sync_btn_r.w > 120.0f && sync_btn_r.h > 20.0f) {
+            click_rect_center(&h, sync_btn_r);
+            for (int w = 0; w < 300 && (h.mcode.git_op != NULL || h.chrome.last_notify_seq == seq0); ++w) {
+#ifdef _WIN32
+                Sleep(10);
+#else
+                usleep(10000);
+#endif
+                step_frame(&h);
+            }
+            CHECK(h.mcode.git_op == NULL);
+            CHECK(h.chrome.last_notify_seq > seq0);
+            CHECK_STR(h.chrome.last_notify_message, "Updated: pulled 1 commit from origin/main.");
+            CHECK(h.chrome.last_notify_tone == CUI_TONE_SUCCESS);
+            cui_input_mouse_move(h.ui, 40.0f, 40.0f);
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            save_screenshot(&h, "44_git_sync_updated_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            save_screenshot(&h, "45_git_sync_updated_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        }
+
+        /* 4. Click "Sync Changes" from dropdown when already up to date -> notifies up to date */
+        cui_popover_open(h.ui, "sc-commit-more-pop");
+        step_frames(&h, 2);
+        cui_id pop_id = cui_make_id(h.ui, "sc-commit-more-pop");
+        cui_push_id_int(h.ui, (int)pop_id);
+        cui_rect drop_sync_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sc-act-sync"));
+        cui_pop_id(h.ui);
+        CHECK(drop_sync_r.w > 80.0f && drop_sync_r.h > 16.0f);
+        seq0 = h.chrome.last_notify_seq;
+        if (drop_sync_r.w > 80.0f && drop_sync_r.h > 16.0f) {
+            click_rect_center(&h, drop_sync_r);
+            for (int w = 0; w < 300 && (h.mcode.git_op != NULL || h.chrome.last_notify_seq == seq0); ++w) {
+#ifdef _WIN32
+                Sleep(10);
+#else
+                usleep(10000);
+#endif
+                step_frame(&h);
+            }
+            CHECK(h.mcode.git_op == NULL);
+            CHECK(h.chrome.last_notify_seq > seq0);
+            CHECK_STR(h.chrome.last_notify_message, "Already up to date.");
+            CHECK(h.chrome.last_notify_tone == CUI_TONE_SUCCESS);
+        }
+
+        /* 5. Click Changes header refresh icon button -> notifies refreshed */
+        cui_rect br_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-branch-btn"));
+        CHECK(br_r.w > 20.0f && br_r.h > 14.0f);
+        if (br_r.w > 20.0f && br_r.h > 14.0f) {
+            seq0 = h.chrome.last_notify_seq;
+            cui_rect ref_r = { (float)h.width - 32.0f, br_r.y, 24.0f, br_r.h };
+            click_rect_center(&h, ref_r);
+            step_frames(&h, 2);
+            CHECK(h.chrome.last_notify_seq > seq0);
+            CHECK_STR(h.chrome.last_notify_message, "Changes and files refreshed.");
+            CHECK(h.chrome.last_notify_tone == CUI_TONE_INFO);
+        }
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

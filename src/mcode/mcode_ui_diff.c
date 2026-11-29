@@ -616,7 +616,7 @@ static void draw_right_sidebar_top_header(mcode_app *app, cui_ctx *ui) {
 #else
                             .shortcut = "Ctrl R")) {
 #endif
-            mcode_ui_refresh_workspace_git(app);
+            mcode_app_action_refresh_diff(ui, app);
         }
     }
 }
@@ -1380,7 +1380,7 @@ static void draw_files_header(mcode_app *app, cui_ctx *ui, const char *project_n
             }
             if (draw_mini_icon_btn(ui, "exp-refresh", CUI_ICON_REFRESH_CW, 22.0f, 11.5f, 5.0f,
                                    ref_hov, hbg, CUI_COLOR_FOREGROUND, "Refresh Explorer")) {
-                mcode_ui_refresh_workspace_git(app);
+                mcode_app_action_refresh_diff(ui, app);
             }
         }
     }
@@ -1965,7 +1965,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                     }
                     if (draw_context_menu_item(ui, "exp-hdr-ref", CUI_ICON_REFRESH_CW,
                                                "Refresh", false)) {
-                        mcode_ui_refresh_workspace_git(app);
+                        mcode_app_action_refresh_diff(ui, app);
                         close_now = true;
                     }
                 } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT && full_path[0]) {
@@ -2422,7 +2422,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
 #else
                                         .tooltip = "Refresh Diff", .shortcut = "Ctrl R")) {
 #endif
-                        mcode_ui_refresh_workspace_git(app);
+                        mcode_app_action_refresh_diff(ui, app);
                     }
                 } else if (cur->kind == MCODE_TAB_FILE) {
                     if (!cur->is_binary && !cur->truncated) {

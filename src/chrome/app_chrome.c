@@ -124,7 +124,11 @@ static cui_theme_mode resolve_theme_mode(app_chrome *chrome, cui_ctx *ui,
 }
 
 void app_chrome_notify(app_chrome *chrome, cui_ctx *ui, const char *message, cui_tone tone) {
-    (void)chrome;
+    if (chrome && message) {
+        snprintf(chrome->last_notify_message, sizeof chrome->last_notify_message, "%s", message);
+        chrome->last_notify_tone = tone;
+        chrome->last_notify_seq++;
+    }
     if (ui && message) cui_toast(ui, message, .tone = tone);
 }
 

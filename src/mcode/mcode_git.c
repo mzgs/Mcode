@@ -11,6 +11,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1460,6 +1461,157 @@ static bool git_op_run_net_cmd(mcode_git_op *op, const char *label,
     return ran;
 }
 
+static bool git_op_rev_parse(mcode_git_op *op, const char *rev, char *out_oid, size_t cap) {
+    if (!out_oid || cap == 0) return false;
+    out_oid[0] = '\0';
+    if (!op || !rev || !rev[0]) return false;
+
+    const char *argv[] = { "git", "rev-parse", "--verify", "-q", rev, NULL };
+    int rc = -1;
+    char *out = NULL;
+    bool ran = git_op_run_cmd(op, argv, &rc, &out);
+    bool ok = false;
+    if (ran && rc == 0 && out) {
+        const char *s = out;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+        size_t len = 0;
+        while (s[len] && s[len] != '\r' && s[len] != '\n' && s[len] != ' ' && s[len] != '\t') {
+            ++len;
+        }
+        bool hex_ok = (len >= 40 && len <= 64 && len < cap);
+        for (size_t i = 0; hex_ok && i < len; ++i) {
+            if (!isxdigit((unsigned char)s[i])) hex_ok = false;
+        }
+        if (hex_ok) {
+            memcpy(out_oid, s, len);
+            out_oid[len] = '\0';
+            ok = true;
+        }
+    }
+    free(out);
+    return ok;
+}
+
+static int git_op_rev_list_count(mcode_git_op *op, const char *from_oid, const char *to_oid) {
+    if (!op || !from_oid || !from_oid[0] || !to_oid || !to_oid[0]) return -1;
+    if (strcmp(from_oid, to_oid) == 0) return 0;
+
+    char range[160];
+    snprintf(range, sizeof range, "%s..%s", from_oid, to_oid);
+    const char *argv[] = { "git", "rev-list", "--count", range, NULL };
+    int rc = -1;
+    char *out = NULL;
+    bool ran = git_op_run_cmd(op, argv, &rc, &out);
+    int count = -1;
+    if (ran && rc == 0 && out) {
+        const char *s = out;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+        char *end = NULL;
+        long v = strtol(s, &end, 10);
+        if (end && end > s && v >= 0 && v <= INT_MAX) {
+            while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+            if (*end == '\0') count = (int)v;
+        }
+    }
+    free(out);
+    return count;
+}
+
+static int git_op_count_pulled(mcode_git_op *op, const char *head_before,
+                               const char *head_after, const char *up_after,
+                               bool *out_changed) {
+    bool changed = false;
+    if (head_before[0] && head_after[0]) {
+        changed = (strcmp(head_before, head_after) != 0);
+    } else if (!head_before[0] && head_after[0]) {
+        changed = true;
+    }
+    if (out_changed) *out_changed = changed;
+    if (!changed || !head_before[0]) return 0;
+
+    if (up_after && up_after[0]) {
+        int n = git_op_rev_list_count(op, head_before, up_after);
+        if (n > 0) return n;
+    }
+    int n = git_op_rev_list_count(op, head_before, head_after);
+    return n > 0 ? n : 0;
+}
+
+static int git_op_count_pushed(mcode_git_op *op, const char *up_before,
+                               const char *up_after, int expected_ahead,
+                               bool *out_changed) {
+    bool changed = false;
+    int count = 0;
+    if (up_before[0] && up_after[0]) {
+        if (strcmp(up_before, up_after) != 0) {
+            changed = true;
+            int n = git_op_rev_list_count(op, up_before, up_after);
+            if (n > 0) count = n;
+            else if (expected_ahead > 0) count = expected_ahead;
+        }
+    } else if (expected_ahead > 0) {
+        changed = true;
+        count = expected_ahead;
+    }
+    if (out_changed) *out_changed = changed;
+    return count;
+}
+
+static const char *git_op_short_ref(const char *ref) {
+    return (ref && ref[0] && strlen(ref) <= 48) ? ref : NULL;
+}
+
+static void git_op_format_published(const char *branch, const char *remote,
+                                    char *out, size_t cap) {
+    const char *br = git_op_short_ref(branch);
+    const char *rem = git_op_short_ref(remote);
+    if (br && rem && strlen(br) + strlen(rem) <= 56) {
+        snprintf(out, cap, "Published branch %s to %s.", br, rem);
+    } else if (rem) {
+        snprintf(out, cap, "Branch published to %s.", rem);
+    } else {
+        snprintf(out, cap, "Branch published.");
+    }
+}
+
+static void git_op_format_pulled(int pulled, bool changed, const char *upstream,
+                                 char *out, size_t cap) {
+    const char *up = git_op_short_ref(upstream);
+    if (pulled > 0) {
+        if (up) {
+            snprintf(out, cap, "Updated: pulled %d %s from %s.",
+                     pulled, pulled == 1 ? "commit" : "commits", up);
+        } else {
+            snprintf(out, cap, "Updated: pulled %d %s.",
+                     pulled, pulled == 1 ? "commit" : "commits");
+        }
+    } else if (changed) {
+        if (up) snprintf(out, cap, "Updated from %s.", up);
+        else snprintf(out, cap, "Updated to latest changes.");
+    } else {
+        snprintf(out, cap, "Already up to date.");
+    }
+}
+
+static void git_op_format_pushed(int pushed, bool changed, const char *upstream,
+                                 char *out, size_t cap) {
+    const char *up = git_op_short_ref(upstream);
+    if (pushed > 0) {
+        if (up) {
+            snprintf(out, cap, "Pushed %d %s to %s.",
+                     pushed, pushed == 1 ? "commit" : "commits", up);
+        } else {
+            snprintf(out, cap, "Pushed %d %s.",
+                     pushed, pushed == 1 ? "commit" : "commits");
+        }
+    } else if (changed) {
+        if (up) snprintf(out, cap, "Pushed changes to %s.", up);
+        else snprintf(out, cap, "Branch pushed.");
+    } else {
+        snprintf(out, cap, "Already up to date.");
+    }
+}
+
 static void *git_op_worker_main(void *arg) {
     mcode_git_op *op = (mcode_git_op *)arg;
     const char *remote = op->remote[0] ? op->remote : "origin";
@@ -1470,10 +1622,39 @@ static void *git_op_worker_main(void *arg) {
     char *out = NULL;
 
     if (op->kind == MCODE_GIT_OP_FETCH) {
+        char up_before[80] = "";
+        git_op_rev_parse(op, "@{u}", up_before, sizeof up_before);
+
         const char *argv[] = { "git", "fetch", NULL };
         if (git_op_run_net_cmd(op, "git fetch", argv, &rc, &out) && rc == 0) {
             ok = true;
-            snprintf(msg, sizeof msg, "Fetched latest changes.");
+            mcode_git_sync_status st;
+            bool has_st = mcode_git_get_sync_status(op->workdir, &st);
+            if (has_st && st.has_upstream) {
+                const char *up = git_op_short_ref(st.upstream);
+                if (st.behind > 0) {
+                    if (up) {
+                        snprintf(msg, sizeof msg, "Fetched: %d %s to pull from %s.",
+                                 st.behind, st.behind == 1 ? "commit" : "commits", up);
+                    } else {
+                        snprintf(msg, sizeof msg, "Fetched: %d %s to pull.",
+                                 st.behind, st.behind == 1 ? "commit" : "commits");
+                    }
+                } else if (st.ahead > 0) {
+                    snprintf(msg, sizeof msg, "Fetched: up to date with remote (%d %s to push).",
+                             st.ahead, st.ahead == 1 ? "commit" : "commits");
+                } else {
+                    char up_after[80] = "";
+                    git_op_rev_parse(op, "@{u}", up_after, sizeof up_after);
+                    if (up_before[0] && up_after[0] && strcmp(up_before, up_after) != 0) {
+                        snprintf(msg, sizeof msg, "Fetched latest changes.");
+                    } else {
+                        snprintf(msg, sizeof msg, "Fetched: already up to date.");
+                    }
+                }
+            } else {
+                snprintf(msg, sizeof msg, "Fetched latest changes.");
+            }
         } else {
             extract_git_error_line(out, msg, sizeof msg);
             if (!msg[0]) snprintf(msg, sizeof msg, "git fetch failed.");
@@ -1481,10 +1662,21 @@ static void *git_op_worker_main(void *arg) {
         }
         free(out);
     } else if (op->kind == MCODE_GIT_OP_PULL) {
+        char head_before[80] = "";
+        git_op_rev_parse(op, "HEAD", head_before, sizeof head_before);
+
         const char *argv[] = { "git", "pull", "--no-edit", NULL };
         if (git_op_run_net_cmd(op, "git pull", argv, &rc, &out) && rc == 0) {
             ok = true;
-            snprintf(msg, sizeof msg, "Pulled latest changes.");
+            char head_after[80] = "";
+            char up_after[80] = "";
+            git_op_rev_parse(op, "HEAD", head_after, sizeof head_after);
+            git_op_rev_parse(op, "@{u}", up_after, sizeof up_after);
+            bool pull_changed = false;
+            int pulled = git_op_count_pulled(op, head_before, head_after, up_after, &pull_changed);
+            mcode_git_sync_status st;
+            bool has_st = mcode_git_get_sync_status(op->workdir, &st);
+            git_op_format_pulled(pulled, pull_changed, has_st ? st.upstream : NULL, msg, sizeof msg);
         } else {
             extract_git_error_line(out, msg, sizeof msg);
             if (!msg[0]) snprintf(msg, sizeof msg, "git pull failed.");
@@ -1496,7 +1688,11 @@ static void *git_op_worker_main(void *arg) {
         const char *argv[] = { "git", "push", "-u", "--", pub_rem, "HEAD", NULL };
         if (git_op_run_net_cmd(op, "git push -u", argv, &rc, &out) && rc == 0) {
             ok = true;
-            snprintf(msg, sizeof msg, "Branch published.");
+            mcode_git_sync_status st;
+            bool has_st = mcode_git_get_sync_status(op->workdir, &st);
+            git_op_format_published(has_st ? st.branch : NULL,
+                                    (has_st && st.remote[0]) ? st.remote : pub_rem,
+                                    msg, sizeof msg);
         } else {
             extract_git_error_line(out, msg, sizeof msg);
             if (!msg[0]) snprintf(msg, sizeof msg, "Publish branch failed.");
@@ -1504,18 +1700,41 @@ static void *git_op_worker_main(void *arg) {
         }
         free(out);
     } else if (op->kind == MCODE_GIT_OP_PUSH) {
+        mcode_git_sync_status st_before;
+        bool has_st_before = mcode_git_get_sync_status(op->workdir, &st_before);
+        char up_before[80] = "";
+        if (op->has_upstream) {
+            git_op_rev_parse(op, "@{u}", up_before, sizeof up_before);
+        }
+
+        const char *pub_rem = git_arg_safe(remote) ? remote : "origin";
         bool ran = false;
         if (op->has_upstream) {
             const char *argv[] = { "git", "push", NULL };
             ran = git_op_run_net_cmd(op, "git push", argv, &rc, &out);
         } else {
-            const char *pub_rem = git_arg_safe(remote) ? remote : "origin";
             const char *argv[] = { "git", "push", "-u", "--", pub_rem, "HEAD", NULL };
             ran = git_op_run_net_cmd(op, "git push -u", argv, &rc, &out);
         }
         if (ran && rc == 0) {
             ok = true;
-            snprintf(msg, sizeof msg, "Branch pushed.");
+            mcode_git_sync_status st_after;
+            bool has_st_after = mcode_git_get_sync_status(op->workdir, &st_after);
+            if (!op->has_upstream) {
+                const char *br = (has_st_after && st_after.branch[0]) ? st_after.branch
+                               : (has_st_before ? st_before.branch : NULL);
+                const char *rem = (has_st_after && st_after.remote[0]) ? st_after.remote : pub_rem;
+                git_op_format_published(br, rem, msg, sizeof msg);
+            } else {
+                char up_after[80] = "";
+                git_op_rev_parse(op, "@{u}", up_after, sizeof up_after);
+                bool push_changed = false;
+                int expected_ahead = (has_st_before && st_before.has_upstream) ? st_before.ahead : 0;
+                int pushed = git_op_count_pushed(op, up_before, up_after, expected_ahead, &push_changed);
+                const char *up_name = (has_st_after && st_after.upstream[0]) ? st_after.upstream
+                                    : (has_st_before ? st_before.upstream : NULL);
+                git_op_format_pushed(pushed, push_changed, up_name, msg, sizeof msg);
+            }
         } else {
             extract_git_error_line(out, msg, sizeof msg);
             if (!msg[0]) snprintf(msg, sizeof msg, "git push failed.");
@@ -1523,6 +1742,9 @@ static void *git_op_worker_main(void *arg) {
         }
         free(out);
     } else if (op->kind == MCODE_GIT_OP_SYNC) {
+        char head_before[80] = "";
+        git_op_rev_parse(op, "HEAD", head_before, sizeof head_before);
+
         const char *argv_pull[] = { "git", "pull", "--no-edit", NULL };
         if (!git_op_run_net_cmd(op, "git sync pull", argv_pull, &rc, &out) || rc != 0) {
             extract_git_error_line(out, msg, sizeof msg);
@@ -1532,28 +1754,97 @@ static void *git_op_worker_main(void *arg) {
         } else {
             free(out);
             out = NULL;
+
+            char head_after_pull[80] = "";
+            char up_after_pull[80] = "";
+            git_op_rev_parse(op, "HEAD", head_after_pull, sizeof head_after_pull);
+            git_op_rev_parse(op, "@{u}", up_after_pull, sizeof up_after_pull);
+            bool pull_changed = false;
+            int pulled = git_op_count_pulled(op, head_before, head_after_pull,
+                                             up_after_pull, &pull_changed);
+
             mcode_git_sync_status st;
             bool has_st = mcode_git_get_sync_status(op->workdir, &st);
             if (has_st && st.has_upstream && st.ahead == 0) {
                 ok = true;
-                snprintf(msg, sizeof msg, "Changes synced.");
+                git_op_format_pulled(pulled, pull_changed, st.upstream, msg, sizeof msg);
             } else {
+                bool did_publish = (has_st && !st.has_upstream);
+                const char *push_rem = (has_st && git_arg_safe(st.remote)) ? st.remote
+                                     : (git_arg_safe(remote) ? remote : "origin");
                 bool ran = false;
-                if (!has_st || st.has_upstream) {
+                if (!did_publish) {
                     const char *argv_push[] = { "git", "push", NULL };
                     ran = git_op_run_net_cmd(op, "git sync push", argv_push, &rc, &out);
                 } else {
-                    const char *push_rem = git_arg_safe(st.remote) ? st.remote
-                                         : (git_arg_safe(remote) ? remote : "origin");
                     const char *argv_push[] = { "git", "push", "-u", "--", push_rem, "HEAD", NULL };
                     ran = git_op_run_net_cmd(op, "git sync push", argv_push, &rc, &out);
                 }
                 if (ran && rc == 0) {
                     ok = true;
-                    snprintf(msg, sizeof msg, "Changes synced.");
+                    mcode_git_sync_status st_after;
+                    bool has_st_after = mcode_git_get_sync_status(op->workdir, &st_after);
+                    if (did_publish) {
+                        if (pulled > 0) {
+                            snprintf(msg, sizeof msg, "Pulled %d %s and published branch.",
+                                     pulled, pulled == 1 ? "commit" : "commits");
+                        } else {
+                            const char *br = (has_st_after && st_after.branch[0]) ? st_after.branch
+                                           : st.branch;
+                            const char *rem = (has_st_after && st_after.remote[0]) ? st_after.remote
+                                            : push_rem;
+                            git_op_format_published(br, rem, msg, sizeof msg);
+                        }
+                    } else {
+                        char up_after_push[80] = "";
+                        git_op_rev_parse(op, "@{u}", up_after_push, sizeof up_after_push);
+                        bool push_changed = false;
+                        int expected_ahead = (has_st && st.has_upstream) ? st.ahead : 0;
+                        int pushed = git_op_count_pushed(op, up_after_pull, up_after_push,
+                                                         expected_ahead, &push_changed);
+                        const char *up_name = (has_st_after && st_after.upstream[0]) ? st_after.upstream
+                                            : (has_st ? st.upstream : NULL);
+                        if ((pulled > 0 || pull_changed) && (pushed > 0 || push_changed)) {
+                            if (pulled > 0 && pushed > 0) {
+                                snprintf(msg, sizeof msg, "Synced: pulled %d %s and pushed %d %s.",
+                                         pulled, pulled == 1 ? "commit" : "commits",
+                                         pushed, pushed == 1 ? "commit" : "commits");
+                            } else if (pulled > 0) {
+                                snprintf(msg, sizeof msg, "Synced: pulled %d %s and pushed changes.",
+                                         pulled, pulled == 1 ? "commit" : "commits");
+                            } else if (pushed > 0) {
+                                snprintf(msg, sizeof msg, "Updated and pushed %d %s.",
+                                         pushed, pushed == 1 ? "commit" : "commits");
+                            } else {
+                                snprintf(msg, sizeof msg, "Changes synced.");
+                            }
+                        } else if (pushed > 0 || push_changed) {
+                            git_op_format_pushed(pushed, push_changed, up_name, msg, sizeof msg);
+                        } else {
+                            git_op_format_pulled(pulled, pull_changed, up_name, msg, sizeof msg);
+                        }
+                    }
                 } else {
-                    extract_git_error_line(out, msg, sizeof msg);
-                    if (!msg[0]) snprintf(msg, sizeof msg, "Sync failed during push.");
+                    char push_err[200] = "";
+                    extract_git_error_line(out, push_err, sizeof push_err);
+                    if (pulled > 0) {
+                        if (push_err[0]) {
+                            snprintf(msg, sizeof msg, "Pulled %d %s, push failed: %s",
+                                     pulled, pulled == 1 ? "commit" : "commits", push_err);
+                        } else {
+                            snprintf(msg, sizeof msg, "Pulled %d %s, push failed.",
+                                     pulled, pulled == 1 ? "commit" : "commits");
+                        }
+                    } else if (pull_changed) {
+                        if (push_err[0]) {
+                            snprintf(msg, sizeof msg, "Updated, push failed: %s", push_err);
+                        } else {
+                            snprintf(msg, sizeof msg, "Updated, push failed.");
+                        }
+                    } else {
+                        snprintf(msg, sizeof msg, "%s",
+                                 push_err[0] ? push_err : "Sync failed during push.");
+                    }
                     if (out && out[0]) app_log_warn("git sync push failed in %s: %s", op->workdir, out);
                 }
                 free(out);

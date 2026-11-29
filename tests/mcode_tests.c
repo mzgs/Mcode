@@ -1100,6 +1100,161 @@ static void test_default_projects_dir(void) {
 #endif
 }
 
+static bool wait_git_op_result(mcode_git_op *op, bool *ok_out, char *msg_out, size_t msg_cap) {
+    if (!op) return false;
+    for (int i = 0; i < 400; ++i) {
+        if (mcode_git_op_poll(op, ok_out, msg_out, msg_cap)) {
+            mcode_git_op_destroy(op);
+            return true;
+        }
+#ifdef _WIN32
+        Sleep(15);
+#else
+        usleep(15000);
+#endif
+    }
+    mcode_git_op_destroy(op);
+    return false;
+}
+
+static bool run_git_cmd(const char *cwd, const char *const *argv) {
+    int rc = -1;
+    char *out = NULL;
+    bool ok = mcode_proc_run_capture(argv, cwd, true, &rc, &out, NULL) && rc == 0;
+    free(out);
+    return ok;
+}
+
+static void test_git_sync_op_messages(void) {
+    char bare[MCODE_PATH_MAX], local[MCODE_PATH_MAX], peer[MCODE_PATH_MAX], err[256] = "";
+    make_temp_dir(bare, sizeof bare, "sync-bare");
+    make_temp_dir(local, sizeof local, "sync-local");
+    make_temp_dir(peer, sizeof peer, "sync-peer");
+
+    const char *init_bare[] = { "git", "init", "--bare", NULL };
+    CHECK(run_git_cmd(bare, init_bare));
+    CHECK(mcode_git_init_repo(local, err, sizeof err));
+
+    const char *set_branch[] = { "git", "checkout", "-B", "main", NULL };
+    const char *cfg_name[] = { "git", "config", "user.name", "Mcode Test", NULL };
+    const char *cfg_mail[] = { "git", "config", "user.email", "test@mcode.local", NULL };
+    const char *cfg_rebase[] = { "git", "config", "pull.rebase", "false", NULL };
+    const char *add_origin[] = { "git", "remote", "add", "origin", bare, NULL };
+    CHECK(run_git_cmd(local, set_branch));
+    CHECK(run_git_cmd(local, cfg_name));
+    CHECK(run_git_cmd(local, cfg_mail));
+    CHECK(run_git_cmd(local, cfg_rebase));
+    CHECK(run_git_cmd(local, add_origin));
+
+    CHECK(mcode_file_write(local, "README.md", "v1\n", 3, err, sizeof err));
+    CHECK(mcode_git_commit_all(local, "initial", err, sizeof err));
+
+    bool ok = false;
+    char msg[256] = "";
+
+    /* 1. Publish branch */
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_PUBLISH, local, "origin", false),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Published branch main to origin.");
+
+    /* 2. Sync when already up to date */
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_SYNC, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Already up to date.");
+
+    /* 3. Sync when 1 commit ahead -> reports pushed commit */
+    CHECK(mcode_file_write(local, "a.txt", "one\n", 4, err, sizeof err));
+    CHECK(mcode_git_commit_all(local, "local commit 1", err, sizeof err));
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_SYNC, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Pushed 1 commit to origin/main.");
+
+    /* Clone peer to simulate remote updates */
+    const char *clone_peer[] = { "git", "clone", bare, peer, NULL };
+    CHECK(run_git_cmd(bare, clone_peer));
+    CHECK(run_git_cmd(peer, cfg_name));
+    CHECK(run_git_cmd(peer, cfg_mail));
+    const char *peer_co[] = { "git", "checkout", "main", NULL };
+    CHECK(run_git_cmd(peer, peer_co));
+
+    /* 4. Remote gets 2 commits -> Sync pulls and reports updated count */
+    CHECK(mcode_file_write(peer, "r1.txt", "remote 1\n", 9, err, sizeof err));
+    CHECK(mcode_git_commit_all(peer, "remote 1", err, sizeof err));
+    CHECK(mcode_file_write(peer, "r2.txt", "remote 2\n", 9, err, sizeof err));
+    CHECK(mcode_git_commit_all(peer, "remote 2", err, sizeof err));
+    const char *peer_push[] = { "git", "push", "origin", "main", NULL };
+    CHECK(run_git_cmd(peer, peer_push));
+
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_SYNC, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Updated: pulled 2 commits from origin/main.");
+
+    /* 5. Diverged (1 remote commit + 1 local commit) -> Sync reports pulled and pushed */
+    CHECK(mcode_file_write(peer, "r3.txt", "remote 3\n", 9, err, sizeof err));
+    CHECK(mcode_git_commit_all(peer, "remote 3", err, sizeof err));
+    CHECK(run_git_cmd(peer, peer_push));
+
+    CHECK(mcode_file_write(local, "l2.txt", "local 2\n", 8, err, sizeof err));
+    CHECK(mcode_git_commit_all(local, "local 2", err, sizeof err));
+
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_SYNC, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Synced: pulled 1 commit and pushed 2 commits.");
+
+    /* 6. Fetch + Pull + Push specific messages */
+    const char *peer_pull[] = { "git", "pull", "--no-edit", NULL };
+    CHECK(run_git_cmd(peer, peer_pull));
+    CHECK(mcode_file_write(peer, "r4.txt", "remote 4\n", 9, err, sizeof err));
+    CHECK(mcode_git_commit_all(peer, "remote 4", err, sizeof err));
+    CHECK(run_git_cmd(peer, peer_push));
+
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_FETCH, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Fetched: 1 commit to pull from origin/main.");
+
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_PULL, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Updated: pulled 1 commit from origin/main.");
+
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_PULL, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Already up to date.");
+
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_FETCH, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Fetched: already up to date.");
+
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_PUSH, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Already up to date.");
+
+    CHECK(mcode_file_write(local, "l3.txt", "local 3\n", 8, err, sizeof err));
+    CHECK(mcode_git_commit_all(local, "local 3", err, sizeof err));
+    CHECK(mcode_file_write(local, "l4.txt", "local 4\n", 8, err, sizeof err));
+    CHECK(mcode_git_commit_all(local, "local 4", err, sizeof err));
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_PUSH, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(ok);
+    CHECK_STR(msg, "Pushed 2 commits to origin/main.");
+
+    /* 7. Broken remote -> failure reports error */
+    const char *break_rem[] = { "git", "remote", "set-url", "origin", "/nonexistent/mcode-missing-remote", NULL };
+    CHECK(run_git_cmd(local, break_rem));
+    CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_SYNC, local, "origin", true),
+                             &ok, msg, sizeof msg));
+    CHECK(!ok && msg[0] != '\0');
+}
+
 int main(void) {
     test_agent_parsers();
     test_prior_context_after_fork_and_rewind();
@@ -1108,6 +1263,7 @@ int main(void) {
     test_store_pagination_lazy_fts_and_usage();
     test_files_crud_and_search();
     test_git_workflows();
+    test_git_sync_op_messages();
     test_default_projects_dir();
     test_proc_kill_and_capture();
     test_image_cache_eviction();

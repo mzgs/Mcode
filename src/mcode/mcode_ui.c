@@ -2349,11 +2349,19 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                 mcode_ui_refresh_workspace_git(app);
             }
             if (ui) {
+                char toast_buf[256] = "";
                 const char *toast = msg;
-                if (ok && was_commit_followup) {
-                    if (kind == MCODE_GIT_OP_SYNC) toast = "Committed and synced.";
-                    else if (kind == MCODE_GIT_OP_PUBLISH) toast = "Committed and published branch.";
-                    else toast = "Committed and pushed.";
+                if (was_commit_followup) {
+                    if (msg[0]) {
+                        snprintf(toast_buf, sizeof toast_buf, "Committed \xe2\x80\x94 %s", msg);
+                        toast = toast_buf;
+                    } else if (ok) {
+                        if (kind == MCODE_GIT_OP_SYNC) toast = "Committed and synced.";
+                        else if (kind == MCODE_GIT_OP_PUBLISH) toast = "Committed and published branch.";
+                        else toast = "Committed and pushed.";
+                    } else {
+                        toast = "Committed \xe2\x80\x94 Git operation failed.";
+                    }
                 } else if (!toast[0]) {
                     toast = ok ? "Git operation completed." : "Git operation failed.";
                 }

@@ -144,6 +144,9 @@ typedef struct {
     bool env_accent_override;
     bool env_screenshot_mode;
     uint64_t focus_generation;
+    char last_notify_message[256];
+    cui_tone last_notify_tone;
+    uint64_t last_notify_seq;
 #ifdef __APPLE__
     int pending_action;
     cui_key pending_edit_key;
