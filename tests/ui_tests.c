@@ -1427,10 +1427,56 @@ int main(int argc, char **argv) {
                 CHECK(found_steer_block);
             }
 
+            /* Interactive Settings -> General toggle: Keep-awake while agents run */
+            CHECK(!h.chrome.settings.mcode.keep_awake_while_running);
+            CHECK(!app_platform_is_keep_awake_active());
+            h.chrome.settings_open = true;
+            h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+            step_frames(&h, 3);
+            {
+                cui_id dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+                cui_push_id_int(h.ui, (int)dlg_id);
+                cui_rect ka_r = cui_get_rect(
+                    h.ui, cui_make_id(h.ui, "Keep-awake while agents run") ^ 0x5D17C002u);
+                cui_pop_id(h.ui);
+                CHECK(ka_r.w > 100.0f && ka_r.h >= 20.0f);
+                if (ka_r.w > 100.0f && ka_r.h >= 20.0f) {
+                    click_rect_center(&h, ka_r);
+                    step_frames(&h, 2);
+                    CHECK(h.chrome.settings.mcode.keep_awake_while_running);
+                    CHECK(app_platform_is_keep_awake_active());
+
+                    /* Verify persisted to settings.json */
+                    app_settings saved_ka;
+                    memset(&saved_ka, 0, sizeof saved_ka);
+                    CHECK(app_settings_load(&saved_ka, settings_path));
+                    CHECK(saved_ka.mcode.keep_awake_while_running);
+
+                    /* Toggling off while agent is running releases keep-awake immediately */
+                    click_rect_center(&h, ka_r);
+                    step_frames(&h, 2);
+                    CHECK(!h.chrome.settings.mcode.keep_awake_while_running);
+                    CHECK(!app_platform_is_keep_awake_active());
+
+                    /* Toggle back on so we can verify stopping the agent releases keep-awake */
+                    click_rect_center(&h, ka_r);
+                    step_frames(&h, 2);
+                    CHECK(h.chrome.settings.mcode.keep_awake_while_running);
+                    CHECK(app_platform_is_keep_awake_active());
+                }
+            }
+            h.chrome.settings_open = false;
+            step_frames(&h, 2);
+
             if (bt->active_run) {
                 mcode_agent_destroy(bt->active_run);
                 bt->active_run = NULL;
             }
+            step_frames(&h, 2);
+            CHECK(h.chrome.settings.mcode.keep_awake_while_running);
+            CHECK(!app_platform_is_keep_awake_active());
+            h.chrome.settings.mcode.keep_awake_while_running = false;
+            (void)app_settings_save(&h.chrome.settings, settings_path);
         }
         snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
                  "%s", prev_claude_bin);

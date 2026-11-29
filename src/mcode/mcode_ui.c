@@ -1961,6 +1961,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
 
 void mcode_app_shutdown(mcode_app *app) {
     if (!app) return;
+    app_platform_set_keep_awake(false, NULL);
     if (app->chrome) app_chrome_set_close_guard(app->chrome, NULL, NULL);
 
     /* Flush the native window close immediately so the window vanishes on screen
@@ -3194,6 +3195,19 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
            (app->chrome && (app->chrome->settings_open || app->chrome->palette_open));
 }
 
+static void sync_keep_awake(const mcode_app *app) {
+    bool want = false;
+    if (app && app->chrome && app->chrome->settings.mcode.keep_awake_while_running) {
+        for (int i = 0; i < app->store.thread_count; ++i) {
+            if (app->store.threads[i].active_run) {
+                want = true;
+                break;
+            }
+        }
+    }
+    app_platform_set_keep_awake(want, want ? "Mcode agent turn running" : NULL);
+}
+
 void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     if (!app || !ui) return;
     mcode_ui_images_begin_frame(app, ui);
@@ -3256,6 +3270,7 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     }
 
     mcode_ui_draw_dialogs(app, ui);
+    sync_keep_awake(app);
 }
 
 /* ---- Actions & Command Palette ---- */

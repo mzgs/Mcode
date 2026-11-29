@@ -461,7 +461,100 @@ void app_platform_flush_window_close(void) {
 #endif
 }
 
+static bool g_keep_awake_active = false;
+static pid_t g_inhibit_pid = -1;
+static int g_inhibit_fd = -1;
+
+/* shortcut: uses systemd-inhibit via stdin pipe; upgrade to D-Bus portal Inhibit for non-systemd Linux. */
+void app_platform_set_keep_awake(bool active, const char *reason) {
+    if (active == g_keep_awake_active) return;
+    if (!active) {
+        if (g_inhibit_fd >= 0) {
+            close(g_inhibit_fd);
+            g_inhibit_fd = -1;
+        }
+        if (g_inhibit_pid > 0) {
+            bool reaped = false;
+            for (int i = 0; i < 6; ++i) {
+                int st = 0;
+                pid_t w = waitpid(g_inhibit_pid, &st, WNOHANG);
+                if (w == g_inhibit_pid || (w < 0 && errno != EINTR)) {
+                    reaped = true;
+                    break;
+                }
+                if (i == 2) (void)kill(g_inhibit_pid, SIGTERM);
+                struct timespec ts = { 0, 10000000L };
+                (void)nanosleep(&ts, NULL);
+            }
+            if (!reaped) {
+                (void)kill(g_inhibit_pid, SIGKILL);
+                int st = 0;
+                while (waitpid(g_inhibit_pid, &st, 0) < 0 && errno == EINTR) {}
+            }
+            g_inhibit_pid = -1;
+        }
+        g_keep_awake_active = false;
+        return;
+    }
+
+    int pipefd[2] = { -1, -1 };
+    if (pipe(pipefd) != 0) return;
+    (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+
+    char why_arg[160];
+    snprintf(why_arg, sizeof why_arg, "--why=%s",
+             (reason && reason[0]) ? reason : "Agent running");
+    for (char *p = why_arg; *p; ++p) {
+        if (*p == '\r' || *p == '\n') *p = ' ';
+    }
+
+    long limit = sysconf(_SC_OPEN_MAX);
+    int max_fd = limit < STDERR_FILENO + 1 ? 256 : (limit > 4096 ? 4096 : (int)limit);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return;
+    }
+    if (pid == 0) {
+        close(pipefd[1]);
+        if (pipefd[0] != STDIN_FILENO) {
+            (void)dup2(pipefd[0], STDIN_FILENO);
+            close(pipefd[0]);
+        } else {
+            (void)fcntl(STDIN_FILENO, F_SETFD, 0);
+        }
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        for (int fd = STDERR_FILENO + 1; fd < max_fd; ++fd) {
+            close(fd);
+        }
+        char *argv[] = {
+            "systemd-inhibit", "--what=idle:sleep", "--who=" APP_NAME,
+            why_arg, "--mode=block", "cat", NULL
+        };
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    close(pipefd[0]);
+    g_inhibit_fd = pipefd[1];
+    g_inhibit_pid = pid;
+    g_keep_awake_active = true;
+}
+
+bool app_platform_is_keep_awake_active(void) {
+    return g_keep_awake_active;
+}
+
 void app_platform_shutdown(void) {
+    app_platform_set_keep_awake(false, NULL);
     memset(&g_x11_hooks, 0, sizeof g_x11_hooks);
     g_x11_has_hooks = false;
 #ifdef APP_HAVE_X11

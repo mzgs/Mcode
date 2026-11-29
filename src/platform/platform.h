@@ -43,6 +43,10 @@ int app_clipboard_get_file_paths(char (*out_paths)[4096], int max_paths);
 /* Fire a native OS desktop notification and/or subtle alert sound (non-blocking). */
 void app_notify_os(const char *title, const char *body, bool play_sound);
 
+/* Prevent or allow OS idle system sleep (idempotent, main thread only). */
+void app_platform_set_keep_awake(bool active, const char *reason);
+bool app_platform_is_keep_awake_active(void);
+
 /* Native window helpers (backend is cui_app_backend(NULL)). */
 bool app_window_is_normal(void *native_window, const char *backend);
 bool app_window_get_pos(void *native_window, const char *backend, int *x, int *y);

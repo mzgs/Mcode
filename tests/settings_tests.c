@@ -3,6 +3,7 @@
 #endif
 
 #include "settings.h"
+#include "platform.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,6 +57,7 @@ int main(void) {
     s.mcode.auto_approve_permissions = true;
     s.mcode.notify_when_unfocused = true;
     s.mcode.notify_sound = false;
+    s.mcode.keep_awake_while_running = true;
     snprintf(s.mcode.claude_bin, sizeof s.mcode.claude_bin, "/usr/local/bin/claude");
     snprintf(s.mcode.default_claude_model, sizeof s.mcode.default_claude_model, "claude-opus-4-6");
     snprintf(s.mcode.default_codex_model, sizeof s.mcode.default_codex_model, "gpt-5.4");
@@ -92,6 +94,7 @@ int main(void) {
     CHECK(loaded.mcode.auto_approve_permissions);
     CHECK(loaded.mcode.notify_when_unfocused);
     CHECK(!loaded.mcode.notify_sound);
+    CHECK(loaded.mcode.keep_awake_while_running);
     CHECK_STR(loaded.mcode.claude_bin, "/usr/local/bin/claude");
     CHECK_STR(loaded.mcode.default_claude_model, "claude-opus-4-6");
     CHECK_STR(loaded.mcode.default_codex_model, "gpt-5.4");
@@ -226,6 +229,7 @@ int main(void) {
         memset(&def_load, 0, sizeof def_load);
         CHECK(app_settings_load(&def_load, NULL));
         CHECK(def_load.mcode.default_agent == APP_AGENT_AGY);
+        CHECK(!def_load.mcode.keep_awake_while_running);
         CHECK(def_load.appearance.theme_mode == APP_THEME_NORD);
 
 #ifdef _WIN32
@@ -238,6 +242,17 @@ int main(void) {
         (void)rmdir(expected_dir);
         (void)rmdir(fake_home);
     }
+
+    /* Platform keep-awake toggle is idempotent and cleanly released */
+    CHECK(!app_platform_is_keep_awake_active());
+    app_platform_set_keep_awake(true, "settings_tests keep-awake check");
+    CHECK(app_platform_is_keep_awake_active());
+    app_platform_set_keep_awake(true, "settings_tests keep-awake check");
+    CHECK(app_platform_is_keep_awake_active());
+    app_platform_set_keep_awake(false, NULL);
+    CHECK(!app_platform_is_keep_awake_active());
+    app_platform_set_keep_awake(false, NULL);
+    CHECK(!app_platform_is_keep_awake_active());
 
     if (g_failures > 0) {
         fprintf(stderr, "settings_tests: %d failure(s)\n", g_failures);

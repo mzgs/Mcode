@@ -435,7 +435,37 @@ void app_platform_flush_window_close(void) {
     }
 }
 
+static id<NSObject> g_keep_awake_activity = nil;
+
+void app_platform_set_keep_awake(bool active, const char *reason) {
+    @autoreleasepool {
+        if (active) {
+            if (g_keep_awake_activity) return;
+            NSString *nsReason = (reason && reason[0])
+                ? [NSString stringWithUTF8String:reason]
+                : nil;
+            if (!nsReason.length) nsReason = @"Agent running in " @APP_NAME;
+            NSActivityOptions opts =
+                NSActivityUserInitiated &
+                ~(NSActivitySuddenTerminationDisabled |
+                  NSActivityAutomaticTerminationDisabled);
+            g_keep_awake_activity = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:opts
+                                  reason:nsReason];
+        } else {
+            if (!g_keep_awake_activity) return;
+            [[NSProcessInfo processInfo] endActivity:g_keep_awake_activity];
+            g_keep_awake_activity = nil;
+        }
+    }
+}
+
+bool app_platform_is_keep_awake_active(void) {
+    return g_keep_awake_activity != nil;
+}
+
 void app_platform_shutdown(void) {
+    app_platform_set_keep_awake(false, NULL);
     @autoreleasepool {
         if (g_window_observer) {
             [g_window_observer detach];

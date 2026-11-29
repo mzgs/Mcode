@@ -475,7 +475,27 @@ void app_window_titlebar_double_click(void *native_window, const char *backend) 
 void app_platform_flush_window_close(void) {
 }
 
+static bool g_keep_awake_active = false;
+
+void app_platform_set_keep_awake(bool active, const char *reason) {
+    (void)reason;
+    if (active == g_keep_awake_active) return;
+    if (active) {
+        if (SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) != 0) {
+            g_keep_awake_active = true;
+        }
+    } else {
+        (void)SetThreadExecutionState(ES_CONTINUOUS);
+        g_keep_awake_active = false;
+    }
+}
+
+bool app_platform_is_keep_awake_active(void) {
+    return g_keep_awake_active;
+}
+
 void app_platform_shutdown(void) {
+    app_platform_set_keep_awake(false, NULL);
     if (g_hook_hwnd && IsWindow(g_hook_hwnd) && g_prev_wndproc) {
         SetWindowLongPtrW(g_hook_hwnd, GWLP_WNDPROC, (LONG_PTR)g_prev_wndproc);
     }

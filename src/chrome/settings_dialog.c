@@ -67,6 +67,13 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
         }
     }
 
+    if (cui_switch(ui, "Keep-awake while agents run",
+                   &chrome->settings.mcode.keep_awake_while_running,
+                   .description = "Prevent the system from sleeping while an agent is running")) {
+        cui_request_redraw(ui);
+        changed = true;
+    }
+
     static const char *const busy_submit_labels[APP_BUSY_SUBMIT_COUNT] = {
         "Queue", "Steer"
     };

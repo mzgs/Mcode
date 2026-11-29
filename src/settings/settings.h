@@ -84,6 +84,7 @@ typedef struct {
         bool auto_approve_permissions;
         bool notify_when_unfocused;
         bool notify_sound;
+        bool keep_awake_while_running;
         char claude_bin[APP_CLI_PATH_MAX];
         char codex_bin[APP_CLI_PATH_MAX];
         char agy_bin[APP_CLI_PATH_MAX];
