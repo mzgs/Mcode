@@ -945,31 +945,12 @@ static void draw_image_lightbox_dialog(mcode_app *app, cui_ctx *ui) {
                              .height = CUI_PX(viewer_h),
                              .checkerboard = true);
             cui_pop_id(ui);
-            cui_muted(ui, "Scroll to zoom, drag to pan, double-click to toggle 100%.");
         } else {
             cui_column(ui, .width = CUI_FILL, .height = CUI_PX(220),
                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
                        .gap = 8) {
                 cui_icon(ui, CUI_ICON_IMAGE, 28, CUI_COLOR_TEXT_MUTED);
                 cui_muted(ui, "Image could not be loaded.");
-            }
-        }
-
-        cui_dialog_footer(ui) {
-            if (img && app->image_lightbox_view.zoom > 0.0f) {
-                if (cui_button(ui, "Fit", .variant = CUI_BUTTON_GHOST,
-                               .icon = CUI_ICON_MAXIMIZE_2)) {
-                    memset(&app->image_lightbox_view, 0, sizeof app->image_lightbox_view);
-                }
-            }
-            if (app->image_lightbox_path[0]) {
-                if (cui_button(ui, "Open Externally", .variant = CUI_BUTTON_SECONDARY,
-                               .icon = CUI_ICON_EXTERNAL_LINK)) {
-                    cui_app_open_url(app->image_lightbox_path);
-                }
-            }
-            if (cui_button(ui, "Close", .variant = CUI_BUTTON_PRIMARY)) {
-                app->image_lightbox_open = false;
             }
         }
     }

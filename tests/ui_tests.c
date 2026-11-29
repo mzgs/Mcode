@@ -1634,14 +1634,44 @@ int main(int argc, char **argv) {
             CHECK(!h.mcode.file_ctx_open);
             CHECK(!h.mcode.image_lightbox_open);
 
-            /* Re-open image context menu and click Preview Image -> opens lightbox */
+            /* Re-open image context menu and click Preview Image -> opens lightbox without bottom hint/footer */
             right_click_point(&h, img_r.x + img_r.w * 0.5f, img_r.y + img_r.h * 0.5f);
             CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_is_image);
             ctx_prev_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-preview"));
             click_rect_center(&h, ctx_prev_r);
             CHECK(!h.mcode.file_ctx_open);
             CHECK(h.mcode.image_lightbox_open);
-            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 12);
+            {
+                const char *lb_title = h.mcode.image_lightbox_title[0]
+                    ? h.mcode.image_lightbox_title : "Image Preview";
+                cui_push_id(h.ui, "image-lightbox-modal");
+                cui_id dlg_id = cui_make_id(h.ui, lb_title) ^ 0xD1A106u;
+                cui_rect panel_r = cui_get_rect(h.ui, dlg_id ^ 0x9A4Eu);
+                cui_push_id_int(h.ui, (int)dlg_id);
+                cui_rect close_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Close"));
+                cui_rect open_ext_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Open Externally"));
+                cui_push_id(h.ui, h.mcode.image_lightbox_path);
+                cui_rect viewer_r = cui_get_rect(h.ui, cui_make_id(h.ui, "img-lightbox-viewer"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(panel_r.w > 300.0f && viewer_r.w > 300.0f && viewer_r.h >= 220.0f);
+                CHECK(close_btn_r.w == 0.0f && open_ext_r.w == 0.0f);
+                /* Viewer sits directly above the dialog's 24px bottom padding (no bottom hint or footer) */
+                float bottom_margin = (panel_r.y + panel_r.h) - (viewer_r.y + viewer_r.h);
+                CHECK(bottom_margin >= 20.0f && bottom_margin <= 30.0f);
+            }
+            save_screenshot(&h, "26_image_lightbox_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 4);
+            save_screenshot(&h, "27_image_lightbox_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            /* Clicking outside the dialog panel dismisses the lightbox */
+            cui_rect scrim_click = { 8.0f, 8.0f, 8.0f, 8.0f };
+            click_rect_center(&h, scrim_click);
+            step_frames(&h, 4);
             CHECK(!h.mcode.image_lightbox_open);
 
             /* 16h. External file link (outside workspace): no Copy Relative Path, Open / Edit works */
