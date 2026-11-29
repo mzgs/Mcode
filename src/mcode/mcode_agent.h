@@ -271,6 +271,11 @@ bool mcode_command_is_benign_probe_exit(const char *cmd, const char *output, int
 bool mcode_tool_is_benign_probe_failure(const char *tool_name, const char *input,
                                         const char *output, int exit_code);
 
+/* Format a bounded prior-conversation preamble when continuing a thread without
+ * a provider session_id (e.g., after fork or rewind). Returns true if non-empty. */
+bool mcode_agent_format_prior_context(const mcode_thread *thread, size_t max_bytes,
+                                      mcode_str *out);
+
 /* Exposed for unit tests: feed a single output line through a provider's parser
  * directly into a thread & turn (without spawning a subprocess). */
 void mcode_agent_parse_line_for_test(app_agent_kind agent, mcode_thread *thread,

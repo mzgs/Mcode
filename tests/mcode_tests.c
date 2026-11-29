@@ -733,6 +733,7 @@ static void test_git_workflows(void) {
     (void)mcode_proc_run_capture(cfg_name, repo, true, &rc, NULL, NULL);
     (void)mcode_proc_run_capture(cfg_mail, repo, true, &rc, NULL, NULL);
 
+    CHECK(mcode_file_write(repo, ".gitignore", "ignored.log\n", 12, err, sizeof err));
     CHECK(mcode_file_write(repo, "a.txt", "hello\n", 6, err, sizeof err));
     CHECK(mcode_git_commit_all(repo, "initial commit", err, sizeof err));
 
@@ -745,11 +746,43 @@ static void test_git_workflows(void) {
     }
     CHECK(bcnt >= 2 && found_feat);
 
+    /* Turn checkpoint captures tracked + non-ignored untracked files, survives git gc,
+     * removes post-checkpoint agent-created files on restore, and preserves .gitignored files. */
+    CHECK(mcode_file_write(repo, "ignored.log", "keep-ignored\n", 13, err, sizeof err));
+    CHECK(mcode_file_write(repo, "pre_untracked.txt", "keep-pre\n", 9, err, sizeof err));
     char tree_hash[64] = "";
     CHECK(mcode_git_capture_tree(repo, tree_hash, sizeof tree_hash) && strlen(tree_hash) >= 40);
+    {
+        const char *gc_argv[] = { "git", "gc", "--prune=now", NULL };
+        (void)mcode_proc_run_capture(gc_argv, repo, true, &rc, NULL, NULL);
+        CHECK(rc == 0);
+        const char *cat_argv[] = { "git", "cat-file", "-t", tree_hash, NULL };
+        char *cat_out = NULL;
+        CHECK(mcode_proc_run_capture(cat_argv, repo, true, &rc, &cat_out, NULL) && rc == 0 &&
+              cat_out && strstr(cat_out, "tree") != NULL);
+        free(cat_out);
+        /* Private checkpoint ref must not pollute branches list */
+        int bcnt_after = mcode_git_list_branches(repo, branches, 16);
+        for (int i = 0; i < bcnt_after; ++i) {
+            CHECK(strstr(branches[i].name, "mcode/checkpoints") == NULL);
+        }
+    }
     CHECK(mcode_file_write(repo, "a.txt", "mutated\n", 8, err, sizeof err));
+    CHECK(mcode_file_delete(repo, "pre_untracked.txt", err, sizeof err));
+    CHECK(mcode_file_write(repo, "agent_created.txt", "temp\n", 5, err, sizeof err));
+    CHECK(mcode_file_write(repo, "agent_dir/sub.txt", "nested\n", 7, err, sizeof err));
     CHECK(mcode_git_restore_tree(repo, tree_hash, err, sizeof err));
     check_file_eq(repo, "a.txt", "hello\n");
+    check_file_eq(repo, "pre_untracked.txt", "keep-pre\n");
+    check_file_eq(repo, "ignored.log", "keep-ignored\n");
+    {
+        int64_t sz = 0, ms = 0, mns = 0;
+        CHECK(!mcode_file_stat(repo, "agent_created.txt", &sz, &ms, &mns));
+        CHECK(!mcode_file_stat(repo, "agent_dir/sub.txt", &sz, &ms, &mns));
+        CHECK(mcode_file_stat(repo, "a.txt", &sz, &ms, &mns) && sz == 6);
+    }
+    CHECK(mcode_file_delete(repo, "pre_untracked.txt", err, sizeof err));
+    CHECK(mcode_file_delete(repo, "ignored.log", err, sizeof err));
 
     CHECK(mcode_file_write(repo, "a.txt", "changed\n", 8, err, sizeof err));
     CHECK(mcode_git_discard_file(repo, "a.txt", false, err, sizeof err));
@@ -960,8 +993,71 @@ static void test_image_attachments_and_store(void) {
     mcode_store_free(&s);
 }
 
+static void test_prior_context_after_fork_and_rewind(void) {
+    mcode_store s;
+    mcode_store_init(&s);
+    mcode_project *p = mcode_store_add_project(&s, "/tmp/prior-ctx-proj", "prior-ctx");
+    CHECK(p != NULL);
+    mcode_thread *t = mcode_store_add_thread(&s, p, "Auth refactor", APP_AGENT_CLAUDE,
+                                             "sonnet", false, "/tmp/prior-ctx-proj", "main");
+    CHECK(t != NULL);
+    snprintf(t->session_id, sizeof t->session_id, "sess_original_123");
+
+    mcode_turn *t1 = mcode_thread_add_turn(t, "Inspect auth.c for token bugs");
+    CHECK(t1 != NULL);
+    mcode_block *b1_tool = mcode_turn_add_block(t1, MCODE_BLOCK_TOOL);
+    snprintf(b1_tool->tool_name, sizeof b1_tool->tool_name, "Read");
+    snprintf(b1_tool->tool_detail, sizeof b1_tool->tool_detail, "src/auth.c");
+    mcode_block *b1_txt = mcode_turn_add_block(t1, MCODE_BLOCK_TEXT);
+    mcode_str_set(&b1_txt->text, "Found an expiry check bug in verify_token().");
+
+    mcode_turn *t2 = mcode_thread_add_turn(t, "Fix verify_token and add a test");
+    CHECK(t2 != NULL);
+    mcode_block *b2_steer = mcode_turn_add_block(t2, MCODE_BLOCK_STEER);
+    mcode_str_set(&b2_steer->text, "Also reject clock skew > 60s");
+    mcode_block *b2_txt = mcode_turn_add_block(t2, MCODE_BLOCK_TEXT);
+    mcode_str_set(&b2_txt->text, "Updated verify_token() and added unit tests.");
+
+    /* Fork resets session_id; prior context formatter preserves full transcript for new session. */
+    mcode_thread *forked = mcode_store_fork_thread(&s, t, -1, "Auth refactor (Fork)");
+    CHECK(forked != NULL && forked->session_id[0] == '\0' && forked->turn_count == 2);
+    mcode_str ctx;
+    mcode_str_init(&ctx);
+    CHECK(mcode_agent_format_prior_context(forked, 24576, &ctx));
+    const char *cs = mcode_str_cstr(&ctx);
+    CHECK(strstr(cs, "[Prior Conversation Context]") != NULL);
+    CHECK(strstr(cs, "Inspect auth.c for token bugs") != NULL);
+    CHECK(strstr(cs, "[Tool: Read src/auth.c]") != NULL);
+    CHECK(strstr(cs, "Found an expiry check bug") != NULL);
+    CHECK(strstr(cs, "Also reject clock skew > 60s") != NULL);
+    CHECK(strstr(cs, "Updated verify_token()") != NULL);
+
+    /* Tight budget keeps newest turns and notes omitted earlier turns. */
+    CHECK(mcode_agent_format_prior_context(forked, 420, &ctx));
+    cs = mcode_str_cstr(&ctx);
+    CHECK(strstr(cs, "[Earlier turns omitted]") != NULL);
+    CHECK(strstr(cs, "Updated verify_token()") != NULL);
+    CHECK(strstr(cs, "Inspect auth.c for token bugs") == NULL);
+
+    /* Rewind (truncate) keeps only remaining turns in context. */
+    CHECK(mcode_store_truncate_turns(forked, 1));
+    CHECK(forked->session_id[0] == '\0' && forked->turn_count == 1);
+    CHECK(mcode_agent_format_prior_context(forked, 24576, &ctx));
+    cs = mcode_str_cstr(&ctx);
+    CHECK(strstr(cs, "Inspect auth.c for token bugs") != NULL);
+    CHECK(strstr(cs, "Updated verify_token()") == NULL);
+
+    /* Empty thread produces no prior context. */
+    CHECK(mcode_store_truncate_turns(forked, 0));
+    CHECK(!mcode_agent_format_prior_context(forked, 24576, &ctx));
+
+    mcode_str_free(&ctx);
+    mcode_store_free(&s);
+}
+
 int main(void) {
     test_agent_parsers();
+    test_prior_context_after_fork_and_rewind();
     test_cli_updates_helpers();
     test_store_sqlite();
     test_store_pagination_lazy_fts_and_usage();

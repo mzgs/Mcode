@@ -254,6 +254,9 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
             }
         }
         cui_menu_separator(ui);
+        if (cui_menu_item(ui, "Rename Thread...", .icon = CUI_ICON_PENCIL)) {
+            mcode_ui_open_rename_thread(app, t);
+        }
         if (cui_menu_item(ui, "Fork Thread", .icon = CUI_ICON_COPY)) {
             mcode_ui_fork_thread(app, ui, tid_copy, -1);
             t = mcode_store_find_thread(&app->store, tid_copy);

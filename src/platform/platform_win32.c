@@ -251,8 +251,13 @@ static app_window_hooks g_window_hooks = { 0 };
 static LRESULT CALLBACK win32_window_hook_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     WNDPROC prev = g_prev_wndproc;
     app_window_hooks hooks = g_window_hooks;
-    if (msg == WM_CLOSE && hooks.on_closing) {
-        hooks.on_closing(hooks.user);
+    if (msg == WM_CLOSE) {
+        if (hooks.on_close_request && !hooks.on_close_request(hooks.user)) {
+            return 0;
+        }
+        if (hooks.on_closing) {
+            hooks.on_closing(hooks.user);
+        }
     } else if (msg == WM_EXITSIZEMOVE && hooks.on_moved) {
         hooks.on_moved(hooks.user);
     } else if (msg == WM_SETTINGCHANGE && lp &&

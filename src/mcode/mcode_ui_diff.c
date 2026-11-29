@@ -2184,6 +2184,7 @@ static cui_code_editor_result draw_code_editor_pane(mcode_app *app, cui_ctx *ui,
         mcode_ui_open_project_search(app, ui);
     }
     cui_push_id_int(ui, tab->id ? tab->id : 1);
+    cui_push_id_int(ui, tab->reload_gen);
     if (tab->pending_goto_line > 0) {
         cui_code_editor_goto(ui, id, tab->pending_goto_line, 1);
         tab->pending_goto_line = 0;
@@ -2196,6 +2197,7 @@ static cui_code_editor_result draw_code_editor_pane(mcode_app *app, cui_ctx *ui,
         cui_key_consume(ui, CUI_KEY_F);
         cui_request_redraw(ui);
     }
+    cui_pop_id(ui);
     cui_pop_id(ui);
     return er;
 }
@@ -2235,6 +2237,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                .bg = CUI_COLOR_BACKGROUND, .gap = 0) {
         /* Row 1: Multi-tab strip: [Chat]  |  scrollable [tab 1 ×] [tab 2 ×] ... */
         int close_tab_idx = -1;
+        int select_tab_idx = -1;
         cui_row(ui, .width = CUI_FILL, .height = CUI_PX(36),
                 .pad_left = 10, .pad_right = 8, .gap = 5, .align = CUI_ALIGN_CENTER) {
             /* Chat tab */
@@ -2308,7 +2311,9 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                                      .size = 12.0f,
                                      .color = is_act ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
                                      .nowrap = true);
-                            if (tab->kind == MCODE_TAB_FILE && tab->dirty) {
+                            if (tab->kind == MCODE_TAB_FILE && tab->disk_changed) {
+                                cui_icon(ui, CUI_ICON_TRIANGLE_ALERT, 11.0f, CUI_COLOR_WARNING);
+                            } else if (tab->kind == MCODE_TAB_FILE && tab->dirty) {
                                 cui_box(ui, .width = CUI_PX(6), .height = CUI_PX(6), .radius = 3.0f,
                                         .bg = CUI_COLOR_WARNING) {}
                             } else if (tab->kind == MCODE_TAB_DIFF) {
@@ -2320,7 +2325,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                             }
                             cui_card_end(ui);
                             cui_tooltip(ui, tab->rel_path);
-                            if (tclk) app->active_tab = ti;
+                            if (tclk) select_tab_idx = ti;
 
                             bool xhov = rect_contains(cui_get_rect(ui, cui_make_id(ui, "ws-tab-x")), cui_mouse_pos(ui));
                             if (draw_mini_icon_btn(ui, "ws-tab-x", CUI_ICON_X, 20.0f, 11.0f, 4.0f,
@@ -2333,6 +2338,12 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                 }
             }
 
+            if (select_tab_idx >= 0 && select_tab_idx < app->tab_count) {
+                app->active_tab = select_tab_idx;
+                if (app->tabs[select_tab_idx].kind == MCODE_TAB_FILE) {
+                    mcode_ui_sync_open_file_tabs(app, NULL);
+                }
+            }
             if (close_tab_idx >= 0) {
                 mcode_ui_request_close_tab(app, close_tab_idx);
             }
@@ -2607,24 +2618,75 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                     }
                 }
             } else {
-                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 8, .gap = 6) {
-                    if (cur->truncated) {
-                        char sz_buf[32], msg[160];
-                        mcode_ui_format_file_size(cur->file_size, sz_buf, sizeof sz_buf);
-                        snprintf(msg, sizeof msg, "Showing first 512 KB of %s (read-only).", sz_buf);
-                        cui_alert(ui, msg, .tone = CUI_TONE_INFO);
+                if (cur->disk_changed) {
+                    bool do_reload = false;
+                    bool do_overwrite = false;
+                    bool do_close = false;
+                    bool is_deleted = cur->disk_deleted;
+                    cui_push_id(ui, "file-disk-conflict");
+                    cui_row(ui, .id = "file-disk-conflict-banner", .width = CUI_FILL,
+                            .pad_x = 12, .pad_y = 6, .gap = 8,
+                            .bg = CUI_COLOR_SURFACE, .align = CUI_ALIGN_CENTER) {
+                        cui_icon(ui, CUI_ICON_TRIANGLE_ALERT, 14, CUI_COLOR_WARNING);
+                        cui_text(ui,
+                                 is_deleted
+                                     ? "This file was deleted on disk."
+                                     : "File changed on disk by an agent or external tool.",
+                                 .font = CUI_FONT_MEDIUM, .size = 12.5f,
+                                 .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL, .nowrap = true);
+                        if (is_deleted) {
+                            if (cui_button(ui, "Close Tab", .variant = CUI_BUTTON_SECONDARY,
+                                           .size = CUI_SIZE_SM)) {
+                                do_close = true;
+                            }
+                        } else {
+                            if (cui_button(ui, "Reload from Disk", .variant = CUI_BUTTON_SECONDARY,
+                                           .size = CUI_SIZE_SM, .icon = CUI_ICON_REFRESH_CW)) {
+                                do_reload = true;
+                            }
+                        }
+                        if (!cur->truncated &&
+                            cui_button(ui, is_deleted ? "Save to Recreate" : "Overwrite",
+                                       .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM,
+                                       .icon = CUI_ICON_SAVE)) {
+                            do_overwrite = true;
+                        }
                     }
-                    cui_code_editor_result er = draw_code_editor_pane(
-                        app, ui, cur, "mcode-file-editor",
-                        mcode_lang_from_path(cur->rel_path), cur->truncated, 12.5f);
-                    if (er.changed && !cur->truncated) cur->dirty = true;
-                    if (!cur->truncated && cur->text &&
-                        ((size_t)er.length + 16384 >= cur->buf_cap || er.refused) &&
-                        cur->buf_cap < 4 * 1024 * 1024) {
-                        size_t ncap = cur->buf_cap * 2;
-                        char *grown = realloc(cur->text, ncap);
-                        if (grown) { cur->text = grown; cur->buf_cap = ncap; }
+                    cui_pop_id(ui);
+                    cui_separator(ui);
+                    if (do_close) {
+                        mcode_ui_close_inspector_tab(app, app->active_tab);
+                    } else if (do_reload) {
+                        mcode_ui_reload_inspector_tab(app, ui, app->active_tab);
+                    } else if (do_overwrite) {
+                        mcode_ui_save_inspector_tab_ex(app, ui, app->active_tab, true);
                     }
+                    cur = (app->active_tab >= 0 && app->active_tab < app->tab_count &&
+                           app->tabs[app->active_tab].kind == MCODE_TAB_FILE)
+                        ? &app->tabs[app->active_tab] : NULL;
+                }
+                if (cur && !cur->is_binary) {
+                    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 8, .gap = 6) {
+                        if (cur->truncated) {
+                            char sz_buf[32], msg[160];
+                            mcode_ui_format_file_size(cur->file_size, sz_buf, sizeof sz_buf);
+                            snprintf(msg, sizeof msg, "Showing first 512 KB of %s (read-only).", sz_buf);
+                            cui_alert(ui, msg, .tone = CUI_TONE_INFO);
+                        }
+                        cui_code_editor_result er = draw_code_editor_pane(
+                            app, ui, cur, "mcode-file-editor",
+                            mcode_lang_from_path(cur->rel_path), cur->truncated, 12.5f);
+                        if (er.changed && !cur->truncated) cur->dirty = true;
+                        if (!cur->truncated && cur->text &&
+                            ((size_t)er.length + 16384 >= cur->buf_cap || er.refused) &&
+                            cur->buf_cap < 4 * 1024 * 1024) {
+                            size_t ncap = cur->buf_cap * 2;
+                            char *grown = realloc(cur->text, ncap);
+                            if (grown) { cur->text = grown; cur->buf_cap = ncap; }
+                        }
+                    }
+                } else if (!cur) {
+                    mcode_ui_draw_chat(app, ui, thread);
                 }
             }
         } else if (cur->kind == MCODE_TAB_COMMIT) {

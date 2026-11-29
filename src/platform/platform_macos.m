@@ -187,9 +187,58 @@ static BOOL macos_content_view_cannot_move_window(id self, SEL _cmd) {
     return NO;
 }
 
+@interface AppCloseDelegateProxy : NSObject <NSWindowDelegate, NSApplicationDelegate>
+@property(nonatomic, weak) id target;
+@property(nonatomic, assign) bool (*onCloseRequest)(void *user);
+@property(nonatomic, assign) void *user;
+@end
+
+@implementation AppCloseDelegateProxy
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    if (self.onCloseRequest && !self.onCloseRequest(self.user)) {
+        return NO;
+    }
+    if ([self.target respondsToSelector:@selector(windowShouldClose:)]) {
+        return [(id<NSWindowDelegate>)self.target windowShouldClose:sender];
+    }
+    return YES;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    if (self.onCloseRequest && !self.onCloseRequest(self.user)) {
+        return NSTerminateCancel;
+    }
+    if ([self.target respondsToSelector:@selector(applicationShouldTerminate:)]) {
+        return [(id<NSApplicationDelegate>)self.target applicationShouldTerminate:sender];
+    }
+    return NSTerminateNow;
+}
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if (aSelector == @selector(windowShouldClose:) ||
+        aSelector == @selector(applicationShouldTerminate:)) {
+        return YES;
+    }
+    return [super respondsToSelector:aSelector] || [self.target respondsToSelector:aSelector];
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    if ([self.target respondsToSelector:aSelector]) {
+        return self.target;
+    }
+    return [super forwardingTargetForSelector:aSelector];
+}
+@end
+
 @interface AppWindowObserver : NSObject
 @property(nonatomic, assign) app_window_hooks hooks;
 @property(nonatomic, assign) bool observingAppearance;
+@property(nonatomic, weak) NSWindow *observedWindow;
+@property(nonatomic, weak) id origWinDelegate;
+@property(nonatomic, weak) id origAppDelegate;
+@property(nonatomic, strong) AppCloseDelegateProxy *winProxy;
+@property(nonatomic, strong) AppCloseDelegateProxy *appProxy;
+@property(nonatomic, assign) bool installedAppProxy;
 - (void)detach;
 - (void)windowDidMove:(NSNotification *)note;
 - (void)windowDidResize:(NSNotification *)note;
@@ -201,6 +250,26 @@ static BOOL macos_content_view_cannot_move_window(id self, SEL _cmd) {
 
 @implementation AppWindowObserver
 - (void)detach {
+    NSWindow *win = self.observedWindow;
+    if (win && self.winProxy && win.delegate == (id)self.winProxy) {
+        win.delegate = self.origWinDelegate;
+    }
+    if (self.installedAppProxy && NSApp && self.appProxy && NSApp.delegate == (id)self.appProxy) {
+        NSApp.delegate = self.origAppDelegate;
+    }
+    self.winProxy.onCloseRequest = NULL;
+    self.winProxy.user = NULL;
+    self.winProxy.target = nil;
+    self.winProxy = nil;
+    self.appProxy.onCloseRequest = NULL;
+    self.appProxy.user = NULL;
+    self.appProxy.target = nil;
+    self.appProxy = nil;
+    self.observedWindow = nil;
+    self.origWinDelegate = nil;
+    self.origAppDelegate = nil;
+    self.installedAppProxy = false;
+
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     if (self.observingAppearance && NSApp) {
         [NSApp removeObserver:self
@@ -307,6 +376,28 @@ void app_window_set_hooks(void *native_window, const char *backend, const app_wi
         NSWindow *win = (__bridge NSWindow *)native_window;
         AppWindowObserver *obs = [[AppWindowObserver alloc] init];
         obs.hooks = *hooks;
+        obs.observedWindow = win;
+
+        if (hooks->on_close_request) {
+            AppCloseDelegateProxy *wp = [[AppCloseDelegateProxy alloc] init];
+            wp.target = win.delegate;
+            wp.onCloseRequest = hooks->on_close_request;
+            wp.user = hooks->user;
+            obs.origWinDelegate = win.delegate;
+            obs.winProxy = wp;
+            win.delegate = wp;
+
+            if (NSApp) {
+                AppCloseDelegateProxy *ap = [[AppCloseDelegateProxy alloc] init];
+                ap.target = NSApp.delegate;
+                ap.onCloseRequest = hooks->on_close_request;
+                ap.user = hooks->user;
+                obs.origAppDelegate = NSApp.delegate;
+                obs.appProxy = ap;
+                obs.installedAppProxy = true;
+                NSApp.delegate = ap;
+            }
+        }
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserver:obs selector:@selector(windowDidMove:)

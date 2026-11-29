@@ -64,6 +64,7 @@ void app_platform_shutdown(void);
 typedef struct {
     void *user;
     void (*on_moved)(void *user);
+    bool (*on_close_request)(void *user); /* Return false to veto window close / quit */
     void (*on_closing)(void *user);
     void (*on_theme_changed)(void *user);
     void (*on_focused)(void *user);

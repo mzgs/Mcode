@@ -14,6 +14,7 @@ typedef struct {
     void (*on_action)(int action_index, void *user);
     void (*on_edit_key)(cui_key key, void *user);
     void (*on_toggle_fullscreen)(void *user);
+    bool (*on_quit_request)(void *user); /* Return false to veto Quit (Cmd+Q / menu) */
     void (*on_will_terminate)(void *user);
 } app_menu_hooks;
 

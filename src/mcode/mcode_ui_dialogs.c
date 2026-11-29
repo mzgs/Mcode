@@ -12,6 +12,14 @@ static void dlg_handle_escape(cui_ctx *ui, bool *open) {
     }
 }
 
+static void dlg_focus_last(cui_ctx *ui, bool *want_focus) {
+    cui_id id = cui_last_id(ui);
+    if (*want_focus && id != 0) {
+        cui_set_focus(ui, id);
+        *want_focus = false;
+    }
+}
+
 static void format_join_preview(const char *parent, const char *leaf, char *out, size_t cap) {
     if (!out || cap == 0) return;
     char short_parent[MCODE_PATH_MAX];
@@ -356,6 +364,54 @@ static void draw_rename_project_dialog(mcode_app *app, cui_ctx *ui) {
             mcode_ui_promote_project(app, app->rename_project_id);
             mcode_ui_mark_dirty(app);
             app->rename_project_open = false;
+        }
+    }
+}
+
+static void draw_rename_thread_dialog(mcode_app *app, cui_ctx *ui) {
+    mcode_thread *thr = mcode_store_find_thread(&app->store, app->rename_thread_id);
+    if (!thr) {
+        app->rename_thread_open = false;
+        return;
+    }
+
+    cui_dialog(ui, "Rename Thread", &app->rename_thread_open,
+               .description = "Update the thread title shown in the sidebar.",
+               .width = 420) {
+        dlg_handle_escape(ui, &app->rename_thread_open);
+        int f = cui_input(ui, "rename-thread-input", app->rename_thread_buf,
+                          sizeof app->rename_thread_buf,
+                          .label = "Thread title",
+                          .placeholder = "Enter a thread title...",
+                          .width = CUI_FILL);
+        dlg_focus_last(ui, &app->rename_thread_want_focus);
+        bool blank = mcode_ui_str_is_blank(app->rename_thread_buf);
+        bool save = (f & CUI_SUBMITTED) && !blank;
+
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "Cancel")) {
+                app->rename_thread_open = false;
+            }
+            if (cui_button(ui, "Save", .variant = CUI_BUTTON_PRIMARY, .disabled = blank)) {
+                save = true;
+            }
+        }
+
+        if (save) {
+            const char *s = app->rename_thread_buf;
+            while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+            size_t len = strlen(s);
+            while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                               s[len - 1] == '\r' || s[len - 1] == '\n')) {
+                --len;
+            }
+            if (len > 0) {
+                snprintf(thr->title, sizeof thr->title, "%.*s", (int)len, s);
+                thr->title_auto_fallback[0] = '\0';
+                thr->updated_at = mcode_now_epoch();
+                mcode_ui_mark_dirty(app);
+                app->rename_thread_open = false;
+            }
         }
     }
 }
@@ -838,11 +894,42 @@ static void draw_discard_dialog(mcode_app *app, cui_ctx *ui) {
 }
 
 static void draw_unsaved_changes_dialog(mcode_app *app, cui_ctx *ui) {
+    bool is_quit = (app->unsaved_action == MCODE_UNSAVED_QUIT);
     char desc[256] = "You have unsaved changes.";
+    const char *alert_msg = "Your changes will be lost if you don't save them.";
     int dirty_count = 0;
+    int running_count = 0;
 
     if (app->unsaved_dialog_open) {
-        if (app->unsaved_action == MCODE_UNSAVED_CLOSE_TAB) {
+        if (is_quit) {
+            const char *first_title = NULL;
+            for (int i = 0; i < app->tab_count; ++i) {
+                if (app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty) {
+                    if (!first_title) first_title = app->tabs[i].title;
+                    ++dirty_count;
+                }
+            }
+            for (int i = 0; i < app->store.thread_count; ++i) {
+                if (app->store.threads[i].active_run) ++running_count;
+            }
+            if (dirty_count == 0 && running_count == 0) {
+                app->unsaved_dialog_open = false;
+                app->unsaved_action = MCODE_UNSAVED_NONE;
+            } else if (dirty_count > 0 && running_count > 0) {
+                snprintf(desc, sizeof desc, "%d unsaved %s and %d running agent %s.",
+                         dirty_count, dirty_count == 1 ? "file" : "files",
+                         running_count, running_count == 1 ? "turn" : "turns");
+                alert_msg = "Quitting now will stop running agents and discard unsaved editor changes.";
+            } else if (running_count > 0) {
+                snprintf(desc, sizeof desc, "%d agent %s still running.",
+                         running_count, running_count == 1 ? "turn is" : "turns are");
+                alert_msg = "Quitting now will stop running agents immediately.";
+            } else if (dirty_count == 1) {
+                snprintf(desc, sizeof desc, "\"%s\" has unsaved changes.", first_title);
+            } else {
+                snprintf(desc, sizeof desc, "%d open files have unsaved changes.", dirty_count);
+            }
+        } else if (app->unsaved_action == MCODE_UNSAVED_CLOSE_TAB) {
             const mcode_inspector_tab *found = NULL;
             for (int i = 0; i < app->tab_count; ++i) {
                 if (app->tabs[i].id == app->unsaved_tab_id && app->tabs[i].dirty) {
@@ -876,23 +963,30 @@ static void draw_unsaved_changes_dialog(mcode_app *app, cui_ctx *ui) {
         }
     }
 
-    cui_dialog(ui, "Unsaved Changes###unsaved-confirm", &app->unsaved_dialog_open,
-               .description = desc, .width = 430) {
+    const char *dlg_title = is_quit ? "Quit " APP_NAME "?###unsaved-confirm"
+                                    : "Unsaved Changes###unsaved-confirm";
+    cui_dialog(ui, dlg_title, &app->unsaved_dialog_open,
+               .description = desc, .width = 440) {
         dlg_handle_escape(ui, &app->unsaved_dialog_open);
-        cui_alert(ui, "Your changes will be lost if you don't save them.",
-                  .tone = CUI_TONE_WARNING);
+        cui_alert(ui, alert_msg, .tone = CUI_TONE_WARNING);
 
         cui_dialog_footer(ui) {
             if (cui_button(ui, "Cancel")) {
                 app->unsaved_dialog_open = false;
                 app->unsaved_action = MCODE_UNSAVED_NONE;
             }
-            if (cui_button(ui, "Discard", .variant = CUI_BUTTON_DANGER)) {
+            const char *danger_lbl = !is_quit ? "Discard"
+                                   : (dirty_count > 0 ? "Discard & Quit" : "Stop & Quit");
+            if (cui_button(ui, danger_lbl, .variant = CUI_BUTTON_DANGER)) {
                 mcode_ui_finish_unsaved_action(app, ui, false);
             }
-            if (cui_button(ui, dirty_count > 1 ? "Save All" : "Save",
-                           .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_SAVE)) {
-                mcode_ui_finish_unsaved_action(app, ui, true);
+            if (dirty_count > 0) {
+                const char *save_lbl = is_quit
+                    ? (dirty_count > 1 ? "Save All & Quit" : "Save & Quit")
+                    : (dirty_count > 1 ? "Save All" : "Save");
+                if (cui_button(ui, save_lbl, .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_SAVE)) {
+                    mcode_ui_finish_unsaved_action(app, ui, true);
+                }
             }
         }
     }
@@ -1001,14 +1095,6 @@ static void draw_image_lightbox_dialog(mcode_app *app, cui_ctx *ui) {
         cui_dialog_end(ui);
     }
     cui_pop_id(ui);
-}
-
-static void dlg_focus_last(cui_ctx *ui, bool *want_focus) {
-    cui_id id = cui_last_id(ui);
-    if (*want_focus && id != 0) {
-        cui_set_focus(ui, id);
-        *want_focus = false;
-    }
 }
 
 static void git_tools_finish(mcode_app *app, cui_ctx *ui, bool ok,
@@ -1468,6 +1554,7 @@ static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
 void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui) {
     draw_project_dialog(app, ui);
     draw_rename_project_dialog(app, ui);
+    draw_rename_thread_dialog(app, ui);
     draw_new_thread_dialog(app, ui);
     draw_git_dialog(app, ui);
     draw_project_actions_dialog(app, ui);

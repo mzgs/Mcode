@@ -7235,6 +7235,183 @@ static void parse_env_block(const char *block, char **out_items, int *count_p, i
     }
 }
 
+static void append_utf8_clamped(mcode_str *dst, const char *s, size_t max_bytes) {
+    if (!dst || !s || !s[0] || max_bytes == 0) return;
+    size_t len = strlen(s);
+    if (len <= max_bytes) {
+        mcode_str_append(dst, s, len);
+        return;
+    }
+    static const char k_trunc[] = "... [truncated]";
+    size_t keep = max_bytes > sizeof(k_trunc) ? (max_bytes - sizeof(k_trunc)) : 0;
+    while (keep > 0 && ((unsigned char)s[keep] & 0xC0) == 0x80) --keep;
+    if (keep > 0) mcode_str_append(dst, s, keep);
+    mcode_str_append_cstr(dst, k_trunc);
+}
+
+static void format_prior_turn(const mcode_turn *tr, size_t max_turn_bytes, mcode_str *out) {
+    mcode_str_clear(out);
+    if (!tr) return;
+
+    const char *prompt = mcode_str_cstr(&tr->prompt);
+    bool has_prompt = (prompt && prompt[0]);
+    bool has_body = false;
+    for (int bi = 0; bi < tr->block_count; ++bi) {
+        const mcode_block *b = &tr->blocks[bi];
+        if ((b->kind == MCODE_BLOCK_TEXT || b->kind == MCODE_BLOCK_PLAN ||
+             b->kind == MCODE_BLOCK_STEER || b->kind == MCODE_BLOCK_ERROR) &&
+            mcode_str_cstr(&b->text)[0]) {
+            has_body = true;
+            break;
+        }
+        if (b->kind == MCODE_BLOCK_TOOL && (b->tool_name[0] || b->tool_detail[0])) {
+            has_body = true;
+            break;
+        }
+    }
+    if (!has_prompt && !has_body) return;
+
+    size_t text_cap = max_turn_bytes > 512 ? (max_turn_bytes / 2) : 256;
+    if (has_prompt) {
+        mcode_str_append_cstr(out, "User:\n");
+        append_utf8_clamped(out, prompt, text_cap);
+        mcode_str_append_cstr(out, "\n");
+    }
+
+    bool wrote_asst_hdr = false;
+    int tools_shown = 0;
+    int tools_omitted = 0;
+    for (int bi = 0; bi < tr->block_count; ++bi) {
+        const mcode_block *b = &tr->blocks[bi];
+        if (b->kind == MCODE_BLOCK_TEXT || b->kind == MCODE_BLOCK_PLAN) {
+            const char *txt = mcode_str_cstr(&b->text);
+            if (!txt[0]) continue;
+            if (!wrote_asst_hdr) {
+                mcode_str_append_cstr(out, "Assistant:\n");
+                wrote_asst_hdr = true;
+            } else {
+                mcode_str_append_cstr(out, "\n");
+            }
+            if (b->kind == MCODE_BLOCK_PLAN) mcode_str_append_cstr(out, "[Plan]\n");
+            append_utf8_clamped(out, txt, text_cap);
+            mcode_str_append_cstr(out, "\n");
+        } else if (b->kind == MCODE_BLOCK_TOOL) {
+            if (!b->tool_name[0] && !b->tool_detail[0]) continue;
+            if (tools_shown < 8) {
+                if (!wrote_asst_hdr) {
+                    mcode_str_append_cstr(out, "Assistant:\n");
+                    wrote_asst_hdr = true;
+                }
+                char tline[384];
+                if (b->tool_detail[0]) {
+                    snprintf(tline, sizeof tline, "[Tool: %s %s]\n",
+                             b->tool_name[0] ? b->tool_name : "tool", b->tool_detail);
+                } else {
+                    snprintf(tline, sizeof tline, "[Tool: %s]\n", b->tool_name);
+                }
+                mcode_str_append_cstr(out, tline);
+                ++tools_shown;
+            } else {
+                ++tools_omitted;
+            }
+        } else if (b->kind == MCODE_BLOCK_STEER) {
+            const char *stxt = mcode_str_cstr(&b->text);
+            if (!stxt[0]) continue;
+            mcode_str_append_cstr(out, "User (steer):\n");
+            append_utf8_clamped(out, stxt, text_cap / 2 > 128 ? text_cap / 2 : 128);
+            mcode_str_append_cstr(out, "\n");
+            wrote_asst_hdr = false;
+        } else if (b->kind == MCODE_BLOCK_ERROR) {
+            const char *etxt = mcode_str_cstr(&b->text);
+            if (!etxt[0]) continue;
+            if (!wrote_asst_hdr) {
+                mcode_str_append_cstr(out, "Assistant:\n");
+                wrote_asst_hdr = true;
+            }
+            mcode_str_append_cstr(out, "[Error: ");
+            append_utf8_clamped(out, etxt, 512);
+            mcode_str_append_cstr(out, "]\n");
+        }
+    }
+    if (tools_omitted > 0) {
+        char more[64];
+        snprintf(more, sizeof more, "[... +%d more tools]\n", tools_omitted);
+        mcode_str_append_cstr(out, more);
+    }
+}
+
+/* shortcut: replays up to 24 KiB of prior transcript into a fresh session after fork/rewind;
+ * upgrade to native provider session fork/rewind APIs if all CLIs expose them. */
+bool mcode_agent_format_prior_context(const mcode_thread *thread, size_t max_bytes,
+                                      mcode_str *out) {
+    if (!out) return false;
+    mcode_str_clear(out);
+    if (!thread || thread->turn_count <= 0 || !thread->turns) return false;
+    if (max_bytes == 0) max_bytes = 24576;
+
+    static const char k_hdr[] =
+        "[Prior Conversation Context]\n"
+        "The following earlier turns happened in this thread before starting a fresh CLI session "
+        "(for example after a fork or rewind). Continue seamlessly from this context.\n\n";
+    static const char k_omitted[] = "[Earlier turns omitted]\n\n";
+    static const char k_ftr[] = "[End Prior Conversation Context]";
+    size_t overhead = sizeof(k_hdr) - 1 + sizeof(k_omitted) - 1 + sizeof(k_ftr) - 1;
+    size_t body_budget = (max_bytes > overhead + 128) ? (max_bytes - overhead) : 128;
+
+    int n = thread->turn_count;
+    mcode_str *parts = calloc((size_t)n, sizeof *parts);
+    if (!parts) return false;
+    for (int i = 0; i < n; ++i) {
+        mcode_str_init(&parts[i]);
+        format_prior_turn(&thread->turns[i], body_budget, &parts[i]);
+    }
+
+    int last_nonempty = -1;
+    for (int i = n - 1; i >= 0; --i) {
+        if (parts[i].len > 0) { last_nonempty = i; break; }
+    }
+    if (last_nonempty < 0) {
+        for (int i = 0; i < n; ++i) mcode_str_free(&parts[i]);
+        free(parts);
+        return false;
+    }
+
+    int first_keep = last_nonempty;
+    size_t used = parts[last_nonempty].len;
+    for (int i = last_nonempty - 1; i >= 0; --i) {
+        if (parts[i].len == 0) continue;
+        size_t need = parts[i].len + 1;
+        if (used + need > body_budget) break;
+        used += need;
+        first_keep = i;
+    }
+
+    bool omitted = false;
+    for (int i = 0; i < first_keep; ++i) {
+        if (parts[i].len > 0) { omitted = true; break; }
+    }
+
+    mcode_str_append_cstr(out, k_hdr);
+    if (omitted) mcode_str_append_cstr(out, k_omitted);
+    bool wrote_any = false;
+    for (int i = first_keep; i <= last_nonempty; ++i) {
+        if (parts[i].len == 0) continue;
+        if (wrote_any) mcode_str_append_cstr(out, "\n");
+        if (i == last_nonempty && !wrote_any && parts[i].len > body_budget) {
+            append_utf8_clamped(out, mcode_str_cstr(&parts[i]), body_budget);
+            mcode_str_append_cstr(out, "\n");
+        } else {
+            mcode_str_append(out, parts[i].data, parts[i].len);
+        }
+        wrote_any = true;
+    }
+    mcode_str_append_cstr(out, k_ftr);
+
+    for (int i = 0; i < n; ++i) mcode_str_free(&parts[i]);
+    free(parts);
+    return wrote_any;
+}
+
 mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *settings,
                                       const mcode_project *project,
                                       const char *prompt,
@@ -7363,14 +7540,23 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     }
     argv[n] = NULL;
 
-    /* For Codex / AGY first turn, prepend custom instructions to the dispatched prompt
-     * while keeping the raw prompt clean in the displayed conversation turn. */
+    /* Prepend custom instructions (Codex/AGY) and prior transcript context (fork/rewind
+     * when starting a fresh CLI session) while keeping the raw prompt clean in the UI turn. */
     mcode_str effective_prompt;
     mcode_str_init(&effective_prompt);
     if (merged_inst.len > 0 && thread->agent != APP_AGENT_CLAUDE && !thread->session_id[0]) {
         mcode_str_append_cstr(&effective_prompt, "[Custom Instructions]\n");
         mcode_str_append_cstr(&effective_prompt, mcode_str_cstr(&merged_inst));
         mcode_str_append_cstr(&effective_prompt, "\n\n");
+    }
+    if (!thread->session_id[0] && thread->turn_count > 0) {
+        mcode_str prior_ctx;
+        mcode_str_init(&prior_ctx);
+        if (mcode_agent_format_prior_context(thread, 24576, &prior_ctx) && prior_ctx.len > 0) {
+            mcode_str_append(&effective_prompt, prior_ctx.data, prior_ctx.len);
+            mcode_str_append_cstr(&effective_prompt, "\n\n[Current User Request]\n");
+        }
+        mcode_str_free(&prior_ctx);
     }
     mcode_str_append_cstr(&effective_prompt, prompt);
 

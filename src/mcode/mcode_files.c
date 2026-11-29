@@ -472,6 +472,37 @@ static bool fs_resolve_safe(const char *root_path, const char *rel_path,
     return true;
 }
 
+bool mcode_file_stat(const char *root_path, const char *rel_path,
+                     int64_t *out_size, int64_t *out_mtime_sec, int64_t *out_mtime_nsec) {
+    if (out_size) *out_size = 0;
+    if (out_mtime_sec) *out_mtime_sec = 0;
+    if (out_mtime_nsec) *out_mtime_nsec = 0;
+
+    char full[MCODE_PATH_MAX + 512];
+    if (!fs_resolve_safe(root_path, rel_path, full, sizeof full, "Invalid path.", NULL, 0)) {
+        return false;
+    }
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(full, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) return false;
+    if (out_size) *out_size = st.st_size < 0 ? 0 : (int64_t)st.st_size;
+    if (out_mtime_sec) *out_mtime_sec = (int64_t)st.st_mtime;
+    if (out_mtime_nsec) *out_mtime_nsec = 0;
+#else
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (out_size) *out_size = st.st_size < 0 ? 0 : (int64_t)st.st_size;
+#if defined(__APPLE__)
+    if (out_mtime_sec) *out_mtime_sec = (int64_t)st.st_mtimespec.tv_sec;
+    if (out_mtime_nsec) *out_mtime_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    if (out_mtime_sec) *out_mtime_sec = (int64_t)st.st_mtim.tv_sec;
+    if (out_mtime_nsec) *out_mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+#endif
+    return true;
+}
+
 bool mcode_file_read_preview(const char *root_path, const char *rel_path,
                              char **out_buf, size_t *out_cap,
                              bool *out_is_binary, bool *out_truncated,

@@ -1946,7 +1946,7 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                     if (!mutated && turn->checkpoint_tree[0]) {
                         if (cui_icon_button(ui, CUI_ICON_HISTORY, .size = CUI_SIZE_SM,
                                             .variant = CUI_BUTTON_GHOST, .width = CUI_PX(24),
-                                            .tooltip = "Rewind turn & restore tracked files to pre-turn checkpoint")) {
+                                            .tooltip = "Rewind turn & restore workspace files to pre-turn checkpoint")) {
                             mcode_ui_rewind_turn(app, ui, thread, turn_idx, true);
                             mutated = true;
                         }

@@ -37,7 +37,9 @@ void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_pa
 void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
                               const char *hash, const char *subject);
 bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
+bool mcode_ui_save_inspector_tab_ex(mcode_app *app, cui_ctx *ui, int tab_idx, bool force);
 void mcode_ui_reload_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
+void mcode_ui_sync_open_file_tabs(mcode_app *app, const char *workdir_filter);
 bool mcode_ui_request_close_tab(mcode_app *app, int tab_idx);
 void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first);
 void mcode_ui_close_inspector_tab(mcode_app *app, int tab_idx);
@@ -85,6 +87,7 @@ void mcode_ui_remove_project(mcode_app *app, cui_ctx *ui, const char *project_id
 void mcode_ui_init_project_git(mcode_app *app, cui_ctx *ui, mcode_project *proj);
 void mcode_ui_open_project_actions_for(mcode_app *app, cui_ctx *ui, const char *project_id);
 void mcode_ui_open_rename_project(mcode_app *app, const mcode_project *proj);
+void mcode_ui_open_rename_thread(mcode_app *app, const mcode_thread *thread);
 bool mcode_ui_start_clone(mcode_app *app, cui_ctx *ui, const char *url,
                           const char *parent_dir, const char *folder_name);
 void mcode_ui_cancel_clone(mcode_app *app);

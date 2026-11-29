@@ -149,7 +149,8 @@ int mcode_git_log(const char *workdir, int max_count, mcode_git_commit *out);
 bool mcode_git_show_commit(const char *workdir, const char *hash,
                            size_t max_bytes, char **out_patch);
 
-/* Non-destructive working-tree checkpointing (tracked files) using a temporary index. */
+/* Non-destructive working-tree checkpointing (tracked + non-ignored untracked files)
+ * using a temporary index and GC-pinned refs under refs/mcode/checkpoints/. */
 bool mcode_git_capture_tree(const char *workdir, char *out_tree, size_t out_cap);
 bool mcode_git_restore_tree(const char *workdir, const char *tree_hash,
                             char *err, size_t err_cap);

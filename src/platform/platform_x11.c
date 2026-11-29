@@ -358,6 +358,8 @@ void app_window_set_hooks(void *native_window, const char *backend, const app_wi
         g_x11_has_hooks = false;
         return;
     }
+    /* shortcut: X11 WM_DELETE_WINDOW is consumed inside pinned CUI's event loop, so only
+     * Ctrl+Q and File->Quit invoke on_close_request on Linux; upgrade if CUI adds a close-veto hook. */
     g_x11_hooks = *hooks;
     g_x11_has_hooks = true;
     g_x11_last_focused = app_window_is_focused(native_window, backend);

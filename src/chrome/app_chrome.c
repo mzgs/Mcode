@@ -637,7 +637,7 @@ static void chrome_poll_updater(app_chrome *chrome, cui_ctx *ui) {
         capture_live_window_bounds(chrome);
         save_if_dirty(chrome);
         if (app_updater_relaunch(snap.relaunch_path)) {
-            cui_app_quit(NULL);
+            app_chrome_force_quit(chrome);
         } else {
             chrome->update_relaunch_failed = true;
             app_chrome_notify(chrome, ui, "Update installed. Please restart the app.", CUI_TONE_SUCCESS);
@@ -701,6 +701,26 @@ static void draw_menu_group_actions(app_chrome *chrome, cui_ctx *ui, app_menu_gr
 }
 #endif
 
+static bool chrome_allow_close(app_chrome *chrome) {
+    if (!chrome || chrome->quit_confirmed || !chrome->close_guard) return true;
+    if (chrome->close_guard(chrome->close_guard_user)) return true;
+    chrome->settings_open = false;
+    chrome->palette_open = false;
+    cui_ctx *ui = cui_app_ui(NULL);
+    if (ui) cui_request_redraw(ui);
+    return false;
+}
+
+static bool on_window_close_request(void *user) {
+    app_chrome *chrome = user;
+    if (!chrome_allow_close(chrome)) return false;
+    if (chrome) {
+        capture_live_window_bounds(chrome);
+        save_if_dirty(chrome);
+    }
+    return true;
+}
+
 static void on_window_moved(void *user) {
     (void)user;
     cui_ctx *ui = cui_app_ui(NULL);
@@ -746,6 +766,7 @@ static void sync_window_state(app_chrome *chrome, cui_ctx *ui) {
         app_window_set_hooks(native, backend, &(app_window_hooks){
             .user = chrome,
             .on_moved = on_window_moved,
+            .on_close_request = on_window_close_request,
             .on_closing = on_window_closing,
             .on_theme_changed = on_window_theme_changed,
             .on_focused = on_window_focused,
@@ -838,6 +859,7 @@ void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui) {
         .on_action = on_menu_action,
         .on_edit_key = on_menu_edit_key,
         .on_toggle_fullscreen = on_menu_toggle_fullscreen,
+        .on_quit_request = on_window_close_request,
         .on_will_terminate = on_menu_will_terminate,
     });
     app_menu_action menu_actions[APP_MAX_ACTIONS];
@@ -876,7 +898,7 @@ void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui) {
                 chrome->settings_open = true;
             cui_menu_separator(ui);
             if (cui_menu_item(ui, "Quit", .icon = CUI_ICON_LOG_OUT, .shortcut = "Ctrl Q"))
-                cui_app_quit(NULL);
+                (void)app_chrome_request_quit(chrome);
         }
         if (has_menu_actions(chrome, APP_MENU_EDIT)) {
             cui_menu_bar_menu(ui, "Edit") {
@@ -909,6 +931,28 @@ void app_chrome_begin_frame(app_chrome *chrome, cui_ctx *ui) {
 
 void app_chrome_set_modal_open(app_chrome *chrome, bool open) {
     if (chrome) chrome->app_modal_open = open;
+}
+
+void app_chrome_set_close_guard(app_chrome *chrome, app_close_guard_fn guard, void *user) {
+    if (!chrome) return;
+    chrome->close_guard = guard;
+    chrome->close_guard_user = user;
+    chrome->quit_confirmed = false;
+}
+
+bool app_chrome_request_quit(app_chrome *chrome) {
+    if (!chrome_allow_close(chrome)) return false;
+    app_chrome_force_quit(chrome);
+    return true;
+}
+
+void app_chrome_force_quit(app_chrome *chrome) {
+    if (chrome) {
+        chrome->quit_confirmed = true;
+        capture_live_window_bounds(chrome);
+        save_if_dirty(chrome);
+    }
+    cui_app_quit(NULL);
 }
 
 static bool combo_allowed_while_typing(cui_key_combo combo) {
@@ -973,7 +1017,7 @@ static void handle_chrome_shortcuts(app_chrome *chrome, cui_ctx *ui) {
         }
         if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_Q)) {
             cui_key_consume(ui, CUI_KEY_Q);
-            cui_app_quit(NULL);
+            (void)app_chrome_request_quit(chrome);
             return;
         }
         if (cui_shortcut(ui, 0, CUI_KEY_F11)) {

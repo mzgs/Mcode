@@ -2510,31 +2510,90 @@ bool mcode_git_show_commit(const char *workdir, const char *hash,
     return true;
 }
 
+static bool git_show_toplevel(const char *workdir, char *out, size_t cap) {
+    if (!workdir || !workdir[0] || !out || cap < 2) return false;
+    const char *argv[] = { "git", "rev-parse", "--show-toplevel", NULL };
+    int rc = -1;
+    char *top = NULL;
+    if (!mcode_proc_run_capture(argv, workdir, false, &rc, &top, NULL) || rc != 0 || !top) {
+        free(top);
+        return false;
+    }
+    trim_trailing(top);
+    int n = snprintf(out, cap, "%s", top);
+    free(top);
+    return n > 0 && (size_t)n < cap;
+}
+
+static void remove_file_and_empty_parents(const char *root, const char *rel) {
+    if (!root || !root[0] || !rel || !rel[0]) return;
+    if (!mcode_rel_path_is_safe(rel)) return;
+    if (strcmp(rel, ".git") == 0 || strncmp(rel, ".git/", 5) == 0) return;
+    size_t rlen = strlen(rel);
+    if (rlen == 0 || rel[rlen - 1] == '/') return;
+
+    char full[MCODE_PATH_MAX + 512];
+    int n = snprintf(full, sizeof full, "%s/%s", root, rel);
+    if (n <= 0 || (size_t)n >= sizeof full) return;
+    size_t root_len = strlen(root);
+    while (root_len > 1 && (root[root_len - 1] == '/' || root[root_len - 1] == '\\')) --root_len;
+
+#ifdef _WIN32
+    if (_unlink(full) != 0) (void)remove(full);
+#else
+    (void)unlink(full);
+#endif
+
+    /* Prune empty parent directories left behind inside root. */
+    for (;;) {
+        char *slash = strrchr(full, '/');
+        if (!slash || (size_t)(slash - full) <= root_len) break;
+        *slash = '\0';
+#ifdef _WIN32
+        if (_rmdir(full) != 0) break;
+#else
+        if (rmdir(full) != 0) break;
+#endif
+    }
+}
+
 bool mcode_git_capture_tree(const char *workdir, char *out_tree, size_t out_cap) {
     if (out_tree && out_cap) out_tree[0] = '\0';
     if (!workdir || !workdir[0] || !out_tree || out_cap < 41) return false;
 
+    char top[MCODE_PATH_MAX];
+    const char *root = git_show_toplevel(workdir, top, sizeof top) ? top : workdir;
+
     char id[MCODE_ID_MAX], suffix[96], tmp_idx[MCODE_PATH_MAX];
     mcode_gen_id(id, sizeof id, "idx");
     snprintf(suffix, sizeof suffix, "mcode-ckpt-%s", id);
-    if (!git_resolve_subpath(workdir, "--git-dir", suffix, tmp_idx, sizeof tmp_idx)) return false;
+    if (!git_resolve_subpath(root, "--git-dir", suffix, tmp_idx, sizeof tmp_idx)) return false;
 
     char env_idx[MCODE_PATH_MAX + 32];
     snprintf(env_idx, sizeof env_idx, "GIT_INDEX_FILE=%s", tmp_idx);
     const char *env[] = { env_idx, NULL };
 
     int rc = -1;
+    /* Seed from HEAD when present (preserving tracked gitignored files), then snapshot
+     * all tracked edits, deletions, and non-ignored untracked files via `git add -A`. */
     const char *argv_rt[] = { "git", "read-tree", "HEAD", NULL };
-    const char *argv_au[] = { "git", "add", "-u", NULL };
+    (void)mcode_proc_run_capture_env(argv_rt, root, env, true, &rc, NULL, NULL);
+
+    const char *argv_aa[] = { "git", "add", "-A", NULL };
     const char *argv_wt[] = { "git", "write-tree", NULL };
     char *tree = NULL;
-    bool ok = mcode_proc_run_capture_env(argv_rt, workdir, env, true, &rc, NULL, NULL) && rc == 0 &&
-              mcode_proc_run_capture_env(argv_au, workdir, env, true, &rc, NULL, NULL) && rc == 0 &&
-              mcode_proc_run_capture_env(argv_wt, workdir, env, true, &rc, &tree, NULL) && rc == 0 && tree;
+    bool ok = mcode_proc_run_capture_env(argv_aa, root, env, true, &rc, NULL, NULL) && rc == 0 &&
+              mcode_proc_run_capture_env(argv_wt, root, env, true, &rc, &tree, NULL) && rc == 0 && tree;
     (void)remove(tmp_idx);
     if (ok) {
         trim_trailing(tree);
-        if (strlen(tree) >= 40) {
+        if (strlen(tree) >= 40 && git_hash_safe(tree)) {
+            /* Pin checkpoint tree under a private ref so `git gc` will not prune it. */
+            char ref_name[128];
+            snprintf(ref_name, sizeof ref_name, "refs/mcode/checkpoints/%s", tree);
+            const char *argv_pin[] = { "git", "update-ref", ref_name, tree, NULL };
+            (void)mcode_proc_run_capture(argv_pin, root, true, &rc, NULL, NULL);
+
             snprintf(out_tree, out_cap, "%s", tree);
             free(tree);
             return true;
@@ -2551,9 +2610,64 @@ bool mcode_git_restore_tree(const char *workdir, const char *tree_hash,
         if (err && err_cap) snprintf(err, err_cap, "Invalid checkpoint hash.");
         return false;
     }
-    char src_flag[96];
-    snprintf(src_flag, sizeof src_flag, "--source=%s", tree_hash);
-    const char *argv[] = { "git", "restore", src_flag, "--worktree", "--", ":/", NULL };
-    const char *argv_fb[] = { "git", "checkout", tree_hash, "--", ".", NULL };
-    return git_run_ok(workdir, argv, argv_fb, err, err_cap, "Could not restore checkpoint.");
+
+    char top[MCODE_PATH_MAX];
+    const char *root = git_show_toplevel(workdir, top, sizeof top) ? top : workdir;
+
+    char id[MCODE_ID_MAX], suffix[96], tmp_idx[MCODE_PATH_MAX];
+    mcode_gen_id(id, sizeof id, "rst");
+    snprintf(suffix, sizeof suffix, "mcode-ckpt-%s", id);
+    if (!git_resolve_subpath(root, "--git-dir", suffix, tmp_idx, sizeof tmp_idx)) {
+        if (err && err_cap) snprintf(err, err_cap, "Could not resolve Git directory.");
+        return false;
+    }
+
+    char env_idx[MCODE_PATH_MAX + 32];
+    snprintf(env_idx, sizeof env_idx, "GIT_INDEX_FILE=%s", tmp_idx);
+    const char *env[] = { env_idx, NULL };
+
+    int rc = -1;
+    char *out = NULL;
+    const char *argv_rt[] = { "git", "read-tree", tree_hash, NULL };
+    if (!mcode_proc_run_capture_env(argv_rt, root, env, true, &rc, &out, NULL) || rc != 0) {
+        (void)remove(tmp_idx);
+        if (err && err_cap) {
+            if (out) trim_trailing(out);
+            snprintf(err, err_cap, "%s",
+                     (out && out[0]) ? out : "Checkpoint tree is no longer available.");
+        }
+        free(out);
+        return false;
+    }
+    free(out);
+
+    /* Remove non-ignored working-tree files created after the checkpoint while leaving
+     * .gitignored files and the repository's real index untouched. */
+    char *extras = NULL;
+    size_t extras_len = 0;
+    const char *argv_ls[] = { "git", "ls-files", "--others", "--exclude-standard", "-z", NULL };
+    if (mcode_proc_run_capture_env(argv_ls, root, env, false, &rc, &extras, &extras_len) &&
+        rc == 0 && extras && extras_len > 0) {
+        size_t pos = 0;
+        while (pos < extras_len) {
+            const char *rel = extras + pos;
+            size_t slen = strlen(rel);
+            if (slen > 0) remove_file_and_empty_parents(root, rel);
+            pos += slen + 1;
+        }
+    }
+    free(extras);
+
+    /* Restore all files from the checkpoint tree into the working tree. */
+    out = NULL;
+    const char *argv_co[] = { "git", "checkout-index", "-a", "-f", NULL };
+    bool ok = mcode_proc_run_capture_env(argv_co, root, env, true, &rc, &out, NULL) && rc == 0;
+    (void)remove(tmp_idx);
+    if (!ok && err && err_cap) {
+        if (out) trim_trailing(out);
+        snprintf(err, err_cap, "%s",
+                 (out && out[0]) ? out : "Could not restore checkpoint.");
+    }
+    free(out);
+    return ok;
 }

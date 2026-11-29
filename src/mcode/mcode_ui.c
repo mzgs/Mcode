@@ -147,11 +147,6 @@ static void free_inspector_tab(mcode_inspector_tab *tab) {
     memset(tab, 0, sizeof *tab);
 }
 
-static mcode_inspector_tab *current_inspector_tab(mcode_app *app) {
-    if (!app || app->active_tab < 0 || app->active_tab >= app->tab_count) return NULL;
-    return &app->tabs[app->active_tab];
-}
-
 static void populate_diff_tab(mcode_inspector_tab *tab, const char *workdir,
                               const mcode_diff_file *f) {
     if (!tab || !workdir || !f) return;
@@ -313,6 +308,7 @@ void mcode_ui_refresh_workspace_git(mcode_app *app) {
     }
 
     mcode_file_tree_refresh(&app->file_tree, norm_root, is_git, app->git_files, app->git_file_count);
+    mcode_ui_sync_open_file_tabs(app, norm_root);
 }
 
 bool mcode_ui_is_git_op_running(const mcode_app *app, const char *workdir) {
@@ -618,6 +614,50 @@ void mcode_ui_open_diff_file(mcode_app *app, int file_idx) {
     app->active_tab = idx;
 }
 
+static uint64_t fnv1a_bytes(const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+typedef enum {
+    TAB_DISK_UNCHANGED = 0,
+    TAB_DISK_CHANGED,
+    TAB_DISK_DELETED,
+} tab_disk_state;
+
+static tab_disk_state check_tab_disk_state(const mcode_inspector_tab *tab) {
+    if (!tab || tab->kind != MCODE_TAB_FILE || !tab->workdir[0] || !tab->rel_path[0]) {
+        return TAB_DISK_UNCHANGED;
+    }
+    int64_t sz = 0, msec = 0, mnsec = 0;
+    if (!mcode_file_stat(tab->workdir, tab->rel_path, &sz, &msec, &mnsec)) {
+        return TAB_DISK_DELETED;
+    }
+    if (!tab->has_disk_stat) return TAB_DISK_CHANGED;
+    if (sz != tab->disk_size || msec != tab->disk_mtime_sec || mnsec != tab->disk_mtime_nsec) {
+        return TAB_DISK_CHANGED;
+    }
+    /* Guard against same-tick equal-length writes on coarse-mtime filesystems. */
+    if (tab->has_disk_hash && !tab->is_binary && !tab->truncated && sz <= 512 * 1024) {
+        char *probe = NULL;
+        size_t pcap = 0;
+        bool pbin = false, ptrunc = false;
+        int64_t psz = 0;
+        if (mcode_file_read_preview(tab->workdir, tab->rel_path, &probe, &pcap,
+                                    &pbin, &ptrunc, &psz)) {
+            uint64_t h = (!pbin && !ptrunc && probe) ? fnv1a_bytes(probe, strlen(probe)) : 0;
+            free(probe);
+            if (pbin || ptrunc || h != tab->disk_hash) return TAB_DISK_CHANGED;
+        }
+    }
+    return TAB_DISK_UNCHANGED;
+}
+
 static bool load_file_into_tab(mcode_inspector_tab *tab, const char *root_path, const char *rel_path) {
     char *buf = NULL;
     size_t cap = 0;
@@ -627,10 +667,11 @@ static bool load_file_into_tab(mcode_inspector_tab *tab, const char *root_path, 
     if (!mcode_file_read_preview(root_path, rel_path, &buf, &cap, &is_bin, &trunc, &fsz)) {
         return false;
     }
+    size_t text_len = (!is_bin && !trunc && buf) ? strlen(buf) : 0;
+    uint64_t content_hash = (!is_bin && !trunc && buf) ? fnv1a_bytes(buf, text_len) : 0;
     /* Allocate generous editing headroom so cui_code_editor can insert text freely. */
     if (!is_bin && !trunc) {
-        size_t len = strlen(buf);
-        size_t edit_cap = len + 65536;
+        size_t edit_cap = text_len + 65536;
         if (edit_cap < 65536) edit_cap = 65536;
         char *grown = realloc(buf, edit_cap);
         if (grown) {
@@ -645,6 +686,13 @@ static bool load_file_into_tab(mcode_inspector_tab *tab, const char *root_path, 
     tab->is_binary = is_bin;
     tab->truncated = trunc;
     tab->file_size = fsz;
+    tab->has_disk_stat = mcode_file_stat(root_path, rel_path, &tab->disk_size,
+                                         &tab->disk_mtime_sec, &tab->disk_mtime_nsec);
+    tab->has_disk_hash = (!is_bin && !trunc);
+    tab->disk_hash = content_hash;
+    tab->disk_changed = false;
+    tab->disk_deleted = false;
+    tab->reload_gen++;
     tab->img_path[0] = '\0';
     memset(&tab->img_view, 0, sizeof tab->img_view);
     snprintf(tab->workdir, sizeof tab->workdir, "%s", root_path);
@@ -652,6 +700,35 @@ static bool load_file_into_tab(mcode_inspector_tab *tab, const char *root_path, 
     const char *base = strrchr(rel_path, '/');
     snprintf(tab->title, sizeof tab->title, "%s", base ? base + 1 : rel_path);
     return true;
+}
+
+void mcode_ui_sync_open_file_tabs(mcode_app *app, const char *workdir_filter) {
+    if (!app) return;
+    for (int i = app->tab_count - 1; i >= 0; --i) {
+        mcode_inspector_tab *tab = &app->tabs[i];
+        if (tab->kind != MCODE_TAB_FILE) continue;
+        if (workdir_filter && workdir_filter[0] && strcmp(tab->workdir, workdir_filter) != 0) {
+            continue;
+        }
+        tab_disk_state st = check_tab_disk_state(tab);
+        if (st == TAB_DISK_DELETED) {
+            if (!tab->dirty) {
+                mcode_ui_close_inspector_tab(app, i);
+            } else {
+                tab->disk_changed = true;
+                tab->disk_deleted = true;
+            }
+        } else if (st == TAB_DISK_CHANGED) {
+            if (!tab->dirty) {
+                if (!load_file_into_tab(tab, tab->workdir, tab->rel_path)) {
+                    mcode_ui_close_inspector_tab(app, i);
+                }
+            } else {
+                tab->disk_changed = true;
+                tab->disk_deleted = false;
+            }
+        }
+    }
 }
 
 void mcode_ui_open_file_preview(mcode_app *app, cui_ctx *ui, const char *root_path,
@@ -667,8 +744,18 @@ void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_pa
         if (tab->kind == MCODE_TAB_FILE &&
             strcmp(tab->workdir, root_path) == 0 &&
             strcmp(tab->rel_path, rel_path) == 0) {
-            if (!tab->dirty) {
-                (void)load_file_into_tab(tab, root_path, rel_path);
+            tab_disk_state st = check_tab_disk_state(tab);
+            if (st == TAB_DISK_DELETED) {
+                if (!tab->dirty) {
+                    mcode_ui_close_inspector_tab(app, i);
+                    if (ui) app_chrome_notify(app->chrome, ui, "File no longer exists.", CUI_TONE_WARNING);
+                    return;
+                }
+                tab->disk_changed = true;
+                tab->disk_deleted = true;
+            } else if (st == TAB_DISK_CHANGED) {
+                if (!tab->dirty) (void)load_file_into_tab(tab, root_path, rel_path);
+                else { tab->disk_changed = true; tab->disk_deleted = false; }
             }
             if (line > 0) tab->pending_goto_line = line;
             app->active_tab = i;
@@ -724,20 +811,42 @@ void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
     app->active_tab = idx;
 }
 
-bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) {
+bool mcode_ui_save_inspector_tab_ex(mcode_app *app, cui_ctx *ui, int tab_idx, bool force) {
     if (!app || tab_idx < 0 || tab_idx >= app->tab_count) return false;
     mcode_inspector_tab *tab = &app->tabs[tab_idx];
     if (tab->kind != MCODE_TAB_FILE || tab->is_binary || tab->truncated || !tab->text) return false;
+    if (!force) {
+        tab_disk_state st = check_tab_disk_state(tab);
+        if (st == TAB_DISK_CHANGED) {
+            tab->disk_changed = true;
+            tab->disk_deleted = false;
+            app->active_tab = tab_idx;
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  "File changed on disk — reload or click Overwrite to save.",
+                                  CUI_TONE_WARNING);
+                cui_request_redraw(ui);
+            }
+            return false;
+        }
+    }
     char saved_title[128];
     snprintf(saved_title, sizeof saved_title, "%s", tab->title);
+    size_t text_len = strlen(tab->text);
     char err[256] = "";
-    if (!mcode_file_write(tab->workdir, tab->rel_path, tab->text, strlen(tab->text),
+    if (!mcode_file_write(tab->workdir, tab->rel_path, tab->text, text_len,
                           err, sizeof err)) {
         if (ui) app_chrome_notify(app->chrome, ui, err[0] ? err : "Could not save file.", CUI_TONE_DANGER);
         return false;
     }
     tab->dirty = false;
-    tab->file_size = (int64_t)strlen(tab->text);
+    tab->file_size = (int64_t)text_len;
+    tab->has_disk_stat = mcode_file_stat(tab->workdir, tab->rel_path, &tab->disk_size,
+                                         &tab->disk_mtime_sec, &tab->disk_mtime_nsec);
+    tab->has_disk_hash = true;
+    tab->disk_hash = fnv1a_bytes(tab->text, text_len);
+    tab->disk_changed = false;
+    tab->disk_deleted = false;
     mcode_ui_refresh_workspace_git(app);
     if (ui) {
         char msg[192];
@@ -745,6 +854,10 @@ bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) {
         app_chrome_notify(app->chrome, ui, msg, CUI_TONE_SUCCESS);
     }
     return true;
+}
+
+bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) {
+    return mcode_ui_save_inspector_tab_ex(app, ui, tab_idx, false);
 }
 
 void mcode_ui_reload_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) {
@@ -911,6 +1024,11 @@ void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first
             if (dirty_idx < 0) break;
             if (!mcode_ui_save_inspector_tab(app, ui, dirty_idx)) return;
         }
+    }
+
+    if (act == MCODE_UNSAVED_QUIT) {
+        app_chrome_force_quit(app->chrome);
+        return;
     }
 
     mcode_ui_close_inspector(app);
@@ -1157,6 +1275,14 @@ void mcode_ui_open_rename_project(mcode_app *app, const mcode_project *proj) {
     snprintf(app->rename_project_id, sizeof app->rename_project_id, "%s", proj->id);
     snprintf(app->rename_project_buf, sizeof app->rename_project_buf, "%s", proj->name);
     app->rename_project_open = true;
+}
+
+void mcode_ui_open_rename_thread(mcode_app *app, const mcode_thread *thread) {
+    if (!app || !thread || !thread->id[0]) return;
+    snprintf(app->rename_thread_id, sizeof app->rename_thread_id, "%s", thread->id);
+    snprintf(app->rename_thread_buf, sizeof app->rename_thread_buf, "%s", thread->title);
+    app->rename_thread_want_focus = true;
+    app->rename_thread_open = true;
 }
 
 static void on_clone_bytes(const char *data, size_t len, bool is_stderr, void *user) {
@@ -1758,10 +1884,31 @@ void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id) 
     }
 }
 
+static bool mcode_on_close_request(void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app) return true;
+    bool has_dirty = has_dirty_inspector_tabs(app);
+    bool has_running = false;
+    for (int i = 0; i < app->store.thread_count; ++i) {
+        if (app->store.threads[i].active_run) {
+            has_running = true;
+            break;
+        }
+    }
+    if (!has_dirty && !has_running) return true;
+    app->unsaved_action = MCODE_UNSAVED_QUIT;
+    app->unsaved_tab_id = 0;
+    app->unsaved_nav_idx = -1;
+    app->unsaved_target_id[0] = '\0';
+    app->unsaved_dialog_open = true;
+    return false;
+}
+
 void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     if (!app) return;
     memset(app, 0, sizeof *app);
     app->chrome = chrome;
+    if (chrome) app_chrome_set_close_guard(chrome, mcode_on_close_request, app);
     mcode_store_init(&app->store);
     mcode_file_tree_init(&app->file_tree);
     app->git_selected_idx = -1;
@@ -1808,6 +1955,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
 
 void mcode_app_shutdown(mcode_app *app) {
     if (!app) return;
+    if (app->chrome) app_chrome_set_close_guard(app->chrome, NULL, NULL);
 
     /* Flush the native window close immediately so the window vanishes on screen
      * before background subprocess teardown runs. */
@@ -2048,6 +2196,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                 mcode_ui_refresh_workspace_git(app);
             } else {
                 mcode_ui_refresh_thread_diff(t);
+                if (t->workdir[0]) mcode_ui_sync_open_file_tabs(app, t->workdir);
             }
             if (!(app->chrome && app->chrome->env_screenshot_mode)) {
                 mcode_usage_tracker_refresh_agent(&app->usage, &app->cli_status, t->agent);
@@ -2341,10 +2490,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
             app->last_focus_refresh_at = now;
             if (app->store.project_count > 0 || mcode_store_selected_thread(&app->store)) {
                 mcode_ui_refresh_workspace_git(app);
-                mcode_inspector_tab *cur_tab = current_inspector_tab(app);
-                if (cur_tab && cur_tab->kind == MCODE_TAB_FILE && !cur_tab->dirty) {
-                    mcode_ui_reload_inspector_tab(app, NULL, app->active_tab);
-                }
+                mcode_ui_sync_open_file_tabs(app, NULL);
             }
             if ((now - app->usage_checked_at) >= 60.0) {
                 mcode_usage_tracker_refresh(&app->usage, &app->cli_status);
@@ -2805,6 +2951,11 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
                     if (!thread->is_draft) {
                         char tid_copy[MCODE_ID_MAX];
                         snprintf(tid_copy, sizeof tid_copy, "%s", thread->id);
+                        if (draw_actions_pop_item(ui, "act-rename-thread", CUI_ICON_PENCIL,
+                                                  "Rename Thread...", NULL, false)) {
+                            mcode_ui_open_rename_thread(app, thread);
+                            close_actions = true;
+                        }
                         if (draw_actions_pop_item(ui, "act-fork", CUI_ICON_COPY,
                                                   "Fork Thread", NULL, false)) {
                             mcode_ui_fork_thread(app, ui, tid_copy, -1);
@@ -3020,6 +3171,7 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
            app->unsaved_dialog_open ||
            app->actions_dialog_open ||
            app->rename_project_open ||
+           app->rename_thread_open ||
            app->image_lightbox_open ||
            app->git_tools_open ||
            app->fs_modal_open ||
@@ -3633,6 +3785,14 @@ static void on_palette_git_push(cui_ctx *ui, void *user) {
     }
 }
 
+static void on_palette_rename_thread(cui_ctx *ui, void *user) {
+    (void)ui;
+    mcode_app *app = (mcode_app *)user;
+    if (!app) return;
+    mcode_thread *t = mcode_store_selected_thread(&app->store);
+    if (t && !t->is_draft) mcode_ui_open_rename_thread(app, t);
+}
+
 static void on_palette_git_fetch(cui_ctx *ui, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (app && app->git_workdir[0]) {
@@ -3713,6 +3873,15 @@ void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
     }
 
     mcode_thread *sel_thr = mcode_store_selected_thread(&app->store);
+    if (sel_thr && !sel_thr->is_draft) {
+        app_palette_add(builder, &(app_palette_command){
+            .title = "Rename Current Thread...",
+            .icon = CUI_ICON_PENCIL,
+            .group = "Threads",
+            .on_trigger = on_palette_rename_thread,
+            .user = app,
+        });
+    }
     if (sel_thr && sel_thr->queued_count > 0) {
         if (!sel_thr->active_run) {
             app_palette_add(builder, &(app_palette_command){

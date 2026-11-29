@@ -95,6 +95,7 @@ static void sync_combo_item(NSMenuItem *item, cui_key_combo prev, cui_key_combo 
 @property(nonatomic, assign) void (*onAction)(int action_index, void *user);
 @property(nonatomic, assign) void (*onEditKey)(cui_key key, void *user);
 @property(nonatomic, assign) void (*onToggleFullscreen)(void *user);
+@property(nonatomic, assign) bool (*onQuitRequest)(void *user);
 @property(nonatomic, assign) void (*onWillTerminate)(void *user);
 @property(nonatomic, strong) NSMenuItem *fileMenuItem;
 @property(nonatomic, strong) NSMenu *fileMenu;
@@ -138,6 +139,7 @@ static void sync_combo_item(NSMenuItem *item, cui_key_combo prev, cui_key_combo 
     self.onAction = hooks->on_action;
     self.onEditKey = hooks->on_edit_key;
     self.onToggleFullscreen = hooks->on_toggle_fullscreen;
+    self.onQuitRequest = hooks->on_quit_request;
     self.onWillTerminate = hooks->on_will_terminate;
 }
 
@@ -186,6 +188,10 @@ static void sync_combo_item(NSMenuItem *item, cui_key_combo prev, cui_key_combo 
 
 - (void)quitApp:(id)sender {
     (void)sender;
+    if (self.onQuitRequest && !self.onQuitRequest(self.user)) {
+        [self requestRedraw];
+        return;
+    }
     if (self.onWillTerminate) self.onWillTerminate(self.user);
     cui_app_quit(NULL);
     [self requestRedraw];
@@ -228,6 +234,7 @@ static void sync_combo_item(NSMenuItem *item, cui_key_combo prev, cui_key_combo 
     self.onAction = NULL;
     self.onEditKey = NULL;
     self.onToggleFullscreen = NULL;
+    self.onQuitRequest = NULL;
     self.onWillTerminate = NULL;
 }
 @end

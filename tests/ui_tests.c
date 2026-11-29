@@ -1766,6 +1766,185 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* TEST 17: Open file tab external-change auto-reload & dirty conflict protection */
+    {
+        char err[256] = "";
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        mcode_ui_close_inspector(&h.mcode);
+        CHECK(mcode_file_write(repo_dir, "src/sync_guard.c", "int v = 1;\n", 11, err, sizeof err));
+        mcode_ui_open_file_at_line(&h.mcode, h.ui, repo_dir, "src/sync_guard.c", 1);
+        step_frames(&h, 3);
+        CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+        int gen0 = h.mcode.tabs[h.mcode.active_tab].reload_gen;
+
+        /* 17a. Unchanged file on sync does NOT reload (preserves editor state/reload_gen) */
+        mcode_ui_sync_open_file_tabs(&h.mcode, repo_dir);
+        CHECK(h.mcode.tabs[h.mcode.active_tab].reload_gen == gen0);
+        CHECK(!h.mcode.tabs[h.mcode.active_tab].disk_changed);
+
+        /* 17b. External edit to a clean tab auto-reloads on sync (including equal-length edit) */
+        CHECK(mcode_file_write(repo_dir, "src/sync_guard.c", "int v = 2;\n", 11, err, sizeof err));
+        mcode_ui_sync_open_file_tabs(&h.mcode, repo_dir);
+        step_frames(&h, 2);
+        CHECK(h.mcode.tabs[h.mcode.active_tab].reload_gen > gen0);
+        CHECK(!h.mcode.tabs[h.mcode.active_tab].dirty);
+        CHECK(!h.mcode.tabs[h.mcode.active_tab].disk_changed);
+        CHECK_STR(h.mcode.tabs[h.mcode.active_tab].text, "int v = 2;\n");
+
+        /* 17c. External edit to a dirty tab blocks non-forced Cmd+S and displays conflict banner */
+        snprintf(h.mcode.tabs[h.mcode.active_tab].text,
+                 h.mcode.tabs[h.mcode.active_tab].buf_cap, "int v = 99; /* user */\n");
+        h.mcode.tabs[h.mcode.active_tab].dirty = true;
+        CHECK(mcode_file_write(repo_dir, "src/sync_guard.c", "int v = 3; /* agent */\n", 23, err, sizeof err));
+        CHECK(!mcode_ui_save_inspector_tab(&h.mcode, h.ui, h.mcode.active_tab));
+        CHECK(h.mcode.tabs[h.mcode.active_tab].dirty);
+        CHECK(h.mcode.tabs[h.mcode.active_tab].disk_changed);
+        check_file_contains(repo_dir, "src/sync_guard.c", "/* agent */");
+
+        step_frames(&h, 4);
+        save_screenshot(&h, "30_file_disk_conflict_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 4);
+        save_screenshot(&h, "31_file_disk_conflict_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 3);
+
+        /* 17d. Clicking "Reload from Disk" discards conflicting edit and loads agent content */
+        cui_push_id(h.ui, "file-disk-conflict");
+        cui_rect reload_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Reload from Disk"));
+        cui_pop_id(h.ui);
+        CHECK(reload_r.w > 40.0f && reload_r.h > 16.0f);
+        click_rect_center(&h, reload_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.tabs[h.mcode.active_tab].dirty);
+        CHECK(!h.mcode.tabs[h.mcode.active_tab].disk_changed);
+        CHECK_STR(h.mcode.tabs[h.mcode.active_tab].text, "int v = 3; /* agent */\n");
+
+        /* 17e. Clicking "Overwrite" explicitly writes user buffer over external edit */
+        snprintf(h.mcode.tabs[h.mcode.active_tab].text,
+                 h.mcode.tabs[h.mcode.active_tab].buf_cap, "int v = 42; /* overwrite */\n");
+        h.mcode.tabs[h.mcode.active_tab].dirty = true;
+        CHECK(mcode_file_write(repo_dir, "src/sync_guard.c", "int v = 4; /* agent2 */\n", 24, err, sizeof err));
+        mcode_ui_sync_open_file_tabs(&h.mcode, repo_dir);
+        step_frames(&h, 3);
+        CHECK(h.mcode.tabs[h.mcode.active_tab].disk_changed);
+        cui_push_id(h.ui, "file-disk-conflict");
+        cui_rect overwrite_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Overwrite"));
+        cui_pop_id(h.ui);
+        CHECK(overwrite_r.w > 40.0f && overwrite_r.h > 16.0f);
+        click_rect_center(&h, overwrite_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.tabs[h.mcode.active_tab].dirty);
+        CHECK(!h.mcode.tabs[h.mcode.active_tab].disk_changed);
+        check_file_contains(repo_dir, "src/sync_guard.c", "/* overwrite */");
+    }
+
+    /* TEST 18: Quit confirmation for dirty editors (cancel, conflict abort, Save & Quit) */
+    {
+        char err[256] = "";
+        h.chrome.quit_confirmed = false;
+        /* Clean state allows immediate quit */
+        CHECK(app_chrome_request_quit(&h.chrome));
+        CHECK(h.chrome.quit_confirmed);
+        CHECK(!h.mcode.unsaved_dialog_open);
+        h.chrome.quit_confirmed = false;
+
+        /* Dirty open editor tab vetoes quit and opens Quit confirmation dialog */
+        CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+        snprintf(h.mcode.tabs[h.mcode.active_tab].text,
+                 h.mcode.tabs[h.mcode.active_tab].buf_cap, "int v = 77; /* unsaved */\n");
+        h.mcode.tabs[h.mcode.active_tab].dirty = true;
+        CHECK(!app_chrome_request_quit(&h.chrome));
+        CHECK(!h.chrome.quit_confirmed);
+        CHECK(h.mcode.unsaved_dialog_open && h.mcode.unsaved_action == MCODE_UNSAVED_QUIT);
+        step_frames(&h, 4);
+        save_screenshot(&h, "32_quit_confirm_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 4);
+        save_screenshot(&h, "33_quit_confirm_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Escape cancels quit */
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.unsaved_dialog_open && !h.chrome.quit_confirmed);
+
+        /* Save & Quit aborts quit if disk changed underneath dirty tab */
+        CHECK(mcode_file_write(repo_dir, "src/sync_guard.c", "int v = 88; /* concurrent */\n", 29, err, sizeof err));
+        CHECK(!app_chrome_request_quit(&h.chrome));
+        step_frames(&h, 3);
+        cui_id qdlg_id = cui_make_id(h.ui, "###unsaved-confirm") ^ 0xD1A106u;
+        cui_push_id_int(h.ui, (int)qdlg_id);
+        cui_rect sq_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Save & Quit"));
+        cui_pop_id(h.ui);
+        CHECK(sq_r.w > 40.0f && sq_r.h > 16.0f);
+        click_rect_center(&h, sq_r);
+        step_frames(&h, 2);
+        CHECK(!h.chrome.quit_confirmed);
+        CHECK(h.mcode.tabs[h.mcode.active_tab].disk_changed);
+        check_file_contains(repo_dir, "src/sync_guard.c", "/* concurrent */");
+
+        /* After reload + clean user edit, Save & Quit saves and confirms quit */
+        mcode_ui_reload_inspector_tab(&h.mcode, h.ui, h.mcode.active_tab);
+        snprintf(h.mcode.tabs[h.mcode.active_tab].text,
+                 h.mcode.tabs[h.mcode.active_tab].buf_cap, "int v = 91; /* saved-on-quit */\n");
+        h.mcode.tabs[h.mcode.active_tab].dirty = true;
+        CHECK(!app_chrome_request_quit(&h.chrome));
+        step_frames(&h, 3);
+        cui_push_id_int(h.ui, (int)qdlg_id);
+        sq_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Save & Quit"));
+        cui_pop_id(h.ui);
+        click_rect_center(&h, sq_r);
+        step_frames(&h, 2);
+        CHECK(h.chrome.quit_confirmed);
+        CHECK(!h.mcode.tabs[h.mcode.active_tab].dirty);
+        check_file_contains(repo_dir, "src/sync_guard.c", "/* saved-on-quit */");
+        h.chrome.quit_confirmed = false;
+        mcode_ui_close_inspector(&h.mcode);
+        step_frames(&h, 2);
+    }
+
+    /* TEST 19: Manual thread rename dialog (open, Escape cancel, Enter submit, auto-title guard & SQLite persistence) */
+    char renamed_tid[MCODE_ID_MAX] = "";
+    {
+        mcode_thread *t = mcode_store_selected_thread(&h.mcode.store);
+        CHECK(t != NULL);
+        if (t) {
+            snprintf(renamed_tid, sizeof renamed_tid, "%s", t->id);
+            snprintf(t->title_auto_fallback, sizeof t->title_auto_fallback, "%s", t->title);
+            char orig_title[MCODE_NAME_MAX];
+            snprintf(orig_title, sizeof orig_title, "%s", t->title);
+
+            /* Open dialog and verify Escape cancels without mutating title */
+            mcode_ui_open_rename_thread(&h.mcode, t);
+            step_frames(&h, 4);
+            CHECK(h.mcode.rename_thread_open);
+            save_screenshot(&h, "34_rename_thread_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 4);
+            save_screenshot(&h, "35_rename_thread_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.rename_thread_open);
+            CHECK_STR(t->title, orig_title);
+
+            /* Re-open, enter trimmed new title, submit with Enter */
+            mcode_ui_open_rename_thread(&h.mcode, t);
+            step_frames(&h, 3);
+            CHECK(h.mcode.rename_thread_open);
+            snprintf(h.mcode.rename_thread_buf, sizeof h.mcode.rename_thread_buf,
+                     "  Refactored Auth Flow  ");
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 3);
+            CHECK(!h.mcode.rename_thread_open);
+            CHECK_STR(t->title, "Refactored Auth Flow");
+            CHECK(t->title_auto_fallback[0] == '\0');
+        }
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);
@@ -1789,6 +1968,11 @@ int main(int argc, char **argv) {
         mcode_store_init(&reloaded);
         CHECK(mcode_store_load(&reloaded, db_path));
         CHECK(reloaded.project_count >= 1 && reloaded.thread_count >= 1);
+        if (renamed_tid[0]) {
+            mcode_thread *rt = mcode_store_find_or_load_thread(&reloaded, renamed_tid);
+            CHECK(rt != NULL);
+            if (rt) CHECK_STR(rt->title, "Refactored Auth Flow");
+        }
         mcode_store_free(&reloaded);
     }
 

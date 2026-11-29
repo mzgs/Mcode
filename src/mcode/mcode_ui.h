@@ -79,6 +79,15 @@ typedef struct {
     bool is_binary;
     bool truncated;
     int64_t file_size;
+    int64_t disk_mtime_sec;
+    int64_t disk_mtime_nsec;
+    int64_t disk_size;
+    uint64_t disk_hash;
+    bool has_disk_stat;
+    bool has_disk_hash;
+    bool disk_changed;
+    bool disk_deleted;
+    int reload_gen;
     int pending_goto_line;
 
     /* Image preview & visual before/after image diff */
@@ -145,6 +154,7 @@ typedef enum {
     MCODE_UNSAVED_SELECT_THREAD,
     MCODE_UNSAVED_NAV_JUMP,
     MCODE_UNSAVED_QUICK_NEW_THREAD,
+    MCODE_UNSAVED_QUIT,
 } mcode_unsaved_action;
 
 typedef struct {
@@ -244,6 +254,12 @@ typedef struct {
     bool rename_project_open;
     char rename_project_id[MCODE_ID_MAX];
     char rename_project_buf[MCODE_NAME_MAX];
+
+    /* Rename Thread dialog state */
+    bool rename_thread_open;
+    bool rename_thread_want_focus;
+    char rename_thread_id[MCODE_ID_MAX];
+    char rename_thread_buf[MCODE_NAME_MAX];
 
     /* New Thread (Custom Options) dialog state */
     bool new_thread_open;

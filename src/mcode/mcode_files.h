@@ -61,6 +61,10 @@ bool mcode_rel_path_is_safe(const char *rel);
 /* Recursively create `path` and any missing parent directories. */
 bool mcode_mkdir_p(const char *path);
 
+/* Stat a regular project file (size + mtime). Returns false if missing or not a regular file. */
+bool mcode_file_stat(const char *root_path, const char *rel_path,
+                     int64_t *out_size, int64_t *out_mtime_sec, int64_t *out_mtime_nsec);
+
 /* Read a project file for preview/viewing (capped at max_bytes, default 512KB).
  * Caller owns *out_buf (freed with free()). *out_cap receives allocated buffer size (>= len + 1). */
 bool mcode_file_read_preview(const char *root_path, const char *rel_path,
