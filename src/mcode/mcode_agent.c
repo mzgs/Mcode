@@ -9438,6 +9438,16 @@ void mcode_agent_destroy(mcode_agent_run *run) {
 
 typedef struct {
     app_agent_kind agent;
+    char *bin;
+    char *model;
+    char *effort;
+    char *workdir;
+    char *prompt;
+    char agy_timeout[16];
+} one_shot_spec;
+
+typedef struct {
+    app_agent_kind agent;
     mcode_proc *proc;
     mcode_mutex mu;
     mcode_str stdout_buf;
@@ -9446,15 +9456,13 @@ typedef struct {
     double launch_after_mono;
     double timeout_s;
     bool timed_out;
+    bool user_stopped;
     bool finished;
     bool killed;
     int exit_code;
-    char *pending_bin;
-    char *pending_model;
-    char *pending_effort;
-    char *pending_workdir;
-    char *pending_prompt;
-    char pending_agy_timeout[16];
+    one_shot_spec pending;
+    bool has_fallback;
+    one_shot_spec fallback;
 } one_shot_run;
 
 struct mcode_title_run {
@@ -10272,12 +10280,35 @@ static void on_one_shot_exit(int exit_code, bool killed, void *user) {
     mcode_mutex_unlock(&os->mu);
 }
 
-static void one_shot_clear_pending(one_shot_run *os) {
-    free(os->pending_bin);     os->pending_bin = NULL;
-    free(os->pending_model);   os->pending_model = NULL;
-    free(os->pending_effort);  os->pending_effort = NULL;
-    free(os->pending_workdir); os->pending_workdir = NULL;
-    free(os->pending_prompt);  os->pending_prompt = NULL;
+static void one_shot_spec_clear(one_shot_spec *sp) {
+    if (!sp) return;
+    free(sp->bin);     sp->bin = NULL;
+    free(sp->model);   sp->model = NULL;
+    free(sp->effort);  sp->effort = NULL;
+    free(sp->workdir); sp->workdir = NULL;
+    free(sp->prompt);  sp->prompt = NULL;
+    sp->agy_timeout[0] = '\0';
+}
+
+static bool one_shot_spec_set(one_shot_spec *sp, app_agent_kind agent, const char *bin,
+                              const char *model, const char *effort, const char *workdir,
+                              const char *prompt, const char *agy_timeout_s) {
+    one_shot_spec_clear(sp);
+    if (!sp || !bin || !bin[0] || !prompt) return false;
+    sp->agent = agent;
+    sp->bin = dup_or_null(bin);
+    sp->model = dup_or_null(model ? model : "");
+    sp->effort = dup_or_null(effort ? effort : "");
+    sp->workdir = (workdir && workdir[0]) ? dup_or_null(workdir) : NULL;
+    sp->prompt = dup_or_null(prompt);
+    snprintf(sp->agy_timeout, sizeof sp->agy_timeout, "%s",
+             (agy_timeout_s && agy_timeout_s[0]) ? agy_timeout_s : "30s");
+    if (!sp->bin || !sp->model || !sp->effort || !sp->prompt ||
+        (workdir && workdir[0] && !sp->workdir)) {
+        one_shot_spec_clear(sp);
+        return false;
+    }
+    return true;
 }
 
 static void one_shot_cleanup(one_shot_run *os) {
@@ -10286,16 +10317,228 @@ static void one_shot_cleanup(one_shot_run *os) {
         mcode_proc_destroy(os->proc);
         os->proc = NULL;
     }
-    one_shot_clear_pending(os);
+    one_shot_spec_clear(&os->pending);
+    one_shot_spec_clear(&os->fallback);
+    os->has_fallback = false;
     mcode_str_free(&os->stdout_buf);
     mcode_str_free(&os->stderr_buf);
     mcode_mutex_destroy(&os->mu);
 }
 
-static bool one_shot_start(one_shot_run *os, app_agent_kind agent, const char *bin,
-                           const mcode_model_catalog *models, const char *model,
+static size_t trim_span(const char *s, const char **out_start) {
+    if (!s) {
+        if (out_start) *out_start = "";
+        return 0;
+    }
+    while (*s && isspace((unsigned char)*s)) ++s;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) --len;
+    if (out_start) *out_start = s;
+    return len;
+}
+
+bool mcode_agent_resolve_text_gen(const app_settings *settings,
+                                  const mcode_cli_status *clis,
+                                  const mcode_thread *thread,
+                                  bool fallback_any_cli,
+                                  app_agent_kind *out_agent,
+                                  char *out_model, size_t out_model_cap,
+                                  char *out_effort, size_t out_effort_cap,
+                                  bool *out_explicit_model) {
+    if (out_model && out_model_cap > 0) out_model[0] = '\0';
+    if (out_effort && out_effort_cap > 0) out_effort[0] = '\0';
+    if (out_explicit_model) *out_explicit_model = false;
+
+    app_agent_kind dedicated = APP_AGENT_CLAUDE;
+    if (settings && app_text_gen_to_agent(settings->mcode.text_gen_agent, &dedicated)) {
+        if (!clis || clis->available[dedicated]) {
+            if (out_agent) *out_agent = dedicated;
+            const char *mstart = "";
+            size_t mlen = trim_span(settings->mcode.text_gen_model, &mstart);
+            if (mlen > 0) {
+                if (out_model && out_model_cap > 0) {
+                    snprintf(out_model, out_model_cap, "%.*s", (int)mlen, mstart);
+                }
+                if (out_explicit_model) *out_explicit_model = true;
+            } else {
+                const char *def = mcode_agent_default_model(settings, dedicated);
+                if (out_model && out_model_cap > 0) {
+                    snprintf(out_model, out_model_cap, "%s", def ? def : "");
+                }
+            }
+            if (dedicated != APP_AGENT_AGY) {
+                const char *estart = "";
+                size_t elen = trim_span(settings->mcode.text_gen_effort, &estart);
+                if (elen > 0 && out_effort && out_effort_cap > 0) {
+                    snprintf(out_effort, out_effort_cap, "%.*s", (int)elen, estart);
+                }
+            }
+            return true;
+        }
+    }
+
+    app_agent_kind preferred = thread ? thread->agent
+                             : (settings ? settings->mcode.default_agent : APP_AGENT_CLAUDE);
+    if (preferred < 0 || preferred >= APP_AGENT_COUNT) preferred = APP_AGENT_CLAUDE;
+
+    if (!clis || clis->available[preferred]) {
+        if (out_agent) *out_agent = preferred;
+        const char *m = (thread && thread->agent == preferred)
+            ? mcode_agent_effective_model(thread, settings)
+            : mcode_agent_default_model(settings, preferred);
+        if (out_model && out_model_cap > 0) {
+            snprintf(out_model, out_model_cap, "%s", m ? m : "");
+        }
+        return true;
+    }
+
+    if (fallback_any_cli) {
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+            app_agent_kind cand = (app_agent_kind)i;
+            if (cand == preferred) continue;
+            if (!clis || clis->available[cand]) {
+                if (out_agent) *out_agent = cand;
+                const char *m = (thread && thread->agent == cand)
+                    ? mcode_agent_effective_model(thread, settings)
+                    : mcode_agent_default_model(settings, cand);
+                if (out_model && out_model_cap > 0) {
+                    snprintf(out_model, out_model_cap, "%s", m ? m : "");
+                }
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+static bool effort_supported_by_option(const mcode_model_option *opt, const char *effort) {
+    if (!effort || !effort[0]) return false;
+    if (!opt || opt->effort_count <= 0) return true;
+    for (int i = 0; i < opt->effort_count; ++i) {
+        if (strcmp(opt->efforts[i], effort) == 0) return true;
+    }
+    return false;
+}
+
+static bool one_shot_launch_resolved(one_shot_run *os, app_agent_kind agent, const char *bin,
+                                     const char *resolved_model, const char *resolved_effort,
+                                     const char *workdir, const char *prompt,
+                                     const char *agy_timeout_s) {
+    os->agent = agent;
+    os->started_mono = 0.0;
+    os->launch_after_mono = 0.0;
+    os->timed_out = false;
+    os->finished = false;
+    os->killed = false;
+    os->exit_code = 0;
+
+    double now = mcode_now_mono();
+    double launch_at = (agent == APP_AGENT_AGY) ? agy_reserve_launch_slot(now) : now;
+    if (launch_at > now) {
+        os->launch_after_mono = launch_at;
+        return one_shot_spec_set(&os->pending, agent, bin, resolved_model, resolved_effort,
+                                 workdir, prompt, agy_timeout_s);
+    }
+
+    os->started_mono = now;
+    os->proc = spawn_one_shot_resolved(agent, bin, resolved_model, resolved_effort,
+                                       workdir, prompt, agy_timeout_s,
+                                       on_one_shot_bytes, on_one_shot_exit, os);
+    return os->proc != NULL;
+}
+
+static void one_shot_arm_chat_fallback(one_shot_run *os, app_agent_kind primary_agent,
+                                       const char *primary_model, const char *primary_effort,
+                                       const mcode_thread *fallback_thread,
+                                       const app_settings *settings,
+                                       const mcode_cli_status *status,
+                                       const mcode_model_catalog *models,
+                                       const char *workdir, const char *prompt,
+                                       const char *agy_timeout_s) {
+    if (!os || !status) return;
+    app_agent_kind fb_agent = APP_AGENT_CLAUDE;
+    const char *fb_raw_model = NULL;
+    bool want_fb = false;
+    if (fallback_thread) {
+        fb_agent = fallback_thread->agent;
+        if (fb_agent < 0 || fb_agent >= APP_AGENT_COUNT) fb_agent = APP_AGENT_CLAUDE;
+        fb_raw_model = mcode_agent_effective_model(fallback_thread, settings);
+        want_fb = true;
+    } else if (settings && app_text_gen_to_agent(settings->mcode.text_gen_agent, &fb_agent)) {
+        fb_agent = settings->mcode.default_agent;
+        if (fb_agent < 0 || fb_agent >= APP_AGENT_COUNT) fb_agent = APP_AGENT_CLAUDE;
+        fb_raw_model = mcode_agent_default_model(settings, fb_agent);
+        want_fb = true;
+    }
+    if (!want_fb || !status->available[fb_agent] || !status->resolved_path[fb_agent][0]) return;
+
+    char fb_model[APP_MODEL_NAME_MAX] = "";
+    char fb_effort[APP_EFFORT_NAME_MAX] = "";
+    mcode_agent_resolve_one_shot_low_effort(models, fb_agent, fb_raw_model,
+                                            fb_model, sizeof fb_model,
+                                            fb_effort, sizeof fb_effort);
+
+    const char *pm = primary_model ? primary_model : "";
+    const char *pe = primary_effort ? primary_effort : "";
+    if (fb_agent == primary_agent &&
+        strcmp(fb_model, pm) == 0 &&
+        strcmp(fb_effort, pe) == 0) {
+        return;
+    }
+
+    os->has_fallback = one_shot_spec_set(&os->fallback, fb_agent, status->resolved_path[fb_agent],
+                                         fb_model, fb_effort, workdir, prompt, agy_timeout_s);
+}
+
+static bool one_shot_try_fallback(one_shot_run *os, const char *task_label) {
+    if (!os || !os->has_fallback || os->user_stopped) return false;
+
+    if (os->proc) {
+        mcode_proc_destroy(os->proc);
+        os->proc = NULL;
+    }
+    one_shot_spec_clear(&os->pending);
+    mcode_str_clear(&os->stdout_buf);
+    mcode_str_clear(&os->stderr_buf);
+
+    one_shot_spec fb = os->fallback;
+    memset(&os->fallback, 0, sizeof os->fallback);
+    os->has_fallback = false;
+
+    bool launched = one_shot_launch_resolved(os, fb.agent, fb.bin, fb.model, fb.effort,
+                                             fb.workdir, fb.prompt, fb.agy_timeout);
+    if (launched) {
+        if (fb.model && fb.model[0] && fb.effort && fb.effort[0]) {
+            app_log_info("Falling back to active chat model for %s: %s (%s, effort=%s)",
+                         task_label, mcode_agent_label(fb.agent), fb.model, fb.effort);
+        } else if (fb.model && fb.model[0]) {
+            app_log_info("Falling back to active chat model for %s: %s (%s)",
+                         task_label, mcode_agent_label(fb.agent), fb.model);
+        } else if (fb.effort && fb.effort[0]) {
+            app_log_info("Falling back to active chat model for %s: %s (effort=%s)",
+                         task_label, mcode_agent_label(fb.agent), fb.effort);
+        } else {
+            app_log_info("Falling back to active chat model for %s: %s",
+                         task_label, mcode_agent_label(fb.agent));
+        }
+    } else {
+        os->exit_code = -1;
+        os->finished = true;
+        app_log_warn("Fallback %s via %s failed to start",
+                     task_label, mcode_agent_label(fb.agent));
+    }
+    one_shot_spec_clear(&fb);
+    return launched;
+}
+
+static bool one_shot_start(one_shot_run *os, app_agent_kind agent, const mcode_cli_status *status,
+                           const app_settings *settings, const mcode_model_catalog *models,
+                           const mcode_thread *fallback_thread,
+                           const char *model, const char *explicit_effort, bool explicit_model,
                            const char *workdir, const char *prompt,
-                           const char *agy_timeout_s, double timeout_s) {
+                           const char *agy_timeout_s, double timeout_s,
+                           const char *task_label) {
     memset(os, 0, sizeof *os);
     os->agent = agent;
     os->timeout_s = timeout_s;
@@ -10305,54 +10548,80 @@ static bool one_shot_start(one_shot_run *os, app_agent_kind agent, const char *b
 
     char resolved_model[APP_MODEL_NAME_MAX] = "";
     char resolved_effort[APP_EFFORT_NAME_MAX] = "";
-    mcode_agent_resolve_one_shot_low_effort(models, agent, model,
-                                            resolved_model, sizeof resolved_model,
-                                            resolved_effort, sizeof resolved_effort);
+    if (agent == APP_AGENT_AGY) {
+        if (explicit_model && model && model[0]) {
+            /* Explicit AGY slugs already carry their effort tier; preserve exact selection. */
+            snprintf(resolved_model, sizeof resolved_model, "%s", model);
+        } else {
+            mcode_agent_resolve_one_shot_low_effort(models, agent, model,
+                                                    resolved_model, sizeof resolved_model,
+                                                    resolved_effort, sizeof resolved_effort);
+        }
+    } else if (explicit_effort && explicit_effort[0]) {
+        const char *in_model = model ? model : "";
+        const char *lookup = in_model[0] ? in_model
+            : (models && agent >= 0 && agent < APP_AGENT_COUNT
+                   ? models->cli_default_model[agent] : "");
+        const mcode_model_option *opt = (models && lookup[0])
+            ? mcode_model_find(models, agent, lookup) : NULL;
+        if (effort_supported_by_option(opt, explicit_effort)) {
+            snprintf(resolved_model, sizeof resolved_model, "%s", in_model);
+            snprintf(resolved_effort, sizeof resolved_effort, "%s", explicit_effort);
+        } else {
+            mcode_agent_resolve_one_shot_low_effort(models, agent, model,
+                                                    resolved_model, sizeof resolved_model,
+                                                    resolved_effort, sizeof resolved_effort);
+        }
+    } else {
+        mcode_agent_resolve_one_shot_low_effort(models, agent, model,
+                                                resolved_model, sizeof resolved_model,
+                                                resolved_effort, sizeof resolved_effort);
+    }
 
-    double now = mcode_now_mono();
-    double launch_at = (agent == APP_AGENT_AGY) ? agy_reserve_launch_slot(now) : now;
-    if (launch_at > now) {
-        os->launch_after_mono = launch_at;
-        os->pending_bin = dup_or_null(bin);
-        os->pending_model = dup_or_null(resolved_model);
-        os->pending_effort = dup_or_null(resolved_effort);
-        os->pending_workdir = (workdir && workdir[0]) ? dup_or_null(workdir) : NULL;
-        os->pending_prompt = dup_or_null(prompt);
-        snprintf(os->pending_agy_timeout, sizeof os->pending_agy_timeout, "%s",
-                 (agy_timeout_s && agy_timeout_s[0]) ? agy_timeout_s : "30s");
-        if (!os->pending_bin || !os->pending_prompt) {
-            one_shot_cleanup(os);
-            return false;
+    one_shot_arm_chat_fallback(os, agent, resolved_model, resolved_effort, fallback_thread,
+                               settings, status, models, workdir, prompt, agy_timeout_s);
+
+    const char *bin = (status && agent >= 0 && agent < APP_AGENT_COUNT && status->available[agent])
+        ? status->resolved_path[agent] : NULL;
+    if (bin && bin[0] &&
+        one_shot_launch_resolved(os, agent, bin, resolved_model, resolved_effort,
+                                 workdir, prompt, agy_timeout_s)) {
+        if (resolved_model[0]) {
+            app_log_info("Requested %s from %s (%s)",
+                         task_label, mcode_agent_label(agent), resolved_model);
+        } else {
+            app_log_info("Requested %s from %s", task_label, mcode_agent_label(agent));
         }
         return true;
     }
 
-    os->started_mono = now;
-    os->proc = spawn_one_shot_resolved(agent, bin, resolved_model, resolved_effort,
-                                       workdir, prompt, agy_timeout_s,
-                                       on_one_shot_bytes, on_one_shot_exit, os);
-    if (!os->proc) {
-        one_shot_cleanup(os);
-        return false;
+    if (os->has_fallback) {
+        app_log_warn("%s via %s failed to start; falling back to active chat model",
+                     task_label, mcode_agent_label(agent));
+        if (one_shot_try_fallback(os, task_label)) {
+            return true;
+        }
     }
-    return true;
+
+    one_shot_cleanup(os);
+    return false;
 }
 
 static bool one_shot_poll(one_shot_run *os) {
     if (!os) return true;
     if (!os->proc && !os->finished) {
-        if (os->killed) {
+        if (os->killed || os->user_stopped) {
             os->finished = true;
             return true;
         }
         double now = mcode_now_mono();
         if (now < os->launch_after_mono) return false;
         os->started_mono = now;
-        os->proc = spawn_one_shot_resolved(os->agent, os->pending_bin, os->pending_model,
-                                           os->pending_effort, os->pending_workdir,
-                                           os->pending_prompt, os->pending_agy_timeout,
+        os->proc = spawn_one_shot_resolved(os->agent, os->pending.bin, os->pending.model,
+                                           os->pending.effort, os->pending.workdir,
+                                           os->pending.prompt, os->pending.agy_timeout,
                                            on_one_shot_bytes, on_one_shot_exit, os);
-        one_shot_clear_pending(os);
+        one_shot_spec_clear(&os->pending);
         if (!os->proc) {
             os->exit_code = -1;
             os->finished = true;
@@ -10375,8 +10644,42 @@ static bool one_shot_poll(one_shot_run *os) {
     return true;
 }
 
+typedef bool (*one_shot_parse_fn)(app_agent_kind agent, const char *raw, size_t len,
+                                  char *out, size_t cap);
+
+static bool one_shot_poll_parsed(one_shot_run *os, one_shot_parse_fn parse_fn,
+                                 const char *task_label, char *out, size_t cap, bool *out_ok) {
+    if (out && cap > 0) out[0] = '\0';
+    if (out_ok) *out_ok = false;
+    if (!os) return true;
+    if (!one_shot_poll(os)) return false;
+
+    bool ok = false;
+    if (!os->killed && !os->user_stopped && os->exit_code == 0 && os->stdout_buf.len > 0) {
+        ok = parse_fn(os->agent, mcode_str_cstr(&os->stdout_buf), os->stdout_buf.len, out, cap);
+    }
+    if (!ok && !os->user_stopped) {
+        char reason[256] = "";
+        if (os->timed_out) {
+            snprintf(reason, sizeof reason, "timed out after %.0fs", os->timeout_s);
+        } else {
+            summarize_one_shot_failure(&os->stdout_buf, &os->stderr_buf, reason, sizeof reason);
+        }
+        app_log_warn("%s via %s failed (exit=%d%s%s)",
+                     task_label, mcode_agent_label(os->agent), os->exit_code,
+                     reason[0] ? ", " : "", reason);
+        if (one_shot_try_fallback(os, task_label)) {
+            if (out && cap > 0) out[0] = '\0';
+            return false;
+        }
+    }
+    if (out_ok) *out_ok = ok;
+    return true;
+}
+
 static void one_shot_stop(one_shot_run *os) {
     if (!os) return;
+    os->user_stopped = true;
     if (os->proc) {
         mcode_proc_stop(os->proc);
     } else {
@@ -10387,6 +10690,7 @@ static void one_shot_stop(one_shot_run *os) {
 
 static void one_shot_kill(one_shot_run *os) {
     if (!os) return;
+    os->user_stopped = true;
     if (os->proc) {
         mcode_proc_kill(os->proc);
     } else {
@@ -10403,7 +10707,22 @@ mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
 
     mcode_cli_status status;
     mcode_agent_detect_clis(settings, &status);
-    if (!status.available[thread->agent]) return NULL;
+
+    app_agent_kind agent = thread->agent;
+    char model[APP_MODEL_NAME_MAX] = "";
+    char effort[APP_EFFORT_NAME_MAX] = "";
+    bool explicit_model = false;
+    if (!mcode_agent_resolve_text_gen(settings, &status, thread, false,
+                                      &agent, model, sizeof model,
+                                      effort, sizeof effort, &explicit_model)) {
+        return NULL;
+    }
+    app_agent_kind configured_tg = APP_AGENT_CLAUDE;
+    if (settings && app_text_gen_to_agent(settings->mcode.text_gen_agent, &configured_tg) &&
+        configured_tg != agent) {
+        app_log_warn("Configured text-generation CLI %s unavailable; falling back to %s for title",
+                     mcode_agent_label(configured_tg), mcode_agent_label(agent));
+    }
 
     /* Cap the user prompt snippet sent for title generation (UTF-8 safe). */
     size_t plen = strlen(prompt);
@@ -10421,48 +10740,26 @@ mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
         "no explanation, and no trailing punctuation.\n\nRequest:\n");
     mcode_str_append(&title_prompt, prompt, plen);
 
-    const char *bin = status.resolved_path[thread->agent];
-    const char *model = mcode_agent_effective_model(thread, settings);
-
     mcode_title_run *run = calloc(1, sizeof *run);
     if (!run) {
         mcode_str_free(&title_prompt);
         return NULL;
     }
-    bool started = one_shot_start(&run->os, thread->agent, bin, models, model,
-                                  thread->workdir, mcode_str_cstr(&title_prompt), "30s", 45.0);
+    bool started = one_shot_start(&run->os, agent, &status, settings, models, thread,
+                                  model, effort, explicit_model, thread->workdir,
+                                  mcode_str_cstr(&title_prompt), "30s", 45.0,
+                                  "thread title");
     mcode_str_free(&title_prompt);
     if (!started) {
         free(run);
         return NULL;
     }
-
-    app_log_info("Requested thread title from %s", mcode_agent_label(thread->agent));
     return run;
 }
 
 bool mcode_agent_poll_title(mcode_title_run *run, char *out_title, size_t cap, bool *out_ok) {
-    if (out_title && cap > 0) out_title[0] = '\0';
-    if (out_ok) *out_ok = false;
-    if (!run) return true;
-    if (!one_shot_poll(&run->os)) return false;
-
-    bool ok = false;
-    if (!run->os.killed && run->os.exit_code == 0 && run->os.stdout_buf.len > 0) {
-        ok = mcode_agent_parse_title_response(run->os.agent,
-                                              mcode_str_cstr(&run->os.stdout_buf),
-                                              run->os.stdout_buf.len,
-                                              out_title, cap);
-    }
-    if (!ok && !run->os.killed) {
-        char reason[256] = "";
-        summarize_one_shot_failure(&run->os.stdout_buf, &run->os.stderr_buf, reason, sizeof reason);
-        app_log_warn("Title generation via %s did not produce a title (exit=%d%s%s)",
-                     mcode_agent_label(run->os.agent), run->os.exit_code,
-                     reason[0] ? ", " : "", reason);
-    }
-    if (out_ok) *out_ok = ok;
-    return true;
+    return one_shot_poll_parsed(run ? &run->os : NULL, mcode_agent_parse_title_response,
+                                "thread title", out_title, cap, out_ok);
 }
 
 void mcode_agent_title_stop(mcode_title_run *run) {
@@ -10479,10 +10776,17 @@ void mcode_agent_title_destroy(mcode_title_run *run) {
     free(run);
 }
 
+app_agent_kind mcode_agent_title_agent(const mcode_title_run *run) {
+    return run ? run->os.agent : APP_AGENT_CLAUDE;
+}
+
 /* ---- Asynchronous commit message generation ---- */
 
 mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
                                                    const char *model,
+                                                   const char *effort,
+                                                   bool explicit_model,
+                                                   const mcode_thread *fallback_thread,
                                                    const char *workdir,
                                                    const app_settings *settings,
                                                    const mcode_model_catalog *models,
@@ -10492,7 +10796,6 @@ mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
 
     mcode_cli_status status;
     mcode_agent_detect_clis(settings, &status);
-    if (!status.available[agent]) return NULL;
 
     size_t dlen = strlen(diff_context);
     if (dlen > 8192) {
@@ -10511,7 +10814,6 @@ mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
         "no prefixes like \"Commit message:\", no trailing period, and no explanation.\n\n");
     mcode_str_append(&prompt, diff_context, dlen);
 
-    const char *bin = status.resolved_path[agent];
     const char *eff_model = (model && model[0]) ? model : mcode_agent_default_model(settings, agent);
 
     mcode_commit_msg_run *run = calloc(1, sizeof *run);
@@ -10519,41 +10821,22 @@ mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
         mcode_str_free(&prompt);
         return NULL;
     }
-    bool started = one_shot_start(&run->os, agent, bin, models, eff_model,
-                                  workdir, mcode_str_cstr(&prompt), "45s", 60.0);
+    bool started = one_shot_start(&run->os, agent, &status, settings, models, fallback_thread,
+                                  eff_model, effort, explicit_model, workdir,
+                                  mcode_str_cstr(&prompt), "45s", 60.0,
+                                  "commit message");
     mcode_str_free(&prompt);
     if (!started) {
         free(run);
         return NULL;
     }
-
-    app_log_info("Requested commit message from %s", mcode_agent_label(agent));
     return run;
 }
 
 bool mcode_agent_poll_commit_msg(mcode_commit_msg_run *run, char *out_msg, size_t cap,
                                  bool *out_ok) {
-    if (out_msg && cap > 0) out_msg[0] = '\0';
-    if (out_ok) *out_ok = false;
-    if (!run) return true;
-    if (!one_shot_poll(&run->os)) return false;
-
-    bool ok = false;
-    if (!run->os.killed && run->os.exit_code == 0 && run->os.stdout_buf.len > 0) {
-        ok = mcode_agent_parse_commit_msg_response(run->os.agent,
-                                                   mcode_str_cstr(&run->os.stdout_buf),
-                                                   run->os.stdout_buf.len,
-                                                   out_msg, cap);
-    }
-    if (!ok && !run->os.killed) {
-        char reason[256] = "";
-        summarize_one_shot_failure(&run->os.stdout_buf, &run->os.stderr_buf, reason, sizeof reason);
-        app_log_warn("Commit message generation via %s did not produce a message (exit=%d%s%s)",
-                     mcode_agent_label(run->os.agent), run->os.exit_code,
-                     reason[0] ? ", " : "", reason);
-    }
-    if (out_ok) *out_ok = ok;
-    return true;
+    return one_shot_poll_parsed(run ? &run->os : NULL, mcode_agent_parse_commit_msg_response,
+                                "commit message", out_msg, cap, out_ok);
 }
 
 void mcode_agent_commit_msg_stop(mcode_commit_msg_run *run) {

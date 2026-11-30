@@ -176,6 +176,7 @@ void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *threa
 void mcode_ui_draw_status_cli_updates(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_composer_usage_ring(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
                                        cui_placement hover_placement);
+bool mcode_ui_draw_text_gen_picker(mcode_app *app, cui_ctx *ui, app_settings *settings);
 void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui);
 
 #endif

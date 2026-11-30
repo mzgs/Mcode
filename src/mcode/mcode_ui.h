@@ -182,6 +182,8 @@ typedef struct {
 
     /* Model picker popover state */
     char model_search[128];
+    char text_gen_model_search[128];
+    app_agent_kind text_gen_browse_agent;
 
     /* Cached real provider icon textures (Claude, Codex, Antigravity) */
     cui_texture provider_icons[APP_AGENT_COUNT];

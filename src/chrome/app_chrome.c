@@ -35,6 +35,9 @@ static const app_settings k_default_settings = {
         .default_agy_model = "",
         .default_claude_effort = "",
         .default_codex_effort = "",
+        .text_gen_agent = APP_TEXT_GEN_FOLLOW_THREAD,
+        .text_gen_model = "",
+        .text_gen_effort = "",
         .custom_instructions = "",
         .env_vars = "",
         .mcp_config_path = "",
@@ -943,6 +946,13 @@ void app_chrome_set_close_guard(app_chrome *chrome, app_close_guard_fn guard, vo
     chrome->close_guard = guard;
     chrome->close_guard_user = user;
     chrome->quit_confirmed = false;
+}
+
+void app_chrome_set_text_gen_picker(app_chrome *chrome,
+                                    app_text_gen_picker_fn picker, void *user) {
+    if (!chrome) return;
+    chrome->text_gen_picker = picker;
+    chrome->text_gen_picker_user = user;
 }
 
 bool app_chrome_request_quit(app_chrome *chrome) {

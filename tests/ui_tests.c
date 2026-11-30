@@ -2903,6 +2903,405 @@ int main(int argc, char **argv) {
         mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
     }
 
+    /* TEST: Dedicated Background Text Generation popover UI + end-to-end commit msg dispatch */
+    {
+        h.chrome.settings.mcode.text_gen_agent = APP_TEXT_GEN_FOLLOW_THREAD;
+        h.chrome.settings.mcode.text_gen_model[0] = '\0';
+        h.chrome.settings_open = true;
+        h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 3);
+
+        cui_id set_dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+
+        /* Scroll Settings -> General so Background Text Generation is cleanly in view */
+        cui_push_id_int(h.ui, (int)set_dlg_id);
+        cui_rect page_r = cui_get_rect(h.ui, cui_make_id(h.ui, "settings-page"));
+        cui_pop_id(h.ui);
+        CHECK(page_r.w > 200.0f && page_r.h > 200.0f);
+        if (page_r.w > 200.0f && page_r.h > 200.0f) {
+            cui_input_mouse_move(h.ui, page_r.x + page_r.w * 0.5f, page_r.y + page_r.h * 0.5f);
+            step_frame(&h);
+            for (int si = 0; si < 6; ++si) {
+                cui_input_scroll(h.ui, 0.0f, -6.0f);
+                step_frame(&h);
+            }
+            step_frames(&h, 3);
+        }
+
+        cui_push_id_int(h.ui, (int)set_dlg_id);
+        cui_rect tg_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tg-model-btn"));
+        cui_id tg_pop_id = cui_make_id(h.ui, "tg-model-picker-pop");
+        cui_pop_id(h.ui);
+        CHECK(tg_btn_r.w > 120.0f && tg_btn_r.h >= 24.0f);
+
+        if (tg_btn_r.w > 120.0f && tg_btn_r.h >= 24.0f) {
+            /* 1. Open popover -> Escape closes only the popover, keeping Settings open */
+            click_rect_center(&h, tg_btn_r);
+            step_frames(&h, 3);
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            CHECK(cui_popover_is_open(h.ui, "tg-model-picker-pop"));
+            cui_pop_id(h.ui);
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 3);
+            CHECK(h.chrome.settings_open);
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            CHECK(!cui_popover_is_open(h.ui, "tg-model-picker-pop"));
+            cui_pop_id(h.ui);
+
+            /* 2. Reopen popover, switch to Codex rail, pick model + effort, capture dark/light */
+            click_rect_center(&h, tg_btn_r);
+            step_frames(&h, 3);
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            cui_push_id_int(h.ui, (int)tg_pop_id);
+            cui_push_id_int(h.ui, (int)APP_AGENT_CODEX);
+            cui_rect codex_rail_r = cui_get_rect(h.ui, cui_make_id(h.ui, "prail"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(codex_rail_r.w > 20.0f && codex_rail_r.h > 20.0f);
+            if (codex_rail_r.w > 20.0f) {
+                click_rect_center(&h, codex_rail_r);
+                step_frames(&h, 3);
+                CHECK(h.mcode.text_gen_browse_agent == APP_AGENT_CODEX);
+
+                /* Pick first Codex model row (index 0) and Reasoning effort row 2 ("high") */
+                cui_push_id_int(h.ui, (int)set_dlg_id);
+                cui_push_id_int(h.ui, (int)tg_pop_id);
+                cui_push_id_int(h.ui, 0);
+                cui_rect codex_m0 = cui_get_rect(h.ui, cui_make_id(h.ui, "mrow"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(codex_m0.w > 60.0f && codex_m0.h >= 24.0f);
+                if (codex_m0.w > 60.0f) {
+                    click_rect_center(&h, codex_m0);
+                    step_frames(&h, 3);
+                    CHECK(h.chrome.settings.mcode.text_gen_agent == APP_TEXT_GEN_CODEX);
+                    CHECK(h.chrome.settings.mcode.text_gen_model[0] != '\0');
+                    /* Popover stays open so Reasoning effort can be chosen immediately */
+                    cui_push_id_int(h.ui, (int)set_dlg_id);
+                    CHECK(cui_popover_is_open(h.ui, "tg-model-picker-pop"));
+                    cui_pop_id(h.ui);
+
+                    cui_push_id_int(h.ui, (int)set_dlg_id);
+                    cui_push_id_int(h.ui, (int)tg_pop_id);
+                    cui_push_id_int(h.ui, 2);
+                    cui_rect codex_eff_r = cui_get_rect(h.ui, cui_make_id(h.ui, "erow"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(codex_eff_r.w > 60.0f && codex_eff_r.h >= 24.0f);
+                    if (codex_eff_r.w > 60.0f) {
+                        click_rect_center(&h, codex_eff_r);
+                        step_frames(&h, 3);
+                        CHECK(h.chrome.settings.mcode.text_gen_effort[0] != '\0');
+                        check_file_contains(settings_dir, "settings.json", "\"text_gen_agent\": \"codex\"");
+                        check_file_contains(settings_dir, "settings.json", "\"text_gen_effort\": \"");
+                    }
+                }
+            }
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "42_settings_text_gen_popover_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "43_settings_text_gen_popover_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* 3. Switch to Claude rail, search "haiku", press Enter, pick effort */
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            cui_push_id_int(h.ui, (int)tg_pop_id);
+            cui_push_id_int(h.ui, (int)APP_AGENT_CLAUDE);
+            cui_rect claude_rail_r = cui_get_rect(h.ui, cui_make_id(h.ui, "prail"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(claude_rail_r.w > 20.0f && claude_rail_r.h > 20.0f);
+            if (claude_rail_r.w > 20.0f) {
+                click_rect_center(&h, claude_rail_r);
+                step_frames(&h, 2);
+            }
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            cui_push_id_int(h.ui, (int)tg_pop_id);
+            cui_rect search_r = cui_get_rect(h.ui, cui_make_id(h.ui, "model-filter"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(search_r.w > 100.0f && search_r.h >= 20.0f);
+            if (search_r.w > 100.0f) {
+                click_rect_center(&h, search_r);
+                step_frames(&h, 1);
+                type_text(&h, "haiku");
+                step_frames(&h, 2);
+                press_key(&h, CUI_KEY_ENTER, 0);
+                step_frames(&h, 3);
+                CHECK(h.chrome.settings.mcode.text_gen_agent == APP_TEXT_GEN_CLAUDE);
+                CHECK_STR(h.chrome.settings.mcode.text_gen_model, "haiku");
+                CHECK_STR(h.chrome.settings.mcode.text_gen_effort, "");
+                check_file_contains(settings_dir, "settings.json", "\"text_gen_agent\": \"claude\"");
+                check_file_contains(settings_dir, "settings.json", "\"text_gen_model\": \"haiku\"");
+            }
+
+            /* 4. Switch to Antigravity rail -> Reasoning column shows AGY tiers */
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            cui_push_id_int(h.ui, (int)tg_pop_id);
+            cui_push_id_int(h.ui, (int)APP_AGENT_AGY);
+            cui_rect agy_rail_r = cui_get_rect(h.ui, cui_make_id(h.ui, "prail"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(agy_rail_r.w > 20.0f && agy_rail_r.h > 20.0f);
+            if (agy_rail_r.w > 20.0f) {
+                click_rect_center(&h, agy_rail_r);
+                step_frames(&h, 3);
+                CHECK(h.mcode.text_gen_browse_agent == APP_AGENT_AGY);
+
+                /* Filter for "3.8 Flash", submit to pick Low default, then pick Medium in Reasoning column */
+                cui_push_id_int(h.ui, (int)set_dlg_id);
+                cui_push_id_int(h.ui, (int)tg_pop_id);
+                search_r = cui_get_rect(h.ui, cui_make_id(h.ui, "model-filter"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                if (search_r.w > 100.0f) {
+                    click_rect_center(&h, search_r);
+                    step_frames(&h, 1);
+                    type_text(&h, "3.8 Flash");
+                    step_frames(&h, 2);
+                    press_key(&h, CUI_KEY_ENTER, 0);
+                    step_frames(&h, 3);
+                    CHECK(h.chrome.settings.mcode.text_gen_agent == APP_TEXT_GEN_AGY);
+                    CHECK_STR(h.chrome.settings.mcode.text_gen_model, "gemini-3.8-flash-low");
+                    cui_push_id_int(h.ui, (int)set_dlg_id);
+                    CHECK(cui_popover_is_open(h.ui, "tg-model-picker-pop"));
+                    cui_pop_id(h.ui);
+
+                    /* Click Medium tier (index 1) in Column 3 */
+                    cui_push_id_int(h.ui, (int)set_dlg_id);
+                    cui_push_id_int(h.ui, (int)tg_pop_id);
+                    cui_push_id_int(h.ui, 1);
+                    cui_rect med_tier_r = cui_get_rect(h.ui, cui_make_id(h.ui, "vrow"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(med_tier_r.w > 60.0f && med_tier_r.h >= 24.0f);
+                    if (med_tier_r.w > 60.0f) {
+                        click_rect_center(&h, med_tier_r);
+                        step_frames(&h, 3);
+                        CHECK_STR(h.chrome.settings.mcode.text_gen_model, "gemini-3.8-flash-medium");
+                        check_file_contains(settings_dir, "settings.json",
+                                            "\"text_gen_model\": \"gemini-3.8-flash-medium\"");
+                    }
+
+                    /* Clear filter so full AGY list + Reasoning column are shown cleanly */
+                    h.mcode.text_gen_model_search[0] = '\0';
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "44_settings_text_gen_agy_popover_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "45_settings_text_gen_agy_popover_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+
+                    /* Close popover and capture closed Settings button state */
+                    press_key(&h, CUI_KEY_ESCAPE, 0);
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "46_settings_text_gen_closed_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "47_settings_text_gen_closed_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+                }
+            }
+
+            /* 5. Inline custom model ID via search box on Claude rail */
+            click_rect_center(&h, tg_btn_r);
+            step_frames(&h, 3);
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            cui_push_id_int(h.ui, (int)tg_pop_id);
+            cui_push_id_int(h.ui, (int)APP_AGENT_CLAUDE);
+            claude_rail_r = cui_get_rect(h.ui, cui_make_id(h.ui, "prail"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            if (claude_rail_r.w > 20.0f) {
+                click_rect_center(&h, claude_rail_r);
+                step_frames(&h, 2);
+            }
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            cui_push_id_int(h.ui, (int)tg_pop_id);
+            search_r = cui_get_rect(h.ui, cui_make_id(h.ui, "model-filter"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            if (search_r.w > 100.0f) {
+                click_rect_center(&h, search_r);
+                step_frames(&h, 1);
+                type_text(&h, "claude-haiku-4-5-20251001");
+                step_frames(&h, 2);
+                press_key(&h, CUI_KEY_ENTER, 0);
+                step_frames(&h, 3);
+                CHECK(h.chrome.settings.mcode.text_gen_agent == APP_TEXT_GEN_CLAUDE);
+                CHECK_STR(h.chrome.settings.mcode.text_gen_model, "claude-haiku-4-5-20251001");
+                check_file_contains(settings_dir, "settings.json",
+                                    "\"text_gen_model\": \"claude-haiku-4-5-20251001\"");
+            }
+
+            /* 6. Reopen and click "Follow active thread" to reset */
+            click_rect_center(&h, tg_btn_r);
+            step_frames(&h, 3);
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            cui_push_id_int(h.ui, (int)tg_pop_id);
+            cui_rect follow_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tg-follow-row"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(follow_r.w > 100.0f && follow_r.h >= 24.0f);
+            if (follow_r.w > 100.0f) {
+                click_rect_center(&h, follow_r);
+                step_frames(&h, 3);
+                CHECK(h.chrome.settings.mcode.text_gen_agent == APP_TEXT_GEN_FOLLOW_THREAD);
+                CHECK_STR(h.chrome.settings.mcode.text_gen_model, "");
+                CHECK_STR(h.chrome.settings.mcode.text_gen_effort, "");
+                check_file_contains(settings_dir, "settings.json", "\"text_gen_agent\": \"auto\"");
+            }
+        }
+
+        h.chrome.settings_open = false;
+        step_frames(&h, 2);
+
+#ifndef _WIN32
+        /* End-to-end UI dispatch: active Claude thread uses configured Codex text-gen for commit msg */
+        {
+            char mock_codex[MCODE_PATH_MAX];
+            snprintf(mock_codex, sizeof mock_codex, "%s/mock-codex-commit.sh", tmp_base);
+            write_text_file(mock_codex,
+                "#!/bin/sh\n"
+                "cat >/dev/null\n"
+                "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"chore: generated by codex text-gen\"}}\\n'\n");
+            (void)chmod(mock_codex, 0755);
+
+            char prev_codex[sizeof h.chrome.settings.mcode.codex_bin];
+            snprintf(prev_codex, sizeof prev_codex, "%s", h.chrome.settings.mcode.codex_bin);
+            snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin,
+                     "%s", mock_codex);
+            h.chrome.settings.mcode.text_gen_agent = APP_TEXT_GEN_CODEX;
+            snprintf(h.chrome.settings.mcode.text_gen_model,
+                     sizeof h.chrome.settings.mcode.text_gen_model, "o4-mini");
+            mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+
+            mcode_thread *sel = mcode_store_selected_thread(&h.mcode.store);
+            if (sel) {
+                sel->agent = APP_AGENT_CLAUDE;
+                snprintf(h.mcode.git_workdir, sizeof h.mcode.git_workdir, "%s", repo_dir);
+                h.mcode.sidebar_commit_msg[0] = '\0';
+                mcode_ui_start_commit_msg_gen(&h.mcode, h.ui, repo_dir, false,
+                                              MCODE_COMMIT_GEN_SIDEBAR);
+                CHECK(h.mcode.commit_gen_run != NULL);
+                if (h.mcode.commit_gen_run) {
+                    CHECK(mcode_agent_commit_msg_agent(h.mcode.commit_gen_run) == APP_AGENT_CODEX);
+                    for (int w = 0; w < 200 && h.mcode.commit_gen_run; ++w) {
+                        usleep(10000);
+                        step_frame(&h);
+                    }
+                    CHECK(h.mcode.commit_gen_run == NULL);
+                    CHECK_STR(h.mcode.sidebar_commit_msg, "chore: generated by codex text-gen");
+                }
+            }
+
+            snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin,
+                     "%s", prev_codex);
+            h.chrome.settings.mcode.text_gen_agent = APP_TEXT_GEN_FOLLOW_THREAD;
+            h.chrome.settings.mcode.text_gen_model[0] = '\0';
+            mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+        }
+
+        /* End-to-end UI fallback: failing dedicated Codex model falls back to active Claude thread at low effort */
+        {
+            char fail_codex[MCODE_PATH_MAX], fb_claude[MCODE_PATH_MAX], fb_claude_args[MCODE_PATH_MAX];
+            snprintf(fail_codex, sizeof fail_codex, "%s/mock-codex-fail.sh", tmp_base);
+            snprintf(fb_claude, sizeof fb_claude, "%s/mock-claude-fb.sh", tmp_base);
+            snprintf(fb_claude_args, sizeof fb_claude_args, "%s/claude-ui-fb.args", tmp_base);
+            write_text_file(fail_codex,
+                "#!/bin/sh\n"
+                "cat >/dev/null\n"
+                "echo 'bad dedicated model' >&2\n"
+                "exit 1\n");
+            (void)chmod(fail_codex, 0755);
+
+            char claude_script[1024];
+            snprintf(claude_script, sizeof claude_script,
+                "#!/bin/sh\n"
+                "printf '%%s\\n' \"$@\" > '%s'\n"
+                "cat >/dev/null\n"
+                "printf '{\"type\":\"result\",\"result\":\"fix: ui fallback to chat model\"}\\n'\n",
+                fb_claude_args);
+            write_text_file(fb_claude, claude_script);
+            (void)chmod(fb_claude, 0755);
+
+            char prev_codex[sizeof h.chrome.settings.mcode.codex_bin];
+            char prev_claude[sizeof h.chrome.settings.mcode.claude_bin];
+            snprintf(prev_codex, sizeof prev_codex, "%s", h.chrome.settings.mcode.codex_bin);
+            snprintf(prev_claude, sizeof prev_claude, "%s", h.chrome.settings.mcode.claude_bin);
+            snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin,
+                     "%s", fail_codex);
+            snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
+                     "%s", fb_claude);
+            h.chrome.settings.mcode.text_gen_agent = APP_TEXT_GEN_CODEX;
+            snprintf(h.chrome.settings.mcode.text_gen_model,
+                     sizeof h.chrome.settings.mcode.text_gen_model, "bad-codex");
+            snprintf(h.chrome.settings.mcode.text_gen_effort,
+                     sizeof h.chrome.settings.mcode.text_gen_effort, "high");
+            mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+
+            mcode_thread *sel = mcode_store_selected_thread(&h.mcode.store);
+            if (sel) {
+                char prev_model[sizeof sel->model];
+                snprintf(prev_model, sizeof prev_model, "%s", sel->model);
+                sel->agent = APP_AGENT_CLAUDE;
+                snprintf(sel->model, sizeof sel->model, "opus");
+                snprintf(h.mcode.git_workdir, sizeof h.mcode.git_workdir, "%s", repo_dir);
+                h.mcode.sidebar_commit_msg[0] = '\0';
+                (void)remove(fb_claude_args);
+                mcode_ui_start_commit_msg_gen(&h.mcode, h.ui, repo_dir, false,
+                                              MCODE_COMMIT_GEN_SIDEBAR);
+                CHECK(h.mcode.commit_gen_run != NULL);
+                if (h.mcode.commit_gen_run) {
+                    CHECK(mcode_agent_commit_msg_agent(h.mcode.commit_gen_run) == APP_AGENT_CODEX);
+                    for (int w = 0; w < 300 && h.mcode.commit_gen_run; ++w) {
+                        usleep(10000);
+                        step_frame(&h);
+                    }
+                    CHECK(h.mcode.commit_gen_run == NULL);
+                    CHECK_STR(h.mcode.sidebar_commit_msg, "fix: ui fallback to chat model");
+
+                    FILE *af = fopen(fb_claude_args, "rb");
+                    CHECK(af != NULL);
+                    if (af) {
+                        char buf[1024] = "";
+                        size_t nr = fread(buf, 1, sizeof buf - 1, af);
+                        buf[nr] = '\0';
+                        fclose(af);
+                        CHECK(strstr(buf, "--model\nopus\n") != NULL);
+                        CHECK(strstr(buf, "--effort\nlow\n") != NULL);
+                    }
+                }
+                snprintf(sel->model, sizeof sel->model, "%s", prev_model);
+            }
+
+            snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin,
+                     "%s", prev_codex);
+            snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
+                     "%s", prev_claude);
+            h.chrome.settings.mcode.text_gen_agent = APP_TEXT_GEN_FOLLOW_THREAD;
+            h.chrome.settings.mcode.text_gen_model[0] = '\0';
+            h.chrome.settings.mcode.text_gen_effort[0] = '\0';
+            mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+        }
+#endif
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

@@ -150,6 +150,18 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
     cui_box_end(ui);
 
     cui_separator(ui);
+    cui_text(ui, "Background Text Generation", .font = CUI_FONT_MEDIUM);
+    cui_muted(ui, "Model used for auto-generated thread titles and commit messages, independent of the active thread.");
+
+    if (chrome->text_gen_picker) {
+        setting_row_begin(ui, "Model", compact, true);
+        if (chrome->text_gen_picker(ui, &chrome->settings, chrome->text_gen_picker_user)) {
+            changed = true;
+        }
+        cui_box_end(ui);
+    }
+
+    cui_separator(ui);
     cui_text(ui, "Agent Context, Environment & MCP", .font = CUI_FONT_MEDIUM);
 
     int f_ci = cui_textarea(ui, "global-custom-instructions",

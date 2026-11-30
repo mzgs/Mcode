@@ -38,6 +38,7 @@ typedef struct {
 
 typedef void (*app_action_fn)(cui_ctx *ui, void *user);
 typedef bool (*app_close_guard_fn)(void *user);
+typedef bool (*app_text_gen_picker_fn)(cui_ctx *ui, app_settings *settings, void *user);
 
 typedef struct {
     const char *id;              /* Stable unique ID for lookup & keybinding persistence (e.g. "save"). */
@@ -104,6 +105,8 @@ typedef struct {
     void *palette_provider_user;
     app_close_guard_fn close_guard;
     void *close_guard_user;
+    app_text_gen_picker_fn text_gen_picker;
+    void *text_gen_picker_user;
     bool quit_confirmed;
 
     /* Update checker state */
@@ -178,6 +181,8 @@ void app_chrome_shutdown(app_chrome *chrome);
 void app_chrome_notify(app_chrome *chrome, cui_ctx *ui, const char *message, cui_tone tone);
 void app_chrome_set_modal_open(app_chrome *chrome, bool open);
 void app_chrome_set_close_guard(app_chrome *chrome, app_close_guard_fn guard, void *user);
+void app_chrome_set_text_gen_picker(app_chrome *chrome,
+                                    app_text_gen_picker_fn picker, void *user);
 bool app_chrome_request_quit(app_chrome *chrome);
 void app_chrome_force_quit(app_chrome *chrome);
 const app_settings *app_chrome_settings(const app_chrome *chrome);

@@ -322,6 +322,13 @@ static const char *const agent_names[APP_AGENT_COUNT] = {
     "agy",
 };
 
+static const char *const text_gen_agent_names[APP_TEXT_GEN_COUNT] = {
+    "auto",
+    "claude",
+    "codex",
+    "agy",
+};
+
 static const char *const busy_submit_names[APP_BUSY_SUBMIT_COUNT] = {
     "queue",
     "steer",
@@ -369,6 +376,22 @@ static bool parse_agent_kind(yyjson_val *value, app_agent_kind *out) {
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         if (str_eq_ignore_case(text, agent_names[i])) {
             *out = (app_agent_kind)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_text_gen_agent(yyjson_val *value, app_text_gen_agent *out) {
+    const char *text = json_cstr(value, NULL);
+    if (!text) return false;
+    if (str_eq_ignore_case(text, "follow_thread") || str_eq_ignore_case(text, "active_thread")) {
+        *out = APP_TEXT_GEN_FOLLOW_THREAD;
+        return true;
+    }
+    for (int i = 0; i < APP_TEXT_GEN_COUNT; ++i) {
+        if (str_eq_ignore_case(text, text_gen_agent_names[i])) {
+            *out = (app_text_gen_agent)i;
             return true;
         }
     }
@@ -602,6 +625,19 @@ bool app_settings_load(app_settings *settings, const char *override) {
             memcpy(loaded.mcode.default_codex_effort, text, len + 1);
             applied = true;
         }
+        if (parse_text_gen_agent(yyjson_obj_get(mcode, "text_gen_agent"),
+                                 &loaded.mcode.text_gen_agent))
+            applied = true;
+        text = json_cstr(yyjson_obj_get(mcode, "text_gen_model"), &len);
+        if (text && len < sizeof loaded.mcode.text_gen_model) {
+            memcpy(loaded.mcode.text_gen_model, text, len + 1);
+            applied = true;
+        }
+        text = json_cstr(yyjson_obj_get(mcode, "text_gen_effort"), &len);
+        if (text && len < sizeof loaded.mcode.text_gen_effort) {
+            memcpy(loaded.mcode.text_gen_effort, text, len + 1);
+            applied = true;
+        }
         text = json_cstr(yyjson_obj_get(mcode, "custom_instructions"), &len);
         if (text && len < sizeof loaded.mcode.custom_instructions) {
             memcpy(loaded.mcode.custom_instructions, text, len + 1);
@@ -736,6 +772,10 @@ bool app_settings_save(const app_settings *settings, const char *override) {
     const char *agent_name = (settings->mcode.default_agent >= 0 &&
                               settings->mcode.default_agent < APP_AGENT_COUNT)
         ? agent_names[settings->mcode.default_agent] : agent_names[APP_AGENT_CLAUDE];
+    const char *text_gen_name = (settings->mcode.text_gen_agent >= 0 &&
+                                 settings->mcode.text_gen_agent < APP_TEXT_GEN_COUNT)
+        ? text_gen_agent_names[settings->mcode.text_gen_agent]
+        : text_gen_agent_names[APP_TEXT_GEN_FOLLOW_THREAD];
     const char *busy_mode_name = (settings->mcode.busy_submit_mode >= 0 &&
                                   settings->mcode.busy_submit_mode < APP_BUSY_SUBMIT_COUNT)
         ? busy_submit_names[settings->mcode.busy_submit_mode] : busy_submit_names[APP_BUSY_SUBMIT_QUEUE];
@@ -757,6 +797,9 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         yyjson_mut_obj_add_str(doc, mcode, "default_agy_model", settings->mcode.default_agy_model) &&
         yyjson_mut_obj_add_str(doc, mcode, "default_claude_effort", settings->mcode.default_claude_effort) &&
         yyjson_mut_obj_add_str(doc, mcode, "default_codex_effort", settings->mcode.default_codex_effort) &&
+        yyjson_mut_obj_add_str(doc, mcode, "text_gen_agent", text_gen_name) &&
+        yyjson_mut_obj_add_str(doc, mcode, "text_gen_model", settings->mcode.text_gen_model) &&
+        yyjson_mut_obj_add_str(doc, mcode, "text_gen_effort", settings->mcode.text_gen_effort) &&
         yyjson_mut_obj_add_str(doc, mcode, "custom_instructions", settings->mcode.custom_instructions) &&
         yyjson_mut_obj_add_str(doc, mcode, "env_vars", settings->mcode.env_vars) &&
         yyjson_mut_obj_add_str(doc, mcode, "mcp_config_path", settings->mcode.mcp_config_path) &&

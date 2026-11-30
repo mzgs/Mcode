@@ -1911,11 +1911,18 @@ static bool mcode_on_close_request(void *user) {
     return false;
 }
 
+static bool mcode_draw_settings_text_gen_picker(cui_ctx *ui, app_settings *settings, void *user) {
+    return mcode_ui_draw_text_gen_picker((mcode_app *)user, ui, settings);
+}
+
 void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     if (!app) return;
     memset(app, 0, sizeof *app);
     app->chrome = chrome;
-    if (chrome) app_chrome_set_close_guard(chrome, mcode_on_close_request, app);
+    if (chrome) {
+        app_chrome_set_close_guard(chrome, mcode_on_close_request, app);
+        app_chrome_set_text_gen_picker(chrome, mcode_draw_settings_text_gen_picker, app);
+    }
     mcode_store_init(&app->store);
     mcode_file_tree_init(&app->file_tree);
     app->git_selected_idx = -1;
@@ -1964,7 +1971,10 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
 void mcode_app_shutdown(mcode_app *app) {
     if (!app) return;
     app_platform_set_keep_awake(false, NULL);
-    if (app->chrome) app_chrome_set_close_guard(app->chrome, NULL, NULL);
+    if (app->chrome) {
+        app_chrome_set_close_guard(app->chrome, NULL, NULL);
+        app_chrome_set_text_gen_picker(app->chrome, NULL, NULL);
+    }
 
     /* Flush the native window close immediately so the window vanishes on screen
      * before background subprocess teardown runs. */
@@ -2095,33 +2105,31 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
     const app_settings *settings = app_chrome_settings(app->chrome);
     const mcode_thread *sel = mcode_store_selected_thread(&app->store);
 
-    app_agent_kind order[APP_AGENT_COUNT];
-    int order_count = 0;
-    app_agent_kind preferred = sel ? sel->agent
-                             : (settings ? settings->mcode.default_agent : APP_AGENT_CLAUDE);
-    if (preferred < 0 || preferred >= APP_AGENT_COUNT) preferred = APP_AGENT_CLAUDE;
-    order[order_count++] = preferred;
-    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
-        if ((app_agent_kind)i != preferred) {
-            order[order_count++] = (app_agent_kind)i;
-        }
+    bool refreshed_clis = false;
+    app_agent_kind configured_tg = APP_AGENT_CLAUDE;
+    if (settings && app_text_gen_to_agent(settings->mcode.text_gen_agent, &configured_tg) &&
+        !app->cli_status.available[configured_tg]) {
+        mcode_agent_detect_clis(settings, &app->cli_status);
+        app->cli_checked_at = mcode_now_mono();
+        refreshed_clis = true;
     }
 
-    app_agent_kind chosen = APP_AGENT_COUNT;
-    for (int pass = 0; pass < 2 && chosen == APP_AGENT_COUNT; ++pass) {
-        if (pass == 1) {
-            mcode_agent_detect_clis(settings, &app->cli_status);
-            app->cli_checked_at = mcode_now_mono();
-        }
-        for (int i = 0; i < order_count; ++i) {
-            app_agent_kind cand = order[i];
-            if (!app->cli_status.available[cand]) continue;
-            chosen = cand;
-            break;
-        }
+    app_agent_kind chosen = APP_AGENT_CLAUDE;
+    char model[APP_MODEL_NAME_MAX] = "";
+    char effort[APP_EFFORT_NAME_MAX] = "";
+    bool explicit_model = false;
+    bool resolved = mcode_agent_resolve_text_gen(settings, &app->cli_status, sel, true,
+                                                 &chosen, model, sizeof model,
+                                                 effort, sizeof effort, &explicit_model);
+    if (!resolved && !refreshed_clis) {
+        mcode_agent_detect_clis(settings, &app->cli_status);
+        app->cli_checked_at = mcode_now_mono();
+        resolved = mcode_agent_resolve_text_gen(settings, &app->cli_status, sel, true,
+                                                &chosen, model, sizeof model,
+                                                effort, sizeof effort, &explicit_model);
     }
 
-    if (chosen == APP_AGENT_COUNT) {
+    if (!resolved) {
         free(ctx);
         if (ui) {
             app_chrome_notify(app->chrome, ui,
@@ -2130,13 +2138,14 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
         }
         return;
     }
+    if (settings && app_text_gen_to_agent(settings->mcode.text_gen_agent, &configured_tg) &&
+        configured_tg != chosen) {
+        app_log_warn("Configured text-generation CLI %s unavailable; falling back to %s for commit message",
+                     mcode_agent_label(configured_tg), mcode_agent_label(chosen));
+    }
 
-    const char *model = (sel && sel->agent == chosen)
-        ? mcode_agent_effective_model(sel, settings)
-        : mcode_agent_default_model(settings, chosen);
-
-    mcode_commit_msg_run *run = mcode_agent_start_commit_msg(chosen, model, workdir, settings,
-                                                             &app->models, ctx);
+    mcode_commit_msg_run *run = mcode_agent_start_commit_msg(chosen, model, effort, explicit_model,
+                                                             sel, workdir, settings, &app->models, ctx);
     free(ctx);
     if (!run) {
         if (ui) {

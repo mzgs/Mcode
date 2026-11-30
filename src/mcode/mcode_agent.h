@@ -270,7 +270,10 @@ void mcode_agent_destroy(mcode_agent_run *run);
 /* Destroy an agent run with an explicit graceful-SIGTERM wait budget in ms (0 = immediate SIGKILL). */
 void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms);
 
-/* Start an asynchronous one-shot title generation request using `thread->agent`.
+/* Start an asynchronous one-shot title generation request using the configured
+ * background text-generation provider/model (or `thread->agent` when unset).
+ * If the selected model fails, automatically falls back once to `thread`'s active
+ * chat model at low effort when distinct and available.
  * Returns a handle owned by the caller (stored on `thread->title_run`), or NULL. */
 mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
                                          const app_settings *settings,
@@ -289,6 +292,7 @@ void mcode_agent_title_kill(mcode_title_run *run);
 
 /* Destroy a title request (stops and joins background process if still running). */
 void mcode_agent_title_destroy(mcode_title_run *run);
+app_agent_kind mcode_agent_title_agent(const mcode_title_run *run);
 
 /* Pure helpers exposed for unit tests:
  * Extract and sanitize a thread title from provider CLI output. */
@@ -296,9 +300,14 @@ bool mcode_agent_sanitize_title(const char *raw, char *out, size_t cap);
 bool mcode_agent_parse_title_response(app_agent_kind agent, const char *raw, size_t len,
                                       char *out, size_t cap);
 
-/* Asynchronous one-shot commit message generation from a git diff/status context. */
+/* Asynchronous one-shot commit message generation from a git diff/status context.
+ * When `fallback_thread` (or settings' default agent) resolves to a distinct,
+ * available low-effort chat model, failure automatically falls back once to it. */
 mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
                                                    const char *model,
+                                                   const char *effort,
+                                                   bool explicit_model,
+                                                   const mcode_thread *fallback_thread,
                                                    const char *workdir,
                                                    const app_settings *settings,
                                                    const mcode_model_catalog *models,
@@ -311,7 +320,19 @@ void mcode_agent_commit_msg_destroy(mcode_commit_msg_run *run);
 app_agent_kind mcode_agent_commit_msg_agent(const mcode_commit_msg_run *run);
 
 /* Pure helpers exposed for unit tests:
- * Resolve low-effort model/effort parameters for one-shot CLI calls without
+ * Resolve provider, model, and optional effort for background text-generation tasks
+ * (titles, commit messages). Prefers settings->mcode.text_gen_* when configured and
+ * available; otherwise falls back to the active thread (or default agent), and optionally any CLI. */
+bool mcode_agent_resolve_text_gen(const app_settings *settings,
+                                  const mcode_cli_status *clis,
+                                  const mcode_thread *thread,
+                                  bool fallback_any_cli,
+                                  app_agent_kind *out_agent,
+                                  char *out_model, size_t out_model_cap,
+                                  char *out_effort, size_t out_effort_cap,
+                                  bool *out_explicit_model);
+
+/* Resolve low-effort model/effort parameters for one-shot CLI calls without
  * triggering provider model/effort conflicts. */
 void mcode_agent_resolve_one_shot_low_effort(const mcode_model_catalog *cat,
                                              app_agent_kind agent,

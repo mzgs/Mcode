@@ -5,9 +5,13 @@
 
 static bool is_agent_busy(const mcode_app *app, app_agent_kind agent) {
     if (!app) return false;
+    if (app->commit_gen_run && mcode_agent_commit_msg_agent(app->commit_gen_run) == agent) {
+        return true;
+    }
     for (int i = 0; i < app->store.thread_count; ++i) {
         const mcode_thread *t = &app->store.threads[i];
-        if (t->agent == agent && (t->active_run != NULL || t->title_run != NULL)) {
+        if ((t->active_run != NULL && t->agent == agent) ||
+            (t->title_run != NULL && mcode_agent_title_agent(t->title_run) == agent)) {
             return true;
         }
     }

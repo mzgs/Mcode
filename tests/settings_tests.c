@@ -64,6 +64,9 @@ int main(void) {
     snprintf(s.mcode.default_agy_model, sizeof s.mcode.default_agy_model, "gemini-4-neon-xhigh");
     snprintf(s.mcode.default_claude_effort, sizeof s.mcode.default_claude_effort, "max");
     snprintf(s.mcode.default_codex_effort, sizeof s.mcode.default_codex_effort, "xhigh");
+    s.mcode.text_gen_agent = APP_TEXT_GEN_CLAUDE;
+    snprintf(s.mcode.text_gen_model, sizeof s.mcode.text_gen_model, "haiku");
+    snprintf(s.mcode.text_gen_effort, sizeof s.mcode.text_gen_effort, "medium");
     snprintf(s.mcode.custom_instructions, sizeof s.mcode.custom_instructions, "Be concise.");
     snprintf(s.mcode.env_vars, sizeof s.mcode.env_vars, "DEBUG=1\nFOO=bar");
     snprintf(s.mcode.mcp_config_path, sizeof s.mcode.mcp_config_path, "/etc/mcp.json");
@@ -101,6 +104,9 @@ int main(void) {
     CHECK_STR(loaded.mcode.default_agy_model, "gemini-4-neon-xhigh");
     CHECK_STR(loaded.mcode.default_claude_effort, "max");
     CHECK_STR(loaded.mcode.default_codex_effort, "xhigh");
+    CHECK(loaded.mcode.text_gen_agent == APP_TEXT_GEN_CLAUDE);
+    CHECK_STR(loaded.mcode.text_gen_model, "haiku");
+    CHECK_STR(loaded.mcode.text_gen_effort, "medium");
     CHECK_STR(loaded.mcode.custom_instructions, "Be concise.");
     CHECK_STR(loaded.mcode.env_vars, "DEBUG=1\nFOO=bar");
     CHECK_STR(loaded.mcode.mcp_config_path, "/etc/mcp.json");
@@ -156,6 +162,8 @@ int main(void) {
         CHECK(app_settings_load(&legacy, path));
         CHECK(legacy.mcode.auto_approve_permissions);
         CHECK(legacy.mcode.default_permission_mode == APP_PERM_FULL_ACCESS);
+        CHECK(legacy.mcode.text_gen_agent == APP_TEXT_GEN_FOLLOW_THREAD);
+        CHECK_STR(legacy.mcode.text_gen_model, "");
 
         f = fopen(path, "wb");
         CHECK(f != NULL);
@@ -166,6 +174,49 @@ int main(void) {
         CHECK(app_settings_load(&legacy, path));
         CHECK(!legacy.mcode.auto_approve_permissions);
         CHECK(legacy.mcode.default_permission_mode == APP_PERM_ACCEPT_EDITS);
+    }
+
+    /* Text-generation provider & model round-trip for all enum values + alias */
+    {
+        static const app_text_gen_agent k_tg_modes[APP_TEXT_GEN_COUNT] = {
+            APP_TEXT_GEN_FOLLOW_THREAD,
+            APP_TEXT_GEN_CLAUDE,
+            APP_TEXT_GEN_CODEX,
+            APP_TEXT_GEN_AGY,
+        };
+        for (int i = 0; i < APP_TEXT_GEN_COUNT; ++i) {
+            loaded2.mcode.text_gen_agent = k_tg_modes[i];
+            if (i == 0) {
+                loaded2.mcode.text_gen_model[0] = '\0';
+            } else {
+                snprintf(loaded2.mcode.text_gen_model, sizeof loaded2.mcode.text_gen_model,
+                         "model-%d", i);
+            }
+            CHECK(app_settings_save(&loaded2, path));
+            app_settings check_tg;
+            memset(&check_tg, 0, sizeof check_tg);
+            CHECK(app_settings_load(&check_tg, path));
+            CHECK(check_tg.mcode.text_gen_agent == k_tg_modes[i]);
+            if (i == 0) CHECK_STR(check_tg.mcode.text_gen_model, "");
+            else {
+                char want[32];
+                snprintf(want, sizeof want, "model-%d", i);
+                CHECK_STR(check_tg.mcode.text_gen_model, want);
+            }
+        }
+
+        FILE *f = fopen(path, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fputs("{\"mcode\":{\"text_gen_agent\":\"follow_thread\",\"text_gen_model\":\"\"}}\n", f);
+            fclose(f);
+        }
+        app_settings alias_tg;
+        memset(&alias_tg, 0, sizeof alias_tg);
+        alias_tg.mcode.text_gen_agent = APP_TEXT_GEN_CODEX;
+        CHECK(app_settings_load(&alias_tg, path));
+        CHECK(alias_tg.mcode.text_gen_agent == APP_TEXT_GEN_FOLLOW_THREAD);
+        CHECK_STR(alias_tg.mcode.text_gen_model, "");
     }
 
     (void)remove(path);

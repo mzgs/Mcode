@@ -34,6 +34,28 @@ typedef enum {
 } app_agent_kind;
 
 typedef enum {
+    APP_TEXT_GEN_FOLLOW_THREAD = 0,
+    APP_TEXT_GEN_CLAUDE,
+    APP_TEXT_GEN_CODEX,
+    APP_TEXT_GEN_AGY,
+    APP_TEXT_GEN_COUNT
+} app_text_gen_agent;
+
+static inline bool app_text_gen_to_agent(app_text_gen_agent mode, app_agent_kind *out) {
+    if (mode == APP_TEXT_GEN_CLAUDE) { if (out) *out = APP_AGENT_CLAUDE; return true; }
+    if (mode == APP_TEXT_GEN_CODEX)  { if (out) *out = APP_AGENT_CODEX;  return true; }
+    if (mode == APP_TEXT_GEN_AGY)    { if (out) *out = APP_AGENT_AGY;    return true; }
+    return false;
+}
+
+static inline app_text_gen_agent app_agent_to_text_gen(app_agent_kind agent) {
+    if (agent == APP_AGENT_CLAUDE) return APP_TEXT_GEN_CLAUDE;
+    if (agent == APP_AGENT_CODEX)  return APP_TEXT_GEN_CODEX;
+    if (agent == APP_AGENT_AGY)    return APP_TEXT_GEN_AGY;
+    return APP_TEXT_GEN_FOLLOW_THREAD;
+}
+
+typedef enum {
     APP_PERM_SUPERVISED = 0,
     APP_PERM_ACCEPT_EDITS,
     APP_PERM_FULL_ACCESS,
@@ -93,6 +115,9 @@ typedef struct {
         char default_agy_model[APP_MODEL_NAME_MAX];
         char default_claude_effort[APP_EFFORT_NAME_MAX];
         char default_codex_effort[APP_EFFORT_NAME_MAX];
+        app_text_gen_agent text_gen_agent;
+        char text_gen_model[APP_MODEL_NAME_MAX];
+        char text_gen_effort[APP_EFFORT_NAME_MAX];
         char custom_instructions[2048];
         char env_vars[2048];
         char mcp_config_path[APP_CLI_PATH_MAX];

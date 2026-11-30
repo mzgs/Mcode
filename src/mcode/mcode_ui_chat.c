@@ -2071,6 +2071,431 @@ static bool draw_picker_list_row(cui_ctx *ui, const char *id, float height, bool
     });
 }
 
+typedef struct {
+    char label[96];
+    char primary_id[APP_MODEL_NAME_MAX];
+    int variant_indices[MCODE_MAX_EFFORTS_PER_MODEL];
+    char variant_tags[MCODE_MAX_EFFORTS_PER_MODEL][32];
+    int variant_count;
+    bool active;
+} picker_model_entry;
+
+static int build_picker_model_entries(const mcode_model_catalog *cat, app_agent_kind agent,
+                                      const char *active_id, const char *custom_model,
+                                      picker_model_entry *entries,
+                                      int *out_active_idx,
+                                      char *out_active_variant_tag, size_t tag_cap) {
+    int entry_count = 0;
+    int active_entry_idx = -1;
+    if (out_active_variant_tag && tag_cap > 0) out_active_variant_tag[0] = '\0';
+    int cat_count = (cat && agent >= 0 && agent < APP_AGENT_COUNT) ? cat->count[agent] : 0;
+
+    if (agent == APP_AGENT_AGY) {
+        for (int i = 0; i < cat_count; ++i) {
+            const mcode_model_option *m = &cat->items[APP_AGENT_AGY][i];
+            char base[96], tag[32];
+            split_paren_label(m->label, base, sizeof base, tag, sizeof tag);
+            if (!base[0]) snprintf(base, sizeof base, "%s", m->id);
+
+            int found = -1;
+            for (int g = 0; g < entry_count; ++g) {
+                if (strcmp(entries[g].label, base) == 0) { found = g; break; }
+            }
+            if (found < 0) {
+                if (entry_count >= MCODE_MAX_MODELS_PER_AGENT) continue;
+                found = entry_count++;
+                memset(&entries[found], 0, sizeof entries[found]);
+                snprintf(entries[found].label, sizeof entries[found].label, "%s", base);
+                snprintf(entries[found].primary_id, sizeof entries[found].primary_id, "%s", m->id);
+            }
+            picker_model_entry *e = &entries[found];
+            if (e->variant_count < MCODE_MAX_EFFORTS_PER_MODEL) {
+                int vi = e->variant_count++;
+                e->variant_indices[vi] = i;
+                snprintf(e->variant_tags[vi], sizeof e->variant_tags[vi], "%s",
+                         tag[0] ? tag : "Default");
+            }
+            if (active_id && active_id[0] && strcmp(active_id, m->id) == 0) {
+                e->active = true;
+                active_entry_idx = found;
+                if (out_active_variant_tag && tag_cap > 0) {
+                    snprintf(out_active_variant_tag, tag_cap, "%s", tag);
+                }
+            }
+        }
+        /* Sort each model's effort variants in canonical ascending order (Low -> Extra High). */
+        for (int g = 0; g < entry_count; ++g) {
+            picker_model_entry *e = &entries[g];
+            for (int a = 0; a < e->variant_count; ++a) {
+                for (int b = a + 1; b < e->variant_count; ++b) {
+                    if (reasoning_effort_rank(e->variant_tags[b]) <
+                        reasoning_effort_rank(e->variant_tags[a])) {
+                        int tmp_idx = e->variant_indices[a];
+                        e->variant_indices[a] = e->variant_indices[b];
+                        e->variant_indices[b] = tmp_idx;
+                        char tmp_tag[32];
+                        memcpy(tmp_tag, e->variant_tags[a], sizeof tmp_tag);
+                        memcpy(e->variant_tags[a], e->variant_tags[b], sizeof tmp_tag);
+                        memcpy(e->variant_tags[b], tmp_tag, sizeof tmp_tag);
+                    }
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < cat_count && entry_count < MCODE_MAX_MODELS_PER_AGENT; ++i) {
+            const mcode_model_option *m = &cat->items[agent][i];
+            picker_model_entry *e = &entries[entry_count];
+            memset(e, 0, sizeof *e);
+            snprintf(e->label, sizeof e->label, "%s", m->label[0] ? m->label : m->id);
+            snprintf(e->primary_id, sizeof e->primary_id, "%s", m->id);
+            e->active = (active_id && active_id[0] && strcmp(active_id, m->id) == 0);
+            if (e->active) active_entry_idx = entry_count;
+            ++entry_count;
+        }
+    }
+
+    if (custom_model && custom_model[0] && active_entry_idx < 0 &&
+        entry_count <= MCODE_MAX_MODELS_PER_AGENT) {
+        picker_model_entry *e = &entries[entry_count];
+        memset(e, 0, sizeof *e);
+        snprintf(e->label, sizeof e->label, "%s", custom_model);
+        snprintf(e->primary_id, sizeof e->primary_id, "%s", custom_model);
+        e->active = true;
+        active_entry_idx = entry_count++;
+    }
+
+    if (out_active_idx) *out_active_idx = active_entry_idx;
+    return entry_count;
+}
+
+typedef struct {
+    app_agent_kind agent;
+    const char *active_id;
+    const char *custom_model;
+    bool show_provider_default;
+    bool provider_default_active;
+    const char *provider_default_label;
+    const char *default_agy_tier;
+    const char *active_effort;       /* non-NULL: check exact match; NULL: fall back to option default */
+    const char *short_model_hint;
+    float body_height;
+    bool disable_provider_switch;
+    bool submit_single_match;
+    char *search_buf;
+    size_t search_cap;
+} model_picker_spec;
+
+typedef struct {
+    bool provider_clicked;
+    app_agent_kind provider;
+    bool default_clicked;
+    bool model_clicked;
+    bool custom_submitted;
+    bool tier_clicked;
+    char model_id[APP_MODEL_NAME_MAX];
+    bool effort_clicked;
+    char effort[32];
+} model_picker_result;
+
+static model_picker_result draw_model_picker_columns(mcode_app *app, cui_ctx *ui,
+                                                     const app_settings *settings,
+                                                     const model_picker_spec *spec) {
+    model_picker_result res;
+    memset(&res, 0, sizeof res);
+    cui_vec2 mp = cui_mouse_pos(ui);
+
+    cui_row(ui, .width = CUI_FILL, .height = CUI_PX(spec->body_height), .gap = 0,
+            .align = CUI_ALIGN_STRETCH) {
+        /* Column 1: Vertical provider icon rail */
+        cui_column(ui, .width = CUI_PX(48), .height = CUI_FILL,
+                   .pad_y = 10, .gap = 6, .align = CUI_ALIGN_CENTER) {
+            for (int pi = 0; pi < APP_AGENT_COUNT; ++pi) {
+                bool psel = ((int)spec->agent == pi);
+                cui_push_id_int(ui, pi);
+                cui_row(ui, .width = CUI_FILL, .height = CUI_PX(36),
+                        .align = CUI_ALIGN_CENTER, .gap = 0) {
+                    cui_id pid = cui_make_id(ui, "prail");
+                    cui_rect pr = cui_get_rect(ui, pid);
+                    bool phov = pr.w > 0.0f && mp.x >= pr.x && mp.x <= pr.x + pr.w &&
+                                mp.y >= pr.y && mp.y <= pr.y + pr.h;
+                    cui_box(ui, .width = CUI_PX(5)) {}
+                    bool pclick = cui_card_begin(ui, &(cui_card_opts){
+                        .id = "prail",
+                        .dir = CUI_ROW,
+                        .align = CUI_ALIGN_CENTER,
+                        .width = CUI_FILL,
+                        .height = CUI_PX(34),
+                        .pad = 1,
+                        .gap = 0,
+                        .hoverable = true,
+                        .border = -1.0f,
+                        .radius = 8,
+                        .bg = phov ? cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), 0.08f)
+                                   : CUI_RGBA(0x00000001u),
+                    });
+                    cui_row(ui, .width = CUI_FILL, .justify = CUI_JUSTIFY_CENTER,
+                            .align = CUI_ALIGN_CENTER) {
+                        mcode_ui_draw_provider_icon(app, ui, (app_agent_kind)pi, 18.0f,
+                                                    psel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED);
+                    }
+                    cui_card_end(ui);
+                    cui_tooltip(ui, mcode_agent_label((app_agent_kind)pi));
+                    cui_box(ui, .width = CUI_PX(2.5f), .height = CUI_PX(20), .radius = 1.5f,
+                            .bg = psel ? CUI_COLOR_ACCENT : CUI_TRANSPARENT) {}
+                    if (pclick && !spec->disable_provider_switch && pi != (int)spec->agent) {
+                        res.provider_clicked = true;
+                        res.provider = (app_agent_kind)pi;
+                    }
+                }
+                cui_pop_id(ui);
+            }
+
+            cui_spacer(ui);
+            if (spec->agent == APP_AGENT_AGY && app->models.loading_agy) {
+                cui_spinner(ui, 13);
+            } else if (spec->agent == APP_AGENT_CODEX || spec->agent == APP_AGENT_AGY) {
+                if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
+                                    .variant = CUI_BUTTON_GHOST,
+                                    .tooltip = "Refresh available models")) {
+                    mcode_agent_detect_clis(settings, &app->cli_status);
+                    mcode_model_catalog_refresh(&app->models, &app->cli_status);
+                }
+            }
+        }
+
+        cui_separator(ui);
+
+        picker_model_entry entries[MCODE_MAX_MODELS_PER_AGENT + 1];
+        int active_entry_idx = -1;
+        char active_variant_tag[32] = "";
+        int entry_count = build_picker_model_entries(
+            &app->models, spec->agent, spec->active_id, spec->custom_model,
+            entries, &active_entry_idx, active_variant_tag, sizeof active_variant_tag);
+
+        /* Column 2: Search + model list */
+        cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                   .pad_x = 12, .pad_y = 10, .gap = 8) {
+            int sf = cui_search(ui, "model-filter", spec->search_buf, spec->search_cap,
+                                .placeholder = "Search models...", .size = CUI_SIZE_SM,
+                                .width = CUI_FILL, .bg = CUI_RGBA(0x00000001u),
+                                .border_color = CUI_RGBA(0x00000001u));
+            cui_separator(ui);
+
+            bool filtering = (spec->search_buf[0] != '\0');
+            int match_indices[MCODE_MAX_MODELS_PER_AGENT + 1];
+            int match_count = 0;
+            bool exact_id_match = false;
+            for (int i = 0; i < entry_count; ++i) {
+                if (filtering && strcmp(entries[i].primary_id, spec->search_buf) == 0) {
+                    exact_id_match = true;
+                }
+                bool ok = !filtering ||
+                          mcode_ui_contains_icase(entries[i].label, spec->search_buf) ||
+                          mcode_ui_contains_icase(entries[i].primary_id, spec->search_buf);
+                if (ok) match_indices[match_count++] = i;
+            }
+
+            bool show_def = spec->show_provider_default &&
+                (!filtering ||
+                 mcode_ui_contains_icase("Provider default", spec->search_buf) ||
+                 (spec->provider_default_label &&
+                  mcode_ui_contains_icase(spec->provider_default_label, spec->search_buf)));
+
+            cui_scroll(ui, .id = "model-picker-list", .width = CUI_FILL, .height = CUI_FILL,
+                       .gap = 2) {
+                if (show_def) {
+                    const char *dlbl = (spec->provider_default_label && spec->provider_default_label[0])
+                        ? spec->provider_default_label : "Provider default";
+                    bool dclick = draw_picker_list_row(ui, "def-row", 34.0f, NULL);
+                    mcode_ui_draw_provider_icon(app, ui, spec->agent, 15.0f, CUI_COLOR_TEXT_MUTED);
+                    cui_text(ui, dlbl,
+                             .font = spec->provider_default_active ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                             .size = 13.5f, .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+                    cui_spacer(ui);
+                    if (spec->provider_default_active) {
+                        cui_icon(ui, CUI_ICON_CHECK, 14, CUI_COLOR_TEXT_SECONDARY);
+                    }
+                    cui_card_end(ui);
+                    if (dclick) res.default_clicked = true;
+                }
+
+                for (int mi = 0; mi < match_count; ++mi) {
+                    int idx = match_indices[mi];
+                    const picker_model_entry *e = &entries[idx];
+                    cui_push_id_int(ui, idx);
+                    bool row_clicked = draw_picker_list_row(ui, "mrow", 34.0f, NULL);
+                    mcode_ui_draw_provider_icon(app, ui, spec->agent, 15.0f, CUI_COLOR_TEXT_MUTED);
+                    cui_text(ui, e->label,
+                             .font = e->active ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                             .size = 13.5f, .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+                    if (e->active) {
+                        cui_icon(ui, CUI_ICON_CHECK, 14, CUI_COLOR_TEXT_SECONDARY);
+                    }
+                    cui_card_end(ui);
+                    cui_pop_id(ui);
+
+                    bool submit_single = spec->submit_single_match &&
+                        (sf & CUI_SUBMITTED) && filtering && match_count == 1;
+                    if (row_clicked || submit_single) {
+                        const char *chosen_id = e->primary_id;
+                        if (spec->agent == APP_AGENT_AGY && e->variant_count > 0) {
+                            const char *want_tag = active_variant_tag[0]
+                                ? active_variant_tag
+                                : (spec->default_agy_tier ? spec->default_agy_tier : "High");
+                            for (int vi = 0; vi < e->variant_count; ++vi) {
+                                if (strcmp(e->variant_tags[vi], want_tag) == 0) {
+                                    chosen_id = app->models.items[APP_AGENT_AGY][e->variant_indices[vi]].id;
+                                    break;
+                                }
+                            }
+                        }
+                        res.model_clicked = true;
+                        snprintf(res.model_id, sizeof res.model_id, "%s", chosen_id);
+                    }
+                }
+
+                /* Allow using an unlisted custom model ID directly from the search box */
+                if (filtering && !exact_id_match) {
+                    const char *q = spec->search_buf;
+                    while (*q && isspace((unsigned char)*q)) ++q;
+                    size_t qlen = strlen(q);
+                    while (qlen > 0 && isspace((unsigned char)q[qlen - 1])) --qlen;
+                    if (qlen > 0) {
+                        char custom_lbl[128];
+                        snprintf(custom_lbl, sizeof custom_lbl, "Use \"%.*s\"", (int)qlen, q);
+                        bool use_custom = ((sf & CUI_SUBMITTED) != 0 &&
+                                           !(spec->submit_single_match && match_count == 1));
+                        if (draw_picker_list_row(ui, "use-custom", 32.0f, NULL)) {
+                            use_custom = true;
+                        }
+                        cui_icon(ui, CUI_ICON_PLUS, 14, CUI_COLOR_TEXT_MUTED);
+                        cui_text(ui, custom_lbl, .size = 13, .color = CUI_COLOR_TEXT_SECONDARY,
+                                 .nowrap = true);
+                        cui_card_end(ui);
+                        if (use_custom) {
+                            if (qlen >= sizeof res.model_id) qlen = sizeof res.model_id - 1;
+                            memcpy(res.model_id, q, qlen);
+                            res.model_id[qlen] = '\0';
+                            res.custom_submitted = true;
+                        }
+                    }
+                } else if (match_count == 0 && !show_def) {
+                    cui_box(ui, .pad = 8, .width = CUI_FILL) {
+                        cui_muted(ui, "No matching models.");
+                    }
+                }
+            }
+        }
+
+        /* Column 3: Reasoning effort / AGY tier column */
+        cui_separator(ui);
+        {
+            int right_idx = active_entry_idx >= 0 ? active_entry_idx
+                                                  : (entry_count > 0 ? 0 : -1);
+            const char *opt_lookup_id = (spec->active_id && spec->active_id[0])
+                ? spec->active_id
+                : (right_idx >= 0 ? entries[right_idx].primary_id : "");
+            const mcode_model_option *active_opt = (spec->agent != APP_AGENT_AGY)
+                ? mcode_model_find(&app->models, spec->agent, opt_lookup_id)
+                : NULL;
+
+            char short_model[64] = "";
+            const char *hint_src = spec->short_model_hint;
+            if ((!hint_src || !hint_src[0]) && right_idx >= 0) {
+                hint_src = entries[right_idx].label;
+            }
+            if (hint_src && hint_src[0]) {
+                format_short_model_tag(hint_src, short_model, sizeof short_model);
+            }
+
+            cui_column(ui, .width = CUI_PX(188.0f), .height = CUI_FILL,
+                       .pad_x = 12, .pad_y = 10, .gap = 8) {
+                cui_row(ui, .width = CUI_FILL, .height = CUI_PX(30),
+                        .align = CUI_ALIGN_CENTER, .gap = 6) {
+                    cui_text(ui, "Reasoning", .size = 13, .color = CUI_COLOR_TEXT_MUTED,
+                             .nowrap = true);
+                    cui_spacer(ui);
+                    if (short_model[0] && strcmp(short_model, "Default model") != 0) {
+                        cui_text(ui, short_model, .size = 12.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                 .nowrap = true);
+                    }
+                }
+                cui_separator(ui);
+
+                cui_scroll(ui, .id = "effort-picker-list", .width = CUI_FILL, .height = CUI_FILL,
+                           .gap = 2) {
+                    if (spec->agent == APP_AGENT_AGY) {
+                        if (right_idx >= 0 && entries[right_idx].variant_count > 0) {
+                            const picker_model_entry *ae = &entries[right_idx];
+                            for (int vi = 0; vi < ae->variant_count; ++vi) {
+                                const mcode_model_option *vm =
+                                    &app->models.items[APP_AGENT_AGY][ae->variant_indices[vi]];
+                                bool vsel = (spec->active_id && spec->active_id[0] &&
+                                             strcmp(spec->active_id, vm->id) == 0);
+                                cui_push_id_int(ui, vi);
+                                bool vclick = draw_picker_list_row(ui, "vrow", 34.0f, NULL);
+                                cui_text(ui, reasoning_row_label(ae->variant_tags[vi]),
+                                         .font = vsel ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                                         .size = 13.5f, .color = CUI_COLOR_FOREGROUND,
+                                         .nowrap = true);
+                                cui_spacer(ui);
+                                if (vsel) {
+                                    cui_icon(ui, CUI_ICON_CHECK, 14, CUI_COLOR_FOREGROUND);
+                                }
+                                cui_card_end(ui);
+                                cui_pop_id(ui);
+                                if (vclick) {
+                                    res.tier_clicked = true;
+                                    snprintf(res.model_id, sizeof res.model_id, "%s", vm->id);
+                                }
+                            }
+                        } else {
+                            cui_box(ui, .pad = 6) {
+                                cui_muted(ui, "Select a model");
+                            }
+                        }
+                    } else {
+                        static const char *const k_fallback_efforts[] = {
+                            "low", "medium", "high", "xhigh", "max"
+                        };
+                        int n_eff = (active_opt && active_opt->effort_count > 0)
+                            ? active_opt->effort_count
+                            : (int)(sizeof k_fallback_efforts / sizeof k_fallback_efforts[0]);
+                        const char *cur_eff = (spec->active_effort != NULL)
+                            ? spec->active_effort
+                            : (active_opt ? active_opt->default_effort : "");
+
+                        for (int ei = 0; ei < n_eff; ++ei) {
+                            const char *eslug = (active_opt && active_opt->effort_count > 0)
+                                ? active_opt->efforts[ei]
+                                : k_fallback_efforts[ei];
+                            bool esel = (cur_eff[0] && strcmp(cur_eff, eslug) == 0);
+                            cui_push_id_int(ui, ei);
+                            bool eclick = draw_picker_list_row(ui, "erow", 34.0f, NULL);
+                            cui_text(ui, reasoning_row_label(eslug),
+                                     .font = esel ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                                     .size = 13.5f, .color = CUI_COLOR_FOREGROUND,
+                                     .nowrap = true);
+                            cui_spacer(ui);
+                            if (esel) {
+                                cui_icon(ui, CUI_ICON_CHECK, 14, CUI_COLOR_FOREGROUND);
+                            }
+                            cui_card_end(ui);
+                            cui_pop_id(ui);
+                            if (eclick) {
+                                res.effort_clicked = true;
+                                snprintf(res.effort, sizeof res.effort, "%s", eslug);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return res;
+}
+
 static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                        bool busy, cui_placement popover_placement) {
     const app_settings *settings = app_chrome_settings(app->chrome);
@@ -2142,426 +2567,112 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
     const char *fast_desc = "";
     bool supports_fast = mcode_model_supports_fast(&app->models, thread, settings, &fast_desc);
     bool is_fast = supports_fast && mcode_thread_is_fast_mode(&app->models, thread);
+    bool close_pop = false;
 
     cui_popover(ui, "model-picker-pop", .placement = popover_placement,
                 .width = 528, .pad = 1, .gap = 0) {
         cui_column(ui, .width = CUI_FILL, .gap = 0) {
-        cui_row(ui, .width = CUI_FILL, .height = CUI_PX(336.0f), .gap = 0,
-                .align = CUI_ALIGN_STRETCH) {
-            /* Column 1: Vertical provider icon rail */
-            cui_column(ui, .width = CUI_PX(48), .height = CUI_FILL,
-                       .pad_y = 10, .gap = 6, .align = CUI_ALIGN_CENTER) {
-                for (int pi = 0; pi < APP_AGENT_COUNT; ++pi) {
-                    bool psel = ((int)thread->agent == pi);
-                    cui_push_id_int(ui, pi);
-                    cui_row(ui, .width = CUI_FILL, .height = CUI_PX(36),
-                            .align = CUI_ALIGN_CENTER, .gap = 0) {
-                        cui_id pid = cui_make_id(ui, "prail");
-                        cui_rect pr = cui_get_rect(ui, pid);
-                        bool phov = pr.w > 0.0f && mp.x >= pr.x && mp.x <= pr.x + pr.w &&
-                                    mp.y >= pr.y && mp.y <= pr.y + pr.h;
-                        cui_box(ui, .width = CUI_PX(5)) {}
-                        bool pclick = cui_card_begin(ui, &(cui_card_opts){
-                            .id = "prail",
-                            .dir = CUI_ROW,
-                            .align = CUI_ALIGN_CENTER,
-                            .width = CUI_FILL,
-                            .height = CUI_PX(34),
-                            .pad = 1,
-                            .gap = 0,
-                            .hoverable = true,
-                            .border = -1.0f,
-                            .radius = 8,
-                            .bg = phov ? cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), 0.08f)
-                                       : CUI_RGBA(0x00000001u),
-                        });
-                        cui_row(ui, .width = CUI_FILL, .justify = CUI_JUSTIFY_CENTER,
-                                .align = CUI_ALIGN_CENTER) {
-                            mcode_ui_draw_provider_icon(app, ui, (app_agent_kind)pi, 18.0f,
-                                                        psel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED);
-                        }
-                        cui_card_end(ui);
-                        cui_tooltip(ui, mcode_agent_label((app_agent_kind)pi));
-                        cui_box(ui, .width = CUI_PX(2.5f), .height = CUI_PX(20), .radius = 1.5f,
-                                .bg = psel ? CUI_COLOR_ACCENT : CUI_TRANSPARENT) {}
-                        if (pclick && !busy && pi != (int)thread->agent) {
-                            thread->agent = (app_agent_kind)pi;
-                            thread->session_id[0] = '\0';
-                            const char *def_model = mcode_agent_default_model(settings, thread->agent);
-                            const char *def_effort = mcode_agent_default_effort(settings, thread->agent);
-                            snprintf(thread->model, sizeof thread->model, "%s", def_model);
-                            const char *eff_check_model = def_model[0] ? def_model
-                                : app->models.cli_default_model[thread->agent];
-                            const mcode_model_option *dopt =
-                                mcode_model_find(&app->models, thread->agent, eff_check_model);
-                            bool eff_ok = (def_effort[0] != '\0');
-                            if (eff_ok && dopt && dopt->effort_count > 0) {
-                                eff_ok = false;
-                                for (int ei = 0; ei < dopt->effort_count; ++ei) {
-                                    if (strcmp(dopt->efforts[ei], def_effort) == 0) {
-                                        eff_ok = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            snprintf(thread->reasoning_effort, sizeof thread->reasoning_effort,
-                                     "%s", eff_ok ? def_effort : "");
-                            thread->speed_mode = MCODE_SPEED_DEFAULT;
-                            app->model_search[0] = '\0';
-                            mcode_ui_save_default_model(app, thread->agent, NULL, NULL);
-                            mcode_ui_mark_dirty(app);
-                            eff_model = mcode_agent_effective_model(thread, settings);
-                            cli_def_model = app->models.cli_default_model[thread->agent];
-                            cli_def_effort = app->models.cli_default_effort[thread->agent];
-                            mcode_model_format_display(&app->models, thread, settings,
-                                                       model_name, sizeof model_name,
-                                                       effort_label, sizeof effort_label);
-                            supports_fast = mcode_model_supports_fast(&app->models, thread, settings, &fast_desc);
-                            is_fast = supports_fast && mcode_thread_is_fast_mode(&app->models, thread);
+            const char *eff_val = thread->reasoning_effort[0] ? thread->reasoning_effort : cli_def_effort;
+            model_picker_spec spec = {
+                .agent = thread->agent,
+                .active_id = eff_model[0] ? eff_model : cli_def_model,
+                .custom_model = thread->model,
+                .default_agy_tier = "High",
+                .active_effort = eff_val[0] ? eff_val : NULL,
+                .short_model_hint = model_name,
+                .body_height = 336.0f,
+                .disable_provider_switch = busy,
+                .search_buf = app->model_search,
+                .search_cap = sizeof app->model_search,
+            };
+            model_picker_result res = draw_model_picker_columns(app, ui, settings, &spec);
+
+            if (res.provider_clicked) {
+                thread->agent = res.provider;
+                thread->session_id[0] = '\0';
+                const char *def_model = mcode_agent_default_model(settings, thread->agent);
+                const char *def_effort = mcode_agent_default_effort(settings, thread->agent);
+                snprintf(thread->model, sizeof thread->model, "%s", def_model);
+                const char *eff_check_model = def_model[0] ? def_model
+                    : app->models.cli_default_model[thread->agent];
+                const mcode_model_option *dopt =
+                    mcode_model_find(&app->models, thread->agent, eff_check_model);
+                bool eff_ok = (def_effort[0] != '\0');
+                if (eff_ok && dopt && dopt->effort_count > 0) {
+                    eff_ok = false;
+                    for (int ei = 0; ei < dopt->effort_count; ++ei) {
+                        if (strcmp(dopt->efforts[ei], def_effort) == 0) {
+                            eff_ok = true;
+                            break;
                         }
                     }
-                    cui_pop_id(ui);
                 }
-
-                cui_spacer(ui);
-                if (thread->agent == APP_AGENT_AGY && app->models.loading_agy) {
-                    cui_spinner(ui, 13);
-                } else if (thread->agent == APP_AGENT_CODEX || thread->agent == APP_AGENT_AGY) {
-                    if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
-                                        .variant = CUI_BUTTON_GHOST,
-                                        .tooltip = "Refresh available models")) {
-                        mcode_agent_detect_clis(settings, &app->cli_status);
-                        mcode_model_catalog_refresh(&app->models, &app->cli_status);
-                    }
-                }
-            }
-
-            cui_separator(ui);
-
-            /* Resolve active model & grouped entries for the selected provider */
-            const char *active_id = eff_model[0] ? eff_model : cli_def_model;
-            int cat_count = (thread->agent >= 0 && thread->agent < APP_AGENT_COUNT)
-                ? app->models.count[thread->agent] : 0;
-
-            typedef struct {
-                char label[96];
-                char primary_id[APP_MODEL_NAME_MAX];
-                int variant_indices[MCODE_MAX_EFFORTS_PER_MODEL];
-                char variant_tags[MCODE_MAX_EFFORTS_PER_MODEL][32];
-                int variant_count;
-                bool active;
-            } picker_model_entry;
-
-            picker_model_entry entries[MCODE_MAX_MODELS_PER_AGENT + 1];
-            int entry_count = 0;
-            int active_entry_idx = -1;
-            char active_variant_tag[32] = "";
-
-            if (thread->agent == APP_AGENT_AGY) {
-                for (int i = 0; i < cat_count; ++i) {
-                    const mcode_model_option *m = &app->models.items[APP_AGENT_AGY][i];
-                    char base[96], tag[32];
-                    split_paren_label(m->label, base, sizeof base, tag, sizeof tag);
-                    if (!base[0]) snprintf(base, sizeof base, "%s", m->id);
-
-                    int found = -1;
-                    for (int g = 0; g < entry_count; ++g) {
-                        if (strcmp(entries[g].label, base) == 0) { found = g; break; }
-                    }
-                    if (found < 0) {
-                        if (entry_count >= MCODE_MAX_MODELS_PER_AGENT) continue;
-                        found = entry_count++;
-                        memset(&entries[found], 0, sizeof entries[found]);
-                        snprintf(entries[found].label, sizeof entries[found].label, "%s", base);
-                        snprintf(entries[found].primary_id, sizeof entries[found].primary_id, "%s", m->id);
-                    }
-                    picker_model_entry *e = &entries[found];
-                    if (e->variant_count < MCODE_MAX_EFFORTS_PER_MODEL) {
-                        int vi = e->variant_count++;
-                        e->variant_indices[vi] = i;
-                        snprintf(e->variant_tags[vi], sizeof e->variant_tags[vi], "%s",
-                                 tag[0] ? tag : "Default");
-                    }
-                    if (active_id[0] && strcmp(active_id, m->id) == 0) {
-                        e->active = true;
-                        active_entry_idx = found;
-                        snprintf(active_variant_tag, sizeof active_variant_tag, "%s", tag);
-                    }
-                }
-                /* Sort each model's effort variants in canonical ascending order (Low -> Extra High). */
-                for (int g = 0; g < entry_count; ++g) {
-                    picker_model_entry *e = &entries[g];
-                    for (int a = 0; a < e->variant_count; ++a) {
-                        for (int b = a + 1; b < e->variant_count; ++b) {
-                            if (reasoning_effort_rank(e->variant_tags[b]) <
-                                reasoning_effort_rank(e->variant_tags[a])) {
-                                int tmp_idx = e->variant_indices[a];
-                                e->variant_indices[a] = e->variant_indices[b];
-                                e->variant_indices[b] = tmp_idx;
-                                char tmp_tag[32];
-                                memcpy(tmp_tag, e->variant_tags[a], sizeof tmp_tag);
-                                memcpy(e->variant_tags[a], e->variant_tags[b], sizeof tmp_tag);
-                                memcpy(e->variant_tags[b], tmp_tag, sizeof tmp_tag);
+                snprintf(thread->reasoning_effort, sizeof thread->reasoning_effort,
+                         "%s", eff_ok ? def_effort : "");
+                thread->speed_mode = MCODE_SPEED_DEFAULT;
+                app->model_search[0] = '\0';
+                mcode_ui_save_default_model(app, thread->agent, NULL, NULL);
+                mcode_ui_mark_dirty(app);
+                cui_request_redraw(ui);
+            } else if (res.model_clicked || res.tier_clicked) {
+                snprintf(thread->model, sizeof thread->model, "%s", res.model_id);
+                bool effort_cleared = false;
+                if (res.model_clicked && thread->reasoning_effort[0]) {
+                    const mcode_model_option *copt =
+                        mcode_model_find(&app->models, thread->agent, res.model_id);
+                    if (copt && copt->effort_count > 0) {
+                        bool ok = false;
+                        for (int ei = 0; ei < copt->effort_count; ++ei) {
+                            if (strcmp(copt->efforts[ei], thread->reasoning_effort) == 0) {
+                                ok = true;
+                                break;
                             }
                         }
+                        if (!ok) {
+                            thread->reasoning_effort[0] = '\0';
+                            effort_cleared = true;
+                        }
                     }
                 }
-            } else {
-                for (int i = 0; i < cat_count && entry_count < MCODE_MAX_MODELS_PER_AGENT; ++i) {
-                    const mcode_model_option *m = &app->models.items[thread->agent][i];
-                    picker_model_entry *e = &entries[entry_count];
-                    memset(e, 0, sizeof *e);
-                    snprintf(e->label, sizeof e->label, "%s", m->label[0] ? m->label : m->id);
-                    snprintf(e->primary_id, sizeof e->primary_id, "%s", m->id);
-                    e->active = (active_id[0] && strcmp(active_id, m->id) == 0);
-                    if (e->active) active_entry_idx = entry_count;
-                    ++entry_count;
-                }
+                mcode_ui_save_default_model(app, thread->agent, thread->model,
+                                            effort_cleared ? "" : NULL);
+                mcode_ui_mark_dirty(app);
+            } else if (res.custom_submitted) {
+                snprintf(thread->model, sizeof thread->model, "%s", res.model_id);
+                mcode_ui_save_default_model(app, thread->agent, thread->model, NULL);
+                mcode_ui_mark_dirty(app);
+                close_pop = true;
+            } else if (res.effort_clicked) {
+                snprintf(thread->reasoning_effort, sizeof thread->reasoning_effort, "%s", res.effort);
+                mcode_ui_save_default_model(app, thread->agent,
+                                            thread->model[0] ? thread->model : NULL,
+                                            thread->reasoning_effort);
+                mcode_ui_mark_dirty(app);
             }
 
-            /* Include custom model override if not in catalog */
-            if (thread->model[0] && active_entry_idx < 0 && entry_count <= MCODE_MAX_MODELS_PER_AGENT) {
-                picker_model_entry *e = &entries[entry_count];
-                memset(e, 0, sizeof *e);
-                snprintf(e->label, sizeof e->label, "%s", thread->model);
-                snprintf(e->primary_id, sizeof e->primary_id, "%s", thread->model);
-                e->active = true;
-                active_entry_idx = entry_count++;
-            }
-
-            /* Column 2: Search + clean model list */
-            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
-                       .pad_x = 12, .pad_y = 10, .gap = 8) {
-                int sf = cui_search(ui, "model-filter", app->model_search, sizeof app->model_search,
-                                    .placeholder = "Search models...", .size = CUI_SIZE_SM,
-                                    .width = CUI_FILL, .bg = CUI_RGBA(0x00000001u),
-                                    .border_color = CUI_RGBA(0x00000001u));
+            if (supports_fast) {
                 cui_separator(ui);
-
-                bool filtering = (app->model_search[0] != '\0');
-                int match_indices[MCODE_MAX_MODELS_PER_AGENT + 1];
-                int match_count = 0;
-                bool exact_id_match = false;
-                for (int i = 0; i < entry_count; ++i) {
-                    if (filtering && strcmp(entries[i].primary_id, app->model_search) == 0) {
-                        exact_id_match = true;
+                cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 10,
+                        .align = CUI_ALIGN_CENTER) {
+                    static const char *const k_speed_labels[2] = { "Standard", "Fast" };
+                    static const char *const k_speed_icons[2] = { NULL, CUI_ICON_ZAP };
+                    int spd_idx = is_fast ? 1 : 0;
+                    if (cui_segmented(ui, "speed-tier-seg", k_speed_labels, 2, &spd_idx,
+                                      .size = CUI_SIZE_SM, .icons = k_speed_icons)) {
+                        thread->speed_mode = (spd_idx == 1) ? MCODE_SPEED_FAST : MCODE_SPEED_STANDARD;
+                        is_fast = (spd_idx == 1);
+                        mcode_ui_mark_dirty(app);
                     }
-                    bool ok = !filtering ||
-                              mcode_ui_contains_icase(entries[i].label, app->model_search) ||
-                              mcode_ui_contains_icase(entries[i].primary_id, app->model_search);
-                    if (ok) match_indices[match_count++] = i;
-                }
-
-                cui_scroll(ui, .id = "model-picker-list", .width = CUI_FILL, .height = CUI_FILL,
-                           .gap = 2) {
-                    for (int mi = 0; mi < match_count; ++mi) {
-                        int idx = match_indices[mi];
-                        const picker_model_entry *e = &entries[idx];
-                        cui_push_id_int(ui, idx);
-                        bool row_clicked = draw_picker_list_row(ui, "mrow", 34.0f, NULL);
-                        mcode_ui_draw_provider_icon(app, ui, thread->agent, 15.0f,
-                                                    CUI_COLOR_TEXT_MUTED);
-                        cui_text(ui, e->label,
-                                 .font = e->active ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
-                                 .size = 13.5f,
-                                 .color = CUI_COLOR_FOREGROUND,
-                                 .nowrap = true);
-                        if (e->active) {
-                            cui_icon(ui, CUI_ICON_CHECK, 14, CUI_COLOR_TEXT_SECONDARY);
-                        }
-                        cui_card_end(ui);
-                        cui_pop_id(ui);
-
-                        if (row_clicked) {
-                            const char *chosen_id = e->primary_id;
-                            if (thread->agent == APP_AGENT_AGY && e->variant_count > 0) {
-                                /* Preserve the currently selected tier if this model offers it. */
-                                const char *want_tag = active_variant_tag[0] ? active_variant_tag : "High";
-                                for (int vi = 0; vi < e->variant_count; ++vi) {
-                                    if (strcmp(e->variant_tags[vi], want_tag) == 0) {
-                                        chosen_id = app->models.items[APP_AGENT_AGY][e->variant_indices[vi]].id;
-                                        break;
-                                    }
-                                }
-                            }
-                            snprintf(thread->model, sizeof thread->model, "%s", chosen_id);
-                            bool effort_cleared = false;
-                            if (thread->reasoning_effort[0]) {
-                                const mcode_model_option *copt =
-                                    mcode_model_find(&app->models, thread->agent, chosen_id);
-                                if (copt && copt->effort_count > 0) {
-                                    bool ok = false;
-                                    for (int ei = 0; ei < copt->effort_count; ++ei) {
-                                        if (strcmp(copt->efforts[ei], thread->reasoning_effort) == 0) {
-                                            ok = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!ok) {
-                                        thread->reasoning_effort[0] = '\0';
-                                        effort_cleared = true;
-                                    }
-                                }
-                            }
-                            mcode_ui_save_default_model(app, thread->agent, thread->model,
-                                                        effort_cleared ? "" : NULL);
-                            mcode_ui_mark_dirty(app);
-                        }
-                    }
-
-                    /* Allow using an unlisted custom model ID directly from the search box */
-                    if (filtering && !exact_id_match) {
-                        const char *q = app->model_search;
-                        while (*q && isspace((unsigned char)*q)) ++q;
-                        size_t qlen = strlen(q);
-                        while (qlen > 0 && isspace((unsigned char)q[qlen - 1])) --qlen;
-                        if (qlen > 0) {
-                            char custom_lbl[128];
-                            snprintf(custom_lbl, sizeof custom_lbl, "Use \"%.*s\"", (int)qlen, q);
-                            bool use_custom = (sf & CUI_SUBMITTED) != 0;
-                            if (draw_picker_list_row(ui, "use-custom", 32.0f, NULL)) {
-                                use_custom = true;
-                            }
-                            cui_icon(ui, CUI_ICON_PLUS, 14, CUI_COLOR_TEXT_MUTED);
-                            cui_text(ui, custom_lbl, .size = 13, .color = CUI_COLOR_TEXT_SECONDARY,
-                                     .nowrap = true);
-                            cui_card_end(ui);
-                            if (use_custom) {
-                                if (qlen >= sizeof thread->model) qlen = sizeof thread->model - 1;
-                                memcpy(thread->model, q, qlen);
-                                thread->model[qlen] = '\0';
-                                mcode_ui_save_default_model(app, thread->agent, thread->model, NULL);
-                                mcode_ui_mark_dirty(app);
-                                cui_popover_close(ui, "model-picker-pop");
-                            }
-                        }
-                    } else if (match_count == 0) {
-                        cui_box(ui, .pad = 8, .width = CUI_FILL) {
-                            cui_muted(ui, "No matching models.");
-                        }
-                    }
-                }
-            }
-
-            cui_separator(ui);
-
-            /* Column 3: Reasoning effort column */
-            cui_column(ui, .width = CUI_PX(188), .height = CUI_FILL,
-                       .pad_x = 12, .pad_y = 10, .gap = 8) {
-                char short_model[64] = "";
-                format_short_model_tag(model_name, short_model, sizeof short_model);
-                cui_row(ui, .width = CUI_FILL, .height = CUI_PX(30),
-                        .align = CUI_ALIGN_CENTER, .gap = 6) {
-                    cui_text(ui, "Reasoning", .size = 13, .color = CUI_COLOR_TEXT_MUTED,
-                             .nowrap = true);
-                    cui_spacer(ui);
-                    if (short_model[0] && strcmp(short_model, "Default model") != 0) {
-                        cui_text(ui, short_model, .size = 12.5f, .color = CUI_COLOR_TEXT_MUTED,
+                    if (fast_desc && fast_desc[0]) {
+                        cui_text(ui, fast_desc, .size = 12, .color = CUI_COLOR_TEXT_MUTED,
                                  .nowrap = true);
                     }
                 }
-                cui_separator(ui);
-
-                cui_scroll(ui, .id = "effort-picker-list", .width = CUI_FILL, .height = CUI_FILL,
-                           .gap = 2) {
-                    if (thread->agent == APP_AGENT_AGY) {
-                        int agy_idx = active_entry_idx >= 0 ? active_entry_idx : (entry_count > 0 ? 0 : -1);
-                        if (agy_idx >= 0 && entries[agy_idx].variant_count > 0) {
-                            const picker_model_entry *ae = &entries[agy_idx];
-                            for (int vi = 0; vi < ae->variant_count; ++vi) {
-                                const mcode_model_option *vm =
-                                    &app->models.items[APP_AGENT_AGY][ae->variant_indices[vi]];
-                                bool vsel = (active_id[0] && strcmp(active_id, vm->id) == 0);
-                                cui_push_id_int(ui, vi);
-                                bool vclick = draw_picker_list_row(ui, "vrow", 34.0f, NULL);
-                                cui_text(ui, reasoning_row_label(ae->variant_tags[vi]),
-                                         .font = vsel ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
-                                         .size = 13.5f,
-                                         .color = CUI_COLOR_FOREGROUND,
-                                         .nowrap = true);
-                                cui_spacer(ui);
-                                if (vsel) {
-                                    cui_icon(ui, CUI_ICON_CHECK, 14, CUI_COLOR_FOREGROUND);
-                                }
-                                cui_card_end(ui);
-                                cui_pop_id(ui);
-                                if (vclick) {
-                                    snprintf(thread->model, sizeof thread->model, "%s", vm->id);
-                                    mcode_ui_save_default_model(app, APP_AGENT_AGY, thread->model, NULL);
-                                    mcode_ui_mark_dirty(app);
-                                }
-                            }
-                        } else {
-                            cui_box(ui, .pad = 6) {
-                                cui_muted(ui, "Select a model");
-                            }
-                        }
-                    } else {
-                        const mcode_model_option *active_opt =
-                            mcode_model_find(&app->models, thread->agent, active_id);
-                        static const char *const k_fallback_efforts[] = {
-                            "low", "medium", "high", "xhigh", "max"
-                        };
-                        int n_eff = (active_opt && active_opt->effort_count > 0)
-                            ? active_opt->effort_count
-                            : (int)(sizeof k_fallback_efforts / sizeof k_fallback_efforts[0]);
-                        const char *cur_eff = thread->reasoning_effort[0]
-                            ? thread->reasoning_effort
-                            : (cli_def_effort[0] ? cli_def_effort
-                               : (active_opt ? active_opt->default_effort : ""));
-
-                        for (int ei = 0; ei < n_eff; ++ei) {
-                            const char *eslug = (active_opt && active_opt->effort_count > 0)
-                                ? active_opt->efforts[ei]
-                                : k_fallback_efforts[ei];
-                            bool esel = (cur_eff[0] && strcmp(cur_eff, eslug) == 0);
-                            cui_push_id_int(ui, ei);
-                            bool eclick = draw_picker_list_row(ui, "erow", 34.0f, NULL);
-                            cui_text(ui, reasoning_row_label(eslug),
-                                     .font = esel ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
-                                     .size = 13.5f,
-                                     .color = CUI_COLOR_FOREGROUND,
-                                     .nowrap = true);
-                            cui_spacer(ui);
-                            if (esel) {
-                                cui_icon(ui, CUI_ICON_CHECK, 14, CUI_COLOR_FOREGROUND);
-                            }
-                            cui_card_end(ui);
-                            cui_pop_id(ui);
-                            if (eclick) {
-                                snprintf(thread->reasoning_effort, sizeof thread->reasoning_effort,
-                                         "%s", eslug);
-                                mcode_ui_save_default_model(app, thread->agent,
-                                                            thread->model[0] ? thread->model : NULL,
-                                                            thread->reasoning_effort);
-                                mcode_ui_mark_dirty(app);
-                            }
-                        }
-                    }
-                }
             }
         }
-
-        if (supports_fast) {
-            cui_separator(ui);
-            cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 8, .gap = 10,
-                    .align = CUI_ALIGN_CENTER) {
-                static const char *const k_speed_labels[2] = { "Standard", "Fast" };
-                static const char *const k_speed_icons[2] = { NULL, CUI_ICON_ZAP };
-                int spd_idx = is_fast ? 1 : 0;
-                if (cui_segmented(ui, "speed-tier-seg", k_speed_labels, 2, &spd_idx,
-                                  .size = CUI_SIZE_SM, .icons = k_speed_icons)) {
-                    thread->speed_mode = (spd_idx == 1) ? MCODE_SPEED_FAST : MCODE_SPEED_STANDARD;
-                    is_fast = (spd_idx == 1);
-                    mcode_ui_mark_dirty(app);
-                }
-                if (fast_desc && fast_desc[0]) {
-                    cui_text(ui, fast_desc, .size = 12, .color = CUI_COLOR_TEXT_MUTED,
-                             .nowrap = true);
-                }
-            }
-        }
-        }
+    }
+    if (close_pop) {
+        cui_popover_close(ui, "model-picker-pop");
     }
 
     /* Inline bolt toggle right next to the model selector when the active model supports Fast mode */
@@ -2615,6 +2726,234 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
             mcode_ui_mark_dirty(app);
         }
     }
+}
+
+bool mcode_ui_draw_text_gen_picker(mcode_app *app, cui_ctx *ui, app_settings *settings) {
+    if (!app || !ui || !settings) return false;
+    bool changed = false;
+
+    app_agent_kind sel_ag = APP_AGENT_CLAUDE;
+    bool is_follow = !app_text_gen_to_agent(settings->mcode.text_gen_agent, &sel_ag);
+
+    char primary_label[128] = "Follow active thread";
+    char secondary_tag[64] = "";
+    char tooltip[256] = "Uses each thread's active agent and model (click to change)";
+    if (!is_follow) {
+        const char *eff_disp = (sel_ag != APP_AGENT_AGY)
+            ? mcode_effort_display_label(settings->mcode.text_gen_effort[0]
+                                             ? settings->mcode.text_gen_effort : "low")
+            : "";
+        if (settings->mcode.text_gen_model[0]) {
+            const char *disp = mcode_model_display_label(&app->models, sel_ag,
+                                                         settings->mcode.text_gen_model);
+            if (sel_ag == APP_AGENT_AGY) {
+                split_paren_label(disp, primary_label, sizeof primary_label,
+                                  secondary_tag, sizeof secondary_tag);
+                if (!primary_label[0]) {
+                    snprintf(primary_label, sizeof primary_label, "%s",
+                             settings->mcode.text_gen_model);
+                }
+            } else {
+                snprintf(primary_label, sizeof primary_label, "%s", disp);
+                snprintf(secondary_tag, sizeof secondary_tag, "%s", eff_disp);
+            }
+            if (secondary_tag[0]) {
+                snprintf(tooltip, sizeof tooltip, "%s · %s · %s (click to change)",
+                         mcode_agent_label(sel_ag), primary_label, secondary_tag);
+            } else {
+                snprintf(tooltip, sizeof tooltip, "%s · %s (click to change)",
+                         mcode_agent_label(sel_ag), primary_label);
+            }
+        } else {
+            const char *def_m = mcode_agent_default_model(settings, sel_ag);
+            snprintf(primary_label, sizeof primary_label, "Provider default");
+            const char *prov_or_def = def_m[0]
+                ? mcode_model_display_label(&app->models, sel_ag, def_m)
+                : mcode_agent_label(sel_ag);
+            if (eff_disp[0]) {
+                snprintf(secondary_tag, sizeof secondary_tag, "%s · %s", prov_or_def, eff_disp);
+            } else {
+                snprintf(secondary_tag, sizeof secondary_tag, "%s", prov_or_def);
+            }
+            snprintf(tooltip, sizeof tooltip, "%s · Provider default (%s)",
+                     mcode_agent_label(sel_ag), secondary_tag);
+        }
+    }
+
+    const cui_theme *th = cui_theme_get(ui);
+    float ctrl_h = th ? th->control_md : 36.0f;
+    float ctrl_r = th ? th->radius_control : 8.0f;
+    float body_sz = th ? th->text_body : 14.0f;
+
+    cui_id btn_id = cui_make_id(ui, "tg-model-btn");
+    cui_rect prev_r = cui_get_rect(ui, btn_id);
+    cui_vec2 mp = cui_mouse_pos(ui);
+    bool hovered = prev_r.w > 0.0f &&
+                   mp.x >= prev_r.x && mp.x <= prev_r.x + prev_r.w &&
+                   mp.y >= prev_r.y && mp.y <= prev_r.y + prev_r.h;
+    bool open = cui_popover_is_open(ui, "tg-model-picker-pop");
+    cui_color border_col = open ? CUI_COLOR_ACCENT
+                         : (hovered ? CUI_COLOR_BORDER_STRONG : CUI_COLOR_BORDER);
+
+    bool clicked = cui_card_begin(ui, &(cui_card_opts){
+        .id = "tg-model-btn",
+        .dir = CUI_ROW,
+        .align = CUI_ALIGN_CENTER,
+        .width = CUI_FILL,
+        .height = CUI_PX(ctrl_h),
+        .pad_x = 12,
+        .pad_y = 1,
+        .gap = 8,
+        .hoverable = true,
+        .border = 1.0f,
+        .border_color = border_col,
+        .radius = ctrl_r,
+        .bg = CUI_COLOR_SURFACE,
+    });
+    if (is_follow) {
+        cui_icon(ui, CUI_ICON_SPARKLES, 15.0f, CUI_COLOR_TEXT_SECONDARY);
+    } else {
+        mcode_ui_draw_provider_icon(app, ui, sel_ag, 15.0f, CUI_COLOR_TEXT_SECONDARY);
+    }
+    cui_text(ui, primary_label, .font = CUI_FONT_BODY, .size = body_sz,
+             .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+    if (secondary_tag[0]) {
+        cui_text(ui, secondary_tag, .font = CUI_FONT_BODY, .size = body_sz,
+                 .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+    }
+    cui_spacer(ui);
+    cui_icon(ui, open ? CUI_ICON_CHEVRON_UP : CUI_ICON_CHEVRON_DOWN, 14.0f, CUI_COLOR_TEXT_MUTED);
+    cui_card_end(ui);
+    cui_tooltip(ui, tooltip);
+
+    if (clicked) {
+        app->text_gen_model_search[0] = '\0';
+        app_agent_kind def_ag = settings->mcode.default_agent;
+        if (def_ag < 0 || def_ag >= APP_AGENT_COUNT) def_ag = APP_AGENT_CLAUDE;
+        app->text_gen_browse_agent = is_follow ? def_ag : sel_ag;
+        cui_popover_toggle(ui, "tg-model-picker-pop");
+    }
+
+    app_agent_kind browse_ag = app->text_gen_browse_agent;
+    if (browse_ag < 0 || browse_ag >= APP_AGENT_COUNT) browse_ag = APP_AGENT_CLAUDE;
+    cui_vec2 vp = cui_viewport_size(ui);
+    float pop_w = fminf(528.0f, fmaxf(260.0f, vp.x - 24.0f));
+    bool close_pop = false;
+
+    cui_popover(ui, "tg-model-picker-pop", .placement = CUI_PLACE_BOTTOM_START,
+                .width = pop_w, .pad = 1, .gap = 0) {
+        cui_column(ui, .width = CUI_FILL, .gap = 0) {
+            /* Top bar: Follow active thread reset option */
+            cui_box(ui, .width = CUI_FILL, .pad_x = 8, .pad_y = 6) {
+                bool fclick = draw_picker_list_row(ui, "tg-follow-row", 32.0f, NULL);
+                cui_icon(ui, CUI_ICON_SPARKLES, 14.0f,
+                         is_follow ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED);
+                cui_text(ui, "Follow active thread",
+                         .font = is_follow ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                         .size = 13.0f, .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+                cui_spacer(ui);
+                if (is_follow) {
+                    cui_icon(ui, CUI_ICON_CHECK, 14.0f, CUI_COLOR_TEXT_SECONDARY);
+                }
+                cui_card_end(ui);
+                if (fclick) {
+                    if (settings->mcode.text_gen_agent != APP_TEXT_GEN_FOLLOW_THREAD ||
+                        settings->mcode.text_gen_model[0] != '\0' ||
+                        settings->mcode.text_gen_effort[0] != '\0') {
+                        settings->mcode.text_gen_agent = APP_TEXT_GEN_FOLLOW_THREAD;
+                        settings->mcode.text_gen_model[0] = '\0';
+                        settings->mcode.text_gen_effort[0] = '\0';
+                        changed = true;
+                    }
+                    close_pop = true;
+                }
+            }
+            cui_separator(ui);
+
+            bool is_cur_prov = (!is_follow && sel_ag == browse_ag);
+            const char *def_m = mcode_agent_default_model(settings, browse_ag);
+            char def_lbl[128];
+            if (def_m[0]) {
+                snprintf(def_lbl, sizeof def_lbl, "Default (%s)",
+                         mcode_model_display_label(&app->models, browse_ag, def_m));
+            } else {
+                snprintf(def_lbl, sizeof def_lbl, "Provider default");
+            }
+            const char *cur_eff = "";
+            if (is_cur_prov && browse_ag != APP_AGENT_AGY) {
+                cur_eff = settings->mcode.text_gen_effort[0]
+                    ? settings->mcode.text_gen_effort : "low";
+            }
+
+            model_picker_spec spec = {
+                .agent = browse_ag,
+                .active_id = is_cur_prov ? settings->mcode.text_gen_model : "",
+                .custom_model = (is_cur_prov && settings->mcode.text_gen_model[0])
+                    ? settings->mcode.text_gen_model : NULL,
+                .show_provider_default = true,
+                .provider_default_active = is_cur_prov && !settings->mcode.text_gen_model[0],
+                .provider_default_label = def_lbl,
+                .default_agy_tier = "Low",
+                .active_effort = cur_eff,
+                .body_height = 296.0f,
+                .submit_single_match = true,
+                .search_buf = app->text_gen_model_search,
+                .search_cap = sizeof app->text_gen_model_search,
+            };
+            model_picker_result res = draw_model_picker_columns(app, ui, settings, &spec);
+
+            if (res.provider_clicked) {
+                app->text_gen_browse_agent = res.provider;
+                app->text_gen_model_search[0] = '\0';
+                cui_request_redraw(ui);
+            } else if (res.default_clicked) {
+                if (!is_cur_prov) settings->mcode.text_gen_effort[0] = '\0';
+                settings->mcode.text_gen_agent = app_agent_to_text_gen(browse_ag);
+                settings->mcode.text_gen_model[0] = '\0';
+                changed = true;
+            } else if (res.model_clicked || res.tier_clicked) {
+                if (!is_cur_prov || browse_ag == APP_AGENT_AGY) {
+                    settings->mcode.text_gen_effort[0] = '\0';
+                } else if (res.model_clicked && settings->mcode.text_gen_effort[0]) {
+                    const mcode_model_option *copt =
+                        mcode_model_find(&app->models, browse_ag, res.model_id);
+                    if (copt && copt->effort_count > 0) {
+                        bool ok = false;
+                        for (int ei = 0; ei < copt->effort_count; ++ei) {
+                            if (strcmp(copt->efforts[ei], settings->mcode.text_gen_effort) == 0) {
+                                ok = true;
+                                break;
+                            }
+                        }
+                        if (!ok) settings->mcode.text_gen_effort[0] = '\0';
+                    }
+                }
+                settings->mcode.text_gen_agent = app_agent_to_text_gen(browse_ag);
+                snprintf(settings->mcode.text_gen_model,
+                         sizeof settings->mcode.text_gen_model, "%s", res.model_id);
+                changed = true;
+            } else if (res.effort_clicked) {
+                if (!is_cur_prov) settings->mcode.text_gen_model[0] = '\0';
+                settings->mcode.text_gen_agent = app_agent_to_text_gen(browse_ag);
+                snprintf(settings->mcode.text_gen_effort,
+                         sizeof settings->mcode.text_gen_effort, "%s", res.effort);
+                changed = true;
+            } else if (res.custom_submitted) {
+                if (!is_cur_prov) settings->mcode.text_gen_effort[0] = '\0';
+                settings->mcode.text_gen_agent = app_agent_to_text_gen(browse_ag);
+                snprintf(settings->mcode.text_gen_model,
+                         sizeof settings->mcode.text_gen_model, "%s", res.model_id);
+                changed = true;
+                close_pop = true;
+            }
+        }
+    }
+
+    if (close_pop) {
+        cui_popover_close(ui, "tg-model-picker-pop");
+    }
+
+    return changed;
 }
 
 static void draw_thread_permission_selector(mcode_app *app, cui_ctx *ui, mcode_thread *thread,

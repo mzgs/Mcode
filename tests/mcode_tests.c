@@ -1645,8 +1645,514 @@ static void test_provider_commands(void) {
 #endif
 }
 
+static void test_text_gen_resolution_and_dispatch(void) {
+    app_settings s;
+    memset(&s, 0, sizeof s);
+    s.mcode.default_agent = APP_AGENT_CLAUDE;
+    snprintf(s.mcode.default_claude_model, sizeof s.mcode.default_claude_model, "sonnet");
+    snprintf(s.mcode.default_codex_model, sizeof s.mcode.default_codex_model, "gpt-5.4");
+    snprintf(s.mcode.default_agy_model, sizeof s.mcode.default_agy_model, "gemini-4-neon-high");
+
+    mcode_cli_status clis;
+    memset(&clis, 0, sizeof clis);
+    clis.available[APP_AGENT_CLAUDE] = true;
+    clis.available[APP_AGENT_CODEX] = true;
+    clis.available[APP_AGENT_AGY] = true;
+
+    mcode_thread t;
+    memset(&t, 0, sizeof t);
+    t.agent = APP_AGENT_CODEX;
+    snprintf(t.model, sizeof t.model, "gpt-5.3-codex");
+
+    app_agent_kind ag = APP_AGENT_CLAUDE;
+    char model[APP_MODEL_NAME_MAX] = "";
+    char effort[APP_EFFORT_NAME_MAX] = "";
+    bool explicit_model = false;
+
+    /* 1. Default (Follow active thread): inherits active thread's agent & model */
+    s.mcode.text_gen_agent = APP_TEXT_GEN_FOLLOW_THREAD;
+    s.mcode.text_gen_model[0] = '\0';
+    s.mcode.text_gen_effort[0] = '\0';
+    CHECK(mcode_agent_resolve_text_gen(&s, &clis, &t, false, &ag, model, sizeof model,
+                                       effort, sizeof effort, &explicit_model));
+    CHECK(ag == APP_AGENT_CODEX);
+    CHECK_STR(model, "gpt-5.3-codex");
+    CHECK_STR(effort, "");
+    CHECK(!explicit_model);
+
+    /* 2. Follow active thread with NULL thread uses settings.default_agent */
+    CHECK(mcode_agent_resolve_text_gen(&s, &clis, NULL, true, &ag, model, sizeof model,
+                                       effort, sizeof effort, &explicit_model));
+    CHECK(ag == APP_AGENT_CLAUDE);
+    CHECK_STR(model, "sonnet");
+    CHECK_STR(effort, "");
+    CHECK(!explicit_model);
+
+    /* 3. Dedicated provider + explicit model & effort (trimmed) overrides active thread */
+    s.mcode.text_gen_agent = APP_TEXT_GEN_CLAUDE;
+    snprintf(s.mcode.text_gen_model, sizeof s.mcode.text_gen_model, "  haiku  ");
+    snprintf(s.mcode.text_gen_effort, sizeof s.mcode.text_gen_effort, "  high  ");
+    CHECK(mcode_agent_resolve_text_gen(&s, &clis, &t, false, &ag, model, sizeof model,
+                                       effort, sizeof effort, &explicit_model));
+    CHECK(ag == APP_AGENT_CLAUDE);
+    CHECK_STR(model, "haiku");
+    CHECK_STR(effort, "high");
+    CHECK(explicit_model);
+
+    /* 4. Dedicated provider + blank/whitespace model falls back to that provider's default model */
+    snprintf(s.mcode.text_gen_model, sizeof s.mcode.text_gen_model, "   ");
+    snprintf(s.mcode.text_gen_effort, sizeof s.mcode.text_gen_effort, "   ");
+    CHECK(mcode_agent_resolve_text_gen(&s, &clis, &t, false, &ag, model, sizeof model,
+                                       effort, sizeof effort, &explicit_model));
+    CHECK(ag == APP_AGENT_CLAUDE);
+    CHECK_STR(model, "sonnet");
+    CHECK_STR(effort, "");
+    CHECK(!explicit_model);
+
+    /* 5. Unavailable dedicated CLI falls back to active thread (titles) */
+    s.mcode.text_gen_agent = APP_TEXT_GEN_AGY;
+    snprintf(s.mcode.text_gen_model, sizeof s.mcode.text_gen_model, "gemini-3.8-flash-low");
+    clis.available[APP_AGENT_AGY] = false;
+    CHECK(mcode_agent_resolve_text_gen(&s, &clis, &t, false, &ag, model, sizeof model,
+                                       effort, sizeof effort, &explicit_model));
+    CHECK(ag == APP_AGENT_CODEX);
+    CHECK_STR(model, "gpt-5.3-codex");
+    CHECK_STR(effort, "");
+    CHECK(!explicit_model);
+
+    /* 6. Dedicated + active thread both unavailable: false for titles, falls back for commit msgs */
+    clis.available[APP_AGENT_CODEX] = false;
+    CHECK(!mcode_agent_resolve_text_gen(&s, &clis, &t, false, &ag, model, sizeof model,
+                                        effort, sizeof effort, &explicit_model));
+    CHECK(mcode_agent_resolve_text_gen(&s, &clis, &t, true, &ag, model, sizeof model,
+                                       effort, sizeof effort, &explicit_model));
+    CHECK(ag == APP_AGENT_CLAUDE);
+    CHECK_STR(model, "sonnet");
+    CHECK_STR(effort, "");
+    CHECK(!explicit_model);
+
+#ifndef _WIN32
+    /* 7. Live subprocess verification: Claude thread generates title via dedicated Codex model,
+     * and explicit AGY commit-msg model preserves its exact tier slug without --effort. */
+    {
+        char tmp_dir[MCODE_PATH_MAX];
+        make_temp_dir(tmp_dir, sizeof tmp_dir, "textgen");
+
+        char mock_codex[MCODE_PATH_MAX], codex_args[MCODE_PATH_MAX];
+        char mock_agy[MCODE_PATH_MAX], agy_args[MCODE_PATH_MAX];
+        snprintf(mock_codex, sizeof mock_codex, "%s/mock-codex.sh", tmp_dir);
+        snprintf(codex_args, sizeof codex_args, "%s/codex.args", tmp_dir);
+        snprintf(mock_agy, sizeof mock_agy, "%s/mock-agy.sh", tmp_dir);
+        snprintf(agy_args, sizeof agy_args, "%s/agy.args", tmp_dir);
+
+        FILE *f = fopen(mock_codex, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                "#!/bin/sh\n"
+                "printf '%%s\\n' \"$@\" > '%s'\n"
+                "cat >/dev/null\n"
+                "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Dedicated Codex Title\"}}\\n'\n",
+                codex_args);
+            fclose(f);
+            (void)chmod(mock_codex, 0755);
+        }
+
+        f = fopen(mock_agy, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                "#!/bin/sh\n"
+                "printf '%%s\\n' \"$@\" > '%s'\n"
+                "printf '{\"result\":\"feat: preserve explicit agy tier\"}\\n'\n",
+                agy_args);
+            fclose(f);
+            (void)chmod(mock_agy, 0755);
+        }
+
+        mcode_model_catalog cat;
+        mcode_model_catalog_init(&cat);
+
+        app_settings run_s;
+        memset(&run_s, 0, sizeof run_s);
+        snprintf(run_s.mcode.claude_bin, sizeof run_s.mcode.claude_bin, "/nonexistent/claude-bin");
+        snprintf(run_s.mcode.codex_bin, sizeof run_s.mcode.codex_bin, "%s", mock_codex);
+        snprintf(run_s.mcode.agy_bin, sizeof run_s.mcode.agy_bin, "%s", mock_agy);
+        run_s.mcode.text_gen_agent = APP_TEXT_GEN_CODEX;
+        snprintf(run_s.mcode.text_gen_model, sizeof run_s.mcode.text_gen_model, "o4-mini");
+        snprintf(run_s.mcode.text_gen_effort, sizeof run_s.mcode.text_gen_effort, "high");
+
+        mcode_thread claude_t;
+        memset(&claude_t, 0, sizeof claude_t);
+        claude_t.agent = APP_AGENT_CLAUDE;
+        snprintf(claude_t.model, sizeof claude_t.model, "opus");
+        snprintf(claude_t.workdir, sizeof claude_t.workdir, "%s", tmp_dir);
+
+        mcode_title_run *trun = mcode_agent_start_title(&claude_t, &run_s, &cat,
+                                                        "Refactor HTTP retry logic");
+        CHECK(trun != NULL);
+        if (trun) {
+            CHECK(mcode_agent_title_agent(trun) == APP_AGENT_CODEX);
+            char out_title[160] = "";
+            bool ok = false, done = false;
+            for (int w = 0; w < 300 && !done; ++w) {
+                usleep(10000);
+                done = mcode_agent_poll_title(trun, out_title, sizeof out_title, &ok);
+            }
+            CHECK(done && ok);
+            CHECK_STR(out_title, "Dedicated Codex Title");
+            mcode_agent_title_destroy(trun);
+
+            FILE *af = fopen(codex_args, "rb");
+            CHECK(af != NULL);
+            if (af) {
+                char buf[1024] = "";
+                size_t nr = fread(buf, 1, sizeof buf - 1, af);
+                buf[nr] = '\0';
+                fclose(af);
+                CHECK(strstr(buf, "-m\no4-mini\n") != NULL);
+                CHECK(strstr(buf, "model_reasoning_effort=\"high\"\n") != NULL);
+            }
+        }
+
+        /* Explicit AGY model in commit-msg preserves -medium instead of downgrading to -low */
+        mcode_commit_msg_run *crun = mcode_agent_start_commit_msg(
+            APP_AGENT_AGY, "gemini-3.8-flash-medium", "", true, NULL, tmp_dir, &run_s, &cat,
+            "diff --git a/a.c b/a.c\n+int x = 1;\n");
+        CHECK(crun != NULL);
+        if (crun) {
+            CHECK(mcode_agent_commit_msg_agent(crun) == APP_AGENT_AGY);
+            char out_msg[256] = "";
+            bool ok = false, done = false;
+            for (int w = 0; w < 300 && !done; ++w) {
+                usleep(10000);
+                done = mcode_agent_poll_commit_msg(crun, out_msg, sizeof out_msg, &ok);
+            }
+            CHECK(done && ok);
+            CHECK_STR(out_msg, "feat: preserve explicit agy tier");
+            mcode_agent_commit_msg_destroy(crun);
+
+            FILE *af = fopen(agy_args, "rb");
+            CHECK(af != NULL);
+            if (af) {
+                char buf[2048] = "";
+                size_t nr = fread(buf, 1, sizeof buf - 1, af);
+                buf[nr] = '\0';
+                fclose(af);
+                CHECK(strstr(buf, "--model\ngemini-3.8-flash-medium\n") != NULL);
+                CHECK(strstr(buf, "--effort\n") == NULL);
+            }
+        }
+
+        /* 8. Automatic fallback to current chat model at low effort when dedicated model fails */
+        {
+            char fail_codex[MCODE_PATH_MAX], empty_codex[MCODE_PATH_MAX], slow_codex[MCODE_PATH_MAX];
+            char ok_claude[MCODE_PATH_MAX], same_claude[MCODE_PATH_MAX], fail_claude[MCODE_PATH_MAX];
+            char fb_agy[MCODE_PATH_MAX];
+            char claude_args[MCODE_PATH_MAX], agy_fb_args[MCODE_PATH_MAX];
+            char claude_calls[MCODE_PATH_MAX], codex_calls[MCODE_PATH_MAX], stop_marker[MCODE_PATH_MAX];
+            snprintf(fail_codex, sizeof fail_codex, "%s/fail-codex.sh", tmp_dir);
+            snprintf(empty_codex, sizeof empty_codex, "%s/empty-codex.sh", tmp_dir);
+            snprintf(slow_codex, sizeof slow_codex, "%s/slow-codex.sh", tmp_dir);
+            snprintf(ok_claude, sizeof ok_claude, "%s/ok-claude.sh", tmp_dir);
+            snprintf(same_claude, sizeof same_claude, "%s/same-claude.sh", tmp_dir);
+            snprintf(fail_claude, sizeof fail_claude, "%s/fail-claude.sh", tmp_dir);
+            snprintf(fb_agy, sizeof fb_agy, "%s/fb-agy.sh", tmp_dir);
+            snprintf(claude_args, sizeof claude_args, "%s/claude-fb.args", tmp_dir);
+            snprintf(agy_fb_args, sizeof agy_fb_args, "%s/agy-fb.args", tmp_dir);
+            snprintf(claude_calls, sizeof claude_calls, "%s/claude.calls", tmp_dir);
+            snprintf(codex_calls, sizeof codex_calls, "%s/codex.calls", tmp_dir);
+            snprintf(stop_marker, sizeof stop_marker, "%s/stop.marker", tmp_dir);
+
+            f = fopen(fail_codex, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                fprintf(f,
+                    "#!/bin/sh\n"
+                    "printf 'call\\n' >> '%s'\n"
+                    "cat >/dev/null\n"
+                    "echo 'model not found' >&2\n"
+                    "exit 1\n",
+                    codex_calls);
+                fclose(f);
+                (void)chmod(fail_codex, 0755);
+            }
+
+            f = fopen(empty_codex, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                fprintf(f, "#!/bin/sh\ncat >/dev/null\nexit 0\n");
+                fclose(f);
+                (void)chmod(empty_codex, 0755);
+            }
+
+            f = fopen(slow_codex, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                fprintf(f, "#!/bin/sh\ncat >/dev/null\nsleep 5\n");
+                fclose(f);
+                (void)chmod(slow_codex, 0755);
+            }
+
+            f = fopen(ok_claude, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                fprintf(f,
+                    "#!/bin/sh\n"
+                    "printf '%%s\\n' \"$@\" > '%s'\n"
+                    "printf 'hit\\n' >> '%s'\n"
+                    "cat >/dev/null\n"
+                    "printf '{\"result\":\"Fallback Chat Title\"}\\n'\n",
+                    claude_args, stop_marker);
+                fclose(f);
+                (void)chmod(ok_claude, 0755);
+            }
+
+            f = fopen(same_claude, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                fprintf(f,
+                    "#!/bin/sh\n"
+                    "cat >/dev/null\n"
+                    "case \" $* \" in\n"
+                    "  *\" --model bad-haiku \"*) echo 'unknown model' >&2; exit 1 ;;\n"
+                    "  *\" --effort low \"*\" --model opus \"*) printf '{\"result\":\"Same Provider Fallback\"}\\n'; exit 0 ;;\n"
+                    "esac\n"
+                    "exit 2\n");
+                fclose(f);
+                (void)chmod(same_claude, 0755);
+            }
+
+            f = fopen(fail_claude, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                fprintf(f,
+                    "#!/bin/sh\n"
+                    "printf 'call\\n' >> '%s'\n"
+                    "cat >/dev/null\n"
+                    "exit 1\n",
+                    claude_calls);
+                fclose(f);
+                (void)chmod(fail_claude, 0755);
+            }
+
+            f = fopen(fb_agy, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                fprintf(f,
+                    "#!/bin/sh\n"
+                    "printf '%%s\\n' \"$@\" > '%s'\n"
+                    "printf '{\"result\":\"fix: fallback agy low\"}\\n'\n",
+                    agy_fb_args);
+                fclose(f);
+                (void)chmod(fb_agy, 0755);
+            }
+
+            /* 8a. Title: dedicated Codex exits non-zero -> falls back to active Claude thread at low effort */
+            app_settings fb_s;
+            memset(&fb_s, 0, sizeof fb_s);
+            snprintf(fb_s.mcode.claude_bin, sizeof fb_s.mcode.claude_bin, "%s", ok_claude);
+            snprintf(fb_s.mcode.codex_bin, sizeof fb_s.mcode.codex_bin, "%s", fail_codex);
+            snprintf(fb_s.mcode.agy_bin, sizeof fb_s.mcode.agy_bin, "%s", fb_agy);
+            fb_s.mcode.text_gen_agent = APP_TEXT_GEN_CODEX;
+            snprintf(fb_s.mcode.text_gen_model, sizeof fb_s.mcode.text_gen_model, "bad-codex");
+            snprintf(fb_s.mcode.text_gen_effort, sizeof fb_s.mcode.text_gen_effort, "high");
+            (void)remove(codex_calls);
+            (void)remove(stop_marker);
+            (void)remove(claude_args);
+
+            mcode_title_run *fb_trun = mcode_agent_start_title(&claude_t, &fb_s, &cat,
+                                                               "Add retry fallback");
+            CHECK(fb_trun != NULL);
+            if (fb_trun) {
+                CHECK(mcode_agent_title_agent(fb_trun) == APP_AGENT_CODEX);
+                char out_title[160] = "";
+                bool ok = false, done = false;
+                for (int w = 0; w < 300 && !done; ++w) {
+                    usleep(10000);
+                    done = mcode_agent_poll_title(fb_trun, out_title, sizeof out_title, &ok);
+                }
+                CHECK(done && ok);
+                CHECK_STR(out_title, "Fallback Chat Title");
+                CHECK(mcode_agent_title_agent(fb_trun) == APP_AGENT_CLAUDE);
+                mcode_agent_title_destroy(fb_trun);
+
+                FILE *af = fopen(claude_args, "rb");
+                CHECK(af != NULL);
+                if (af) {
+                    char buf[1024] = "";
+                    size_t nr = fread(buf, 1, sizeof buf - 1, af);
+                    buf[nr] = '\0';
+                    fclose(af);
+                    CHECK(strstr(buf, "--model\nopus\n") != NULL);
+                    CHECK(strstr(buf, "--effort\nlow\n") != NULL);
+                }
+            }
+
+            /* 8b. Commit msg: Codex exits 0 with empty stdout -> falls back to active AGY thread downgraded to -low */
+            snprintf(fb_s.mcode.codex_bin, sizeof fb_s.mcode.codex_bin, "%s", empty_codex);
+            mcode_thread agy_t;
+            memset(&agy_t, 0, sizeof agy_t);
+            agy_t.agent = APP_AGENT_AGY;
+            snprintf(agy_t.model, sizeof agy_t.model, "gemini-4-neon-high");
+            snprintf(agy_t.workdir, sizeof agy_t.workdir, "%s", tmp_dir);
+            (void)remove(agy_fb_args);
+
+            mcode_commit_msg_run *fb_crun = mcode_agent_start_commit_msg(
+                APP_AGENT_CODEX, "o4-mini", "high", true, &agy_t, tmp_dir, &fb_s, &cat,
+                "diff --git a/a.c b/a.c\n+int y = 2;\n");
+            CHECK(fb_crun != NULL);
+            if (fb_crun) {
+                CHECK(mcode_agent_commit_msg_agent(fb_crun) == APP_AGENT_CODEX);
+                char out_msg[256] = "";
+                bool ok = false, done = false;
+                for (int w = 0; w < 300 && !done; ++w) {
+                    usleep(10000);
+                    done = mcode_agent_poll_commit_msg(fb_crun, out_msg, sizeof out_msg, &ok);
+                }
+                CHECK(done && ok);
+                CHECK_STR(out_msg, "fix: fallback agy low");
+                CHECK(mcode_agent_commit_msg_agent(fb_crun) == APP_AGENT_AGY);
+                mcode_agent_commit_msg_destroy(fb_crun);
+
+                FILE *af = fopen(agy_fb_args, "rb");
+                CHECK(af != NULL);
+                if (af) {
+                    char buf[2048] = "";
+                    size_t nr = fread(buf, 1, sizeof buf - 1, af);
+                    buf[nr] = '\0';
+                    fclose(af);
+                    CHECK(strstr(buf, "--model\ngemini-4-neon-low\n") != NULL);
+                    CHECK(strstr(buf, "--effort\n") == NULL);
+                }
+            }
+
+            /* 8c. Same-provider fallback: dedicated Claude bad-haiku (high) -> active Claude opus (low) */
+            snprintf(fb_s.mcode.claude_bin, sizeof fb_s.mcode.claude_bin, "%s", same_claude);
+            fb_s.mcode.text_gen_agent = APP_TEXT_GEN_CLAUDE;
+            snprintf(fb_s.mcode.text_gen_model, sizeof fb_s.mcode.text_gen_model, "bad-haiku");
+            snprintf(fb_s.mcode.text_gen_effort, sizeof fb_s.mcode.text_gen_effort, "high");
+
+            mcode_title_run *same_trun = mcode_agent_start_title(&claude_t, &fb_s, &cat,
+                                                                 "Fix cache invalidation");
+            CHECK(same_trun != NULL);
+            if (same_trun) {
+                char out_title[160] = "";
+                bool ok = false, done = false;
+                for (int w = 0; w < 300 && !done; ++w) {
+                    usleep(10000);
+                    done = mcode_agent_poll_title(same_trun, out_title, sizeof out_title, &ok);
+                }
+                CHECK(done && ok);
+                CHECK_STR(out_title, "Same Provider Fallback");
+                mcode_agent_title_destroy(same_trun);
+            }
+
+            /* 8d. Follow-active-thread does NOT retry the exact same failing call twice */
+            snprintf(fb_s.mcode.claude_bin, sizeof fb_s.mcode.claude_bin, "%s", fail_claude);
+            fb_s.mcode.text_gen_agent = APP_TEXT_GEN_FOLLOW_THREAD;
+            fb_s.mcode.text_gen_model[0] = '\0';
+            fb_s.mcode.text_gen_effort[0] = '\0';
+            (void)remove(claude_calls);
+
+            mcode_title_run *noretry_trun = mcode_agent_start_title(&claude_t, &fb_s, &cat,
+                                                                    "Should not double run");
+            CHECK(noretry_trun != NULL);
+            if (noretry_trun) {
+                char out_title[160] = "";
+                bool ok = true, done = false;
+                for (int w = 0; w < 300 && !done; ++w) {
+                    usleep(10000);
+                    done = mcode_agent_poll_title(noretry_trun, out_title, sizeof out_title, &ok);
+                }
+                CHECK(done && !ok);
+                mcode_agent_title_destroy(noretry_trun);
+
+                int lines = 0;
+                FILE *cf = fopen(claude_calls, "rb");
+                CHECK(cf != NULL);
+                if (cf) {
+                    int ch;
+                    while ((ch = fgetc(cf)) != EOF) {
+                        if (ch == '\n') ++lines;
+                    }
+                    fclose(cf);
+                }
+                CHECK(lines == 1);
+            }
+
+            /* 8e. Explicit user stop suppresses fallback */
+            snprintf(fb_s.mcode.claude_bin, sizeof fb_s.mcode.claude_bin, "%s", ok_claude);
+            snprintf(fb_s.mcode.codex_bin, sizeof fb_s.mcode.codex_bin, "%s", slow_codex);
+            fb_s.mcode.text_gen_agent = APP_TEXT_GEN_CODEX;
+            snprintf(fb_s.mcode.text_gen_model, sizeof fb_s.mcode.text_gen_model, "o4-mini");
+            (void)remove(stop_marker);
+
+            mcode_title_run *stop_trun = mcode_agent_start_title(&claude_t, &fb_s, &cat,
+                                                                 "Canceled request");
+            CHECK(stop_trun != NULL);
+            if (stop_trun) {
+                usleep(30000);
+                mcode_agent_title_stop(stop_trun);
+                char out_title[160] = "";
+                bool ok = true, done = false;
+                for (int w = 0; w < 300 && !done; ++w) {
+                    usleep(10000);
+                    done = mcode_agent_poll_title(stop_trun, out_title, sizeof out_title, &ok);
+                }
+                CHECK(done && !ok);
+                mcode_agent_title_destroy(stop_trun);
+                FILE *mf = fopen(stop_marker, "rb");
+                CHECK(mf == NULL);
+                if (mf) fclose(mf);
+            }
+
+            /* 8f. Both primary and fallback fail cleanly with exactly 1 attempt each */
+            snprintf(fb_s.mcode.claude_bin, sizeof fb_s.mcode.claude_bin, "%s", fail_claude);
+            snprintf(fb_s.mcode.codex_bin, sizeof fb_s.mcode.codex_bin, "%s", fail_codex);
+            fb_s.mcode.text_gen_agent = APP_TEXT_GEN_CODEX;
+            snprintf(fb_s.mcode.text_gen_model, sizeof fb_s.mcode.text_gen_model, "bad-codex");
+            (void)remove(codex_calls);
+            (void)remove(claude_calls);
+
+            mcode_title_run *bothfail = mcode_agent_start_title(&claude_t, &fb_s, &cat,
+                                                                "Both fail");
+            CHECK(bothfail != NULL);
+            if (bothfail) {
+                char out_title[160] = "";
+                bool ok = true, done = false;
+                for (int w = 0; w < 300 && !done; ++w) {
+                    usleep(10000);
+                    done = mcode_agent_poll_title(bothfail, out_title, sizeof out_title, &ok);
+                }
+                CHECK(done && !ok);
+                mcode_agent_title_destroy(bothfail);
+
+                int codex_n = 0, claude_n = 0;
+                FILE *cf = fopen(codex_calls, "rb");
+                if (cf) {
+                    int ch;
+                    while ((ch = fgetc(cf)) != EOF) if (ch == '\n') ++codex_n;
+                    fclose(cf);
+                }
+                cf = fopen(claude_calls, "rb");
+                if (cf) {
+                    int ch;
+                    while ((ch = fgetc(cf)) != EOF) if (ch == '\n') ++claude_n;
+                    fclose(cf);
+                }
+                CHECK(codex_n == 1 && claude_n == 1);
+            }
+        }
+
+        mcode_model_catalog_free(&cat);
+    }
+#endif
+}
+
 int main(void) {
     test_agent_parsers();
+    test_text_gen_resolution_and_dispatch();
     test_prior_context_after_fork_and_rewind();
     test_cli_updates_helpers();
     test_store_sqlite();
