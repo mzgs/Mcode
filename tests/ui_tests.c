@@ -534,6 +534,64 @@ int main(int argc, char **argv) {
     step_frames(&h, 2);
     save_screenshot(&h, "02_multitab_editor.png");
 
+    /* Verify custom accent overrides apply immediately on active workspace (Commit button + Plan mode) */
+    {
+        app_theme_mode prev_tm = h.chrome.settings.appearance.theme_mode;
+        cui_accent prev_ac = h.chrome.settings.appearance.accent;
+        int prev_tab = h.mcode.active_tab;
+        mcode_thread *sel_t = mcode_store_selected_thread(&h.mcode.store);
+        mcode_permission_mode prev_perm = sel_t ? sel_t->perm_mode : MCODE_PERM_ACCEPT_EDITS;
+
+        h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
+        h.chrome.settings.appearance.accent = CUI_ACCENT_CORAL;
+        step_frames(&h, 1);
+        const cui_draw_data *dd = cui_get_draw_data(h.ui);
+        if (dd) cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+        cui_rect act_commit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
+        CHECK(act_commit_r.w > 100.0f && act_commit_r.h > 20.0f);
+        if (act_commit_r.w > 100.0f && act_commit_r.h > 20.0f) {
+            int cx = (int)(act_commit_r.x + 8.0f);
+            int cy = (int)(act_commit_r.y + act_commit_r.h * 0.5f);
+            const uint8_t *px = h.pixels + ((size_t)cy * (size_t)h.width + (size_t)cx) * 4;
+            CHECK(px[0] > 235 && px[1] < 170 && px[2] < 160 && px[0] > px[2] + 80);
+        }
+        save_screenshot(&h, "02b_tokyo_night_coral_editor.png");
+
+        /* Switching dark+Coral -> light+Coral updates accent polarity immediately on 1 frame */
+        h.chrome.settings.appearance.theme_mode = APP_THEME_CATPPUCCIN_LATTE;
+        step_frames(&h, 1);
+        cui_color latte_coral = cui_theme_get(h.ui)->colors[CUI_TOKEN_ACCENT];
+        CHECK(latte_coral.r == 0xd1 && latte_coral.g == 0x40 && latte_coral.b == 0x3a);
+
+        h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
+        h.mcode.active_tab = -1;
+        if (sel_t) sel_t->perm_mode = MCODE_PERM_PLAN;
+        step_frames(&h, 2);
+        dd = cui_get_draw_data(h.ui);
+        if (dd) cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+        cui_rect plan_r = cui_get_rect(h.ui, cui_make_id(h.ui, "perm-mode-btn"));
+        if (plan_r.w > 16.0f && plan_r.h > 16.0f) {
+            int max_rb = -255;
+            int x0 = (int)(plan_r.x + 3.0f), x1 = (int)(plan_r.x + plan_r.w - 3.0f);
+            int y0 = (int)(plan_r.y + 3.0f), y1 = (int)(plan_r.y + plan_r.h - 3.0f);
+            for (int py = y0; py < y1; ++py) {
+                for (int px_x = x0; px_x < x1; ++px_x) {
+                    const uint8_t *px = h.pixels + ((size_t)py * (size_t)h.width + (size_t)px_x) * 4;
+                    int rb = (int)px[0] - (int)px[2];
+                    if (rb > max_rb) max_rb = rb;
+                }
+            }
+            CHECK(max_rb > 40);
+        }
+        save_screenshot(&h, "02c_tokyo_night_coral_chat.png");
+
+        if (sel_t) sel_t->perm_mode = prev_perm;
+        h.mcode.active_tab = prev_tab;
+        h.chrome.settings.appearance.theme_mode = prev_tm;
+        h.chrome.settings.appearance.accent = prev_ac;
+        step_frames(&h, 2);
+    }
+
     if (img_diff_idx >= 0) {
         mcode_ui_open_diff_file(&h.mcode, img_diff_idx);
         step_frames(&h, 4);
@@ -1356,6 +1414,72 @@ int main(int argc, char **argv) {
                 }
                 save_screenshot(&h, "15c_settings_appearance_catppuccin_latte.png");
             }
+
+            /* Interactive Accent color override on Tokyo Night: switch to Tokyo Night, then click Coral */
+            bool saved_diff_panel = h.mcode.store.show_diff_panel;
+            bool saved_reduced = h.chrome.settings.appearance.reduced_motion;
+            h.chrome.settings.appearance.reduced_motion = true;
+            h.chrome.appearance_force_motion = true;
+            h.chrome.settings.appearance.accent = CUI_ACCENT_NEUTRAL;
+            h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
+            step_frames(&h, 3);
+            cui_color tn_default_acc = cui_theme_get(h.ui)->colors[CUI_TOKEN_ACCENT];
+            CHECK(tn_default_acc.r == 0x7a && tn_default_acc.g == 0xa2 && tn_default_acc.b == 0xf7);
+
+            cui_push_id_int(h.ui, (int)dlg_id);
+            cui_id sel_id = cui_make_id(h.ui, "accent-color");
+            cui_rect acc_sel_r = cui_get_rect(h.ui, sel_id);
+            cui_pop_id(h.ui);
+            CHECK(acc_sel_r.w > 80.0f && acc_sel_r.h > 20.0f);
+            if (acc_sel_r.w > 80.0f && acc_sel_r.h > 20.0f) {
+                click_rect_center(&h, acc_sel_r);
+                step_frames(&h, 2);
+                cui_id pop_id = sel_id ^ 0x5E1Eu;
+                cui_push_id_int(h.ui, (int)dlg_id);
+                cui_push_id_int(h.ui, (int)pop_id);
+                cui_push_id_int(h.ui, (int)CUI_ACCENT_CORAL);
+                cui_rect coral_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Coral"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(coral_r.w > 20.0f && coral_r.h > 10.0f);
+                if (coral_r.w > 20.0f && coral_r.h > 10.0f) {
+                    /* Single click with reduced_motion=true: ACCENT & redraw must update immediately */
+                    cui_input_mouse_move(h.ui, coral_r.x + coral_r.w * 0.5f, coral_r.y + coral_r.h * 0.5f);
+                    step_frame(&h);
+                    cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+                    step_frame(&h);
+                    cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+                    step_frame(&h);
+                    CHECK(cui_get_accent(h.ui) == CUI_ACCENT_CORAL);
+                    CHECK(cui_needs_redraw(h.ui));
+                    cui_color a0 = cui_theme_get(h.ui)->colors[CUI_TOKEN_ACCENT];
+                    CHECK(a0.r == 0xff && a0.g == 0x93 && a0.b == 0x86);
+                }
+                step_frames(&h, 2);
+                save_screenshot(&h, "15d_settings_tokyo_night_coral.png");
+
+                h.chrome.settings_open = false;
+                h.mcode.store.show_diff_panel = true;
+                step_frames(&h, 2);
+                const cui_draw_data *dd = cui_get_draw_data(h.ui);
+                if (dd) cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+                cui_rect dis_commit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
+                if (dis_commit_r.w > 100.0f && dis_commit_r.h > 20.0f) {
+                    int cx = (int)(dis_commit_r.x + 8.0f);
+                    int cy = (int)(dis_commit_r.y + dis_commit_r.h * 0.5f);
+                    const uint8_t *px = h.pixels + ((size_t)cy * (size_t)h.width + (size_t)cx) * 4;
+                    CHECK(px[0] > px[2]);
+                    CHECK(rect_max_contrast(&h, dis_commit_r) >= 2.5f);
+                }
+                save_screenshot(&h, "15e_workspace_tokyo_night_coral.png");
+
+                h.mcode.store.show_diff_panel = saved_diff_panel;
+                h.chrome.settings_open = true;
+                h.chrome.settings.appearance.accent = CUI_ACCENT_BLUE;
+            }
+            h.chrome.settings.appearance.reduced_motion = saved_reduced;
+            h.chrome.appearance_force_motion = true;
             h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
         }
         h.chrome.settings_open = false;
@@ -2574,23 +2698,67 @@ int main(int argc, char **argv) {
             CHECK(rect_max_contrast(&h, dis_commit_r) >= 2.0f);
             save_screenshot(&h, "43_git_sync_pushed_light.png");
 
-            /* Verify disabled Commit button readability on accented preset themes (Tokyo Night & Latte) */
+            /* Verify disabled Commit button readability across every concrete theme */
             cui_accent saved_accent = h.chrome.settings.appearance.accent;
             h.chrome.settings.appearance.accent = CUI_ACCENT_NEUTRAL;
-            h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
-            step_frames(&h, 12);
-            dis_commit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
-            CHECK(rect_max_contrast(&h, dis_commit_r) >= 2.4f);
-            uint64_t seq_dis = h.chrome.last_notify_seq;
-            click_rect_center(&h, dis_commit_r);
-            CHECK(h.chrome.last_notify_seq == seq_dis);
-            cui_input_mouse_move(h.ui, 40.0f, 40.0f);
-            save_screenshot(&h, "42b_disabled_commit_tokyo_night.png");
+            int theme_count = 0;
+            const app_theme_mode *theme_order = app_theme_display_order(&theme_count);
+            for (int ti = 0; ti < theme_count; ++ti) {
+                app_theme_mode tm = theme_order[ti];
+                if (tm == APP_THEME_SYSTEM) continue;
+                const app_theme_spec *spec = app_theme_spec_get(tm);
+                h.chrome.settings.appearance.theme_mode = tm;
+                step_frames(&h, 12);
+                dis_commit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
+                CHECK(dis_commit_r.w > 100.0f && dis_commit_r.h > 20.0f);
+                float cr = rect_max_contrast(&h, dis_commit_r);
+                float min_cr = spec->is_dark ? 2.4f : 1.7f;
+                if (cr < min_cr) {
+                    fprintf(stderr, "Low disabled Commit contrast on %s: %.2fx (want >= %.2fx)\n",
+                            spec->id, cr, min_cr);
+                }
+                CHECK(cr >= min_cr);
+                if (tm == APP_THEME_TOKYO_NIGHT) {
+                    uint64_t seq_dis = h.chrome.last_notify_seq;
+                    click_rect_center(&h, dis_commit_r);
+                    CHECK(h.chrome.last_notify_seq == seq_dis);
+                    cui_input_mouse_move(h.ui, 40.0f, 40.0f);
+                }
+                char shot_name[96];
+                snprintf(shot_name, sizeof shot_name, "42_theme_%s.png", spec->id);
+                save_screenshot(&h, shot_name);
+            }
 
-            h.chrome.settings.appearance.theme_mode = APP_THEME_CATPPUCCIN_LATTE;
-            step_frames(&h, 12);
-            CHECK(rect_max_contrast(&h, dis_commit_r) >= 1.7f);
-            save_screenshot(&h, "42c_disabled_commit_catppuccin_latte.png");
+            /* Also check Commit Changes dialog with disabled Commit & Commit & Push on key themes */
+            mcode_app_action_commit(h.ui, &h.mcode);
+            h.mcode.commit_msg[0] = '\0';
+            static const app_theme_mode k_dlg_themes[] = {
+                APP_THEME_TOKYO_NIGHT, APP_THEME_SOLARIZED_DARK,
+                APP_THEME_SOLARIZED_LIGHT, APP_THEME_CATPPUCCIN_LATTE,
+                APP_THEME_GRUVBOX_DARK, APP_THEME_NORD,
+            };
+            cui_id commit_dlg_id = cui_make_id(h.ui, "Commit Changes") ^ 0xD1A106u;
+            for (size_t di = 0; di < sizeof k_dlg_themes / sizeof k_dlg_themes[0]; ++di) {
+                const app_theme_spec *spec = app_theme_spec_get(k_dlg_themes[di]);
+                h.chrome.settings.appearance.theme_mode = k_dlg_themes[di];
+                step_frames(&h, 12);
+                cui_push_id_int(h.ui, (int)commit_dlg_id);
+                cui_rect push_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit & Push"));
+                cui_pop_id(h.ui);
+                CHECK(push_r.w > 80.0f && push_r.h > 20.0f);
+                float cr = rect_max_contrast(&h, push_r);
+                float min_cr = spec->is_dark ? 2.4f : 1.7f;
+                if (cr < min_cr) {
+                    fprintf(stderr, "Low disabled Commit & Push contrast on %s: %.2fx (want >= %.2fx)\n",
+                            spec->id, cr, min_cr);
+                }
+                CHECK(cr >= min_cr);
+                char shot_name[96];
+                snprintf(shot_name, sizeof shot_name, "42_commit_dlg_%s.png", spec->id);
+                save_screenshot(&h, shot_name);
+            }
+            h.mcode.git_dialog_open = false;
+            step_frames(&h, 4);
 
             h.chrome.settings.appearance.accent = saved_accent;
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;

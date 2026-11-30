@@ -1619,7 +1619,7 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                     last_text = ptxt;
                     bool streaming = turn->running && (bi == turn->block_count - 1);
                     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
-                    cui_color info_c = cui_color_of(ui, CUI_COLOR_INFO);
+                    cui_color info_c = cui_color_of(ui, app_theme_has_accent(ui) ? CUI_COLOR_ACCENT : CUI_COLOR_INFO);
                     cui_column(ui, .width = CUI_FILL, .pad = 14, .gap = 10, .radius = 10,
                                .border = 1.0f,
                                .border_color = cui_alpha(info_c, dark ? 0.42f : 0.35f),
@@ -1725,7 +1725,9 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                     cui_column(ui, .width = CUI_FILL, .gap = 6) {
                         cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
                             if (item->header[0]) {
-                                cui_badge(ui, item->header, .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                                cui_badge(ui, item->header,
+                                          .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO,
+                                          .size = CUI_SIZE_SM);
                             }
                             if (item->multi_select) {
                                 cui_text(ui, "Select one or more", .size = 11.5f,
@@ -1819,7 +1821,8 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                 }
 
                 cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-                    if (cui_button(ui, "Submit Answer", .variant = CUI_BUTTON_PRIMARY,
+                    if (cui_button(ui, "Submit Answer",
+                                   .variant = any_answered ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY,
                                    .size = CUI_SIZE_SM, .icon = CUI_ICON_CHECK,
                                    .disabled = !any_answered)) {
                         submit_now = true;
@@ -3007,13 +3010,14 @@ static void draw_thread_permission_selector(mcode_app *app, cui_ctx *ui, mcode_t
     bool open = cui_popover_is_open(ui, "perm-mode-pop");
     bool is_plan = (cur == MCODE_PERM_PLAN);
 
+    cui_color plan_tok = app_theme_has_accent(ui) ? CUI_COLOR_ACCENT : CUI_COLOR_INFO;
     cui_color bg = is_plan
-        ? cui_alpha(cui_color_of(ui, CUI_COLOR_INFO), (open || hovered) ? 0.22f : 0.14f)
+        ? cui_alpha(cui_color_of(ui, plan_tok), (open || hovered) ? 0.22f : 0.14f)
         : ((open || hovered)
             ? cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), 0.08f)
             : CUI_RGBA(0x00000001u));
     cui_color fg = busy ? CUI_COLOR_TEXT_MUTED
-                        : (is_plan ? CUI_COLOR_INFO : CUI_COLOR_TEXT_SECONDARY);
+                        : (is_plan ? plan_tok : CUI_COLOR_TEXT_SECONDARY);
 
     bool clicked = cui_card_begin(ui, &(cui_card_opts){
         .id = "perm-mode-btn",

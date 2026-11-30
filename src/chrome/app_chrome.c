@@ -397,6 +397,7 @@ void chrome_reload_appearance(app_chrome *chrome, cui_ctx *ui) {
     chrome->has_cached_system_dark = false;
     chrome->appearance_force_motion = true;
     chrome_apply_appearance(chrome, ui);
+    if (ui) cui_request_redraw(ui);
 }
 
 bool chrome_save_settings(app_chrome *chrome, cui_ctx *ui) {

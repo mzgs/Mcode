@@ -241,10 +241,17 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
     return changed;
 }
 
-static void draw_theme_preview(cui_ctx *ui, app_theme_mode mode) {
+static void draw_theme_preview(cui_ctx *ui, app_theme_mode mode, bool selected) {
+    cui_accent active_accent = cui_get_accent(ui);
+    bool use_custom_accent = selected && active_accent != CUI_ACCENT_NEUTRAL;
+
     if (mode == APP_THEME_SYSTEM) {
         const app_theme_spec *light = app_theme_spec_get(APP_THEME_LIGHT);
         const app_theme_spec *dark = app_theme_spec_get(APP_THEME_DARK);
+        cui_color light_pill = use_custom_accent
+            ? app_theme_accent_color(false, active_accent) : light->info;
+        cui_color dark_pill = use_custom_accent
+            ? app_theme_accent_color(true, active_accent) : dark->info;
         cui_row(ui, .width = CUI_FILL, .height = CUI_PX(52), .radius = 6,
                 .pad = 1, .border = 1.0f, .border_color = CUI_COLOR_BORDER,
                 .clip = true, .gap = 0, .align = CUI_ALIGN_STRETCH) {
@@ -267,7 +274,7 @@ static void draw_theme_preview(cui_ctx *ui, app_theme_mode mode) {
                     cui_box(ui, .width = CUI_PCT(58), .height = CUI_PX(3.5f), .radius = 2,
                             .bg = cui_alpha(light->text_secondary, 0.55f)) {}
                     cui_box(ui, .width = CUI_PX(18), .height = CUI_PX(6), .radius = 3.0f,
-                            .bg = light->info) {}
+                            .bg = light_pill) {}
                 }
             }
             cui_box(ui, .width = CUI_PX(1), .height = CUI_FILL, .bg = CUI_COLOR_BORDER_STRONG) {}
@@ -290,7 +297,7 @@ static void draw_theme_preview(cui_ctx *ui, app_theme_mode mode) {
                     cui_box(ui, .width = CUI_PCT(58), .height = CUI_PX(3.5f), .radius = 2,
                             .bg = cui_alpha(dark->text_secondary, 0.55f)) {}
                     cui_box(ui, .width = CUI_PX(18), .height = CUI_PX(6), .radius = 3.0f,
-                            .bg = dark->info) {}
+                            .bg = dark_pill) {}
                 }
             }
         }
@@ -298,11 +305,13 @@ static void draw_theme_preview(cui_ctx *ui, app_theme_mode mode) {
     }
 
     const app_theme_spec *s = app_theme_spec_get(mode);
-    cui_color pill_col = s->has_accent
-        ? s->accent
-        : (s->is_dark ? CUI_RGB(0x3a63b8) : CUI_RGB(0x2563eb));
-    cui_color bubble_bg = s->has_accent
-        ? cui_mix(s->surface, s->accent, s->is_dark ? 0.20f : 0.12f)
+    cui_color pill_col = use_custom_accent
+        ? app_theme_accent_color(s->is_dark, active_accent)
+        : (s->has_accent
+            ? s->accent
+            : (s->is_dark ? CUI_RGB(0x3a63b8) : CUI_RGB(0x2563eb)));
+    cui_color bubble_bg = (use_custom_accent || s->has_accent)
+        ? cui_mix(s->surface, pill_col, s->is_dark ? 0.20f : 0.12f)
         : s->surface_muted;
 
     cui_row(ui, .width = CUI_FILL, .height = CUI_PX(52), .radius = 6,
@@ -400,7 +409,7 @@ static bool draw_appearance_section(app_chrome *chrome, cui_ctx *ui, bool compac
                 .radius = 10,
                 .border = selected ? 1.5f : 1.0f,
             });
-            draw_theme_preview(ui, mode);
+            draw_theme_preview(ui, mode, selected);
             cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
                 cui_text(ui, spec->label,
                          .font = selected ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
@@ -436,6 +445,7 @@ static bool draw_appearance_section(app_chrome *chrome, cui_ctx *ui, bool compac
         chrome->settings.appearance.accent = (cui_accent)accent;
         chrome->env_accent_override = false;
         chrome_apply_appearance(chrome, ui);
+        cui_request_redraw(ui);
         changed = true;
     }
     cui_box_end(ui);
@@ -448,6 +458,7 @@ static bool draw_appearance_section(app_chrome *chrome, cui_ctx *ui, bool compac
                    .width = CUI_FILL)) {
         chrome->settings.appearance.font_scale = percent / 100.0f;
         chrome_apply_appearance(chrome, ui);
+        cui_request_redraw(ui);
         changed = true;
     }
     cui_box_end(ui);
@@ -457,6 +468,7 @@ static bool draw_appearance_section(app_chrome *chrome, cui_ctx *ui, bool compac
                    .description = "Disable UI animations")) {
         chrome->appearance_force_motion = true;
         chrome_apply_appearance(chrome, ui);
+        cui_request_redraw(ui);
         changed = true;
     }
 

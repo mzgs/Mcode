@@ -868,9 +868,9 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
              * Paint the muted split pill on the row and use theme foreground text. */
             cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
             cui_color disabled_bg = cui_mix(mcode_ui_chrome_bg(ui), active_bg,
-                                            dark ? 0.16f : 0.10f);
+                                            dark ? 0.20f : 0.12f);
             cui_color disabled_bdr = cui_mix(mcode_ui_chrome_bg(ui), active_bg,
-                                             dark ? 0.30f : 0.22f);
+                                             dark ? 0.40f : 0.28f);
             cui_color div_bg = has_changes
                 ? cui_alpha(active_fg, 0.22f)
                 : cui_alpha(fg, dark ? 0.14f : 0.12f);

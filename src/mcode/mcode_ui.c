@@ -2608,7 +2608,8 @@ static void draw_status_bar(mcode_app *app, cui_ctx *ui, mcode_thread *thread, i
             if (running_count > 0) {
                 char run_buf[48];
                 snprintf(run_buf, sizeof run_buf, "%d running###sb-run", running_count);
-                cui_status_bar_text(ui, run_buf, .icon = CUI_ICON_ACTIVITY, .tone = CUI_TONE_INFO);
+                cui_status_bar_text(ui, run_buf, .icon = CUI_ICON_ACTIVITY,
+                                    .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO);
             }
 
             mcode_ui_draw_status_cli_updates(app, ui);
@@ -3131,7 +3132,8 @@ static void draw_topbar_main_segment(mcode_app *app, cui_ctx *ui, mcode_thread *
                 }
 
                 if (thread->is_worktree && thread->branch[0]) {
-                    cui_badge(ui, thread->branch, .tone = CUI_TONE_INFO,
+                    cui_badge(ui, thread->branch,
+                              .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO,
                               .icon = CUI_ICON_GIT_BRANCH, .size = CUI_SIZE_SM);
                     cui_tooltip(ui, thread->workdir);
                 }

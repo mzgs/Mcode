@@ -75,9 +75,12 @@ const app_theme_spec *app_theme_spec_get(app_theme_mode mode);
  * and Command Palette. */
 const app_theme_mode *app_theme_display_order(int *out_count);
 
-/* Apply a concrete (non-System) theme palette onto `ui`'s live cui_theme,
- * preserving explicit non-neutral user accent overrides. */
+/* Apply a concrete (non-System) theme palette and active accent tokens onto
+ * `ui`'s live cui_theme immediately. */
 void app_theme_apply(cui_ctx *ui, app_theme_mode resolved_mode, cui_accent accent);
+
+/* Primary accent swatch for an explicit non-neutral cui_accent in dark or light mode. */
+cui_color app_theme_accent_color(bool is_dark, cui_accent accent);
 
 /* Active resolved theme spec for `ui` (falls back to Dark Default / Light
  * matching cui_get_theme_mode(ui) if no theme has been applied to `ui` yet). */

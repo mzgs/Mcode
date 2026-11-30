@@ -334,7 +334,7 @@ static const app_theme_spec k_theme_specs[APP_THEME_COUNT] = {
         .control_thumb_on = RGB(0x242933),
         .success = RGB(0xa3be8c),
         .warning = RGB(0xebcb8b),
-        .danger = RGB(0xbf616a),
+        .danger = RGB(0xd06e77),
         .info = RGB(0x81a1c1),
         .tone_sky = RGB(0x81a1c1),
         .tone_teal = RGB(0x8fbcbb),
@@ -505,7 +505,7 @@ static const app_theme_spec k_theme_specs[APP_THEME_COUNT] = {
         .control_thumb_on = RGB(0x00212b),
         .success = RGB(0x859900),
         .warning = RGB(0xb58900),
-        .danger = RGB(0xdc322f),
+        .danger = RGB(0xea4c46),
         .info = RGB(0x268bd2),
         .tone_sky = RGB(0x268bd2),
         .tone_teal = RGB(0x2aa198),
@@ -561,13 +561,13 @@ static const app_theme_spec k_theme_specs[APP_THEME_COUNT] = {
         .control_thumb = RGB(0xffffff),
         .control_thumb_on = RGB(0xffffff),
         .success = RGB(0x40a02b),
-        .warning = RGB(0xdf8e1d),
+        .warning = RGB(0xb86e0c),
         .danger = RGB(0xd20f39),
         .info = RGB(0x1e66f5),
         .tone_sky = RGB(0x1e66f5),
         .tone_teal = RGB(0x179299),
         .tone_green = RGB(0x40a02b),
-        .tone_amber = RGB(0xdf8e1d),
+        .tone_amber = RGB(0xb86e0c),
         .tone_rose = RGB(0xe64553),
         .tone_orchid = RGB(0xea76cb),
         .tone_violet = RGB(0x8839ef),
@@ -601,17 +601,17 @@ static const app_theme_spec k_theme_specs[APP_THEME_COUNT] = {
         .surface_raised = RGB(0xfffdf6),
         .surface_muted = RGB(0xeee8d5),
         .foreground = RGB(0x3d5259),
-        .text_secondary = RGB(0x586e75),
-        .text_muted = RGB(0x7c8e91),
+        .text_secondary = RGB(0x52676e),
+        .text_muted = RGB(0x697c80),
         .border = RGB(0xdcd4be),
         .border_subtle = RGB(0xeae2cc),
         .border_strong = RGB(0xb3aa93),
-        .accent = RGB(0x268bd2),
-        .accent_strong = RGB(0x1d74b3),
-        .accent_subtle = RGBA(0x268bd222u),
+        .accent = RGB(0x1e77b8),
+        .accent_strong = RGB(0x165f96),
+        .accent_subtle = RGBA(0x1e77b822u),
         .accent_foreground = RGB(0xffffff),
-        .focus_ring = RGBA(0x268bd299u),
-        .control_on = RGB(0x268bd2),
+        .focus_ring = RGBA(0x1e77b899u),
+        .control_on = RGB(0x1e77b8),
         .control_glyph = RGB(0xffffff),
         .control_track = RGB(0xdcd4be),
         .control_track_hover = RGB(0xcdc4ac),
@@ -620,8 +620,8 @@ static const app_theme_spec k_theme_specs[APP_THEME_COUNT] = {
         .success = RGB(0x6f8200),
         .warning = RGB(0xb58900),
         .danger = RGB(0xdc322f),
-        .info = RGB(0x268bd2),
-        .tone_sky = RGB(0x268bd2),
+        .info = RGB(0x1e77b8),
+        .tone_sky = RGB(0x1e77b8),
         .tone_teal = RGB(0x2aa198),
         .tone_green = RGB(0x6f8200),
         .tone_amber = RGB(0xb58900),
@@ -630,11 +630,11 @@ static const app_theme_spec k_theme_specs[APP_THEME_COUNT] = {
         .tone_violet = RGB(0x6c71c4),
         .scrim = RGBA(0x241e104cu),
         .series = {
-            RGB(0x268bd2), RGB(0xcb4b16), RGB(0x6f8200),
+            RGB(0x1e77b8), RGB(0xcb4b16), RGB(0x6f8200),
             RGB(0x6c71c4), RGB(0xb58900), RGB(0xd33682),
         },
         .term_bg = RGB(0xfdf6e3),
-        .term_fg = RGB(0x657b83),
+        .term_fg = RGB(0x586e75),
         .term_cursor = RGB(0x586e75),
         .term_selection = RGBA(0xeee8d5dcu),
         .term_ansi = {
@@ -661,6 +661,41 @@ static const app_theme_mode k_display_order[APP_THEME_COUNT] = {
 
 static cui_ctx *g_active_theme_ui = NULL;
 static app_theme_mode g_active_resolved_theme = APP_THEME_DARK;
+
+typedef struct {
+    uint32_t accent, strong;
+    uint8_t subtle_a;
+    uint32_t fg;
+    uint32_t d_accent, d_strong;
+    uint8_t d_subtle_a;
+    uint32_t d_fg;
+    uint32_t control_on, control_glyph;
+    uint32_t d_control_on, d_control_glyph;
+} app_accent_spec;
+
+/* Mirrors Better-C-UI's built-in accent table so theme + custom accent changes
+ * take effect immediately on ui->theme without waiting on cui__theme_update. */
+static const app_accent_spec k_accent_specs[CUI_ACCENT_COUNT] = {
+    [CUI_ACCENT_VIOLET] = { 0x7747ff, 0x5528ce, 0x21, 0xffffff, 0xa78bff, 0xc7b7ff, 0x38, 0x15102b, 0x7747ff, 0xffffff, 0x8a66ff, 0xffffff },
+    [CUI_ACCENT_BLUE]   = { 0x0562ef, 0x074db7, 0x1f, 0xffffff, 0x6ba3ff, 0xa4c7ff, 0x38, 0x0b1526, 0x0562ef, 0xffffff, 0x3b82f6, 0xffffff },
+    [CUI_ACCENT_GREEN]  = { 0x00864b, 0x006c36, 0x21, 0xffffff, 0x53dca6, 0x93efd0, 0x33, 0x102016, 0x00864b, 0xffffff, 0x1fae78, 0xffffff },
+    [CUI_ACCENT_AMBER]  = { 0xf3ad20, 0x9c6300, 0x29, 0x20190d, 0xffcb62, 0xffe0a1, 0x33, 0x20190d, 0xeda11a, 0x2a1c03, 0xe8a52a, 0x241803 },
+    [CUI_ACCENT_ORANGE] = { 0xc25300, 0xa43d00, 0x21, 0xffffff, 0xffad5e, 0xffd0a0, 0x33, 0x17130f, 0xc25300, 0xffffff, 0xef873a, 0xffffff },
+    [CUI_ACCENT_CORAL]  = { 0xd1403a, 0xb12926, 0x24, 0xffffff, 0xff9386, 0xffc1ba, 0x33, 0x21110f, 0xd1403a, 0xffffff, 0xec6a60, 0xffffff },
+    [CUI_ACCENT_ROSE]   = { 0xd23286, 0xb2186e, 0x24, 0xffffff, 0xff8bc5, 0xffc0df, 0x33, 0x250f1b, 0xd23286, 0xffffff, 0xe457a0, 0xffffff },
+};
+
+static cui_color rgb_alpha(uint32_t hex, uint8_t a) {
+    return (cui_color){ (uint8_t)(hex >> 16), (uint8_t)(hex >> 8), (uint8_t)hex, a };
+}
+
+cui_color app_theme_accent_color(bool is_dark, cui_accent accent) {
+    if ((int)accent > CUI_ACCENT_NEUTRAL && (int)accent < CUI_ACCENT_COUNT) {
+        const app_accent_spec *a = &k_accent_specs[accent];
+        return RGB(is_dark ? a->d_accent : a->accent);
+    }
+    return is_dark ? k_theme_specs[APP_THEME_DARK].info : k_theme_specs[APP_THEME_LIGHT].info;
+}
 
 const app_theme_spec *app_theme_spec_get(app_theme_mode mode) {
     if (mode < 0 || mode >= APP_THEME_COUNT) return &k_theme_specs[APP_THEME_DARK];
@@ -717,7 +752,7 @@ void app_theme_apply(cui_ctx *ui, app_theme_mode resolved_mode, cui_accent accen
     c[CUI_TOKEN_ACTIVE] = cui_alpha(s->foreground, s->is_dark ? 0.085f : 0.075f);
     c[CUI_TOKEN_SCRIM]  = s->scrim;
 
-    if (accent == CUI_ACCENT_NEUTRAL) {
+    if (accent == CUI_ACCENT_NEUTRAL || (int)accent < 0 || (int)accent >= CUI_ACCENT_COUNT) {
         c[CUI_TOKEN_ACCENT]            = s->accent;
         c[CUI_TOKEN_ACCENT_STRONG]     = s->accent_strong;
         c[CUI_TOKEN_ACCENT_SUBTLE]     = s->accent_subtle;
@@ -729,6 +764,22 @@ void app_theme_apply(cui_ctx *ui, app_theme_mode resolved_mode, cui_accent accen
         for (int i = 0; i < 6; ++i) {
             c[CUI_TOKEN_SERIES_1 + i] = s->series[i];
         }
+    } else {
+        const app_accent_spec *a = &k_accent_specs[accent];
+        uint32_t glyph = s->is_dark ? a->d_control_glyph : a->control_glyph;
+        c[CUI_TOKEN_ACCENT]            = RGB(s->is_dark ? a->d_accent : a->accent);
+        c[CUI_TOKEN_ACCENT_STRONG]     = RGB(s->is_dark ? a->d_strong : a->strong);
+        c[CUI_TOKEN_ACCENT_SUBTLE]     = rgb_alpha(a->accent, s->is_dark ? a->d_subtle_a : a->subtle_a);
+        c[CUI_TOKEN_ACCENT_FOREGROUND] = RGB(s->is_dark ? a->d_fg : a->fg);
+        c[CUI_TOKEN_CONTROL_ON]        = RGB(s->is_dark ? a->d_control_on : a->control_on);
+        c[CUI_TOKEN_CONTROL_GLYPH]     = RGB(glyph);
+        c[CUI_TOKEN_CONTROL_THUMB_ON]  = RGB(glyph);
+        c[CUI_TOKEN_FOCUS_RING]        = cui_mix(c[CUI_TOKEN_ACCENT], s->background,
+                                                 s->is_dark ? 0.35f : 0.45f);
+        for (int i = 0; i < 6; ++i) {
+            c[CUI_TOKEN_SERIES_1 + i] = s->series[i];
+        }
+        c[CUI_TOKEN_SERIES_1] = c[CUI_TOKEN_ACCENT];
     }
 }
 

@@ -49,7 +49,9 @@ static void draw_cli_update_card(mcode_app *app, cui_ctx *ui, app_agent_kind age
                          .color = CUI_COLOR_TEXT_MUTED, .tabular = true, .nowrap = true);
                 cui_text(ui, "→", .size = 11.0f,
                          .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
-                cui_badge(ui, info->latest_version, .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                cui_badge(ui, info->latest_version,
+                          .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO,
+                          .size = CUI_SIZE_SM);
             } else if (info->installed_version[0]) {
                 cui_text(ui, info->installed_version, .size = 11.0f,
                          .color = CUI_COLOR_TEXT_MUTED, .tabular = true, .nowrap = true);
@@ -65,7 +67,7 @@ static void draw_cli_update_card(mcode_app *app, cui_ctx *ui, app_agent_kind age
                     ? "Finish active turns for this provider before updating"
                     : (info->update_cmd_display[0] ? info->update_cmd_display : "Update CLI");
                 if (cui_button(ui, "Update", .size = CUI_SIZE_SM,
-                               .variant = CUI_BUTTON_PRIMARY,
+                               .variant = ag_busy ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                                .icon = CUI_ICON_DOWNLOAD,
                                .disabled = ag_busy,
                                .tooltip = tip)) {
@@ -153,7 +155,7 @@ static void draw_cli_updates_popover_body(mcode_app *app, cui_ctx *ui,
             cui_spacer(ui);
             if (snap->available_count >= 2 && snap->updating_count == 0) {
                 if (cui_button(ui, "Update All", .size = CUI_SIZE_SM,
-                               .variant = CUI_BUTTON_PRIMARY,
+                               .variant = any_idle_updatable ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY,
                                .icon = CUI_ICON_DOWNLOAD,
                                .disabled = !any_idle_updatable,
                                .tooltip = any_idle_updatable
@@ -229,7 +231,7 @@ void mcode_ui_draw_status_cli_updates(mcode_app *app, cui_ctx *ui) {
                mp.y >= prev_r.y && mp.y <= prev_r.y + prev_r.h;
     bool prs = hov && cui_mouse_down(ui, CUI_MOUSE_LEFT);
 
-    cui_color info_col = cui_color_of(ui, CUI_COLOR_INFO);
+    cui_color info_col = cui_color_of(ui, app_theme_has_accent(ui) ? CUI_COLOR_ACCENT : CUI_COLOR_INFO);
     cui_color fg_col = cui_color_of(ui, CUI_COLOR_FOREGROUND);
     cui_color sec_col = cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY);
 

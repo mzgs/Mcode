@@ -317,17 +317,19 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
             }
 
             if (app->project_dialog_mode == MCODE_PROJ_DIALOG_CREATE) {
-                if (cui_button(ui, "Create Project", .variant = CUI_BUTTON_PRIMARY,
-                               .icon = CUI_ICON_PLUS,
-                               .disabled = !app->new_proj_name[0] || !app->new_proj_parent[0])) {
+                bool dis = !app->new_proj_name[0] || !app->new_proj_parent[0];
+                if (cui_button(ui, "Create Project",
+                               .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                               .icon = CUI_ICON_PLUS, .disabled = dis)) {
                     try_create_project(app, ui);
                 }
             } else if (app->project_dialog_mode == MCODE_PROJ_DIALOG_CLONE) {
-                if (cui_button(ui, "Clone Project", .variant = CUI_BUTTON_PRIMARY,
+                bool dis = !app->clone_url[0] || !app->new_proj_parent[0] ||
+                           !app->clone_folder[0];
+                if (cui_button(ui, "Clone Project",
+                               .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                                .icon = CUI_ICON_DOWNLOAD,
-                               .loading = cloning,
-                               .disabled = !app->clone_url[0] || !app->new_proj_parent[0] ||
-                                           !app->clone_folder[0])) {
+                               .loading = cloning, .disabled = dis)) {
                     mcode_ui_start_clone(app, ui, app->clone_url, app->new_proj_parent,
                                          app->clone_folder);
                 }
@@ -361,8 +363,10 @@ static void draw_rename_project_dialog(mcode_app *app, cui_ctx *ui) {
             if (cui_button(ui, "Cancel")) {
                 app->rename_project_open = false;
             }
-            if (cui_button(ui, "Save", .variant = CUI_BUTTON_PRIMARY,
-                           .disabled = !app->rename_project_buf[0])) {
+            bool dis = !app->rename_project_buf[0];
+            if (cui_button(ui, "Save",
+                           .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                           .disabled = dis)) {
                 save = true;
             }
         }
@@ -400,7 +404,9 @@ static void draw_rename_thread_dialog(mcode_app *app, cui_ctx *ui) {
             if (cui_button(ui, "Cancel")) {
                 app->rename_thread_open = false;
             }
-            if (cui_button(ui, "Save", .variant = CUI_BUTTON_PRIMARY, .disabled = blank)) {
+            if (cui_button(ui, "Save",
+                           .variant = blank ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                           .disabled = blank)) {
                 save = true;
             }
         }
@@ -555,8 +561,10 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
             if (cui_button(ui, "Cancel")) {
                 app->new_thread_open = false;
             }
-            if (cui_button(ui, "Create Thread", .variant = CUI_BUTTON_PRIMARY,
-                           .icon = CUI_ICON_PLUS, .disabled = app->store.project_count == 0)) {
+            bool dis = app->store.project_count == 0;
+            if (cui_button(ui, "Create Thread",
+                           .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                           .icon = CUI_ICON_PLUS, .disabled = dis)) {
                 mcode_project *p = &app->store.projects[app->new_thread_project_idx];
                 p->collapsed = false;
                 app_agent_kind ag = (app_agent_kind)app->new_thread_agent;
@@ -626,9 +634,11 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
                         app_chrome_notify(app->chrome, ui, err[0] ? err : "Commit failed.", CUI_TONE_DANGER);
                     }
                 }
-                if (cui_button(ui, "Commit & Push", .variant = CUI_BUTTON_PRIMARY,
+                bool push_dis = !app->commit_msg[0];
+                if (cui_button(ui, "Commit & Push",
+                               .variant = push_dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                                .icon = CUI_ICON_UPLOAD,
-                               .disabled = !app->commit_msg[0])) {
+                               .disabled = push_dis)) {
                     char err[256] = "";
                     bool ok = true;
                     if (t->diff_file_count > 0) {
@@ -1141,9 +1151,11 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
                 int fl = cui_input(ui, "gt-new-br", app->new_branch_name, sizeof app->new_branch_name,
                                    .label = "Create & checkout new branch",
                                    .placeholder = "feat/my-branch", .width = CUI_FILL);
-                bool do_create = ((fl & CUI_SUBMITTED) && app->new_branch_name[0]) ||
-                    cui_button(ui, "Create", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_PLUS,
-                               .disabled = !app->new_branch_name[0]);
+                bool br_dis = !app->new_branch_name[0];
+                bool do_create = ((fl & CUI_SUBMITTED) && !br_dis) ||
+                    cui_button(ui, "Create",
+                               .variant = br_dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                               .icon = CUI_ICON_PLUS, .disabled = br_dis);
                 if (do_create) {
                     bool ok = mcode_git_create_branch(wd, app->new_branch_name, NULL, err, sizeof err);
                     if (ok) app->new_branch_name[0] = '\0';
@@ -1289,7 +1301,11 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
                             cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
                                 cui_text(ui, wt->branch[0] ? wt->branch : "(detached)",
                                          .font = CUI_FONT_MEDIUM, .size = 12.5f);
-                                if (wt->is_main) cui_badge(ui, "Main", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                                if (wt->is_main) {
+                                    cui_badge(ui, "Main",
+                                              .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO,
+                                              .size = CUI_SIZE_SM);
+                                }
                             }
                             char sp[MCODE_PATH_MAX];
                             mcode_git_shorten_home_path(wt->path, sp, sizeof sp);
@@ -1348,8 +1364,10 @@ static void draw_fs_modal_dialog(mcode_app *app, cui_ctx *ui) {
 
         cui_dialog_footer(ui) {
             if (cui_button(ui, "Cancel")) app->fs_modal_open = false;
-            if (cui_button(ui, btn_lbl, .variant = is_delete ? CUI_BUTTON_DANGER : CUI_BUTTON_PRIMARY,
-                           .disabled = !is_delete && !app->fs_modal_input[0])) {
+            bool dis = !is_delete && !app->fs_modal_input[0];
+            cui_button_variant var = is_delete ? CUI_BUTTON_DANGER
+                                   : (dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY);
+            if (cui_button(ui, btn_lbl, .variant = var, .disabled = dis)) {
                 submit = true;
             }
         }
@@ -1503,10 +1521,13 @@ static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
                                 .placeholder = "Search text across files (Enter to run)...", .width = CUI_FILL);
             dlg_focus_last(ui, &app->project_search_want_focus);
             bool case_ch = cui_checkbox(ui, "Case", &app->project_search_case);
+            bool q_empty = !app->project_search_query[0];
             bool run_now = ((fl & CUI_SUBMITTED) != 0) ||
-                           (case_ch && app->project_search_query[0] != '\0') ||
-                           cui_button(ui, "Search", .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM,
-                                      .icon = CUI_ICON_SEARCH, .disabled = !app->project_search_query[0]);
+                           (case_ch && !q_empty) ||
+                           cui_button(ui, "Search",
+                                      .variant = q_empty ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                                      .size = CUI_SIZE_SM,
+                                      .icon = CUI_ICON_SEARCH, .disabled = q_empty);
             if (run_now && root[0] && app->project_search_query[0]) {
                 app->project_search_hit_count = mcode_project_search_text(
                     root, is_git, app->project_search_query, app->project_search_case,
