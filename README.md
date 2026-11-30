@@ -59,6 +59,7 @@ CTest runs unit tests (`mcode_tests`, `settings_tests`, `updater_tests`, `log_te
 | Search in Project | `Cmd+Shift+G` | `Ctrl+Shift+G` |
 | Find in Chat / Terminal | `Cmd+F` | `Ctrl+F` |
 | New Thread | `Cmd+N` | `Ctrl+N` |
+| Jump to Next Waiting Agent | `Cmd+Shift+J` | `Ctrl+Shift+J` |
 | Add / Create / Clone Project | `Cmd+Shift+O` | `Ctrl+Shift+O` |
 | Create New Project | `Cmd+Shift+N` | `Ctrl+Shift+N` |
 | Git Branches, Stash & History | `Cmd+Shift+B` | `Ctrl+Shift+B` |

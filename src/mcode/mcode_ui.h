@@ -181,6 +181,7 @@ typedef struct {
     int usage_scope; /* 0 = Today, 1 = 7d, 2 = All */
     bool usage_resets_expanded;
     bool usage_open_requested;
+    bool attention_open_requested;
 
     /* Model picker popover state */
     char model_search[128];
@@ -453,5 +454,6 @@ void mcode_app_action_find_in_chat(cui_ctx *ui, void *user);
 void mcode_app_action_fork_thread(cui_ctx *ui, void *user);
 void mcode_app_action_export_markdown(cui_ctx *ui, void *user);
 void mcode_app_action_close_tab(cui_ctx *ui, void *user);
+void mcode_app_action_next_attention(cui_ctx *ui, void *user);
 
 #endif

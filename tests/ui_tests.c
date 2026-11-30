@@ -372,6 +372,8 @@ static void register_all_actions(app_chrome *chrome, mcode_app *mcode) {
           .menu = APP_MENU_FILE, .on_trigger = mcode_app_action_fork_thread },
         { .id = "export_markdown", .title = "Export Thread as Markdown...", .icon = CUI_ICON_DOWNLOAD, .group = "Threads",
           .menu = APP_MENU_FILE, .on_trigger = mcode_app_action_export_markdown },
+        { .id = "next_attention", .title = "Jump to Next Waiting Agent", .icon = CUI_ICON_SHIELD, .group = "Threads",
+          .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_J }, .disabled = true, .on_trigger = mcode_app_action_next_attention },
         { .id = "close_tab", .title = "Close Tab", .icon = CUI_ICON_X, .group = "Navigation",
           .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_W }, .disabled = true, .on_trigger = mcode_app_action_close_tab },
     };
@@ -3777,6 +3779,318 @@ int main(int argc, char **argv) {
 
         h.chrome.settings.mcode.external_editor = APP_EDITOR_AUTO;
         h.chrome.settings.mcode.external_editor_cmd[0] = '\0';
+        step_frames(&h, 2);
+    }
+
+    /* TEST 27: Cross-thread attention bar, hotkey cycling, inline approval/question popover,
+     *          sidebar question badge, and unsaved-tab guard */
+    {
+        /* 0. Idle workspace: pill is hidden and active counts are 0 */
+        int rc0 = -1, wc0 = -1;
+        mcode_ui_count_active_runs(&h.mcode.store, &rc0, &wc0);
+        CHECK(rc0 == 0 && wc0 == 0);
+        CHECK(mcode_ui_find_next_attention_thread(&h.mcode.store,
+                                                  h.mcode.store.selected_thread_id, false) == -1);
+        cui_push_id(h.ui, "mcode-status");
+        cui_rect idle_pill_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-attention-pill"));
+        cui_pop_id(h.ui);
+        CHECK(idle_pill_r.w == 0.0f && idle_pill_r.h == 0.0f);
+
+        char attn_cli[MCODE_PATH_MAX];
+        char attn_log[MCODE_PATH_MAX];
+        snprintf(attn_log, sizeof attn_log, "%s/attn_stdin.log", tmp_base);
+        (void)remove(attn_log);
+#ifdef _WIN32
+        snprintf(attn_cli, sizeof attn_cli, "%s/mock-attn-claude.cmd", tmp_base);
+        write_text_file(attn_cli, "@more >nul\r\n");
+#else
+        snprintf(attn_cli, sizeof attn_cli, "%s/mock-attn-claude.sh", tmp_base);
+        char script[2048];
+        snprintf(script, sizeof script,
+                 "#!/bin/sh\n"
+                 "while IFS= read -r line; do\n"
+                 "  printf '%%s\\n' \"$line\" >> '%s'\n"
+                 "  case \"$line\" in\n"
+                 "    *NEED_APPROVAL*)\n"
+                 "      printf '{\"type\":\"control_request\",\"request_id\":\"req_appr_1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"decision_reason\":\"Run build and test suite\",\"input\":{\"command\":\"cmake --build build && ctest --test-dir build\"}}}\\n'\n"
+                 "      ;;\n"
+                 "    *NEED_QUESTION*)\n"
+                 "      printf '{\"type\":\"control_request\",\"request_id\":\"req_q_1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"AskUserQuestion\",\"input\":{\"questions\":[{\"header\":\"Storage\",\"question\":\"Which storage backend should this module use?\",\"options\":[{\"label\":\"SQLite\",\"description\":\"Embedded local file\"},{\"label\":\"PostgreSQL\",\"description\":\"Client-server DB\"}]}]}}}\\n'\n"
+                 "      ;;\n"
+                 "  esac\n"
+                 "done\n",
+                 attn_log);
+        write_text_file(attn_cli, script);
+        (void)chmod(attn_cli, 0755);
+#endif
+
+        char prev_claude[sizeof h.chrome.settings.mcode.claude_bin];
+        snprintf(prev_claude, sizeof prev_claude, "%s", h.chrome.settings.mcode.claude_bin);
+        snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
+                 "%s", attn_cli);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+
+        mcode_project *ap = mcode_store_find_project(&h.mcode.store, h.mcode.store.selected_project_id);
+        if (!ap && h.mcode.store.project_count > 0) ap = &h.mcode.store.projects[0];
+        CHECK(ap != NULL);
+        if (ap) {
+            char proj_id[MCODE_ID_MAX];
+            snprintf(proj_id, sizeof proj_id, "%s", ap->id);
+
+            mcode_thread *ta = mcode_store_add_thread(&h.mcode.store, ap, "Refactor API Client",
+                                                      APP_AGENT_CLAUDE, "", false, ap->path, "main");
+            ap = mcode_store_find_project(&h.mcode.store, proj_id);
+            mcode_thread *tb = ap ? mcode_store_add_thread(&h.mcode.store, ap, "Fix Build Pipeline",
+                                                           APP_AGENT_CLAUDE, "", false, ap->path, "fix-ci") : NULL;
+            ap = mcode_store_find_project(&h.mcode.store, proj_id);
+            mcode_thread *tc = ap ? mcode_store_add_thread(&h.mcode.store, ap, "Choose Cache Layer",
+                                                           APP_AGENT_CLAUDE, "", false, ap->path, "cache-opt") : NULL;
+            CHECK(ta != NULL && tb != NULL && tc != NULL);
+            if (ta && tb && tc) {
+                char tid_a[MCODE_ID_MAX], tid_b[MCODE_ID_MAX], tid_c[MCODE_ID_MAX];
+                snprintf(tid_a, sizeof tid_a, "%s", ta->id);
+                snprintf(tid_b, sizeof tid_b, "%s", tb->id);
+                snprintf(tid_c, sizeof tid_c, "%s", tc->id);
+                tb->is_worktree = true;
+                tc->is_worktree = true;
+
+                h.mcode.store.show_sidebar = true;
+                h.mcode.store.show_diff_panel = false;
+                h.mcode.store.show_terminal_panel = false;
+                mcode_ui_select_thread(&h.mcode, tid_a);
+                step_frames(&h, 2);
+
+                ta = mcode_store_find_thread(&h.mcode.store, tid_a);
+                tb = mcode_store_find_thread(&h.mcode.store, tid_b);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                mcode_ui_send_prompt_ex(&h.mcode, h.ui, ta, "JUST_RUN background refactor", NULL, 0);
+                tb = mcode_store_find_thread(&h.mcode.store, tid_b);
+                mcode_ui_send_prompt_ex(&h.mcode, h.ui, tb, "NEED_APPROVAL verify tests", NULL, 0);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                mcode_ui_send_prompt_ex(&h.mcode, h.ui, tc, "NEED_QUESTION pick storage", NULL, 0);
+
+#ifdef _WIN32
+                step_frames(&h, 4);
+                tb = mcode_store_find_thread(&h.mcode.store, tid_b);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                if (tb) {
+                    tb->pending_approval.active = true;
+                    snprintf(tb->pending_approval.title, sizeof tb->pending_approval.title, "Allow Bash?");
+                    snprintf(tb->pending_approval.tool_name, sizeof tb->pending_approval.tool_name, "Bash");
+                    snprintf(tb->pending_approval.command, sizeof tb->pending_approval.command,
+                             "cmake --build build && ctest --test-dir build");
+                }
+                if (tc) {
+                    tc->pending_question.active = true;
+                    tc->pending_question.count = 1;
+                    snprintf(tc->pending_question.items[0].header, sizeof tc->pending_question.items[0].header, "Storage");
+                    snprintf(tc->pending_question.items[0].question, sizeof tc->pending_question.items[0].question,
+                             "Which storage backend should this module use?");
+                }
+#else
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    tb = mcode_store_find_thread(&h.mcode.store, tid_b);
+                    tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                    if (tb && tb->pending_approval.active &&
+                        tc && tc->pending_question.active && tc->pending_question.count > 0) {
+                        break;
+                    }
+                    usleep(10000);
+                }
+#endif
+                step_frames(&h, 3);
+
+                /* 1. Verify active counts (3 running, 2 waiting) and visible bottom-bar left pill */
+                int rc = 0, wc = 0;
+                mcode_ui_count_active_runs(&h.mcode.store, &rc, &wc);
+                CHECK(rc == 3 && wc == 2);
+                cui_push_id(h.ui, "mcode-status");
+                cui_rect pill_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-attention-pill"));
+                cui_rect usage_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-usage-track"));
+                cui_pop_id(h.ui);
+                CHECK(pill_r.w > 80.0f && pill_r.h >= 20.0f);
+                CHECK(pill_r.y > 700.0f && pill_r.x < 500.0f);
+                CHECK(usage_r.w > 0.0f && usage_r.x + usage_r.w <= pill_r.x);
+
+                /* Sidebar renders status glyphs for both approval (tb) and question (tc) threads */
+                cui_push_id(h.ui, proj_id);
+                cui_push_id(h.ui, tid_b);
+                cui_rect tb_glyph = cui_get_rect(h.ui, cui_make_id(h.ui, "tglyph"));
+                cui_pop_id(h.ui);
+                cui_push_id(h.ui, tid_c);
+                cui_rect tc_glyph = cui_get_rect(h.ui, cui_make_id(h.ui, "tglyph"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(tb_glyph.w >= 13.5f && tc_glyph.w >= 13.5f);
+
+                /* 2. Hotkey Cmd/Ctrl+Shift+J cycles A -> B (approval) -> C (question) -> wraps to B */
+                CHECK_STR(h.mcode.store.selected_thread_id, tid_a);
+                press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.store.selected_thread_id, tid_b);
+                CHECK(h.mcode.active_tab == -1);
+
+                /* From an inspector tab on waiting thread B, hotkey first returns to B's Chat tab */
+                ap = mcode_store_find_project(&h.mcode.store, proj_id);
+                if (ap) mcode_ui_open_file_preview(&h.mcode, h.ui, ap->path, "clean.c");
+                step_frames(&h, 2);
+                CHECK(h.mcode.tab_count > 0 && h.mcode.active_tab >= 0);
+                if (h.mcode.tab_count > 0) {
+                    press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+                    step_frames(&h, 2);
+                    CHECK_STR(h.mcode.store.selected_thread_id, tid_b);
+                    CHECK(h.mcode.active_tab == -1);
+                }
+
+                /* Next press advances from B to C (question), then wraps back to B */
+                press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.store.selected_thread_id, tid_c);
+                press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.store.selected_thread_id, tid_b);
+
+                /* 3. Switch back to Thread A, open Attention Popover, inspect Dark & Light renders */
+                mcode_ui_select_thread(&h.mcode, tid_a);
+                step_frames(&h, 3);
+                cui_push_id(h.ui, "mcode-status");
+                pill_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-attention-pill"));
+                cui_pop_id(h.ui);
+                click_rect_center(&h, pill_r);
+                step_frames(&h, 4);
+                cui_push_id(h.ui, "mcode-status");
+                bool attn_open = cui_popover_is_open(h.ui, "mcode-attention-pop");
+                cui_id pop_id = cui_make_id(h.ui, "mcode-attention-pop");
+                cui_pop_id(h.ui);
+                CHECK(attn_open);
+
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 3);
+                save_screenshot(&h, "52_attention_popover_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "53_attention_popover_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* 4. Click inline Approve on Thread B inside popover while staying on Thread A */
+                cui_push_id(h.ui, "mcode-status");
+                cui_push_id_int(h.ui, (int)pop_id);
+                cui_push_id(h.ui, tid_b);
+                cui_rect approve_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Approve###attn-approve"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(approve_r.w > 40.0f && approve_r.h >= 20.0f);
+                if (approve_r.w > 0.0f) {
+                    click_rect_center(&h, approve_r);
+                    step_frames(&h, 3);
+                }
+                tb = mcode_store_find_thread(&h.mcode.store, tid_b);
+                CHECK(tb && !tb->pending_approval.active);
+                CHECK_STR(h.mcode.store.selected_thread_id, tid_a);
+                cui_push_id(h.ui, "mcode-status");
+                attn_open = cui_popover_is_open(h.ui, "mcode-attention-pop");
+                cui_pop_id(h.ui);
+                CHECK(attn_open);
+                mcode_ui_count_active_runs(&h.mcode.store, &rc, &wc);
+                CHECK(rc == 3 && wc == 1);
+#ifndef _WIN32
+                {
+                    bool saw_allow = false;
+                    for (int w = 0; w < 100; ++w) {
+                        char *txt = read_text_file(attn_log);
+                        if (txt) {
+                            if (strstr(txt, "\"req_appr_1\"") && strstr(txt, "\"allow\"")) {
+                                saw_allow = true;
+                            }
+                            free(txt);
+                            if (saw_allow) break;
+                        }
+                        usleep(10000);
+                    }
+                    CHECK(saw_allow);
+                }
+#endif
+
+                /* 5. Click Answer on Thread C inside popover -> jumps to Thread C and closes popover */
+                cui_push_id(h.ui, "mcode-status");
+                cui_push_id_int(h.ui, (int)pop_id);
+                cui_push_id(h.ui, tid_c);
+                cui_rect answer_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Answer###attn-answer"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(answer_r.w > 40.0f && answer_r.h >= 20.0f);
+                if (answer_r.w > 0.0f) {
+                    click_rect_center(&h, answer_r);
+                    step_frames(&h, 3);
+                }
+                CHECK_STR(h.mcode.store.selected_thread_id, tid_c);
+                cui_push_id(h.ui, "mcode-status");
+                attn_open = cui_popover_is_open(h.ui, "mcode-attention-pop");
+                cui_pop_id(h.ui);
+                CHECK(!attn_open);
+
+                /* 6. Unsaved editor tab guard blocks silent switch when jumping via Cmd/Ctrl+Shift+J */
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                if (tc && tc->active_run) {
+                    mcode_agent_respond_question(tc->active_run, tc, false);
+                }
+                step_frames(&h, 2);
+                ap = mcode_store_find_project(&h.mcode.store, proj_id);
+                if (ap) mcode_ui_open_file_preview(&h.mcode, h.ui, ap->path, "clean.c");
+                step_frames(&h, 2);
+                CHECK(h.mcode.tab_count > 0);
+                if (h.mcode.tab_count > 0) {
+                    h.mcode.tabs[0].dirty = true;
+                    h.mcode.active_tab = -1;
+                    step_frames(&h, 2);
+                    press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+                    step_frames(&h, 2);
+                    CHECK(h.mcode.unsaved_dialog_open);
+                    CHECK_STR(h.mcode.store.selected_thread_id, tid_c);
+                    h.mcode.unsaved_dialog_open = false;
+                    h.mcode.unsaved_action = MCODE_UNSAVED_NONE;
+                    h.mcode.tabs[0].dirty = false;
+                    mcode_ui_close_inspector(&h.mcode);
+                    step_frames(&h, 2);
+                }
+
+                /* Clean up running mock threads and verify pill is no longer active/clickable */
+                ta = mcode_store_find_thread(&h.mcode.store, tid_a);
+                tb = mcode_store_find_thread(&h.mcode.store, tid_b);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                if (ta && ta->active_run) mcode_ui_stop_thread(&h.mcode, h.ui, ta);
+                if (tb && tb->active_run) mcode_ui_stop_thread(&h.mcode, h.ui, tb);
+                if (tc && tc->active_run) mcode_ui_stop_thread(&h.mcode, h.ui, tc);
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    mcode_ui_count_active_runs(&h.mcode.store, &rc, &wc);
+                    if (rc == 0) break;
+#ifdef _WIN32
+                    Sleep(10);
+#else
+                    usleep(10000);
+#endif
+                }
+                step_frames(&h, 3);
+                mcode_ui_count_active_runs(&h.mcode.store, &rc, &wc);
+                CHECK(rc == 0 && wc == 0);
+                /* Clicking the former pill location does nothing because the pill is not rendered */
+                click_rect_center(&h, pill_r);
+                step_frames(&h, 2);
+                cui_push_id(h.ui, "mcode-status");
+                attn_open = cui_popover_is_open(h.ui, "mcode-attention-pop");
+                cui_pop_id(h.ui);
+                CHECK(!attn_open);
+            }
+        }
+
+        snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
+                 "%s", prev_claude);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
         step_frames(&h, 2);
     }
 

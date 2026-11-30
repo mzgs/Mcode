@@ -982,12 +982,67 @@ void mcode_ui_select_thread(mcode_app *app, const char *thread_id) {
     if (!t->is_draft) nav_history_push(app, t->id);
     if (was_selected && strcmp(app->store.selected_thread_id, t->id) == 0) {
         app->active_tab = -1;
+        if (mcode_thread_needs_attention(t)) t->scroll_to_bottom_frames = 3;
         return;
     }
     snprintf(app->store.selected_thread_id, sizeof app->store.selected_thread_id, "%s", t->id);
+    if (mcode_thread_needs_attention(t)) t->scroll_to_bottom_frames = 3;
     mcode_ui_close_inspector(app);
     mcode_ui_refresh_workspace_git(app);
     if (!t->is_draft) mcode_ui_mark_dirty(app);
+}
+
+void mcode_ui_count_active_runs(const mcode_store *store, int *out_running, int *out_waiting) {
+    int running = 0;
+    int waiting = 0;
+    if (store) {
+        for (int i = 0; i < store->thread_count; ++i) {
+            const mcode_thread *t = &store->threads[i];
+            if (!t->active_run) continue;
+            ++running;
+            if (mcode_thread_needs_attention(t)) ++waiting;
+        }
+    }
+    if (out_running) *out_running = running;
+    if (out_waiting) *out_waiting = waiting;
+}
+
+int mcode_ui_find_next_attention_thread(const mcode_store *store, const char *current_thread_id,
+                                        bool on_inspector_tab) {
+    if (!store || store->thread_count <= 0) return -1;
+    int cur_idx = -1;
+    if (current_thread_id && current_thread_id[0]) {
+        for (int i = 0; i < store->thread_count; ++i) {
+            if (strcmp(store->threads[i].id, current_thread_id) == 0) {
+                cur_idx = i;
+                break;
+            }
+        }
+    }
+
+    /* Pass 0: prioritize threads blocked on approval or question.
+     * Pass 1: fall back to any actively running thread. */
+    for (int pass = 0; pass < 2; ++pass) {
+        if (cur_idx >= 0 && on_inspector_tab) {
+            const mcode_thread *ct = &store->threads[cur_idx];
+            bool match = (pass == 0) ? mcode_thread_needs_attention(ct) : (ct->active_run != NULL);
+            if (match) return cur_idx;
+        }
+        int start = (cur_idx >= 0) ? cur_idx + 1 : 0;
+        for (int off = 0; off < store->thread_count; ++off) {
+            int idx = (start + off) % store->thread_count;
+            if (idx == cur_idx) continue;
+            const mcode_thread *t = &store->threads[idx];
+            bool match = (pass == 0) ? mcode_thread_needs_attention(t) : (t->active_run != NULL);
+            if (match) return idx;
+        }
+        if (cur_idx >= 0) {
+            const mcode_thread *ct = &store->threads[cur_idx];
+            bool match = (pass == 0) ? mcode_thread_needs_attention(ct) : (ct->active_run != NULL);
+            if (match) return cur_idx;
+        }
+    }
+    return -1;
 }
 
 void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first) {
@@ -2600,19 +2655,15 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     if (out_running_count) *out_running_count = running;
 }
 
-static void draw_status_bar(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int running_count) {
+static void draw_status_attention_pill(mcode_app *app, cui_ctx *ui);
+
+static void draw_status_bar(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     cui_box(ui, .width = CUI_FILL, .bg = mcode_ui_chrome_bg(ui)) {
         cui_status_bar(ui, "mcode-status") {
             mcode_ui_draw_status_usage(app, ui, thread);
+            draw_status_attention_pill(app, ui);
 
             cui_status_bar_spacer(ui);
-
-            if (running_count > 0) {
-                char run_buf[48];
-                snprintf(run_buf, sizeof run_buf, "%d running###sb-run", running_count);
-                cui_status_bar_text(ui, run_buf, .icon = CUI_ICON_ACTIVITY,
-                                    .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO);
-            }
 
             mcode_ui_draw_status_cli_updates(app, ui);
         }
@@ -3088,6 +3139,468 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
     }
 }
 
+static void format_single_line_preview(const char *src, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!src) return;
+    size_t j = 0;
+    bool prev_space = true;
+    for (const unsigned char *p = (const unsigned char *)src; *p && j + 1 < cap; ++p) {
+        unsigned char c = *p;
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!prev_space) {
+                out[j++] = ' ';
+                prev_space = true;
+            }
+        } else if (c >= 0x20) {
+            out[j++] = (char)c;
+            prev_space = false;
+        }
+    }
+    while (j > 0 && out[j - 1] == ' ') --j;
+    out[j] = '\0';
+}
+
+static const char *attention_shortcut_label(const mcode_app *app, cui_ctx *ui) {
+    if (!app || !app->chrome || !ui) return NULL;
+    int kb = app_settings_find_keybinding(&app->chrome->settings, "next_attention");
+    if (kb < 0 || kb >= app->chrome->settings.keybinding_count) return NULL;
+    cui_key_combo combo = app->chrome->settings.keybindings[kb].combo;
+    if (combo.key == CUI_KEY_NONE) return NULL;
+    return cui_shortcut_label(ui, combo);
+}
+
+static void draw_status_attention_pill(mcode_app *app, cui_ctx *ui) {
+    if (!app || !ui) return;
+
+    int running = 0;
+    int waiting = 0;
+    int approvals = 0;
+    for (int i = 0; i < app->store.thread_count; ++i) {
+        const mcode_thread *t = &app->store.threads[i];
+        if (!t->active_run) continue;
+        ++running;
+        if (mcode_thread_needs_approval(t)) {
+            ++waiting;
+            ++approvals;
+        } else if (mcode_thread_needs_question(t)) {
+            ++waiting;
+        }
+    }
+
+    bool open = cui_popover_is_open(ui, "mcode-attention-pop");
+    if (running == 0 && waiting == 0 && !open && !app->attention_open_requested) {
+        return;
+    }
+
+    int working = running - waiting;
+    if (working < 0) working = 0;
+
+    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
+    cui_color warn = cui_color_of(ui, CUI_COLOR_WARNING);
+    cui_color acc = cui_color_of(ui, app_theme_has_accent(ui) ? CUI_COLOR_ACCENT : CUI_COLOR_INFO);
+
+    cui_id pill_id = cui_make_id(ui, "sb-attention-pill");
+    cui_rect prev_r = cui_get_rect(ui, pill_id);
+    cui_vec2 mp = cui_mouse_pos(ui);
+    bool hov = prev_r.w > 0.0f &&
+               mp.x >= prev_r.x && mp.x <= prev_r.x + prev_r.w &&
+               mp.y >= prev_r.y && mp.y <= prev_r.y + prev_r.h;
+    bool prs = hov && cui_mouse_down(ui, CUI_MOUSE_LEFT);
+
+    cui_color bg;
+    cui_color bdr;
+    if (waiting > 0) {
+        bg = prs ? cui_alpha(warn, dark ? 0.28f : 0.24f)
+           : (open || hov) ? cui_alpha(warn, dark ? 0.22f : 0.18f)
+                           : cui_alpha(warn, dark ? 0.15f : 0.12f);
+        bdr = cui_alpha(warn, dark ? 0.48f : 0.40f);
+    } else if (running > 0) {
+        bg = prs ? cui_alpha(acc, dark ? 0.24f : 0.19f)
+           : (open || hov) ? cui_alpha(acc, dark ? 0.18f : 0.14f)
+                           : cui_alpha(acc, dark ? 0.11f : 0.08f);
+        bdr = cui_alpha(acc, dark ? 0.34f : 0.26f);
+    } else {
+        bg = (open || hov) ? cui_color_of(ui, CUI_COLOR_HOVER)
+                           : cui_color_of(ui, CUI_COLOR_SURFACE);
+        bdr = cui_color_of(ui, CUI_COLOR_BORDER);
+    }
+
+    char pill_lbl[64];
+    if (waiting > 0 && working > 0) {
+        snprintf(pill_lbl, sizeof pill_lbl, "%d running · %d waiting", working, waiting);
+    } else if (waiting > 0) {
+        snprintf(pill_lbl, sizeof pill_lbl, "%d waiting", waiting);
+    } else if (running > 0) {
+        snprintf(pill_lbl, sizeof pill_lbl, "%d running", running);
+    } else {
+        snprintf(pill_lbl, sizeof pill_lbl, "All clear");
+    }
+
+    float text_sz = cui_theme_get(ui)->text_sm;
+    bool clicked = cui_card_begin(ui, &(cui_card_opts){
+        .id = "sb-attention-pill",
+        .dir = CUI_ROW,
+        .align = CUI_ALIGN_CENTER,
+        .height = CUI_PX(22),
+        .pad_x = 8,
+        .pad_y = 1,
+        .gap = 5,
+        .hoverable = true,
+        .border = 1.0f,
+        .border_color = bdr,
+        .radius = 11.0f,
+        .bg = bg,
+    });
+    if (waiting > 0) {
+        cui_icon(ui, approvals > 0 ? CUI_ICON_SHIELD : CUI_ICON_CIRCLE_HELP, 11.5f, warn);
+    } else if (running > 0) {
+        cui_spinner(ui, 10.0f);
+    } else {
+        cui_icon(ui, CUI_ICON_CHECK, 11.5f, cui_color_of(ui, CUI_COLOR_SUCCESS));
+    }
+    cui_text(ui, pill_lbl, .font = CUI_FONT_MEDIUM, .size = text_sz,
+             .color = CUI_COLOR_FOREGROUND, .tabular = true, .nowrap = true);
+    cui_icon(ui, open ? CUI_ICON_CHEVRON_DOWN : CUI_ICON_CHEVRON_UP, 10.5f,
+             CUI_COLOR_TEXT_SECONDARY);
+    cui_card_end(ui);
+
+    const char *sc_lbl = attention_shortcut_label(app, ui);
+    if (!open) {
+        char tip[160];
+        if (sc_lbl && sc_lbl[0]) {
+            snprintf(tip, sizeof tip, "Active & waiting agents — Jump to next (%s)", sc_lbl);
+        } else {
+            snprintf(tip, sizeof tip, "Active & waiting agents");
+        }
+        cui_tooltip(ui, tip);
+    }
+
+    if (clicked) {
+        cui_popover_toggle(ui, "mcode-attention-pop");
+    }
+    if (app->attention_open_requested) {
+        app->attention_open_requested = false;
+        cui_popover_open(ui, "mcode-attention-pop");
+    }
+
+    char jump_tid[MCODE_ID_MAX] = "";
+    char approve_tid[MCODE_ID_MAX] = "";
+    mcode_approval_decision approve_dec = MCODE_APPROVAL_NONE;
+    char dismiss_q_tid[MCODE_ID_MAX] = "";
+    char stop_tid[MCODE_ID_MAX] = "";
+    bool jump_next = false;
+    bool close_pop = false;
+
+    cui_popover(ui, "mcode-attention-pop", .placement = CUI_PLACE_TOP_START,
+                .width = 380, .pad = 10, .gap = 6) {
+        cui_column(ui, .width = CUI_FILL, .gap = 6) {
+            cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                cui_text(ui, "Agent Activity", .font = CUI_FONT_MEDIUM, .size = 13.0f,
+                         .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+                if (waiting > 0) {
+                    char wbadge[32];
+                    snprintf(wbadge, sizeof wbadge, "%d waiting", waiting);
+                    cui_badge(ui, wbadge, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                } else if (running > 0) {
+                    char rbadge[32];
+                    snprintf(rbadge, sizeof rbadge, "%d running", running);
+                    cui_badge(ui, rbadge,
+                              .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO,
+                              .size = CUI_SIZE_SM);
+                }
+                cui_spacer(ui);
+                if (waiting > 0 || running > 0) {
+                    if (cui_button(ui, "Next", .variant = CUI_BUTTON_GHOST,
+                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_ARROW_RIGHT)) {
+                        jump_next = true;
+                        close_pop = true;
+                    }
+                    if (sc_lbl && sc_lbl[0]) {
+                        char ntip[128];
+                        snprintf(ntip, sizeof ntip, "Jump to next waiting agent (%s)", sc_lbl);
+                        cui_tooltip(ui, ntip);
+                    }
+                }
+            }
+
+            cui_separator(ui);
+
+            cui_column(ui, .id = "attn-scroll", .width = CUI_FILL, .height = CUI_FIT,
+                       .max_height = 352, .scroll_y = true, .gap = 5) {
+                if (waiting == 0 && running == 0) {
+                    cui_row(ui, .width = CUI_FILL, .pad_y = 10, .gap = 8,
+                            .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                        cui_icon(ui, CUI_ICON_CHECK, 14.0f, cui_color_of(ui, CUI_COLOR_SUCCESS));
+                        cui_text(ui, "All agents are idle.", .size = 12.5f,
+                                 .color = CUI_COLOR_TEXT_SECONDARY);
+                    }
+                }
+
+                if (waiting > 0) {
+                    cui_text(ui, "WAITING FOR INPUT", .font = CUI_FONT_MEDIUM, .size = 10.5f,
+                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                    for (int i = 0; i < app->store.thread_count; ++i) {
+                        const mcode_thread *t = &app->store.threads[i];
+                        if (!mcode_thread_needs_attention(t)) continue;
+                        bool is_appr = mcode_thread_needs_approval(t);
+                        bool is_cur = strcmp(app->store.selected_thread_id, t->id) == 0;
+                        const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
+                        cui_color tone_col = is_appr ? warn : acc;
+
+                        cui_push_id(ui, t->id);
+                        cui_column(ui, .width = CUI_FILL, .pad = 8, .gap = 5, .radius = 8.0f,
+                                   .border = 1.0f,
+                                   .border_color = cui_alpha(tone_col, dark ? 0.42f : 0.34f),
+                                   .bg = cui_alpha(tone_col, dark ? 0.09f : 0.06f)) {
+                            cui_id hdr_id = cui_make_id(ui, "attn-hdr");
+                            cui_rect hr = cui_get_rect(ui, hdr_id);
+                            bool hhov = hr.w > 0.0f &&
+                                        mp.x >= hr.x && mp.x <= hr.x + hr.w &&
+                                        mp.y >= hr.y && mp.y <= hr.y + hr.h;
+                            bool hclk = cui_card_begin(ui, &(cui_card_opts){
+                                .id = "attn-hdr",
+                                .dir = CUI_ROW,
+                                .align = CUI_ALIGN_CENTER,
+                                .width = CUI_FILL,
+                                .pad_x = 4,
+                                .pad_y = 1,
+                                .gap = 7,
+                                .hoverable = true,
+                                .border = -1.0f,
+                                .radius = 6.0f,
+                                .bg = hhov ? cui_alpha(fg, dark ? 0.07f : 0.05f)
+                                           : CUI_RGBA(0x00000001u),
+                            });
+                            cui_icon(ui, is_appr ? CUI_ICON_SHIELD : CUI_ICON_CIRCLE_HELP,
+                                     13.5f, tone_col);
+                            cui_column(ui, .width = CUI_FILL, .gap = 1) {
+                                cui_text(ui, t->title[0] ? t->title : "Untitled thread",
+                                         .font = CUI_FONT_MEDIUM, .size = 12.5f,
+                                         .color = CUI_COLOR_FOREGROUND,
+                                         .width = CUI_FILL, .nowrap = true);
+                                char meta[192] = "";
+                                if (p && t->is_worktree && t->branch[0]) {
+                                    snprintf(meta, sizeof meta, "%s · %s%s",
+                                             p->name, t->branch, is_cur ? " · current" : "");
+                                } else if (p) {
+                                    snprintf(meta, sizeof meta, "%s%s",
+                                             p->name, is_cur ? " · current" : "");
+                                } else if (is_cur) {
+                                    snprintf(meta, sizeof meta, "current");
+                                }
+                                if (meta[0]) {
+                                    cui_text(ui, meta, .size = 11.0f,
+                                             .color = CUI_COLOR_TEXT_MUTED,
+                                             .width = CUI_FILL, .nowrap = true);
+                                }
+                            }
+                            mcode_ui_draw_provider_icon(app, ui, t->agent, 13.0f,
+                                                        CUI_COLOR_TEXT_SECONDARY);
+                            cui_card_end(ui);
+                            if (hclk) {
+                                snprintf(jump_tid, sizeof jump_tid, "%s", t->id);
+                                close_pop = true;
+                            }
+
+                            if (is_appr) {
+                                const mcode_pending_approval *pa = &t->pending_approval;
+                                char prev[200] = "";
+                                const char *raw = pa->command[0] ? pa->command
+                                                : (pa->reason[0] ? pa->reason
+                                                : (pa->title[0] ? pa->title : pa->details));
+                                format_single_line_preview(raw, prev, sizeof prev);
+                                cui_row(ui, .width = CUI_FILL, .pad_left = 4, .gap = 6,
+                                        .align = CUI_ALIGN_CENTER) {
+                                    if (pa->tool_name[0]) {
+                                        cui_badge(ui, pa->tool_name, .tone = CUI_TONE_WARNING,
+                                                  .size = CUI_SIZE_SM);
+                                    }
+                                    if (prev[0]) {
+                                        cui_text(ui, prev,
+                                                 .font = pa->command[0] ? CUI_FONT_MONO : CUI_FONT_BODY,
+                                                 .size = 11.5f,
+                                                 .color = CUI_COLOR_TEXT_SECONDARY,
+                                                 .width = CUI_FILL, .nowrap = true);
+                                    }
+                                }
+                                cui_row(ui, .width = CUI_FILL, .pad_left = 4, .gap = 5,
+                                        .align = CUI_ALIGN_CENTER, .wrap = true) {
+                                    if (cui_button(ui, "Approve###attn-approve",
+                                                   .variant = CUI_BUTTON_PRIMARY,
+                                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_CHECK)) {
+                                        snprintf(approve_tid, sizeof approve_tid, "%s", t->id);
+                                        approve_dec = MCODE_APPROVAL_ALLOW_ONCE;
+                                    }
+                                    if (pa->can_allow_session) {
+                                        if (cui_button(ui, "Session###attn-session",
+                                                       .variant = CUI_BUTTON_SECONDARY,
+                                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_CHECK)) {
+                                            snprintf(approve_tid, sizeof approve_tid, "%s", t->id);
+                                            approve_dec = MCODE_APPROVAL_ALLOW_SESSION;
+                                        }
+                                        cui_tooltip(ui, "Allow for session");
+                                    }
+                                    if (cui_button(ui, "Deny###attn-deny",
+                                                   .variant = CUI_BUTTON_OUTLINE,
+                                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_X)) {
+                                        snprintf(approve_tid, sizeof approve_tid, "%s", t->id);
+                                        approve_dec = MCODE_APPROVAL_DENY;
+                                    }
+                                    cui_spacer(ui);
+                                    if (cui_button(ui, "Jump###attn-jump",
+                                                   .variant = CUI_BUTTON_GHOST,
+                                                   .size = CUI_SIZE_SM,
+                                                   .icon = CUI_ICON_ARROW_UP_RIGHT)) {
+                                        snprintf(jump_tid, sizeof jump_tid, "%s", t->id);
+                                        close_pop = true;
+                                    }
+                                }
+                            } else {
+                                const mcode_pending_question *pq = &t->pending_question;
+                                char qprev[200] = "";
+                                format_single_line_preview(pq->items[0].question, qprev, sizeof qprev);
+                                if (qprev[0]) {
+                                    cui_row(ui, .width = CUI_FILL, .pad_left = 4, .gap = 6,
+                                            .align = CUI_ALIGN_CENTER) {
+                                        if (pq->items[0].header[0]) {
+                                            cui_badge(ui, pq->items[0].header,
+                                                      .tone = app_theme_has_accent(ui)
+                                                          ? CUI_TONE_ACCENT : CUI_TONE_INFO,
+                                                      .size = CUI_SIZE_SM);
+                                        }
+                                        cui_text(ui, qprev, .size = 11.5f,
+                                                 .color = CUI_COLOR_TEXT_SECONDARY,
+                                                 .width = CUI_FILL, .nowrap = true);
+                                    }
+                                }
+                                cui_row(ui, .width = CUI_FILL, .pad_left = 4, .gap = 5,
+                                        .align = CUI_ALIGN_CENTER) {
+                                    if (cui_button(ui, "Answer###attn-answer",
+                                                   .variant = CUI_BUTTON_PRIMARY,
+                                                   .size = CUI_SIZE_SM,
+                                                   .icon = CUI_ICON_ARROW_UP_RIGHT)) {
+                                        snprintf(jump_tid, sizeof jump_tid, "%s", t->id);
+                                        close_pop = true;
+                                    }
+                                    if (cui_button(ui, "Dismiss###attn-dismiss",
+                                                   .variant = CUI_BUTTON_OUTLINE,
+                                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_X)) {
+                                        snprintf(dismiss_q_tid, sizeof dismiss_q_tid, "%s", t->id);
+                                    }
+                                }
+                            }
+                        }
+                        cui_pop_id(ui);
+                    }
+                }
+
+                if (working > 0) {
+                    if (waiting > 0) cui_gap(ui, 2);
+                    cui_text(ui, "RUNNING", .font = CUI_FONT_MEDIUM, .size = 10.5f,
+                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                    for (int i = 0; i < app->store.thread_count; ++i) {
+                        const mcode_thread *t = &app->store.threads[i];
+                        if (!t->active_run || mcode_thread_needs_attention(t)) continue;
+                        bool is_cur = strcmp(app->store.selected_thread_id, t->id) == 0;
+                        const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
+
+                        cui_push_id(ui, t->id);
+                        cui_row(ui, .width = CUI_FILL, .gap = 4, .align = CUI_ALIGN_CENTER) {
+                            cui_id rid = cui_make_id(ui, "attn-run-row");
+                            cui_rect rr = cui_get_rect(ui, rid);
+                            bool rhov = rr.w > 0.0f &&
+                                        mp.x >= rr.x && mp.x <= rr.x + rr.w &&
+                                        mp.y >= rr.y && mp.y <= rr.y + rr.h;
+                            bool rclk = cui_card_begin(ui, &(cui_card_opts){
+                                .id = "attn-run-row",
+                                .dir = CUI_ROW,
+                                .align = CUI_ALIGN_CENTER,
+                                .width = CUI_FILL,
+                                .pad_x = 8,
+                                .pad_y = 5,
+                                .gap = 8,
+                                .hoverable = true,
+                                .border = is_cur ? 1.0f : -1.0f,
+                                .border_color = cui_color_of(ui, CUI_COLOR_BORDER),
+                                .radius = 7.0f,
+                                .bg = rhov
+                                    ? cui_alpha(fg, dark ? 0.08f : 0.06f)
+                                    : (is_cur ? cui_color_of(ui, CUI_COLOR_SURFACE)
+                                              : CUI_RGBA(0x00000001u)),
+                            });
+                            cui_spinner(ui, 11.0f);
+                            cui_column(ui, .width = CUI_FILL, .gap = 1) {
+                                cui_text(ui, t->title[0] ? t->title : "Untitled thread",
+                                         .font = CUI_FONT_MEDIUM, .size = 12.5f,
+                                         .color = CUI_COLOR_FOREGROUND,
+                                         .width = CUI_FILL, .nowrap = true);
+                                char meta[192] = "";
+                                const char *st = t->status_text[0] ? t->status_text : "Working";
+                                if (p) {
+                                    snprintf(meta, sizeof meta, "%s · %s", p->name, st);
+                                } else {
+                                    snprintf(meta, sizeof meta, "%s", st);
+                                }
+                                cui_text(ui, meta, .size = 11.0f,
+                                         .color = CUI_COLOR_TEXT_MUTED,
+                                         .width = CUI_FILL, .nowrap = true);
+                            }
+                            char elapsed[24];
+                            float secs = (t->run_started_mono > 0.0)
+                                ? (float)(mcode_now_mono() - t->run_started_mono) : 0.0f;
+                            mcode_ui_format_elapsed(secs, elapsed, sizeof elapsed);
+                            cui_text(ui, elapsed, .font = CUI_FONT_MONO, .size = 11.0f,
+                                     .color = CUI_COLOR_TEXT_MUTED, .tabular = true, .nowrap = true);
+                            mcode_ui_draw_provider_icon(app, ui, t->agent, 13.0f,
+                                                        CUI_COLOR_TEXT_SECONDARY);
+                            cui_card_end(ui);
+                            if (rclk) {
+                                snprintf(jump_tid, sizeof jump_tid, "%s", t->id);
+                                close_pop = true;
+                            }
+                            if (cui_icon_button(ui, CUI_ICON_SQUARE, .size = CUI_SIZE_SM,
+                                                .variant = CUI_BUTTON_GHOST,
+                                                .tooltip = "Stop Turn")) {
+                                snprintf(stop_tid, sizeof stop_tid, "%s", t->id);
+                            }
+                        }
+                        cui_pop_id(ui);
+                    }
+                }
+            }
+        }
+    }
+
+    if (close_pop) {
+        cui_popover_close(ui, "mcode-attention-pop");
+    }
+    if (approve_tid[0]) {
+        mcode_thread *t = mcode_store_find_thread(&app->store, approve_tid);
+        if (t && t->active_run) {
+            mcode_agent_respond_approval(t->active_run, t, approve_dec);
+            cui_request_redraw(ui);
+        }
+    } else if (dismiss_q_tid[0]) {
+        mcode_thread *t = mcode_store_find_thread(&app->store, dismiss_q_tid);
+        if (t && t->active_run) {
+            mcode_agent_respond_question(t->active_run, t, false);
+            cui_request_redraw(ui);
+        }
+    } else if (stop_tid[0]) {
+        mcode_thread *t = mcode_store_find_thread(&app->store, stop_tid);
+        if (t && t->active_run) {
+            mcode_ui_stop_thread(app, ui, t);
+        }
+    } else if (jump_next) {
+        mcode_app_action_next_attention(ui, app);
+    } else if (jump_tid[0]) {
+        mcode_ui_select_thread(app, jump_tid);
+        cui_request_redraw(ui);
+    }
+}
+
 static void draw_topbar_main_segment(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                      bool include_left_controls,
                                      bool include_right_controls) {
@@ -3275,6 +3788,10 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     app_chrome_set_action_enabled(app->chrome, "fork_thread", thread != NULL && !thread->is_draft);
     app_chrome_set_action_enabled(app->chrome, "export_markdown", thread != NULL && !thread->is_draft);
     app_chrome_set_action_enabled(app->chrome, "close_tab", app->active_tab >= 0);
+    int active_running = 0, active_waiting = 0;
+    mcode_ui_count_active_runs(&app->store, &active_running, &active_waiting);
+    app_chrome_set_action_enabled(app->chrome, "next_attention",
+                                  active_running > 0 || active_waiting > 0);
 
     if (app->file_ctx_open && !app->file_ctx_opened_this_frame &&
         cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
@@ -3305,7 +3822,8 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
                 }
             }
             thread = mcode_store_selected_thread(&app->store);
-            draw_status_bar(app, ui, thread, running_count);
+            (void)running_count;
+            draw_status_bar(app, ui, thread);
         }
 
         mcode_ui_draw_file_context_menu(app, ui);
@@ -3817,6 +4335,28 @@ void mcode_app_action_close_tab(cui_ctx *ui, void *user) {
     if (ui) cui_request_redraw(ui);
 }
 
+void mcode_app_action_next_attention(cui_ctx *ui, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app) return;
+    int idx = mcode_ui_find_next_attention_thread(&app->store,
+                                                  app->store.selected_thread_id,
+                                                  app->active_tab >= 0);
+    if (idx < 0 || idx >= app->store.thread_count) {
+        if (ui) {
+            app_chrome_notify(app->chrome, ui, "No waiting or running agents.", CUI_TONE_INFO);
+        }
+        return;
+    }
+    char target_id[MCODE_ID_MAX];
+    snprintf(target_id, sizeof target_id, "%s", app->store.threads[idx].id);
+    mcode_ui_select_thread(app, target_id);
+    mcode_thread *landed = mcode_store_find_thread(&app->store, target_id);
+    if (landed && strcmp(app->store.selected_thread_id, target_id) == 0) {
+        landed->scroll_to_bottom_frames = 3;
+    }
+    if (ui) cui_request_redraw(ui);
+}
+
 void mcode_app_action_fork_thread(cui_ctx *ui, void *user) {
     mcode_app *app = (mcode_app *)user;
     mcode_thread *t = app ? mcode_store_selected_thread(&app->store) : NULL;
@@ -3980,9 +4520,39 @@ static void on_palette_git_fetch(cui_ctx *ui, void *user) {
     }
 }
 
+static void on_palette_open_attention(cui_ctx *ui, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app) return;
+    app->attention_open_requested = true;
+    if (ui) cui_request_redraw(ui);
+}
+
 void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
+
+    int act_running = 0, act_waiting = 0;
+    mcode_ui_count_active_runs(&app->store, &act_running, &act_waiting);
+    if (act_running > 0 || act_waiting > 0) {
+        int working = act_running - act_waiting;
+        if (working < 0) working = 0;
+        char title[96];
+        if (act_waiting > 0 && working > 0) {
+            snprintf(title, sizeof title, "Agent Activity (%d running, %d waiting)...",
+                     working, act_waiting);
+        } else if (act_waiting > 0) {
+            snprintf(title, sizeof title, "Agent Activity (%d waiting)...", act_waiting);
+        } else {
+            snprintf(title, sizeof title, "Agent Activity (%d running)...", act_running);
+        }
+        app_palette_add(builder, &(app_palette_command){
+            .title = title,
+            .icon = act_waiting > 0 ? CUI_ICON_SHIELD : CUI_ICON_ACTIVITY,
+            .group = "Threads",
+            .on_trigger = on_palette_open_attention,
+            .user = app,
+        });
+    }
 
     if (app->git_workdir[0] && app->git_sync.valid) {
         app_palette_add(builder, &(app_palette_command){

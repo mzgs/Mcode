@@ -58,9 +58,10 @@ static cui_color sidebar_hover_bg(cui_ctx *ui, float strength) {
 }
 
 static bool draw_thread_status_glyph(cui_ctx *ui, const mcode_thread *t,
-                                     bool running, bool needs_review,
+                                     bool running, bool needs_approval, bool needs_question,
                                      bool last_failed, bool is_selected) {
-    if (!needs_review && !running && !last_failed &&
+    bool needs_attention = needs_approval || needs_question;
+    if (!needs_attention && !running && !last_failed &&
         t->state != MCODE_THREAD_SETTLED &&
         t->state != MCODE_THREAD_SNOOZED &&
         !(t->has_unread && !is_selected)) {
@@ -69,8 +70,11 @@ static bool draw_thread_status_glyph(cui_ctx *ui, const mcode_thread *t,
 
     cui_box(ui, .id = "tglyph", .width = CUI_PX(14), .height = CUI_PX(14),
             .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-        if (needs_review) {
+        if (needs_approval) {
             cui_icon(ui, CUI_ICON_SHIELD, 12.5f, CUI_COLOR_WARNING);
+        } else if (needs_question) {
+            cui_icon(ui, CUI_ICON_CIRCLE_HELP, 12.5f,
+                     app_theme_has_accent(ui) ? CUI_COLOR_ACCENT : CUI_COLOR_INFO);
         } else if (running) {
             cui_spinner(ui, 11.5f);
         } else if (last_failed) {
@@ -98,13 +102,16 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
     const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
     bool is_selected = strcmp(app->store.selected_thread_id, t->id) == 0;
     bool running = (t->active_run != NULL);
-    bool needs_review = (running && t->pending_approval.active);
+    bool needs_approval = mcode_thread_needs_approval(t);
+    bool needs_question = mcode_thread_needs_question(t);
+    bool needs_attention = needs_approval || needs_question;
     bool last_failed = mcode_thread_last_failed(t);
     bool muted_state = (t->state == MCODE_THREAD_SNOOZED || t->state == MCODE_THREAD_SETTLED);
 
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
     cui_color warn = cui_color_of(ui, CUI_COLOR_WARNING);
+    cui_color acc = cui_color_of(ui, app_theme_has_accent(ui) ? CUI_COLOR_ACCENT : CUI_COLOR_INFO);
 
     cui_push_id(ui, t->id);
 
@@ -123,12 +130,13 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
         .bg = CUI_RGBA(0x00000001u),
     };
 
-    if (needs_review) {
+    if (needs_attention) {
         cui_color base = sidebar_surface_bg(ui);
-        row_opts.bg = cui_mix(base, warn, is_selected ? (dark ? 0.16f : 0.14f)
+        cui_color tint = needs_approval ? warn : acc;
+        row_opts.bg = cui_mix(base, tint, is_selected ? (dark ? 0.16f : 0.14f)
                                                       : (hov ? 0.12f : 0.09f));
         row_opts.border = 1.0f;
-        row_opts.border_color = cui_alpha(warn, is_selected ? 0.45f : 0.28f);
+        row_opts.border_color = cui_alpha(tint, is_selected ? 0.45f : 0.28f);
     } else if (is_selected) {
         row_opts.bg = cui_color_of(ui, CUI_COLOR_SURFACE);
         row_opts.border = 1.0f;
@@ -142,7 +150,8 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
     /* Top line: optional status glyph + title + live timer/review + subtle provider icon */
     bool has_glyph = false;
     cui_row(ui, .width = CUI_FILL, .gap = 7, .align = CUI_ALIGN_CENTER) {
-        has_glyph = draw_thread_status_glyph(ui, t, running, needs_review, last_failed, is_selected);
+        has_glyph = draw_thread_status_glyph(ui, t, running, needs_approval, needs_question,
+                                             last_failed, is_selected);
 
         cui_color title_color;
         if (is_selected) {
@@ -159,8 +168,12 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
                  .width = CUI_FILL,
                  .nowrap = true);
 
-        if (needs_review) {
+        if (needs_approval) {
             cui_badge(ui, "Review", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+        } else if (needs_question) {
+            cui_badge(ui, "Question",
+                      .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO,
+                      .size = CUI_SIZE_SM);
         } else if (running) {
             char elapsed[24];
             float secs = (float)(mcode_now_mono() - t->run_started_mono);
@@ -345,7 +358,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
         if (t->state == MCODE_THREAD_SETTLED) continue;
         if (t->active_run) {
             ++running_count;
-            if (t->pending_approval.active) ++review_count;
+            if (mcode_thread_needs_attention(t)) ++review_count;
         }
         if (strcmp(app->store.selected_thread_id, t->id) == 0) has_selected_thread = true;
         if (proj_name_matches || thread_matches_query(app, t, p)) ++matching_open_count;

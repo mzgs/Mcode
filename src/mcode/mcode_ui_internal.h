@@ -16,6 +16,22 @@ static inline cui_color mcode_ui_chrome_input_bg(cui_ctx *ui) {
 void mcode_ui_mark_dirty(mcode_app *app);
 void mcode_ui_focus_composer(mcode_app *app, cui_ctx *ui);
 void mcode_ui_select_thread(mcode_app *app, const char *thread_id);
+
+static inline bool mcode_thread_needs_approval(const mcode_thread *t) {
+    return t && t->active_run && t->pending_approval.active;
+}
+
+static inline bool mcode_thread_needs_question(const mcode_thread *t) {
+    return t && t->active_run && t->pending_question.active && t->pending_question.count > 0;
+}
+
+static inline bool mcode_thread_needs_attention(const mcode_thread *t) {
+    return mcode_thread_needs_approval(t) || mcode_thread_needs_question(t);
+}
+
+void mcode_ui_count_active_runs(const mcode_store *store, int *out_running, int *out_waiting);
+int mcode_ui_find_next_attention_thread(const mcode_store *store, const char *current_thread_id,
+                                        bool on_inspector_tab);
 void mcode_ui_refresh_thread_diff(mcode_thread *thread);
 void mcode_ui_refresh_workspace_git(mcode_app *app);
 void mcode_ui_load_workspace_diff(mcode_app *app);

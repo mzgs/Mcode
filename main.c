@@ -182,6 +182,16 @@ int main(int argc, char **argv) {
             .on_trigger = mcode_app_action_export_markdown,
         },
         {
+            .id = "next_attention",
+            .title = "Jump to Next Waiting Agent",
+            .icon = CUI_ICON_SHIELD,
+            .group = "Threads",
+            .menu = APP_MENU_VIEW,
+            .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_J },
+            .disabled = true,
+            .on_trigger = mcode_app_action_next_attention,
+        },
+        {
             .id = "close_tab",
             .title = "Close Tab",
             .icon = CUI_ICON_X,
