@@ -1952,6 +1952,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
 
     mcode_agent_detect_clis(chrome ? app_chrome_settings(chrome) : NULL, &app->cli_status);
     app->cli_checked_at = mcode_now_mono();
+    app->detected_editor = mcode_editor_detect();
     mcode_cli_updates_init(&app->cli_updates);
     mcode_model_catalog_init(&app->models);
     mcode_model_catalog_refresh(&app->models, &app->cli_status);
@@ -2550,6 +2551,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     if (now - app->cli_checked_at > 30.0) {
         mcode_cli_status prev_clis = app->cli_status;
         mcode_agent_detect_clis(app_chrome_settings(app->chrome), &app->cli_status);
+        app->detected_editor = mcode_editor_detect();
         app->cli_checked_at = now;
         if (app->cli_status.available[APP_AGENT_AGY] &&
             (!prev_clis.available[APP_AGENT_AGY] || !app->models.loaded_agy)) {
@@ -2992,6 +2994,15 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
                         mcode_app_action_open_folder(ui, app);
                         close_actions = true;
                     }
+                    {
+                        char ed_lbl[64];
+                        mcode_ui_editor_action_label(app, ed_lbl, sizeof ed_lbl);
+                        if (draw_actions_pop_item(ui, "act-editor", CUI_ICON_CODE,
+                                                  ed_lbl, MCODE_MOD_STR " Shift E", false)) {
+                            mcode_app_action_open_in_editor(ui, app);
+                            close_actions = true;
+                        }
+                    }
                     if (!thread->is_draft) {
                         char tid_copy[MCODE_ID_MAX];
                         snprintf(tid_copy, sizeof tid_copy, "%s", thread->id);
@@ -3256,6 +3267,7 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     app_chrome_set_action_enabled(app->chrome, "create_pr", thread != NULL);
     app_chrome_set_action_enabled(app->chrome, "refresh_diff", thread != NULL);
     bool has_ws = (thread != NULL || app->store.project_count > 0);
+    app_chrome_set_action_enabled(app->chrome, "open_in_editor", has_ws);
     app_chrome_set_action_enabled(app->chrome, "quick_open", has_ws);
     app_chrome_set_action_enabled(app->chrome, "project_search", has_ws);
     app_chrome_set_action_enabled(app->chrome, "git_tools", has_ws);
@@ -3430,6 +3442,114 @@ void mcode_app_action_open_folder(cui_ctx *ui, void *user) {
     if (!cui_app_open_url(dir) && ui) {
         app_chrome_notify(app->chrome, ui, "Could not open folder.", CUI_TONE_DANGER);
     }
+}
+
+void mcode_ui_editor_action_label(const mcode_app *app, char *out, size_t cap) {
+    const app_settings *settings = (app && app->chrome) ? app_chrome_settings(app->chrome) : NULL;
+    app_external_editor detected = app ? app->detected_editor : APP_EDITOR_AUTO;
+    mcode_editor_action_label(settings, detected, out, cap);
+}
+
+bool mcode_ui_open_in_editor(mcode_app *app, cui_ctx *ui, const char *target_path,
+                             const char *workdir, int line, bool is_dir) {
+    if (!app || !target_path || !target_path[0]) {
+        if (app && ui) {
+            app_chrome_notify(app->chrome, ui, "No file or folder selected.", CUI_TONE_WARNING);
+        }
+        return false;
+    }
+
+    const app_settings *settings = app->chrome ? app_chrome_settings(app->chrome) : NULL;
+    mcode_editor_plan plan;
+    if (!mcode_editor_build_plan(settings, app->detected_editor,
+                                 target_path, workdir, line, is_dir, &plan)) {
+        if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              plan.error[0] ? plan.error : "Could not resolve external editor.",
+                              CUI_TONE_WARNING);
+        }
+        return false;
+    }
+
+    const char *argv[MCODE_EDITOR_MAX_ARGS + 1];
+    for (int i = 0; i < plan.argc && i < MCODE_EDITOR_MAX_ARGS; ++i) {
+        argv[i] = plan.args[i];
+    }
+    argv[plan.argc] = NULL;
+
+    const char *eff_cwd = (workdir && workdir[0]) ? workdir : (is_dir ? target_path : NULL);
+    if (plan.run_in_terminal) {
+        const char *base = strrchr(target_path, '/');
+#ifdef _WIN32
+        const char *bs = strrchr(target_path, '\\');
+        if (bs && (!base || bs > base)) base = bs;
+#endif
+        base = (base && base[1]) ? (base + 1) : target_path;
+        char tab_label[64];
+        snprintf(tab_label, sizeof tab_label, "nvim \xc2\xb7 %.50s", base);
+
+        mcode_thread *sel = mcode_store_selected_thread(&app->store);
+        const char *pid = sel ? sel->project_id : app->store.selected_project_id;
+        if (!mcode_ui_add_terminal_tab_cmd(app, eff_cwd, pid, tab_label, plan.exe, argv)) {
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  "Could not open Neovim tab (close a terminal tab first).",
+                                  CUI_TONE_WARNING);
+            }
+            return false;
+        }
+        app->store.show_terminal_panel = true;
+        app->composer_want_focus = false;
+        app->term_want_focus = true;
+        mcode_ui_mark_dirty(app);
+        if (ui) {
+            app_chrome_notify(app->chrome, ui, "Opened in Neovim.", CUI_TONE_INFO);
+            cui_request_redraw(ui);
+        }
+        return true;
+    }
+
+    char err[256] = "";
+    if (!mcode_proc_launch_detached(argv, eff_cwd, err, sizeof err)) {
+        if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              err[0] ? err : "Could not launch external editor.",
+                              CUI_TONE_DANGER);
+        }
+        return false;
+    }
+    if (ui) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "Opened in %s.",
+                 plan.label[0] ? plan.label : "External Editor");
+        app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+    }
+    return true;
+}
+
+void mcode_app_action_open_in_editor(cui_ctx *ui, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app) return;
+
+    if (app->active_tab >= 0 && app->active_tab < app->tab_count) {
+        const mcode_inspector_tab *tab = &app->tabs[app->active_tab];
+        bool openable_file = (tab->kind == MCODE_TAB_FILE) ||
+                             (tab->kind == MCODE_TAB_DIFF && strcmp(tab->diff_status, "D") != 0);
+        if (openable_file && tab->workdir[0] && tab->rel_path[0]) {
+            char full[MCODE_PATH_MAX + 512];
+            snprintf(full, sizeof full, "%s/%s", tab->workdir, tab->rel_path);
+            mcode_ui_open_in_editor(app, ui, full, tab->workdir, 0, false);
+            return;
+        }
+    }
+
+    const char *root = NULL;
+    resolve_active_project_root(app, &root, NULL);
+    if (!root || !root[0]) {
+        if (ui) app_chrome_notify(app->chrome, ui, "No project folder selected.", CUI_TONE_WARNING);
+        return;
+    }
+    mcode_ui_open_in_editor(app, ui, root, root, 0, true);
 }
 
 void mcode_ui_format_file_size(int64_t bytes, char *out, size_t cap) {

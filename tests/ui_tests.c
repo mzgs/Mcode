@@ -344,6 +344,8 @@ static void register_all_actions(app_chrome *chrome, mcode_app *mcode) {
           .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_N }, .on_trigger = mcode_app_action_create_project },
         { .id = "open_folder", .title = "Open Folder", .icon = CUI_ICON_FOLDER_OPEN, .group = "Projects",
           .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_F }, .on_trigger = mcode_app_action_open_folder },
+        { .id = "open_in_editor", .title = "Open in External Editor", .icon = CUI_ICON_CODE, .group = "Projects",
+          .menu = APP_MENU_FILE, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_E }, .on_trigger = mcode_app_action_open_in_editor },
         { .id = "project_actions", .title = "Project Quick Actions...", .icon = CUI_ICON_SLIDERS_HORIZONTAL, .group = "Projects",
           .menu = APP_MENU_FILE, .on_trigger = mcode_app_action_project_actions },
         { .id = "commit", .title = "Commit Changes...", .icon = CUI_ICON_CHECK, .group = "Git",
@@ -3584,7 +3586,7 @@ int main(int argc, char **argv) {
                 snprintf(sel->model, sizeof sel->model, "%s", prev_model);
             }
 
-            snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin,
+        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin,
                      "%s", prev_codex);
             snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
                      "%s", prev_claude);
@@ -3594,6 +3596,188 @@ int main(int argc, char **argv) {
             mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
         }
 #endif
+    }
+
+    /* TEST 22: External Editor settings UI and shortcut/context-menu launch */
+    {
+        char editor_repo[MCODE_PATH_MAX];
+        char err[256] = "";
+        make_temp_dir(editor_repo, sizeof editor_repo, "ui-editor");
+        const char *cfg_name[] = { "git", "config", "user.name", "Mcode UI", NULL };
+        const char *cfg_mail[] = { "git", "config", "user.email", "ui@mcode.local", NULL };
+        CHECK(mcode_git_init_repo(editor_repo, err, sizeof err));
+        CHECK(run_git(editor_repo, cfg_name));
+        CHECK(run_git(editor_repo, cfg_mail));
+        CHECK(mcode_file_write(editor_repo, "clean.c", "int clean = 1;\n", 15, err, sizeof err));
+        CHECK(mcode_git_commit_all(editor_repo, "initial commit", err, sizeof err));
+
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.show_terminal_panel = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        mcode_project *ep = mcode_ui_add_project_and_open(&h.mcode, h.ui, editor_repo, "EditorDemo");
+        CHECK(ep != NULL);
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 3);
+
+        /* 1. Settings -> General: External Editor selector & Custom command input */
+        h.chrome.settings.mcode.external_editor = APP_EDITOR_AUTO;
+        h.chrome.settings.mcode.external_editor_cmd[0] = '\0';
+        h.chrome.settings_open = true;
+        h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+        step_frames(&h, 3);
+
+        cui_id set_dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+        cui_push_id_int(h.ui, (int)set_dlg_id);
+        cui_rect page_r = cui_get_rect(h.ui, cui_make_id(h.ui, "settings-page"));
+        cui_pop_id(h.ui);
+        if (page_r.w > 200.0f && page_r.h > 200.0f) {
+            cui_input_mouse_move(h.ui, page_r.x + page_r.w * 0.5f, page_r.y + page_r.h * 0.5f);
+            step_frame(&h);
+            for (int si = 0; si < 9; ++si) {
+                cui_input_scroll(h.ui, 0.0f, -6.0f);
+                step_frame(&h);
+            }
+            step_frames(&h, 2);
+        }
+
+        cui_push_id_int(h.ui, (int)set_dlg_id);
+        cui_rect ed_sel_r = cui_get_rect(h.ui, cui_make_id(h.ui, "external-editor"));
+        cui_pop_id(h.ui);
+        CHECK(ed_sel_r.w > 120.0f && ed_sel_r.h >= 24.0f);
+
+        /* Switch to Custom via keyboard navigation on the select widget */
+        if (ed_sel_r.w > 120.0f && ed_sel_r.h >= 24.0f) {
+            click_rect_center(&h, ed_sel_r);
+            step_frames(&h, 2);
+            for (int k = 0; k < 5; ++k) press_key(&h, CUI_KEY_DOWN, 0);
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 3);
+            CHECK(h.chrome.settings.mcode.external_editor == APP_EDITOR_CUSTOM);
+            check_file_contains(settings_dir, "settings.json", "\"external_editor\": \"custom\"");
+
+            /* Capture Settings -> General showing External Editor (Custom command visible) */
+            cui_input_mouse_move(h.ui, 40.0f, 40.0f);
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "48_settings_external_editor_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "49_settings_external_editor_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+        }
+
+        h.chrome.settings_open = false;
+        step_frames(&h, 2);
+
+#ifndef _WIN32
+        /* 2. End-to-end Open in External Editor via shortcut (Cmd+Shift+E) & chat file context menu */
+        {
+            char mock_ed[MCODE_PATH_MAX], ed_log[MCODE_PATH_MAX];
+            snprintf(mock_ed, sizeof mock_ed, "%s/mock-ext-editor.sh", tmp_base);
+            snprintf(ed_log, sizeof ed_log, "%s/ext-editor-call.txt", tmp_base);
+            char script_buf[1024];
+            snprintf(script_buf, sizeof script_buf,
+                "#!/bin/sh\n"
+                "printf '%%s\\n' \"$@\" > '%s.tmp' && mv '%s.tmp' '%s'\n",
+                ed_log, ed_log, ed_log);
+            write_text_file(mock_ed, script_buf);
+            (void)chmod(mock_ed, 0755);
+
+            h.chrome.settings.mcode.external_editor = APP_EDITOR_CUSTOM;
+            snprintf(h.chrome.settings.mcode.external_editor_cmd,
+                     sizeof h.chrome.settings.mcode.external_editor_cmd,
+                     "'%s' --target {path} --line {line}", mock_ed);
+            step_frames(&h, 2);
+
+            /* 2a. On Chat tab, Cmd+Shift+E opens the active workspace folder */
+            h.mcode.active_tab = -1;
+            (void)remove(ed_log);
+            uint64_t seq_ed = h.chrome.last_notify_seq;
+            press_key(&h, CUI_KEY_E, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            CHECK(h.chrome.last_notify_seq > seq_ed);
+            CHECK_STR(h.chrome.last_notify_message, "Opened in External Editor.");
+            bool got_dir = false;
+            for (int w = 0; w < 200; ++w) {
+                char *txt = read_text_file(ed_log);
+                if (txt) {
+                    CHECK(strstr(txt, editor_repo) != NULL);
+                    free(txt);
+                    got_dir = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(got_dir);
+
+            /* 2b. On an active File tab, Cmd+Shift+E opens that exact file */
+            mcode_ui_open_file_preview(&h.mcode, h.ui, editor_repo, "clean.c");
+            step_frames(&h, 2);
+            CHECK(h.mcode.active_tab >= 0);
+            (void)remove(ed_log);
+            press_key(&h, CUI_KEY_E, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            bool got_file = false;
+            for (int w = 0; w < 200; ++w) {
+                char *txt = read_text_file(ed_log);
+                if (txt) {
+                    CHECK(strstr(txt, "clean.c") != NULL);
+                    free(txt);
+                    got_file = true;
+                    break;
+                }
+                usleep(10000);
+            }
+            CHECK(got_file);
+
+            /* 2c. Chat file link context menu opens file with line number 42 */
+            char clean_full[MCODE_PATH_MAX + 32];
+            snprintf(clean_full, sizeof clean_full, "%s/clean.c", editor_repo);
+            cui_input_mouse_move(h.ui, 420.0f, 260.0f);
+            step_frame(&h);
+            CHECK(mcode_ui_open_chat_file_context_menu(&h.mcode, h.ui, clean_full, editor_repo,
+                                                       42, false, "clean.c:42"));
+            step_frames(&h, 3);
+            cui_rect ctx_ed_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-editor"));
+            CHECK(ctx_ed_r.w > 100.0f && ctx_ed_r.h >= 20.0f);
+
+            /* Capture dark & light screenshots with VS Code preset label visible on toolbar & context menu */
+            h.chrome.settings.mcode.external_editor = APP_EDITOR_VSCODE;
+            step_frames(&h, 3);
+            save_screenshot(&h, "50_editor_ctx_menu_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "51_editor_ctx_menu_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            h.chrome.settings.mcode.external_editor = APP_EDITOR_CUSTOM;
+            step_frames(&h, 2);
+
+            if (ctx_ed_r.w > 100.0f && ctx_ed_r.h >= 20.0f) {
+                (void)remove(ed_log);
+                click_rect_center(&h, ctx_ed_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                bool got_line = false;
+                for (int w = 0; w < 200; ++w) {
+                    char *txt = read_text_file(ed_log);
+                    if (txt) {
+                        CHECK(strstr(txt, "clean.c") != NULL);
+                        CHECK(strstr(txt, "--line\n42\n") != NULL);
+                        free(txt);
+                        got_line = true;
+                        break;
+                    }
+                    usleep(10000);
+                }
+                CHECK(got_line);
+            }
+        }
+#endif
+
+        h.chrome.settings.mcode.external_editor = APP_EDITOR_AUTO;
+        h.chrome.settings.mcode.external_editor_cmd[0] = '\0';
+        step_frames(&h, 2);
     }
 
     mcode_app_shutdown(&h.mcode);

@@ -4,6 +4,7 @@
 #include "app_chrome.h"
 #include "mcode_agent.h"
 #include "mcode_cli_updates.h"
+#include "mcode_editor.h"
 #include "mcode_files.h"
 #include "mcode_git.h"
 #include "mcode_proc.h"
@@ -166,6 +167,7 @@ typedef struct {
 
     mcode_cli_status cli_status;
     double cli_checked_at;
+    app_external_editor detected_editor;
     mcode_cli_updates cli_updates;
     double cli_updates_checked_at;
     double cli_updates_local_recheck_at;
@@ -443,6 +445,7 @@ void mcode_app_action_create_pr(cui_ctx *ui, void *user);
 void mcode_app_action_refresh_diff(cui_ctx *ui, void *user);
 void mcode_app_action_project_actions(cui_ctx *ui, void *user);
 void mcode_app_action_open_folder(cui_ctx *ui, void *user);
+void mcode_app_action_open_in_editor(cui_ctx *ui, void *user);
 void mcode_app_action_quick_open(cui_ctx *ui, void *user);
 void mcode_app_action_project_search(cui_ctx *ui, void *user);
 void mcode_app_action_git_tools(cui_ctx *ui, void *user);

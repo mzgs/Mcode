@@ -441,6 +441,16 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                         app_chrome_notify(app->chrome, ui, "Could not open folder.", CUI_TONE_DANGER);
                     }
                 }
+                {
+                    char ed_lbl[64];
+                    mcode_ui_editor_action_label(app, ed_lbl, sizeof ed_lbl);
+                    if (cui_menu_item(ui, ed_lbl, .icon = CUI_ICON_CODE)) {
+                        mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
+                        if (cur && cur->path[0]) {
+                            mcode_ui_open_in_editor(app, ui, cur->path, cur->path, 0, true);
+                        }
+                    }
+                }
                 if (cui_menu_item(ui, "Quick Actions...", .icon = CUI_ICON_SQUARE_TERMINAL)) {
                     mcode_ui_open_project_actions_for(app, ui, proj_id);
                 }

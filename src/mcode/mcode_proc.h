@@ -62,4 +62,9 @@ bool mcode_proc_run_capture_limit(const char *const *argv, const char *cwd,
  * Returns true if executable was found and writes its resolved path to out. */
 bool mcode_find_executable(const char *name_or_path, char *out, size_t cap);
 
+/* Launch a detached child process (e.g. an external editor) without waiting for it to exit.
+ * Returns true if the executable started cleanly; otherwise writes an error message to err. */
+bool mcode_proc_launch_detached(const char *const *argv, const char *cwd,
+                                char *err, size_t err_cap);
+
 #endif

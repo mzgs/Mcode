@@ -1731,12 +1731,15 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
         tree_diff_idx = find_diff_index_for_path(app, rel_path);
     }
 
+    char ed_lbl[64];
+    mcode_ui_editor_action_label(app, ed_lbl, sizeof ed_lbl);
+
     int item_count = 0;
     int sep_count = 0;
     if (app->file_ctx_kind == MCODE_FILE_CTX_TREE) {
         item_count = app->file_ctx_is_dir ? 3 : (tree_diff_idx >= 0 ? 2 : 1);
         if (has_workdir) {
-            item_count += 4;
+            item_count += 5;
             sep_count = 2;
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHANGE) {
@@ -1745,17 +1748,17 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
             sep_count = 1;
             item_count += 1 + (!app->file_ctx_is_staged ? 1 : 0) +
                           (app->file_ctx_is_conflicted ? 2 : 0) +
-                          (!app->file_ctx_is_deleted ? 2 : 0);
+                          (!app->file_ctx_is_deleted ? 3 : 0);
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_FILES_HDR) {
-        item_count = 2 + (has_workdir ? 3 : 0);
+        item_count = 2 + (has_workdir ? 4 : 0);
         sep_count = has_workdir ? 1 : 0;
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT) {
         if (!app->file_ctx_is_dir) {
             item_count += 1 + (tree_diff_idx >= 0 ? 1 : 0);
             sep_count += 1;
         }
-        item_count += 2;
+        item_count += 3;
         sep_count += 1;
         item_count += 1 + (has_rel ? 1 : 0);
     }
@@ -1857,6 +1860,13 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                             reveal_in_file_manager(app, ui, full);
                             close_now = true;
                         }
+                        if (draw_context_menu_item(ui, "fs-editor", CUI_ICON_CODE,
+                                                   ed_lbl, false)) {
+                            char full[MCODE_PATH_MAX + 512];
+                            snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                            mcode_ui_open_in_editor(app, ui, full, workdir, 0, app->file_ctx_is_dir);
+                            close_now = true;
+                        }
                         if (draw_context_menu_item(ui, "fs-ext", CUI_ICON_EXTERNAL_LINK,
                                                    "Open Externally", false)) {
                             char full[MCODE_PATH_MAX + 512];
@@ -1938,6 +1948,13 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 reveal_in_file_manager(app, ui, full);
                                 close_now = true;
                             }
+                            if (draw_context_menu_item(ui, "chg-editor", CUI_ICON_CODE,
+                                                       ed_lbl, false)) {
+                                char full[MCODE_PATH_MAX + 512];
+                                snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                                mcode_ui_open_in_editor(app, ui, full, workdir, 0, false);
+                                close_now = true;
+                            }
                             if (draw_context_menu_item(ui, "chg-ext", CUI_ICON_EXTERNAL_LINK,
                                                        "Open Externally", false)) {
                                 char full[MCODE_PATH_MAX + 512];
@@ -1962,6 +1979,11 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         if (draw_context_menu_item(ui, "exp-hdr-reveal", CUI_ICON_FOLDER_OPEN,
                                                    app_reveal_in_file_manager_label(), false)) {
                             reveal_in_file_manager(app, ui, workdir);
+                            close_now = true;
+                        }
+                        if (draw_context_menu_item(ui, "exp-hdr-editor", CUI_ICON_CODE,
+                                                   ed_lbl, false)) {
+                            mcode_ui_open_in_editor(app, ui, workdir, workdir, 0, true);
                             close_now = true;
                         }
                         draw_context_menu_sep(ui);
@@ -2005,6 +2027,12 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                     if (draw_context_menu_item(ui, "chat-reveal", CUI_ICON_FOLDER_OPEN,
                                                app_reveal_in_file_manager_label(), false)) {
                         reveal_in_file_manager(app, ui, full_path);
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "chat-editor", CUI_ICON_CODE,
+                                               ed_lbl, false)) {
+                        mcode_ui_open_in_editor(app, ui, full_path, workdir,
+                                                app->file_ctx_line, app->file_ctx_is_dir);
                         close_now = true;
                     }
                     if (draw_context_menu_item(ui, "chat-ext", CUI_ICON_EXTERNAL_LINK,
@@ -2421,6 +2449,19 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                             snprintf(wd, sizeof wd, "%s", cur->workdir);
                             snprintf(rp, sizeof rp, "%s", cur->rel_path);
                             mcode_ui_open_file_preview(app, ui, wd, rp);
+                            cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
+                                ? &app->tabs[app->active_tab] : NULL;
+                        }
+                        if (cur && cur->workdir[0]) {
+                            char ed_tip[64];
+                            mcode_ui_editor_action_label(app, ed_tip, sizeof ed_tip);
+                            if (cui_icon_button(ui, CUI_ICON_CODE, .size = CUI_SIZE_SM,
+                                                .variant = CUI_BUTTON_GHOST,
+                                                .tooltip = ed_tip)) {
+                                char full[MCODE_PATH_MAX + 512];
+                                snprintf(full, sizeof full, "%s/%s", cur->workdir, cur->rel_path);
+                                mcode_ui_open_in_editor(app, ui, full, cur->workdir, 0, false);
+                            }
                         }
                     }
                     if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
@@ -2472,6 +2513,15 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         cui_copy_button(ui, "ws-copy-path", cur->rel_path);
                         cui_tooltip(ui, "Copy Relative Path");
                         if (cur->workdir[0]) {
+                            char ed_tip[64];
+                            mcode_ui_editor_action_label(app, ed_tip, sizeof ed_tip);
+                            if (cui_icon_button(ui, CUI_ICON_CODE, .size = CUI_SIZE_SM,
+                                                .variant = CUI_BUTTON_GHOST,
+                                                .tooltip = ed_tip)) {
+                                char full[MCODE_PATH_MAX + 512];
+                                snprintf(full, sizeof full, "%s/%s", cur->workdir, cur->rel_path);
+                                mcode_ui_open_in_editor(app, ui, full, cur->workdir, 0, false);
+                            }
                             if (cui_icon_button(ui, CUI_ICON_EXTERNAL_LINK, .size = CUI_SIZE_SM,
                                                 .variant = CUI_BUTTON_GHOST,
                                                 .tooltip = "Open Externally")) {

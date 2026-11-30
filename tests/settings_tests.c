@@ -70,6 +70,8 @@ int main(void) {
     snprintf(s.mcode.custom_instructions, sizeof s.mcode.custom_instructions, "Be concise.");
     snprintf(s.mcode.env_vars, sizeof s.mcode.env_vars, "DEBUG=1\nFOO=bar");
     snprintf(s.mcode.mcp_config_path, sizeof s.mcode.mcp_config_path, "/etc/mcp.json");
+    s.mcode.external_editor = APP_EDITOR_CURSOR;
+    snprintf(s.mcode.external_editor_cmd, sizeof s.mcode.external_editor_cmd, "subl --wait {path}:{line}");
     s.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
     s.appearance.accent = CUI_ACCENT_BLUE;
     s.appearance.font_scale = 1.15f;
@@ -110,6 +112,8 @@ int main(void) {
     CHECK_STR(loaded.mcode.custom_instructions, "Be concise.");
     CHECK_STR(loaded.mcode.env_vars, "DEBUG=1\nFOO=bar");
     CHECK_STR(loaded.mcode.mcp_config_path, "/etc/mcp.json");
+    CHECK(loaded.mcode.external_editor == APP_EDITOR_CURSOR);
+    CHECK_STR(loaded.mcode.external_editor_cmd, "subl --wait {path}:{line}");
     CHECK(loaded.appearance.theme_mode == APP_THEME_TOKYO_NIGHT);
     CHECK(loaded.window.width == 1440 && loaded.window.height == 900);
 
@@ -217,6 +221,43 @@ int main(void) {
         CHECK(app_settings_load(&alias_tg, path));
         CHECK(alias_tg.mcode.text_gen_agent == APP_TEXT_GEN_FOLLOW_THREAD);
         CHECK_STR(alias_tg.mcode.text_gen_model, "");
+    }
+
+    /* External editor round-trip for all presets + CLI aliases */
+    {
+        for (int i = 0; i < APP_EDITOR_COUNT; ++i) {
+            loaded2.mcode.external_editor = (app_external_editor)i;
+            snprintf(loaded2.mcode.external_editor_cmd, sizeof loaded2.mcode.external_editor_cmd,
+                     "ed-%d {path}", i);
+            CHECK(app_settings_save(&loaded2, path));
+            app_settings check_ed;
+            memset(&check_ed, 0, sizeof check_ed);
+            CHECK(app_settings_load(&check_ed, path));
+            CHECK(check_ed.mcode.external_editor == (app_external_editor)i);
+            char want[32];
+            snprintf(want, sizeof want, "ed-%d {path}", i);
+            CHECK_STR(check_ed.mcode.external_editor_cmd, want);
+        }
+
+        FILE *f = fopen(path, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fputs("{\"mcode\":{\"external_editor\":\"code\"}}\n", f);
+            fclose(f);
+        }
+        app_settings alias_ed;
+        memset(&alias_ed, 0, sizeof alias_ed);
+        CHECK(app_settings_load(&alias_ed, path));
+        CHECK(alias_ed.mcode.external_editor == APP_EDITOR_VSCODE);
+
+        f = fopen(path, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fputs("{\"mcode\":{\"external_editor\":\"nvim\"}}\n", f);
+            fclose(f);
+        }
+        CHECK(app_settings_load(&alias_ed, path));
+        CHECK(alias_ed.mcode.external_editor == APP_EDITOR_NEOVIM);
     }
 
     (void)remove(path);

@@ -341,6 +341,15 @@ static const char *const perm_mode_names[APP_PERM_COUNT] = {
     "plan",
 };
 
+static const char *const external_editor_names[APP_EDITOR_COUNT] = {
+    "auto",
+    "vscode",
+    "cursor",
+    "zed",
+    "neovim",
+    "custom",
+};
+
 static double json_number(yyjson_val *value) {
     return yyjson_is_num(value) ? yyjson_get_num(value) : NAN;
 }
@@ -416,6 +425,26 @@ static bool parse_perm_mode(yyjson_val *value, app_permission_mode *out) {
     for (int i = 0; i < APP_PERM_COUNT; ++i) {
         if (str_eq_ignore_case(text, perm_mode_names[i])) {
             *out = (app_permission_mode)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_external_editor(yyjson_val *value, app_external_editor *out) {
+    const char *text = json_cstr(value, NULL);
+    if (!text) return false;
+    if (str_eq_ignore_case(text, "code") || str_eq_ignore_case(text, "vs_code")) {
+        *out = APP_EDITOR_VSCODE;
+        return true;
+    }
+    if (str_eq_ignore_case(text, "nvim")) {
+        *out = APP_EDITOR_NEOVIM;
+        return true;
+    }
+    for (int i = 0; i < APP_EDITOR_COUNT; ++i) {
+        if (str_eq_ignore_case(text, external_editor_names[i])) {
+            *out = (app_external_editor)i;
             return true;
         }
     }
@@ -653,6 +682,14 @@ bool app_settings_load(app_settings *settings, const char *override) {
             memcpy(loaded.mcode.mcp_config_path, text, len + 1);
             applied = true;
         }
+        if (parse_external_editor(yyjson_obj_get(mcode, "external_editor"),
+                                  &loaded.mcode.external_editor))
+            applied = true;
+        text = json_cstr(yyjson_obj_get(mcode, "external_editor_cmd"), &len);
+        if (text && len < sizeof loaded.mcode.external_editor_cmd) {
+            memcpy(loaded.mcode.external_editor_cmd, text, len + 1);
+            applied = true;
+        }
     }
 
     yyjson_val *appearance = yyjson_obj_get(root, "appearance");
@@ -780,6 +817,10 @@ bool app_settings_save(const app_settings *settings, const char *override) {
                                   settings->mcode.busy_submit_mode < APP_BUSY_SUBMIT_COUNT)
         ? busy_submit_names[settings->mcode.busy_submit_mode] : busy_submit_names[APP_BUSY_SUBMIT_QUEUE];
     app_permission_mode perm_mode = app_settings_effective_perm_mode(settings);
+    const char *editor_name = (settings->mcode.external_editor >= 0 &&
+                               settings->mcode.external_editor < APP_EDITOR_COUNT)
+        ? external_editor_names[settings->mcode.external_editor]
+        : external_editor_names[APP_EDITOR_AUTO];
     yyjson_mut_val *mcode = root ? yyjson_mut_obj(doc) : NULL;
     bool ok = root && mcode &&
         yyjson_mut_obj_add_str(doc, mcode, "default_agent", agent_name) &&
@@ -803,6 +844,8 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         yyjson_mut_obj_add_str(doc, mcode, "custom_instructions", settings->mcode.custom_instructions) &&
         yyjson_mut_obj_add_str(doc, mcode, "env_vars", settings->mcode.env_vars) &&
         yyjson_mut_obj_add_str(doc, mcode, "mcp_config_path", settings->mcode.mcp_config_path) &&
+        yyjson_mut_obj_add_str(doc, mcode, "external_editor", editor_name) &&
+        yyjson_mut_obj_add_str(doc, mcode, "external_editor_cmd", settings->mcode.external_editor_cmd) &&
         yyjson_mut_obj_add_val(doc, root, "mcode", mcode);
 
     const char *theme_name = (settings->appearance.theme_mode >= 0 &&

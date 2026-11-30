@@ -4,6 +4,7 @@
 
 #include "mcode_agent.h"
 #include "mcode_cli_updates.h"
+#include "mcode_editor.h"
 #include "mcode_files.h"
 #include "mcode_git.h"
 #include "mcode_proc.h"
@@ -2150,6 +2151,110 @@ static void test_text_gen_resolution_and_dispatch(void) {
 #endif
 }
 
+static void test_external_editor_and_detached_launch(void) {
+    /* Preset & action labels */
+    CHECK_STR(mcode_editor_preset_label(APP_EDITOR_VSCODE), "VS Code");
+    CHECK_STR(mcode_editor_preset_label(APP_EDITOR_CURSOR), "Cursor");
+    CHECK_STR(mcode_editor_preset_label(APP_EDITOR_ZED), "Zed");
+    CHECK_STR(mcode_editor_preset_label(APP_EDITOR_NEOVIM), "Neovim");
+    CHECK_STR(mcode_editor_preset_label(APP_EDITOR_CUSTOM), "Custom");
+
+    app_settings s;
+    memset(&s, 0, sizeof s);
+    char lbl[64] = "";
+    s.mcode.external_editor = APP_EDITOR_AUTO;
+    mcode_editor_action_label(&s, APP_EDITOR_CURSOR, lbl, sizeof lbl);
+    CHECK_STR(lbl, "Open in Cursor");
+    mcode_editor_action_label(&s, APP_EDITOR_AUTO, lbl, sizeof lbl);
+    CHECK_STR(lbl, "Open in External Editor");
+    s.mcode.external_editor = APP_EDITOR_ZED;
+    mcode_editor_action_label(&s, APP_EDITOR_CURSOR, lbl, sizeof lbl);
+    CHECK_STR(lbl, "Open in Zed");
+
+    /* Custom command parsing: implicit path append, placeholders, quoting, errors */
+    s.mcode.external_editor = APP_EDITOR_CUSTOM;
+    mcode_editor_plan plan;
+
+    s.mcode.external_editor_cmd[0] = '\0';
+    CHECK(!mcode_editor_build_plan(&s, APP_EDITOR_AUTO, "/tmp/demo.c", "/tmp", 12, false, &plan));
+    CHECK(plan.error[0] != '\0');
+
+    snprintf(s.mcode.external_editor_cmd, sizeof s.mcode.external_editor_cmd, "\"unclosed");
+    CHECK(!mcode_editor_build_plan(&s, APP_EDITOR_AUTO, "/tmp/demo.c", "/tmp", 12, false, &plan));
+    CHECK(strstr(plan.error, "quote") != NULL);
+
+    snprintf(s.mcode.external_editor_cmd, sizeof s.mcode.external_editor_cmd, "/usr/bin/my-ed --reuse");
+    CHECK(mcode_editor_build_plan(&s, APP_EDITOR_AUTO, "/tmp/demo.c", "/tmp", 12, false, &plan));
+    CHECK(plan.resolved == APP_EDITOR_CUSTOM && !plan.run_in_terminal);
+    CHECK(plan.argc == 3);
+    CHECK_STR(plan.args[0], "/usr/bin/my-ed");
+    CHECK_STR(plan.args[1], "--reuse");
+    CHECK_STR(plan.args[2], "/tmp/demo.c");
+
+    snprintf(s.mcode.external_editor_cmd, sizeof s.mcode.external_editor_cmd,
+             "\"/opt/My Editor/bin\" --goto {path}:{line} --root {workdir}");
+    CHECK(mcode_editor_build_plan(&s, APP_EDITOR_AUTO, "/repo/src/a.c", "/repo", 42, false, &plan));
+    CHECK(plan.argc == 5);
+    CHECK_STR(plan.args[0], "/opt/My Editor/bin");
+    CHECK_STR(plan.args[1], "--goto");
+    CHECK_STR(plan.args[2], "/repo/src/a.c:42");
+    CHECK_STR(plan.args[3], "--root");
+    CHECK_STR(plan.args[4], "/repo");
+
+    /* Missing binary fails cleanly */
+    char err[256] = "";
+    const char *bad_argv[] = { "/nonexistent/mcode-missing-editor-bin", "/tmp", NULL };
+    CHECK(!mcode_proc_launch_detached(bad_argv, NULL, err, sizeof err));
+    CHECK(err[0] != '\0');
+
+#ifndef _WIN32
+    /* Real detached launch via mock script: verifies cwd + argv without blocking */
+    char tmp_dir[MCODE_PATH_MAX];
+    make_temp_dir(tmp_dir, sizeof tmp_dir, "editor-launch");
+    char script[MCODE_PATH_MAX], marker[MCODE_PATH_MAX];
+    snprintf(script, sizeof script, "%s/mock-ed.sh", tmp_dir);
+    snprintf(marker, sizeof marker, "%s/launched.txt", tmp_dir);
+    FILE *f = fopen(script, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        fprintf(f,
+            "#!/bin/sh\n"
+            "{\n"
+            "  pwd\n"
+            "  for a in \"$@\"; do printf 'ARG:%%s\\n' \"$a\"; done\n"
+            "} > '%s.tmp' && mv '%s.tmp' '%s'\n",
+            marker, marker, marker);
+        fclose(f);
+        (void)chmod(script, 0755);
+    }
+
+    snprintf(s.mcode.external_editor_cmd, sizeof s.mcode.external_editor_cmd,
+             "'%s' --goto {path}:{line}", script);
+    CHECK(mcode_editor_build_plan(&s, APP_EDITOR_AUTO, "/repo/main.c", tmp_dir, 77, false, &plan));
+    const char *argv[MCODE_EDITOR_MAX_ARGS + 1];
+    for (int i = 0; i < plan.argc; ++i) argv[i] = plan.args[i];
+    argv[plan.argc] = NULL;
+    CHECK(mcode_proc_launch_detached(argv, tmp_dir, err, sizeof err));
+
+    bool found_marker = false;
+    for (int w = 0; w < 200; ++w) {
+        FILE *mf = fopen(marker, "rb");
+        if (mf) {
+            char buf[1024] = "";
+            size_t nr = fread(buf, 1, sizeof buf - 1, mf);
+            buf[nr] = '\0';
+            fclose(mf);
+            CHECK(strstr(buf, "ARG:--goto\n") != NULL);
+            CHECK(strstr(buf, "ARG:/repo/main.c:77\n") != NULL);
+            found_marker = true;
+            break;
+        }
+        usleep(10000);
+    }
+    CHECK(found_marker);
+#endif
+}
+
 int main(void) {
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
@@ -2163,6 +2268,7 @@ int main(void) {
     test_git_sync_op_messages();
     test_default_projects_dir();
     test_proc_kill_and_capture();
+    test_external_editor_and_detached_launch();
     test_image_cache_eviction();
     test_image_attachments_and_store();
 

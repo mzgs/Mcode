@@ -135,6 +135,44 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
     }
 
     cui_separator(ui);
+    cui_text(ui, "External Editor", .font = CUI_FONT_MEDIUM);
+    {
+        static const char *const editor_labels[APP_EDITOR_COUNT] = {
+            "Auto (detect)", "VS Code", "Cursor", "Zed", "Neovim", "Custom"
+        };
+        static const char *const editor_icons[APP_EDITOR_COUNT] = {
+            CUI_ICON_CODE, CUI_ICON_CODE, CUI_ICON_CODE,
+            CUI_ICON_CODE, CUI_ICON_TERMINAL, CUI_ICON_SLIDERS_HORIZONTAL
+        };
+        int ed = (int)chrome->settings.mcode.external_editor;
+        if (ed < 0 || ed >= APP_EDITOR_COUNT) ed = APP_EDITOR_AUTO;
+        setting_row_begin(ui, "Editor", compact, true);
+        if (cui_select(ui, "external-editor", editor_labels, APP_EDITOR_COUNT, &ed,
+                       .icons = editor_icons, .width = CUI_FILL)) {
+            chrome->settings.mcode.external_editor = (app_external_editor)ed;
+            changed = true;
+        }
+        cui_box_end(ui);
+
+        if (chrome->settings.mcode.external_editor == APP_EDITOR_CUSTOM) {
+            setting_row_begin(ui, "Command", compact, false);
+            int f_ed = cui_input(ui, "external-editor-cmd",
+                                 chrome->settings.mcode.external_editor_cmd,
+                                 sizeof chrome->settings.mcode.external_editor_cmd,
+                                 .placeholder = "subl {path}  or  code --goto {path}:{line}",
+                                 .width = CUI_FILL);
+            if (f_ed & CUI_CHANGED) chrome->settings_dirty = true;
+            if (chrome->settings_dirty && (f_ed & (CUI_SUBMITTED | CUI_BLURRED))) changed = true;
+            cui_box_end(ui);
+            cui_muted(ui, "Optional {path}, {line}, and {workdir} placeholders; otherwise the target path is appended.");
+        } else if (chrome->settings.mcode.external_editor == APP_EDITOR_NEOVIM) {
+            cui_muted(ui, "Launches nvim in a dedicated integrated terminal tab.");
+        } else if (chrome->settings.mcode.external_editor == APP_EDITOR_AUTO) {
+            cui_muted(ui, "Auto-detects VS Code, Cursor, Zed, or Neovim.");
+        }
+    }
+
+    cui_separator(ui);
     cui_text(ui, "Agent Context, Environment & MCP", .font = CUI_FONT_MEDIUM);
 
     int f_ci = cui_textarea(ui, "global-custom-instructions",

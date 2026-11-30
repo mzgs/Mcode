@@ -61,9 +61,17 @@ void mcode_ui_export_thread_markdown(mcode_app *app, cui_ctx *ui, const mcode_th
 /* Multi-tab terminal helpers */
 cui_vterm_session *mcode_ui_active_terminal(mcode_app *app);
 bool mcode_ui_add_terminal_tab(mcode_app *app, const char *cwd, const char *project_id);
+bool mcode_ui_add_terminal_tab_cmd(mcode_app *app, const char *cwd, const char *project_id,
+                                   const char *label_override,
+                                   const char *exe, const char *const *argv);
 void mcode_ui_close_terminal_tab(mcode_app *app, int idx);
 bool mcode_ui_poll_terminals(mcode_app *app, bool *out_any_visible_running);
 void mcode_ui_destroy_all_terminals(mcode_app *app);
+
+/* External editor launcher helpers */
+void mcode_ui_editor_action_label(const mcode_app *app, char *out, size_t cap);
+bool mcode_ui_open_in_editor(mcode_app *app, cui_ctx *ui, const char *target_path,
+                             const char *workdir, int line, bool is_dir);
 
 /* Commit message auto-generation & shared input with trailing sparkle button */
 void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *workdir,

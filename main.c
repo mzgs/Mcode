@@ -57,6 +57,15 @@ int main(int argc, char **argv) {
             .on_trigger = mcode_app_action_open_folder,
         },
         {
+            .id = "open_in_editor",
+            .title = "Open in External Editor",
+            .icon = CUI_ICON_CODE,
+            .group = "Projects",
+            .menu = APP_MENU_FILE,
+            .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_E },
+            .on_trigger = mcode_app_action_open_in_editor,
+        },
+        {
             .id = "project_actions",
             .title = "Project Quick Actions...",
             .icon = CUI_ICON_SLIDERS_HORIZONTAL,

@@ -25,8 +25,16 @@ cui_vterm_session *mcode_ui_active_terminal(mcode_app *app) {
 }
 
 bool mcode_ui_add_terminal_tab(mcode_app *app, const char *cwd, const char *project_id) {
+    return mcode_ui_add_terminal_tab_cmd(app, cwd, project_id, NULL, NULL, NULL);
+}
+
+bool mcode_ui_add_terminal_tab_cmd(mcode_app *app, const char *cwd, const char *project_id,
+                                   const char *label_override,
+                                   const char *exe, const char *const *argv) {
     if (!app || app->term_count >= MCODE_MAX_TERM_TABS) return false;
     cui_vterm_desc desc = make_term_desc(cwd);
+    if (exe && exe[0]) desc.shell = exe;
+    if (argv && argv[0]) desc.argv = argv;
     cui_vterm_session *sess = cui_vterm_create(&desc);
     if (!sess) return false;
 
@@ -39,19 +47,23 @@ bool mcode_ui_add_terminal_tab(mcode_app *app, const char *cwd, const char *proj
              (project_id && project_id[0]) ? project_id : "");
     app->term_next_num++;
     tab->id = app->term_next_num;
-    const char *base = NULL;
-    if (cwd && cwd[0]) {
-        const char *sl = strrchr(cwd, '/');
-#ifdef _WIN32
-        const char *bs = strrchr(cwd, '\\');
-        if (bs && (!sl || bs > sl)) sl = bs;
-#endif
-        base = (sl && sl[1]) ? (sl + 1) : cwd;
-    }
-    if (base && base[0]) {
-        snprintf(tab->label, sizeof tab->label, "%s #%d", base, app->term_next_num);
+    if (label_override && label_override[0]) {
+        snprintf(tab->label, sizeof tab->label, "%s", label_override);
     } else {
-        snprintf(tab->label, sizeof tab->label, "Terminal %d", app->term_next_num);
+        const char *base = NULL;
+        if (cwd && cwd[0]) {
+            const char *sl = strrchr(cwd, '/');
+#ifdef _WIN32
+            const char *bs = strrchr(cwd, '\\');
+            if (bs && (!sl || bs > sl)) sl = bs;
+#endif
+            base = (sl && sl[1]) ? (sl + 1) : cwd;
+        }
+        if (base && base[0]) {
+            snprintf(tab->label, sizeof tab->label, "%s #%d", base, app->term_next_num);
+        } else {
+            snprintf(tab->label, sizeof tab->label, "Terminal %d", app->term_next_num);
+        }
     }
     app->active_term = idx;
     app->term_search_open = false;

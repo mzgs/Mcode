@@ -41,6 +41,8 @@ static const app_settings k_default_settings = {
         .custom_instructions = "",
         .env_vars = "",
         .mcp_config_path = "",
+        .external_editor = APP_EDITOR_AUTO,
+        .external_editor_cmd = "",
     },
     .appearance = {
         .theme_mode = APP_THEME_SYSTEM,

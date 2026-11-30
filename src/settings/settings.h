@@ -70,6 +70,16 @@ typedef enum {
 } app_busy_submit_mode;
 
 typedef enum {
+    APP_EDITOR_AUTO = 0,
+    APP_EDITOR_VSCODE,
+    APP_EDITOR_CURSOR,
+    APP_EDITOR_ZED,
+    APP_EDITOR_NEOVIM,
+    APP_EDITOR_CUSTOM,
+    APP_EDITOR_COUNT
+} app_external_editor;
+
+typedef enum {
     APP_THEME_SYSTEM = 0,
     APP_THEME_LIGHT,
     APP_THEME_DARK,
@@ -121,6 +131,8 @@ typedef struct {
         char custom_instructions[2048];
         char env_vars[2048];
         char mcp_config_path[APP_CLI_PATH_MAX];
+        app_external_editor external_editor;
+        char external_editor_cmd[APP_CLI_PATH_MAX];
     } mcode;
 
     /* Persisted appearance preferences. */

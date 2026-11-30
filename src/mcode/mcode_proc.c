@@ -671,6 +671,86 @@ void mcode_proc_destroy(mcode_proc *proc) {
     mcode_proc_destroy_timeout(proc, 150);
 }
 
+bool mcode_proc_launch_detached(const char *const *argv, const char *cwd,
+                                char *err, size_t err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!argv || !argv[0] || !argv[0][0]) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "No command specified.");
+        return false;
+    }
+
+    char resolved[MCODE_PATH_MAX] = "";
+    if (!mcode_find_executable(argv[0], resolved, sizeof resolved) || !resolved[0]) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "Could not find '%s'.", argv[0]);
+        return false;
+    }
+
+    const char *exe = resolved;
+    size_t elen = strlen(exe);
+    bool is_batch = (elen >= 4 &&
+                     (_stricmp(exe + elen - 4, ".cmd") == 0 ||
+                      _stricmp(exe + elen - 4, ".bat") == 0));
+
+    char shim_node[MCODE_PATH_MAX] = "";
+    char shim_js[MCODE_PATH_MAX] = "";
+    bool bypass_cmd = is_batch && win32_resolve_npm_cmd_shim(exe, shim_node, sizeof shim_node,
+                                                             shim_js, sizeof shim_js);
+
+    mcode_str cmdline;
+    mcode_str_init(&cmdline);
+    if (bypass_cmd) {
+        win32_append_quoted_arg(&cmdline, shim_node);
+        win32_append_quoted_arg(&cmdline, shim_js);
+        for (size_t i = 1; argv[i]; ++i) win32_append_quoted_arg(&cmdline, argv[i]);
+    } else if (is_batch) {
+        mcode_str_append_cstr(&cmdline, "cmd.exe /d /s /c \"");
+        bool args_ok = win32_append_cmd_arg(&cmdline, exe);
+        for (size_t i = 1; args_ok && argv[i]; ++i) {
+            args_ok = win32_append_cmd_arg(&cmdline, argv[i]);
+        }
+        mcode_str_append_cstr(&cmdline, "\"");
+        if (!args_ok) {
+            mcode_str_free(&cmdline);
+            if (err && err_cap > 0) snprintf(err, err_cap, "Invalid argument for '%s'.", argv[0]);
+            return false;
+        }
+    } else {
+        win32_append_quoted_arg(&cmdline, exe);
+        for (size_t i = 1; argv[i]; ++i) win32_append_quoted_arg(&cmdline, argv[i]);
+    }
+
+    wchar_t *wcmd = win32_utf8_to_wide(mcode_str_cstr(&cmdline));
+    mcode_str_free(&cmdline);
+    if (!wcmd) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "Could not encode command line.");
+        return false;
+    }
+
+    wchar_t *wcwd = (cwd && cwd[0]) ? win32_utf8_to_wide(cwd) : NULL;
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+
+    DWORD flags = CREATE_NEW_PROCESS_GROUP | ((is_batch || bypass_cmd) ? CREATE_NO_WINDOW : 0);
+    BOOL created = CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, flags, NULL, wcwd, &si, &pi);
+    DWORD last_err = created ? 0 : GetLastError();
+    free(wcmd);
+    free(wcwd);
+
+    if (!created) {
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap, "Failed to launch '%s' (error %lu).",
+                     argv[0], (unsigned long)last_err);
+        }
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 #else
 
 #include <fcntl.h>
@@ -1392,6 +1472,102 @@ void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms) {
 
 void mcode_proc_destroy(mcode_proc *proc) {
     mcode_proc_destroy_timeout(proc, 150);
+}
+
+bool mcode_proc_launch_detached(const char *const *argv, const char *cwd,
+                                char *err, size_t err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!argv || !argv[0] || !argv[0][0]) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "No command specified.");
+        return false;
+    }
+
+    char path_env[4096] = "";
+    char **envp = posix_build_child_envp(NULL, path_env, sizeof path_env);
+    if (!envp) {
+        if (err && err_cap > 0) snprintf(err, err_cap, "Out of memory.");
+        return false;
+    }
+
+    char resolved[MCODE_PATH_MAX] = "";
+    if (!posix_resolve_exe_in_path(argv[0], path_env, resolved, sizeof resolved) ||
+        !is_executable_file(resolved)) {
+        posix_free_strv(envp);
+        if (err && err_cap > 0) snprintf(err, err_cap, "Could not find '%s'.", argv[0]);
+        return false;
+    }
+
+    int err_pipe[2] = { -1, -1 };
+    if (pipe(err_pipe) != 0) {
+        posix_free_strv(envp);
+        if (err && err_cap > 0) snprintf(err, err_cap, "Could not create pipe.");
+        return false;
+    }
+    set_cloexec(err_pipe[0]);
+    set_cloexec(err_pipe[1]);
+
+    pid_t pid1 = fork();
+    if (pid1 < 0) {
+        int e = errno;
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        posix_free_strv(envp);
+        if (err && err_cap > 0) snprintf(err, err_cap, "Could not launch '%s': %s", argv[0], strerror(e));
+        return false;
+    }
+    if (pid1 == 0) {
+        close(err_pipe[0]);
+        (void)setsid();
+        pid_t pid2 = fork();
+        if (pid2 < 0) {
+            int e = errno;
+            ssize_t ignored = write(err_pipe[1], &e, sizeof e);
+            (void)ignored;
+            _exit(127);
+        }
+        if (pid2 > 0) {
+            _exit(0);
+        }
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        if (cwd && cwd[0]) {
+            (void)chdir(cwd);
+        }
+        execve(resolved, (char *const *)argv, envp);
+        int e = errno;
+        ssize_t ignored = write(err_pipe[1], &e, sizeof e);
+        (void)ignored;
+        _exit(127);
+    }
+
+    close(err_pipe[1]);
+    int st = 0;
+    while (waitpid(pid1, &st, 0) < 0 && errno == EINTR) {}
+
+    int child_err = 0;
+    ssize_t n = 0;
+    do {
+        n = read(err_pipe[0], &child_err, sizeof child_err);
+    } while (n < 0 && errno == EINTR);
+    close(err_pipe[0]);
+    posix_free_strv(envp);
+
+    if (n == (ssize_t)sizeof child_err && child_err != 0) {
+        if (err && err_cap > 0) {
+            snprintf(err, err_cap, "Failed to launch '%s': %s", argv[0], strerror(child_err));
+        }
+        return false;
+    }
+    return true;
 }
 
 #endif
