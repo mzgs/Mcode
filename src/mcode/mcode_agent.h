@@ -135,13 +135,13 @@ bool mcode_model_catalog_poll(mcode_model_catalog *cat);
 void mcode_model_catalog_begin_shutdown(mcode_model_catalog *cat);
 void mcode_model_catalog_free(mcode_model_catalog *cat);
 
-/* Default model configured in settings for `agent` (empty string if none). */
+/* Last selected model persisted for `agent` (empty string for auto-select). */
 const char *mcode_agent_default_model(const app_settings *settings, app_agent_kind agent);
-/* Default reasoning effort configured in settings for `agent` (empty string if none). */
+/* Last selected reasoning effort persisted for `agent` (empty string for auto). */
 const char *mcode_agent_default_effort(const app_settings *settings, app_agent_kind agent);
-/* Effective model passed to the CLI (thread override, else settings default, else ""). */
+/* Effective model passed to the CLI (thread override, else persisted selection, else ""). */
 const char *mcode_agent_effective_model(const mcode_thread *thread, const app_settings *settings);
-/* Human-readable display name for `model_id` (falls back to `model_id` or "Default"). */
+/* Human-readable display name for `model_id` (falls back to `model_id` or "Auto"). */
 const char *mcode_model_display_label(const mcode_model_catalog *cat, app_agent_kind agent,
                                       const char *model_id);
 /* Human-readable label for a reasoning effort slug (e.g. "high" -> "High", "xhigh" -> "XHigh"). */

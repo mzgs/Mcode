@@ -5966,7 +5966,7 @@ const mcode_model_option *mcode_model_find(const mcode_model_catalog *cat, app_a
 
 const char *mcode_model_display_label(const mcode_model_catalog *cat, app_agent_kind agent,
                                       const char *model_id) {
-    if (!model_id || !model_id[0]) return "Default";
+    if (!model_id || !model_id[0]) return "Auto";
     const mcode_model_option *opt = mcode_model_find(cat, agent, model_id);
     if (opt && opt->label[0]) return opt->label;
     return model_id;
@@ -6044,7 +6044,7 @@ void mcode_model_format_display(const mcode_model_catalog *cat, const mcode_thre
         if (base_buf[0]) {
             prettify_model_display_name(base_buf, name_out, name_cap);
         } else {
-            snprintf(name_out, name_cap, "Default model");
+            snprintf(name_out, name_cap, "Auto");
         }
     }
 

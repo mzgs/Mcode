@@ -2415,7 +2415,8 @@ static model_picker_result draw_model_picker_columns(mcode_app *app, cui_ctx *ui
                     cui_text(ui, "Reasoning", .size = 13, .color = CUI_COLOR_TEXT_MUTED,
                              .nowrap = true);
                     cui_spacer(ui);
-                    if (short_model[0] && strcmp(short_model, "Default model") != 0) {
+                    if (short_model[0] && strcmp(short_model, "Auto") != 0 &&
+                        strcmp(short_model, "Default model") != 0) {
                         cui_text(ui, short_model, .size = 12.5f, .color = CUI_COLOR_TEXT_MUTED,
                                  .nowrap = true);
                     }
@@ -2519,7 +2520,7 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
         snprintf(tooltip, sizeof tooltip, "%s · %s (click to change)",
                  mcode_agent_label(thread->agent), model_name);
     } else {
-        snprintf(tooltip, sizeof tooltip, "%s · Select model", mcode_agent_label(thread->agent));
+        snprintf(tooltip, sizeof tooltip, "%s · Auto (click to change)", mcode_agent_label(thread->agent));
     }
 
     cui_id btn_id = cui_make_id(ui, "model-btn");
@@ -2576,7 +2577,7 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
             model_picker_spec spec = {
                 .agent = thread->agent,
                 .active_id = eff_model[0] ? eff_model : cli_def_model,
-                .custom_model = thread->model,
+                .custom_model = eff_model,
                 .default_agy_tier = "High",
                 .active_effort = eff_val[0] ? eff_val : NULL,
                 .short_model_hint = model_name,

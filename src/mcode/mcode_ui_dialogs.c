@@ -444,7 +444,9 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
             cui_text(ui, "Agent", .font = CUI_FONT_MEDIUM);
             if (cui_segmented(ui, "nt-agent", agent_labels, APP_AGENT_COUNT, &app->new_thread_agent,
                               .full_width = true)) {
-                app->new_thread_model[0] = '\0';
+                const app_settings *s = app_chrome_settings(app->chrome);
+                snprintf(app->new_thread_model, sizeof app->new_thread_model, "%s",
+                         mcode_agent_default_model(s, (app_agent_kind)app->new_thread_agent));
                 app->new_thread_custom_model = false;
             }
             if (!app->cli_status.available[app->new_thread_agent]) {
@@ -460,16 +462,16 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
 
             {
                 app_agent_kind ag = (app_agent_kind)app->new_thread_agent;
-                const app_settings *settings = app_chrome_settings(app->chrome);
-                const char *def_model = mcode_agent_default_model(settings, ag);
+                const char *cli_def = (ag >= 0 && ag < APP_AGENT_COUNT)
+                    ? app->models.cli_default_model[ag] : "";
                 int cat_count = (ag >= 0 && ag < APP_AGENT_COUNT) ? app->models.count[ag] : 0;
                 const char *model_labels[MCODE_MAX_MODELS_PER_AGENT + 2];
                 char def_label[128];
-                if (def_model[0]) {
-                    snprintf(def_label, sizeof def_label, "Default (%s)",
-                             mcode_model_display_label(&app->models, ag, def_model));
+                if (cli_def[0]) {
+                    snprintf(def_label, sizeof def_label, "Auto (%s)",
+                             mcode_model_display_label(&app->models, ag, cli_def));
                 } else {
-                    snprintf(def_label, sizeof def_label, "CLI Default");
+                    snprintf(def_label, sizeof def_label, "Auto");
                 }
                 model_labels[0] = def_label;
 
@@ -558,9 +560,7 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
                 mcode_project *p = &app->store.projects[app->new_thread_project_idx];
                 p->collapsed = false;
                 app_agent_kind ag = (app_agent_kind)app->new_thread_agent;
-                mcode_ui_save_default_model(app, ag,
-                                            app->new_thread_model[0] ? app->new_thread_model : NULL,
-                                            NULL);
+                mcode_ui_save_default_model(app, ag, app->new_thread_model, NULL);
                 mcode_ui_save_default_perm_mode(app, app->new_thread_perm_mode);
                 mcode_ui_create_thread_ex(app, ui, p,
                                           app->new_thread_title,

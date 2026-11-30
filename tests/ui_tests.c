@@ -1272,7 +1272,18 @@ int main(int argc, char **argv) {
                 CHECK(raised.r == spec->surface_raised.r &&
                       raised.g == spec->surface_raised.g &&
                       raised.b == spec->surface_raised.b);
-                if (tm == APP_THEME_DARK) save_screenshot(&h, "14_settings_defaults_dark.png");
+                if (tm == APP_THEME_DARK) {
+                    /* Default Models text inputs must not appear in Settings -> General */
+                    cui_push_id_int(h.ui, (int)dlg_id);
+                    cui_rect dm_claude = cui_get_rect(h.ui, cui_make_id(h.ui, "default-claude-model"));
+                    cui_rect dm_codex = cui_get_rect(h.ui, cui_make_id(h.ui, "default-codex-model"));
+                    cui_rect dm_agy = cui_get_rect(h.ui, cui_make_id(h.ui, "default-agy-model"));
+                    cui_pop_id(h.ui);
+                    CHECK(dm_claude.w == 0.0f && dm_claude.h == 0.0f);
+                    CHECK(dm_codex.w == 0.0f && dm_codex.h == 0.0f);
+                    CHECK(dm_agy.w == 0.0f && dm_agy.h == 0.0f);
+                    save_screenshot(&h, "14_settings_defaults_dark.png");
+                }
                 if (tm == APP_THEME_LIGHT) save_screenshot(&h, "15_settings_defaults_light.png");
             }
 
@@ -1318,6 +1329,7 @@ int main(int argc, char **argv) {
         mcode_ui_open_new_thread_dialog(&h.mcode, p0);
         CHECK(h.mcode.new_thread_open && h.mcode.new_thread_perm_mode == MCODE_PERM_PLAN &&
               h.mcode.new_thread_agent == (int)APP_AGENT_CODEX);
+        CHECK_STR(h.mcode.new_thread_model, want_model);
         h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
         step_frames(&h, 3);
         save_screenshot(&h, "16_new_thread_dialog_dark.png");
@@ -1327,6 +1339,17 @@ int main(int argc, char **argv) {
         h.mcode.new_thread_open = false;
         h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
         step_frames(&h, 2);
+
+        /* Verify unset provider model formats as "Auto" when neither user nor CLI picked one */
+        {
+            mcode_thread auto_thr;
+            memset(&auto_thr, 0, sizeof auto_thr);
+            auto_thr.agent = APP_AGENT_AGY;
+            char auto_name[64] = "";
+            mcode_model_format_display(&h.mcode.models, &auto_thr, &h.chrome.settings,
+                                       auto_name, sizeof auto_name, NULL, 0);
+            CHECK_STR(auto_name, "Auto");
+        }
     }
 
     /* TEST 15: Busy composer omits Queue/Steer buttons; Enter queues and queue dock allows steering */

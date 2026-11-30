@@ -1582,9 +1582,11 @@ void mcode_ui_open_new_thread_dialog(mcode_app *app, const mcode_project *proj) 
             }
         }
     }
-    app->new_thread_agent = s ? (int)s->mcode.default_agent : (int)APP_AGENT_CLAUDE;
+    app_agent_kind ag = s ? s->mcode.default_agent : APP_AGENT_CLAUDE;
+    app->new_thread_agent = (int)ag;
     app->new_thread_title[0] = '\0';
-    app->new_thread_model[0] = '\0';
+    snprintf(app->new_thread_model, sizeof app->new_thread_model, "%s",
+             mcode_agent_default_model(s, ag));
     app->new_thread_custom_model = false;
     app->new_thread_perm_mode = s ? app_settings_effective_perm_mode(s) : MCODE_PERM_ACCEPT_EDITS;
     app->new_thread_use_worktree = false;
