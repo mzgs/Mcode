@@ -57,14 +57,17 @@ static cui_color sidebar_hover_bg(cui_ctx *ui, float strength) {
     return cui_mix(base, fg, strength);
 }
 
-static void draw_thread_status_glyph(cui_ctx *ui, const mcode_thread *t,
+static bool draw_thread_status_glyph(cui_ctx *ui, const mcode_thread *t,
                                      bool running, bool needs_review,
                                      bool last_failed, bool is_selected) {
-    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
-    cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
+    if (!needs_review && !running && !last_failed &&
+        t->state != MCODE_THREAD_SETTLED &&
+        t->state != MCODE_THREAD_SNOOZED &&
+        !(t->has_unread && !is_selected)) {
+        return false;
+    }
 
-    /* Fixed 14x14 slot keeps all thread titles aligned on a single vertical axis. */
-    cui_box(ui, .width = CUI_PX(14), .height = CUI_PX(14),
+    cui_box(ui, .id = "tglyph", .width = CUI_PX(14), .height = CUI_PX(14),
             .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
         if (needs_review) {
             cui_icon(ui, CUI_ICON_SHIELD, 12.5f, CUI_COLOR_WARNING);
@@ -78,19 +81,12 @@ static void draw_thread_status_glyph(cui_ctx *ui, const mcode_thread *t,
         } else if (t->state == MCODE_THREAD_SNOOZED) {
             cui_icon(ui, CUI_ICON_CLOCK, 12.0f,
                      cui_alpha(cui_color_of(ui, CUI_COLOR_WARNING), 0.85f));
-        } else if (t->has_unread && !is_selected) {
-            cui_box(ui, .width = CUI_PX(6), .height = CUI_PX(6), .radius = 3.0f,
-                    .bg = CUI_COLOR_SUCCESS) {}
-        } else if (mcode_thread_turn_count(t) > 0) {
-            cui_box(ui, .width = CUI_PX(5), .height = CUI_PX(5), .radius = 2.5f,
-                    .bg = cui_alpha(fg, is_selected ? (dark ? 0.45f : 0.40f)
-                                                    : (dark ? 0.24f : 0.22f))) {}
         } else {
             cui_box(ui, .width = CUI_PX(6), .height = CUI_PX(6), .radius = 3.0f,
-                    .border = 1.25f,
-                    .border_color = cui_alpha(fg, dark ? 0.30f : 0.28f)) {}
+                    .bg = CUI_COLOR_SUCCESS) {}
         }
     }
+    return true;
 }
 
 /* Returns false if the thread was deleted during this frame. */
@@ -143,9 +139,10 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
 
     bool clicked = cui_card_begin(ui, &row_opts);
 
-    /* Top line: aligned status glyph + title + live timer/review + subtle provider icon */
+    /* Top line: optional status glyph + title + live timer/review + subtle provider icon */
+    bool has_glyph = false;
     cui_row(ui, .width = CUI_FILL, .gap = 7, .align = CUI_ALIGN_CENTER) {
-        draw_thread_status_glyph(ui, t, running, needs_review, last_failed, is_selected);
+        has_glyph = draw_thread_status_glyph(ui, t, running, needs_review, last_failed, is_selected);
 
         cui_color title_color;
         if (is_selected) {
@@ -208,7 +205,8 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
         cui_color meta_color = cui_alpha(
             cui_color_of(ui, CUI_COLOR_TEXT_MUTED),
             is_selected ? 0.92f : 0.78f);
-        cui_row(ui, .width = CUI_FILL, .pad_left = 21, .gap = 4, .align = CUI_ALIGN_CENTER) {
+        cui_row(ui, .width = CUI_FILL, .pad_left = has_glyph ? 21.0f : 0.0f,
+                .gap = 4, .align = CUI_ALIGN_CENTER) {
             cui_text(ui, meta, .size = 12.0f, .color = meta_color,
                      .width = CUI_FILL, .nowrap = true);
         }

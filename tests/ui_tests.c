@@ -1539,9 +1539,50 @@ int main(int argc, char **argv) {
             h.mcode.store.show_terminal_panel = false;
             step_frames(&h, 3);
 
+            /* Idle empty thread has no left dot/glyph; row itself is rendered */
+            cui_push_id(h.ui, bt->project_id);
+            cui_push_id(h.ui, bt->id);
+            cui_rect idle_trow_r = cui_get_rect(h.ui, cui_make_id(h.ui, "trow"));
+            cui_rect idle_glyph_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tglyph"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(idle_trow_r.w > 60.0f && idle_trow_r.h >= 20.0f);
+            CHECK(idle_glyph_r.w == 0.0f && idle_glyph_r.h == 0.0f);
+
+            /* Idle thread with turns also omits the left dot/glyph */
+            bool checked_turns_idle = false;
+            for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+                const mcode_thread *it = &h.mcode.store.threads[ti];
+                if (it->is_draft || it->active_run || it->has_unread ||
+                    it->state != MCODE_THREAD_ACTIVE || mcode_thread_last_failed(it) ||
+                    mcode_thread_turn_count(it) <= 0) {
+                    continue;
+                }
+                cui_push_id(h.ui, it->project_id);
+                cui_push_id(h.ui, it->id);
+                cui_rect trow_r = cui_get_rect(h.ui, cui_make_id(h.ui, "trow"));
+                cui_rect glyph_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tglyph"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                if (trow_r.w > 60.0f && trow_r.h >= 20.0f) {
+                    CHECK(glyph_r.w == 0.0f && glyph_r.h == 0.0f);
+                    checked_turns_idle = true;
+                    break;
+                }
+            }
+            CHECK(checked_turns_idle);
+
             mcode_ui_send_prompt_ex(&h.mcode, h.ui, bt, "Investigate build failure", NULL, 0);
             step_frames(&h, 4);
             CHECK(bt->active_run != NULL);
+
+            /* Running thread still renders its active status glyph (spinner) */
+            cui_push_id(h.ui, bt->project_id);
+            cui_push_id(h.ui, bt->id);
+            cui_rect run_glyph_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tglyph"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(run_glyph_r.w >= 13.5f && run_glyph_r.h >= 13.5f);
 
             /* Busy composer must NOT show Queue or Steer buttons, while keeping Stop button */
             cui_rect qbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-queue-btn"));
