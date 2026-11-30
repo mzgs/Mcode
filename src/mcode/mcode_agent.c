@@ -44,6 +44,7 @@ typedef enum {
     EV_STATUS,
     EV_USAGE,
     EV_RATE_LIMIT,
+    EV_PROVIDER_COMMANDS,
     EV_STEER_REJECTED,
     EV_ERROR,
     EV_DONE,
@@ -93,12 +94,15 @@ typedef struct agent_ev {
     mcode_provider_quota *quota; /* non-NULL only for EV_RATE_LIMIT */
     mcode_plan_step *plan_steps; /* non-NULL only for EV_PLAN_UPDATE */
     mcode_pending_question *question; /* non-NULL only for EV_QUESTION_REQUEST */
+    mcode_provider_cmd *provider_cmds; /* non-NULL only for EV_PROVIDER_COMMANDS (count in int_a) */
     mcode_image_list images; /* non-empty only for EV_STEER_REJECTED with attachments */
     struct agent_ev *next;
 } agent_ev;
 
 typedef struct agent_steer_payload {
     char *text;
+    char skill_name[MCODE_CMD_NAME_MAX];
+    char skill_path[MCODE_PATH_MAX];
     mcode_image_list images;
 } agent_steer_payload;
 
@@ -116,13 +120,29 @@ typedef struct run_write_item {
     struct run_write_item *next;
 } run_write_item;
 
+typedef enum {
+    CODEX_ACT_TURN = 0,
+    CODEX_ACT_REVIEW,
+    CODEX_ACT_COMPACT,
+    CODEX_ACT_GOAL_GET,
+    CODEX_ACT_GOAL_SET,
+    CODEX_ACT_GOAL_CLEAR,
+    CODEX_ACT_SHELL,
+    CODEX_ACT_MCP_LIST,
+} codex_rpc_action;
+
 struct mcode_agent_run {
     app_agent_kind agent;
     agent_proto_kind proto;
     mcode_proc *proc;
 
     /* Bidirectional RPC handshake / turn state */
+    codex_rpc_action codex_action;
+    char *codex_action_arg;
+    bool codex_emitted_compacted;
     char *init_prompt;
+    char init_skill_name[MCODE_CMD_NAME_MAX];
+    char init_skill_path[MCODE_PATH_MAX];
     mcode_image_list init_images;
     char init_cwd[MCODE_PATH_MAX];
     char init_model[APP_MODEL_NAME_MAX];
@@ -212,6 +232,7 @@ static void ev_free(agent_ev *ev) {
     free(ev->quota);
     free(ev->plan_steps);
     free(ev->question);
+    free(ev->provider_cmds);
     mcode_image_list_free(&ev->images);
     free(ev);
 }
@@ -225,6 +246,14 @@ static void steer_payload_free(agent_steer_payload *p) {
 
 static char *dup_or_null(const char *s) {
     return s ? strdup(s) : NULL;
+}
+
+static char *dup_slice(const char *s, size_t len) {
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    if (len > 0) memcpy(out, s, len);
+    out[len] = '\0';
+    return out;
 }
 
 static void push_ev(mcode_agent_run *run, agent_ev *ev) {
@@ -2673,10 +2702,18 @@ static const char *codex_approval_policy(mcode_permission_mode mode) {
 static void codex_append_prompt_inputs(yyjson_mut_doc *doc, yyjson_mut_val *inp,
                                        const char *text,
                                        const char *const *images, int image_count,
-                                       const char *workdir) {
+                                       const char *workdir,
+                                       const char *skill_name, const char *skill_path) {
     char img_paths[MCODE_PROMPT_IMAGE_MAX][MCODE_PATH_MAX];
     int img_count = collect_prompt_local_images(text, images, image_count, workdir,
                                                 img_paths, MCODE_PROMPT_IMAGE_MAX);
+    if (skill_name && skill_name[0] && skill_path && skill_path[0]) {
+        yyjson_mut_val *sk = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, sk, "type", "skill");
+        yyjson_mut_obj_add_strcpy(doc, sk, "name", skill_name);
+        yyjson_mut_obj_add_strcpy(doc, sk, "path", skill_path);
+        yyjson_mut_arr_append(inp, sk);
+    }
     for (int i = 0; i < img_count; ++i) {
         yyjson_mut_val *im = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_str(doc, im, "type", "localImage");
@@ -2724,6 +2761,60 @@ static void codex_rpc_send_thread_open(mcode_agent_run *run, bool resume, int rp
     yyjson_mut_doc_free(doc);
 }
 
+static bool is_git_sha_token(const char *s, size_t len) {
+    if (!s || len < 7 || len > 40) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isxdigit(c)) return false;
+    }
+    return true;
+}
+
+static yyjson_mut_val *build_codex_review_target(yyjson_mut_doc *doc, const char *raw_arg) {
+    yyjson_mut_val *target = yyjson_mut_obj(doc);
+    const char *s = raw_arg ? raw_arg : "";
+    while (*s && isspace((unsigned char)*s)) ++s;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) --len;
+    if (len == 0) {
+        yyjson_mut_obj_add_str(doc, target, "type", "uncommittedChanges");
+        return target;
+    }
+
+    const char *val = NULL;
+    size_t vlen = 0;
+    if ((len > 5 && ag_starts_with_icase(s, "base ") ) ||
+        (len > 7 && ag_starts_with_icase(s, "branch "))) {
+        val = strchr(s, ' ');
+        while (val && *val && isspace((unsigned char)*val)) ++val;
+        vlen = val ? (size_t)((s + len) - val) : 0;
+        if (vlen > 0) {
+            yyjson_mut_obj_add_str(doc, target, "type", "baseBranch");
+            yyjson_mut_obj_add_strncpy(doc, target, "branch", val, vlen);
+            return target;
+        }
+    }
+    if (len > 7 && ag_starts_with_icase(s, "commit ")) {
+        val = s + 7;
+        while (val < s + len && isspace((unsigned char)*val)) ++val;
+        vlen = (size_t)((s + len) - val);
+        if (vlen > 0) {
+            yyjson_mut_obj_add_str(doc, target, "type", "commit");
+            yyjson_mut_obj_add_strncpy(doc, target, "sha", val, vlen);
+            return target;
+        }
+    }
+    if (is_git_sha_token(s, len)) {
+        yyjson_mut_obj_add_str(doc, target, "type", "commit");
+        yyjson_mut_obj_add_strncpy(doc, target, "sha", s, len);
+        return target;
+    }
+
+    yyjson_mut_obj_add_str(doc, target, "type", "custom");
+    yyjson_mut_obj_add_strncpy(doc, target, "instructions", s, len);
+    return target;
+}
+
 static void codex_rpc_send_turn_start(mcode_agent_run *run) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) return;
@@ -2731,53 +2822,95 @@ static void codex_rpc_send_turn_start(mcode_agent_run *run) {
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
     yyjson_mut_obj_add_int(doc, root, "id", 3);
-    yyjson_mut_obj_add_str(doc, root, "method", "turn/start");
     yyjson_mut_val *params = yyjson_mut_obj(doc);
-    yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->active_session_id);
-    yyjson_mut_val *inp = yyjson_mut_arr(doc);
-    codex_append_prompt_inputs(doc, inp, run->init_prompt ? run->init_prompt : "",
-                               (const char *const *)run->init_images.items,
-                               run->init_images.count, run->init_cwd);
-    yyjson_mut_obj_add_val(doc, params, "input", inp);
-    if (run->init_cwd[0]) {
-        yyjson_mut_obj_add_strcpy(doc, params, "cwd", run->init_cwd);
-    }
-    yyjson_mut_obj_add_str(doc, params, "approvalPolicy", codex_approval_policy(run->init_perm_mode));
-    if (run->init_perm_mode == MCODE_PERM_FULL_ACCESS) {
-        yyjson_mut_val *sp = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, sp, "type", "dangerFullAccess");
-        yyjson_mut_obj_add_val(doc, params, "sandboxPolicy", sp);
-    } else if (run->init_perm_mode == MCODE_PERM_PLAN) {
-        yyjson_mut_val *sp = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, sp, "type", "readOnly");
-        yyjson_mut_obj_add_val(doc, params, "sandboxPolicy", sp);
-    }
-    if (run->init_model[0]) {
-        yyjson_mut_obj_add_strcpy(doc, params, "model", run->init_model);
-    }
-    if (run->init_effort[0]) {
-        yyjson_mut_obj_add_strcpy(doc, params, "effort", run->init_effort);
-    }
-    const char *cm_model = run->init_model[0] ? run->init_model : run->resolved_model;
-    if (cm_model && cm_model[0]) {
-        yyjson_mut_val *cm = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, cm, "mode",
-                               run->init_perm_mode == MCODE_PERM_PLAN ? "plan" : "default");
-        yyjson_mut_val *cset = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, cset, "model", cm_model);
-        if (run->init_effort[0]) {
-            yyjson_mut_obj_add_strcpy(doc, cset, "reasoning_effort", run->init_effort);
-        } else {
-            yyjson_mut_obj_add_null(doc, cset, "reasoning_effort");
+
+    if (run->codex_action == CODEX_ACT_REVIEW) {
+        yyjson_mut_obj_add_str(doc, root, "method", "review/start");
+        yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->active_session_id);
+        yyjson_mut_obj_add_str(doc, params, "delivery", "inline");
+        yyjson_mut_obj_add_val(doc, params, "target",
+                               build_codex_review_target(doc, run->codex_action_arg));
+        emit_simple(run, EV_STATUS, "Starting code review...");
+    } else if (run->codex_action == CODEX_ACT_COMPACT) {
+        yyjson_mut_obj_add_str(doc, root, "method", "thread/compact/start");
+        yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->active_session_id);
+        emit_simple(run, EV_STATUS, "Compacting context...");
+    } else if (run->codex_action == CODEX_ACT_GOAL_GET) {
+        yyjson_mut_obj_add_str(doc, root, "method", "thread/goal/get");
+        yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->active_session_id);
+        emit_simple(run, EV_STATUS, "Checking thread goal...");
+    } else if (run->codex_action == CODEX_ACT_GOAL_SET) {
+        yyjson_mut_obj_add_str(doc, root, "method", "thread/goal/set");
+        yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->active_session_id);
+        yyjson_mut_obj_add_strcpy(doc, params, "objective",
+                                  run->codex_action_arg ? run->codex_action_arg : "");
+        yyjson_mut_obj_add_str(doc, params, "status", "active");
+        yyjson_mut_obj_add_str(doc, params, "origin", "user");
+        emit_simple(run, EV_STATUS, "Updating thread goal...");
+    } else if (run->codex_action == CODEX_ACT_GOAL_CLEAR) {
+        yyjson_mut_obj_add_str(doc, root, "method", "thread/goal/clear");
+        yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->active_session_id);
+        yyjson_mut_obj_add_str(doc, params, "origin", "user");
+        emit_simple(run, EV_STATUS, "Clearing thread goal...");
+    } else if (run->codex_action == CODEX_ACT_SHELL) {
+        yyjson_mut_obj_add_str(doc, root, "method", "thread/shellCommand");
+        yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->active_session_id);
+        yyjson_mut_obj_add_strcpy(doc, params, "command",
+                                  run->codex_action_arg ? run->codex_action_arg : "");
+        emit_simple(run, EV_STATUS, "Running shell command...");
+    } else if (run->codex_action == CODEX_ACT_MCP_LIST) {
+        yyjson_mut_obj_add_str(doc, root, "method", "mcpServerStatus/list");
+        yyjson_mut_obj_add_str(doc, params, "detail", "toolsAndAuthOnly");
+        emit_simple(run, EV_STATUS, "Listing MCP servers...");
+    } else {
+        yyjson_mut_obj_add_str(doc, root, "method", "turn/start");
+        yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->active_session_id);
+        yyjson_mut_val *inp = yyjson_mut_arr(doc);
+        codex_append_prompt_inputs(doc, inp, run->init_prompt ? run->init_prompt : "",
+                                   (const char *const *)run->init_images.items,
+                                   run->init_images.count, run->init_cwd,
+                                   run->init_skill_name, run->init_skill_path);
+        yyjson_mut_obj_add_val(doc, params, "input", inp);
+        if (run->init_cwd[0]) {
+            yyjson_mut_obj_add_strcpy(doc, params, "cwd", run->init_cwd);
         }
-        yyjson_mut_obj_add_null(doc, cset, "developer_instructions");
-        yyjson_mut_obj_add_val(doc, cm, "settings", cset);
-        yyjson_mut_obj_add_val(doc, params, "collaborationMode", cm);
-    }
-    if (run->init_speed == MCODE_SPEED_FAST) {
-        yyjson_mut_obj_add_str(doc, params, "serviceTier", "fast");
-    } else if (run->init_speed == MCODE_SPEED_STANDARD) {
-        yyjson_mut_obj_add_str(doc, params, "serviceTier", "default");
+        yyjson_mut_obj_add_str(doc, params, "approvalPolicy", codex_approval_policy(run->init_perm_mode));
+        if (run->init_perm_mode == MCODE_PERM_FULL_ACCESS) {
+            yyjson_mut_val *sp = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, sp, "type", "dangerFullAccess");
+            yyjson_mut_obj_add_val(doc, params, "sandboxPolicy", sp);
+        } else if (run->init_perm_mode == MCODE_PERM_PLAN) {
+            yyjson_mut_val *sp = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, sp, "type", "readOnly");
+            yyjson_mut_obj_add_val(doc, params, "sandboxPolicy", sp);
+        }
+        if (run->init_model[0]) {
+            yyjson_mut_obj_add_strcpy(doc, params, "model", run->init_model);
+        }
+        if (run->init_effort[0]) {
+            yyjson_mut_obj_add_strcpy(doc, params, "effort", run->init_effort);
+        }
+        const char *cm_model = run->init_model[0] ? run->init_model : run->resolved_model;
+        if (cm_model && cm_model[0]) {
+            yyjson_mut_val *cm = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, cm, "mode",
+                                   run->init_perm_mode == MCODE_PERM_PLAN ? "plan" : "default");
+            yyjson_mut_val *cset = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, cset, "model", cm_model);
+            if (run->init_effort[0]) {
+                yyjson_mut_obj_add_strcpy(doc, cset, "reasoning_effort", run->init_effort);
+            } else {
+                yyjson_mut_obj_add_null(doc, cset, "reasoning_effort");
+            }
+            yyjson_mut_obj_add_null(doc, cset, "developer_instructions");
+            yyjson_mut_obj_add_val(doc, cm, "settings", cset);
+            yyjson_mut_obj_add_val(doc, params, "collaborationMode", cm);
+        }
+        if (run->init_speed == MCODE_SPEED_FAST) {
+            yyjson_mut_obj_add_str(doc, params, "serviceTier", "fast");
+        } else if (run->init_speed == MCODE_SPEED_STANDARD) {
+            yyjson_mut_obj_add_str(doc, params, "serviceTier", "default");
+        }
     }
     yyjson_mut_obj_add_val(doc, root, "params", params);
     mcode_mutex_lock(&run->mu);
@@ -2789,7 +2922,8 @@ static void codex_rpc_send_turn_start(mcode_agent_run *run) {
 
 static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_id,
                                       const char *turn_id, const char *message,
-                                      const char *const *images, int image_count) {
+                                      const char *const *images, int image_count,
+                                      const char *skill_name, const char *skill_path) {
     bool has_text = (message && message[0]);
     bool has_imgs = (images && image_count > 0);
     if (!run || !run->proc || !session_id || !session_id[0] ||
@@ -2807,7 +2941,16 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
         if (copy) {
             int idx = run->inflight_steer_count++;
             run->inflight_steer_ids[idx] = rpc_id;
+            memset(&run->inflight_steers[idx], 0, sizeof run->inflight_steers[idx]);
             run->inflight_steers[idx].text = copy;
+            if (skill_name && skill_name[0]) {
+                snprintf(run->inflight_steers[idx].skill_name,
+                         sizeof run->inflight_steers[idx].skill_name, "%s", skill_name);
+            }
+            if (skill_path && skill_path[0]) {
+                snprintf(run->inflight_steers[idx].skill_path,
+                         sizeof run->inflight_steers[idx].skill_path, "%s", skill_path);
+            }
             mcode_image_list_init(&run->inflight_steers[idx].images);
             if (has_imgs) {
                 mcode_image_list_append_from(&run->inflight_steers[idx].images, images, image_count);
@@ -2846,7 +2989,8 @@ static bool codex_rpc_send_turn_steer(mcode_agent_run *run, const char *session_
     yyjson_mut_obj_add_strcpy(doc, params, "threadId", session_id);
     yyjson_mut_obj_add_strcpy(doc, params, "expectedTurnId", turn_id);
     yyjson_mut_val *inp = yyjson_mut_arr(doc);
-    codex_append_prompt_inputs(doc, inp, message ? message : "", images, image_count, run->init_cwd);
+    codex_append_prompt_inputs(doc, inp, message ? message : "", images, image_count, run->init_cwd,
+                               skill_name, skill_path);
     yyjson_mut_obj_add_val(doc, params, "input", inp);
     yyjson_mut_obj_add_val(doc, root, "params", params);
     bool ok = send_json_doc_run(run, doc);
@@ -2921,7 +3065,8 @@ static void codex_rpc_set_active_turn(mcode_agent_run *run, const char *turn_id)
         if ((queued[i].text && queued[i].text[0]) || queued[i].images.count > 0) {
             if (!codex_rpc_send_turn_steer(run, sid, turn_id, queued[i].text,
                                            (const char *const *)queued[i].images.items,
-                                           queued[i].images.count)) {
+                                           queued[i].images.count,
+                                           queued[i].skill_name, queued[i].skill_path)) {
                 emit_steer_rejected(run, queued[i].text, &queued[i].images);
             }
         }
@@ -3034,7 +3179,11 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
                 send_json_doc(run->proc, ndoc);
                 yyjson_mut_doc_free(ndoc);
             }
-            codex_rpc_send_thread_open(run, run->init_session_id[0] != '\0', 2);
+            if (run->codex_action == CODEX_ACT_MCP_LIST) {
+                codex_rpc_send_turn_start(run);
+            } else {
+                codex_rpc_send_thread_open(run, run->init_session_id[0] != '\0', 2);
+            }
             return;
         }
 
@@ -3073,7 +3222,113 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
         if (rid == 3) {
             if (err_v) {
                 const char *emsg = jstr(err_v, "message");
-                emit_simple(run, EV_ERROR, emsg ? emsg : "Codex turn/start failed.");
+                emit_simple(run, EV_ERROR, emsg ? emsg : "Codex request failed.");
+                codex_rpc_finish_turn(run);
+                return;
+            }
+            if (run->codex_action == CODEX_ACT_GOAL_GET) {
+                yyjson_val *goal = yyjson_is_obj(res_v) ? yyjson_obj_get(res_v, "goal") : NULL;
+                const char *obj = yyjson_is_obj(goal) ? jstr(goal, "objective") : NULL;
+                const char *st = yyjson_is_obj(goal) ? jstr(goal, "status") : NULL;
+                if (obj && obj[0]) {
+                    mcode_str msg;
+                    mcode_str_init(&msg);
+                    mcode_str_append_cstr(&msg, "**Thread Goal**");
+                    if (st && st[0]) {
+                        mcode_str_append_cstr(&msg, " (`");
+                        mcode_str_append_cstr(&msg, st);
+                        mcode_str_append_cstr(&msg, "`)");
+                    }
+                    mcode_str_append_cstr(&msg, "\n\n");
+                    mcode_str_append_cstr(&msg, obj);
+                    emit_simple(run, EV_TEXT_DELTA, mcode_str_cstr(&msg));
+                    mcode_str_free(&msg);
+                } else {
+                    emit_simple(run, EV_TEXT_DELTA,
+                                "No goal is set for this thread. Use `/goal <objective>` to set one.");
+                }
+                codex_rpc_finish_turn(run);
+                return;
+            }
+            if (run->codex_action == CODEX_ACT_GOAL_SET) {
+                yyjson_val *goal = yyjson_is_obj(res_v) ? yyjson_obj_get(res_v, "goal") : NULL;
+                const char *obj = yyjson_is_obj(goal) ? jstr(goal, "objective") : NULL;
+                if (!obj || !obj[0]) obj = run->codex_action_arg ? run->codex_action_arg : "";
+                emit_notice_ev(run, "Thread goal updated", CUI_TONE_INFO);
+                mcode_str msg;
+                mcode_str_init(&msg);
+                mcode_str_append_cstr(&msg, "**Thread Goal** (`active`)\n\n");
+                mcode_str_append_cstr(&msg, obj);
+                emit_simple(run, EV_TEXT_DELTA, mcode_str_cstr(&msg));
+                mcode_str_free(&msg);
+                codex_rpc_finish_turn(run);
+                return;
+            }
+            if (run->codex_action == CODEX_ACT_GOAL_CLEAR) {
+                emit_notice_ev(run, "Thread goal cleared", CUI_TONE_NEUTRAL);
+                codex_rpc_finish_turn(run);
+                return;
+            }
+            if (run->codex_action == CODEX_ACT_MCP_LIST) {
+                yyjson_val *data = yyjson_is_obj(res_v) ? yyjson_obj_get(res_v, "data") : NULL;
+                mcode_str out;
+                mcode_str_init(&out);
+                if (!yyjson_is_arr(data) || yyjson_arr_size(data) == 0) {
+                    mcode_str_append_cstr(&out, "No MCP servers configured.");
+                } else {
+                    mcode_str_append_cstr(&out, "### Configured MCP Servers\n\n");
+                    size_t idx, max;
+                    yyjson_val *srv;
+                    yyjson_arr_foreach(data, idx, max, srv) {
+                        if (!yyjson_is_obj(srv)) continue;
+                        const char *name = jstr(srv, "name");
+                        if (!name || !name[0]) continue;
+                        const char *rstat = jstr(srv, "runtimeStatus");
+                        const char *auth = jstr(srv, "authStatus");
+                        const char *terr = jstr(srv, "toolsError");
+                        yyjson_val *tools = yyjson_obj_get(srv, "tools");
+                        size_t ntools = yyjson_is_obj(tools) ? yyjson_obj_size(tools) : 0;
+
+                        mcode_str_append_cstr(&out, "- **");
+                        mcode_str_append_cstr(&out, name);
+                        mcode_str_append_cstr(&out, "**");
+                        if (rstat && rstat[0]) {
+                            mcode_str_append_cstr(&out, " — ");
+                            mcode_str_append_cstr(&out, rstat);
+                        }
+                        if (auth && auth[0] && strcmp(auth, "unsupported") != 0 &&
+                            strcmp(auth, "unknown") != 0) {
+                            mcode_str_append_cstr(&out, " (auth: ");
+                            mcode_str_append_cstr(&out, auth);
+                            mcode_str_append_cstr(&out, ")");
+                        }
+                        char tbuf[48];
+                        snprintf(tbuf, sizeof tbuf, " · %zu %s",
+                                 ntools, ntools == 1 ? "tool" : "tools");
+                        mcode_str_append_cstr(&out, tbuf);
+                        if (terr && terr[0]) {
+                            mcode_str_append_cstr(&out, " · error: ");
+                            mcode_str_append_cstr(&out, terr);
+                        } else if (ntools > 0 && ntools <= 6) {
+                            mcode_str_append_cstr(&out, " (`");
+                            size_t ti, tmax;
+                            yyjson_val *tk, *tv;
+                            bool first = true;
+                            yyjson_obj_foreach(tools, ti, tmax, tk, tv) {
+                                (void)tv;
+                                const char *tname = yyjson_get_str(tk);
+                                if (!tname || !tname[0]) continue;
+                                if (!first) mcode_str_append_cstr(&out, "`, `");
+                                mcode_str_append_cstr(&out, tname);
+                                first = false;
+                            }
+                            mcode_str_append_cstr(&out, "`)");
+                        }
+                        mcode_str_append_cstr(&out, "\n");
+                    }
+                }
+                emit_simple(run, EV_TEXT_DELTA, mcode_str_cstr(&out));
+                mcode_str_free(&out);
                 codex_rpc_finish_turn(run);
                 return;
             }
@@ -3395,7 +3650,10 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
     }
 
     if (strcmp(method, "thread/compacted") == 0) {
-        emit_notice_ev(run, "Context compacted", CUI_TONE_NEUTRAL);
+        if (!run->codex_emitted_compacted) {
+            run->codex_emitted_compacted = true;
+            emit_notice_ev(run, "Context compacted", CUI_TONE_NEUTRAL);
+        }
         return;
     }
 
@@ -3719,7 +3977,8 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
         } else if (strcmp(itype, "contextCompaction") == 0) {
             if (!is_done) {
                 emit_simple(run, EV_STATUS, "Compacting context...");
-            } else {
+            } else if (!run->codex_emitted_compacted) {
+                run->codex_emitted_compacted = true;
                 emit_notice_ev(run, "Context compacted", CUI_TONE_NEUTRAL);
             }
         }
@@ -4151,6 +4410,8 @@ static char *extract_acp_tool_output(yyjson_val *upd) {
     return NULL;
 }
 
+static int parse_agy_commands_val(yyjson_val *cmds_arr, mcode_provider_cmd *out, int max_out);
+
 static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
     const char *method = jstr(root, "method");
     yyjson_val *id_val = yyjson_obj_get(root, "id");
@@ -4413,11 +4674,33 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
         }
     }
 
-    if (strcmp(method, "session/update") != 0 || !run->rpc_prompt_sent) return;
+    if (strcmp(method, "session/update") != 0) return;
     yyjson_val *upd = yyjson_is_obj(params) ? yyjson_obj_get(params, "update") : NULL;
     if (!yyjson_is_obj(upd)) return;
     const char *su = jstr(upd, "sessionUpdate");
     if (!su) return;
+
+    if (strcmp(su, "available_commands_update") == 0) {
+        yyjson_val *arr = yyjson_obj_get(upd, "availableCommands");
+        if (yyjson_is_arr(arr)) {
+            mcode_provider_cmd *parsed = calloc(MCODE_MAX_PROVIDER_COMMANDS, sizeof *parsed);
+            if (parsed) {
+                int cnt = parse_agy_commands_val(arr, parsed, MCODE_MAX_PROVIDER_COMMANDS);
+                agent_ev *ev = calloc(1, sizeof *ev);
+                if (ev) {
+                    ev->kind = EV_PROVIDER_COMMANDS;
+                    ev->provider_cmds = parsed;
+                    ev->int_a = cnt;
+                    push_ev(run, ev);
+                } else {
+                    free(parsed);
+                }
+            }
+        }
+        return;
+    }
+
+    if (!run->rpc_prompt_sent) return;
 
     if (strcmp(su, "agent_message_chunk") == 0) {
         yyjson_val *content = yyjson_obj_get(upd, "content");
@@ -4732,7 +5015,8 @@ static void merge_provider_quota(mcode_provider_quota *dst, const mcode_provider
 }
 
 static void apply_event(mcode_thread *thread, mcode_turn *turn,
-                        mcode_usage_tracker *usage, const agent_ev *ev) {
+                        mcode_usage_tracker *usage, mcode_command_catalog *commands,
+                        const agent_ev *ev) {
     if (!thread || !turn || !ev) return;
 
     switch (ev->kind) {
@@ -4968,6 +5252,12 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
     case EV_RATE_LIMIT:
         if (usage && ev->quota && thread->agent >= 0 && thread->agent < APP_AGENT_COUNT) {
             merge_provider_quota(&usage->quotas[thread->agent], ev->quota);
+        }
+        break;
+    case EV_PROVIDER_COMMANDS:
+        if (commands && thread->agent >= 0 && thread->agent < APP_AGENT_COUNT) {
+            mcode_command_catalog_set(commands, thread->agent, thread->workdir,
+                                      ev->provider_cmds, ev->int_a);
         }
         break;
     case EV_STEER_REJECTED:
@@ -7170,6 +7460,705 @@ void mcode_usage_tracker_free(mcode_usage_tracker *tracker) {
     }
 }
 
+/* ============================================================================
+ * Live Provider Slash Command Catalog
+ * (Claude Code control_request:initialize, Antigravity ACP available_commands_update,
+ *  Codex built-in RPC/mode commands + live app-server skills/list)
+ * ============================================================================ */
+
+enum { MCODE_CMD_LINE_MAX_BYTES = 2 * 1024 * 1024 };
+
+static bool normalize_cmd_name(const char *raw, char *out, size_t cap) {
+    if (!raw || !out || cap < 3) return false;
+    while (*raw && isspace((unsigned char)*raw)) ++raw;
+    if (*raw == '/') ++raw;
+    size_t len = strlen(raw);
+    while (len > 0 && isspace((unsigned char)raw[len - 1])) --len;
+    if (len == 0 || (len >= 2 && raw[0] == '_' && raw[1] == '_') || len + 2 > cap) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c <= 0x20 || c == 0x7F) return false;
+    }
+    out[0] = '/';
+    memcpy(out + 1, raw, len);
+    out[len + 1] = '\0';
+    return true;
+}
+
+static void normalize_cmd_text(const char *raw, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!raw || !raw[0]) return;
+    size_t w = 0;
+    bool in_ws = true;
+    for (const char *p = raw; *p && w + 1 < cap; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!in_ws && w + 1 < cap) { out[w++] = ' '; in_ws = true; }
+        } else {
+            out[w++] = (char)c;
+            in_ws = false;
+        }
+    }
+    while (w > 0 && out[w - 1] == ' ') --w;
+    if (w > 0 && w == cap - 1) {
+        size_t back = w;
+        while (back > 0 && ((unsigned char)out[back - 1] & 0xC0) == 0x80) --back;
+        if (back > 0 && ((unsigned char)out[back - 1] & 0xC0) == 0xC0) {
+            unsigned char lead = (unsigned char)out[back - 1];
+            size_t expect = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : 2;
+            if (w - (back - 1) < expect) w = back - 1;
+        }
+    }
+    out[w] = '\0';
+}
+
+static void cmd_append_unique(mcode_provider_cmd *out, int *count_io, int max_out,
+                              const char *name, const char *desc,
+                              const char *hint, const char *skill_path) {
+    if (*count_io >= max_out) return;
+    char norm[MCODE_CMD_NAME_MAX];
+    if (!normalize_cmd_name(name, norm, sizeof norm)) return;
+    for (int i = 0; i < *count_io; ++i) {
+        if (str_eq_ci_local(out[i].cmd, norm)) return;
+    }
+    mcode_provider_cmd *dst = &out[(*count_io)++];
+    memset(dst, 0, sizeof *dst);
+    snprintf(dst->cmd, sizeof dst->cmd, "%s", norm);
+    normalize_cmd_text(desc, dst->desc, sizeof dst->desc);
+    normalize_cmd_text(hint, dst->arg_hint, sizeof dst->arg_hint);
+    if (skill_path && skill_path[0]) snprintf(dst->skill_path, sizeof dst->skill_path, "%s", skill_path);
+}
+
+static int parse_claude_commands_val(yyjson_val *root, mcode_provider_cmd *out, int max_out) {
+    if (!root || !out || max_out <= 0) return 0;
+    yyjson_val *arr = yyjson_is_arr(root) ? root : yyjson_obj_get(root, "commands");
+    if (!yyjson_is_arr(arr) && yyjson_is_obj(root)) {
+        yyjson_val *resp = yyjson_obj_get(root, "response");
+        if (yyjson_is_obj(resp)) {
+            arr = yyjson_obj_get(resp, "commands");
+            if (!yyjson_is_arr(arr)) {
+                yyjson_val *inner = yyjson_obj_get(resp, "response");
+                if (yyjson_is_obj(inner)) arr = yyjson_obj_get(inner, "commands");
+            }
+        }
+    }
+    if (!yyjson_is_arr(arr)) return 0;
+    int count = 0;
+    size_t idx, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(arr, idx, max, item) {
+        if (!yyjson_is_obj(item)) continue;
+        const char *hint = jstr(item, "argumentHint");
+        if (!hint || !hint[0]) hint = jstr(item, "argument_hint");
+        cmd_append_unique(out, &count, max_out, jstr(item, "name"), jstr(item, "description"), hint, NULL);
+    }
+    return count;
+}
+
+static void append_codex_skills_arr(yyjson_val *skills, mcode_provider_cmd *out,
+                                    int *count_io, int max_out) {
+    if (!yyjson_is_arr(skills)) return;
+    size_t si, smax;
+    yyjson_val *sk;
+    yyjson_arr_foreach(skills, si, smax, sk) {
+        if (*count_io >= max_out || !yyjson_is_obj(sk)) continue;
+        yyjson_val *en = yyjson_obj_get(sk, "enabled");
+        if (yyjson_is_bool(en) && !yyjson_get_bool(en)) continue;
+        yyjson_val *iface = yyjson_obj_get(sk, "interface");
+        const char *desc = yyjson_is_obj(iface) ? jstr(iface, "shortDescription") : NULL;
+        if (!desc || !desc[0]) desc = jstr(sk, "shortDescription");
+        if (!desc || !desc[0]) desc = jstr(sk, "description");
+        cmd_append_unique(out, count_io, max_out, jstr(sk, "name"), desc, NULL, jstr(sk, "path"));
+    }
+}
+
+static int append_codex_skills_val(yyjson_val *root, mcode_provider_cmd *out,
+                                   int *count_io, int max_out) {
+    if (!root || !out || !count_io || max_out <= 0) return 0;
+    int start_cnt = *count_io;
+    if (yyjson_is_arr(root)) {
+        append_codex_skills_arr(root, out, count_io, max_out);
+    } else if (yyjson_is_obj(root)) {
+        yyjson_val *res = yyjson_obj_get(root, "result");
+        yyjson_val *obj = yyjson_is_obj(res) ? res : root;
+        yyjson_val *data_arr = yyjson_obj_get(obj, "data");
+        if (yyjson_is_arr(data_arr)) {
+            size_t di, dmax;
+            yyjson_val *entry;
+            yyjson_arr_foreach(data_arr, di, dmax, entry) {
+                if (yyjson_is_obj(entry)) {
+                    append_codex_skills_arr(yyjson_obj_get(entry, "skills"), out, count_io, max_out);
+                }
+            }
+        } else {
+            append_codex_skills_arr(yyjson_obj_get(obj, "skills"), out, count_io, max_out);
+        }
+    }
+    return *count_io - start_cnt;
+}
+
+static int parse_codex_skills_val(yyjson_val *root, mcode_provider_cmd *out, int max_out) {
+    int count = 0;
+    (void)append_codex_skills_val(root, out, &count, max_out);
+    return count;
+}
+
+/* Codex app-server has no slash-command list RPC (only skills/list); expose its native
+ * RPC and mode commands alongside dynamically fetched skills. */
+int mcode_agent_codex_builtin_commands(mcode_provider_cmd *out, int max_out) {
+    static const struct { const char *cmd, *desc, *arg_hint; } k_codex_builtins[] = {
+        { "/review",  "Review current changes and find issues",               "[branch|commit|prompt]" },
+        { "/compact", "Summarize conversation to free up context",            "" },
+        { "/plan",    "Switch to Plan mode",                                  "[prompt]" },
+        { "/goal",    "Set or view the goal for a long-running task",         "[objective|clear]" },
+        { "/fast",    "Toggle Fast mode",                                     "[on|off]" },
+        { "/init",    "Create an AGENTS.md file with instructions for Codex", "" },
+        { "/mcp",     "List configured MCP servers and tools",                "" },
+        { "/shell",   "Run a shell command in the thread environment",        "<command>" },
+    };
+    int total = (int)(sizeof k_codex_builtins / sizeof k_codex_builtins[0]);
+    if (!out || max_out <= 0) return total;
+    int n = total < max_out ? total : max_out;
+    for (int i = 0; i < n; ++i) {
+        memset(&out[i], 0, sizeof out[i]);
+        snprintf(out[i].cmd, sizeof out[i].cmd, "%s", k_codex_builtins[i].cmd);
+        snprintf(out[i].desc, sizeof out[i].desc, "%s", k_codex_builtins[i].desc);
+        snprintf(out[i].arg_hint, sizeof out[i].arg_hint, "%s", k_codex_builtins[i].arg_hint);
+    }
+    return n;
+}
+
+static bool split_leading_slash_cmd(const char *src, char *cmd_out, size_t cmd_cap,
+                                    const char **args_out) {
+    if (cmd_out && cmd_cap) cmd_out[0] = '\0';
+    if (args_out) *args_out = "";
+    if (!src) return false;
+    const char *p = src;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p != '/') return false;
+    size_t tlen = 0;
+    while (p[tlen] && !isspace((unsigned char)p[tlen])) {
+        if (tlen + 1 >= cmd_cap) return false;
+        ++tlen;
+    }
+    if (tlen <= 1) return false;
+    if (cmd_out && cmd_cap) { memcpy(cmd_out, p, tlen); cmd_out[tlen] = '\0'; }
+    if (args_out) {
+        const char *r = p + tlen;
+        while (*r == ' ' || *r == '\t') ++r;
+        *args_out = r;
+    }
+    return true;
+}
+
+bool mcode_agent_is_codex_rpc_command(const char *prompt) {
+    char cmd[MCODE_CMD_NAME_MAX];
+    if (!split_leading_slash_cmd(prompt, cmd, sizeof cmd, NULL)) return false;
+    return str_eq_ci_local(cmd, "/review") || str_eq_ci_local(cmd, "/compact") ||
+           str_eq_ci_local(cmd, "/goal") || str_eq_ci_local(cmd, "/shell") ||
+           str_eq_ci_local(cmd, "/mcp");
+}
+
+static int parse_agy_commands_val(yyjson_val *root, mcode_provider_cmd *out, int max_out) {
+    if (!root || !out || max_out <= 0) return 0;
+    yyjson_val *arr = yyjson_is_arr(root) ? root : NULL;
+    if (!arr && yyjson_is_obj(root)) {
+        arr = yyjson_obj_get(root, "availableCommands");
+        if (!yyjson_is_arr(arr)) arr = yyjson_obj_get(root, "available_commands");
+        if (!yyjson_is_arr(arr)) {
+            yyjson_val *params = yyjson_obj_get(root, "params");
+            yyjson_val *upd = yyjson_is_obj(params) ? yyjson_obj_get(params, "update") : yyjson_obj_get(root, "update");
+            if (yyjson_is_obj(upd)) {
+                arr = yyjson_obj_get(upd, "availableCommands");
+                if (!yyjson_is_arr(arr)) arr = yyjson_obj_get(upd, "available_commands");
+            }
+        }
+    }
+    if (!yyjson_is_arr(arr)) return 0;
+    int count = 0;
+    size_t idx, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(arr, idx, max, item) {
+        if (!yyjson_is_obj(item)) continue;
+        yyjson_val *inp = yyjson_obj_get(item, "input");
+        cmd_append_unique(out, &count, max_out, jstr(item, "name"), jstr(item, "description"),
+                          yyjson_is_obj(inp) ? jstr(inp, "hint") : NULL, NULL);
+    }
+    return count;
+}
+
+int mcode_agent_parse_claude_commands_json(const char *json, size_t len, mcode_provider_cmd *out, int max_out) {
+    if (!json || len == 0 || !out || max_out <= 0) return 0;
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return 0;
+    int n = parse_claude_commands_val(yyjson_doc_get_root(doc), out, max_out);
+    yyjson_doc_free(doc);
+    return n;
+}
+
+int mcode_agent_parse_codex_skills_json(const char *json, size_t len, mcode_provider_cmd *out, int max_out) {
+    if (!json || len == 0 || !out || max_out <= 0) return 0;
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return 0;
+    int n = parse_codex_skills_val(yyjson_doc_get_root(doc), out, max_out);
+    yyjson_doc_free(doc);
+    return n;
+}
+
+int mcode_agent_parse_agy_commands_json(const char *json, size_t len, mcode_provider_cmd *out, int max_out) {
+    if (!json || len == 0 || !out || max_out <= 0) return 0;
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return 0;
+    int n = parse_agy_commands_val(yyjson_doc_get_root(doc), out, max_out);
+    yyjson_doc_free(doc);
+    return n;
+}
+
+struct mcode_cmd_fetch {
+    app_agent_kind agent;
+    mcode_proc *proc;
+    mcode_mutex mu;
+    mcode_str out_line;
+    char cwd[MCODE_PATH_MAX];
+    char agy_session_id[MCODE_SESSION_MAX];
+    double started_mono;
+    double agy_session_opened_at;
+    bool sent_stage2, got_commands, timed_out, finished;
+    mcode_provider_cmd *cmds;
+    int cmd_count;
+};
+
+static void cmd_fetch_send_rpc(mcode_proc *proc, int id, const char *method,
+                               const char *k1, const char *v1, bool v1_is_arr) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+    yyjson_mut_obj_add_int(doc, root, "id", id);
+    yyjson_mut_obj_add_str(doc, root, "method", method);
+    yyjson_mut_val *params = yyjson_mut_obj(doc);
+    if (k1 && v1 && v1[0]) {
+        if (v1_is_arr) {
+            yyjson_mut_val *arr = yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_strcpy(doc, arr, v1);
+            yyjson_mut_obj_add_val(doc, params, k1, arr);
+        } else {
+            yyjson_mut_obj_add_strcpy(doc, params, k1, v1);
+        }
+    }
+    if (strcmp(method, "skills/list") == 0) {
+        yyjson_mut_obj_add_bool(doc, params, "forceReload", false);
+    } else if (strcmp(method, "session/new") == 0) {
+        yyjson_mut_obj_add_val(doc, params, "mcpServers", yyjson_mut_arr(doc));
+    }
+    yyjson_mut_obj_add_val(doc, root, "params", params);
+    send_json_doc(proc, doc);
+    yyjson_mut_doc_free(doc);
+}
+
+static void cmd_fetch_store_locked(mcode_cmd_fetch *f, mcode_provider_cmd *parsed, int cnt) {
+    free(f->cmds);
+    f->cmds = parsed;
+    f->cmd_count = cnt;
+    f->got_commands = (parsed != NULL);
+}
+
+static void cmd_fetch_handle_line(mcode_cmd_fetch *f, const char *line) {
+    if (!f || !line) return;
+    while (*line && isspace((unsigned char)*line)) ++line;
+    if (*line != '{') return;
+    yyjson_doc *doc = yyjson_read(line, strlen(line), 0);
+    if (!doc) return;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) { yyjson_doc_free(doc); return; }
+
+    bool should_stage2 = false, should_stop = false;
+    char close_sid[MCODE_SESSION_MAX] = "";
+
+    if (f->agent == APP_AGENT_CLAUDE) {
+        const char *type = jstr(root, "type");
+        if (type && strcmp(type, "control_response") == 0) {
+            yyjson_val *resp = yyjson_obj_get(root, "response");
+            const char *rid = yyjson_is_obj(resp) ? jstr(resp, "request_id") : NULL;
+            if (!rid || strcmp(rid, "mcode_cmds") == 0) {
+                const char *sub = yyjson_is_obj(resp) ? jstr(resp, "subtype") : NULL;
+                if (!sub || strcmp(sub, "error") != 0) {
+                    mcode_provider_cmd *parsed = calloc(MCODE_MAX_PROVIDER_COMMANDS, sizeof *parsed);
+                    int cnt = parsed ? parse_claude_commands_val(root, parsed, MCODE_MAX_PROVIDER_COMMANDS) : 0;
+                    mcode_mutex_lock(&f->mu);
+                    cmd_fetch_store_locked(f, parsed, cnt);
+                    mcode_mutex_unlock(&f->mu);
+                }
+                should_stop = true;
+            }
+        }
+    } else if (f->agent == APP_AGENT_CODEX) {
+        yyjson_val *id_v = yyjson_obj_get(root, "id");
+        if (yyjson_is_int(id_v)) {
+            int64_t rid = yyjson_get_sint(id_v);
+            yyjson_val *err_v = yyjson_obj_get(root, "error");
+            if (rid == 1) {
+                if (err_v) {
+                    should_stop = true;
+                } else {
+                    mcode_mutex_lock(&f->mu);
+                    if (!f->sent_stage2) { f->sent_stage2 = true; should_stage2 = true; }
+                    mcode_mutex_unlock(&f->mu);
+                }
+            } else if (rid == 2) {
+                mcode_provider_cmd *parsed = calloc(MCODE_MAX_PROVIDER_COMMANDS, sizeof *parsed);
+                int cnt = parsed ? mcode_agent_codex_builtin_commands(parsed, MCODE_MAX_PROVIDER_COMMANDS) : 0;
+                if (parsed && !err_v) {
+                    (void)append_codex_skills_val(root, parsed, &cnt, MCODE_MAX_PROVIDER_COMMANDS);
+                }
+                mcode_mutex_lock(&f->mu);
+                cmd_fetch_store_locked(f, parsed, cnt);
+                mcode_mutex_unlock(&f->mu);
+                should_stop = true;
+            }
+        }
+    } else if (f->agent == APP_AGENT_AGY) {
+        const char *method = jstr(root, "method");
+        yyjson_val *id_v = yyjson_obj_get(root, "id");
+        if (!method && yyjson_is_int(id_v)) {
+            int64_t rid = yyjson_get_sint(id_v);
+            yyjson_val *err_v = yyjson_obj_get(root, "error");
+            yyjson_val *res_v = yyjson_obj_get(root, "result");
+            if (rid == 1) {
+                if (err_v) {
+                    should_stop = true;
+                } else {
+                    mcode_mutex_lock(&f->mu);
+                    if (!f->sent_stage2) { f->sent_stage2 = true; should_stage2 = true; }
+                    mcode_mutex_unlock(&f->mu);
+                }
+            } else if (rid == 2) {
+                if (err_v) {
+                    should_stop = true;
+                } else {
+                    const char *sid = yyjson_is_obj(res_v) ? jstr(res_v, "sessionId") : NULL;
+                    mcode_mutex_lock(&f->mu);
+                    if (sid && sid[0]) snprintf(f->agy_session_id, sizeof f->agy_session_id, "%s", sid);
+                    f->agy_session_opened_at = mcode_now_mono();
+                    if (f->got_commands) {
+                        snprintf(close_sid, sizeof close_sid, "%s", f->agy_session_id);
+                        should_stop = true;
+                    }
+                    mcode_mutex_unlock(&f->mu);
+                }
+            }
+        } else if (method && strcmp(method, "session/update") == 0) {
+            yyjson_val *params = yyjson_obj_get(root, "params");
+            yyjson_val *upd = yyjson_is_obj(params) ? yyjson_obj_get(params, "update") : NULL;
+            const char *su = yyjson_is_obj(upd) ? jstr(upd, "sessionUpdate") : NULL;
+            if (su && strcmp(su, "available_commands_update") == 0) {
+                mcode_provider_cmd *parsed = calloc(MCODE_MAX_PROVIDER_COMMANDS, sizeof *parsed);
+                int cnt = parsed ? parse_agy_commands_val(upd, parsed, MCODE_MAX_PROVIDER_COMMANDS) : 0;
+                const char *sid = yyjson_is_obj(params) ? jstr(params, "sessionId") : NULL;
+                mcode_mutex_lock(&f->mu);
+                cmd_fetch_store_locked(f, parsed, cnt);
+                if (sid && sid[0] && !f->agy_session_id[0]) {
+                    snprintf(f->agy_session_id, sizeof f->agy_session_id, "%s", sid);
+                }
+                snprintf(close_sid, sizeof close_sid, "%s", f->agy_session_id);
+                mcode_mutex_unlock(&f->mu);
+                should_stop = true;
+            }
+        }
+    }
+
+    yyjson_doc_free(doc);
+
+    if (should_stage2 && f->proc) {
+        if (f->agent == APP_AGENT_CODEX) {
+            static const char k_inited[] = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n";
+            mcode_proc_write(f->proc, k_inited, sizeof k_inited - 1);
+            cmd_fetch_send_rpc(f->proc, 2, "skills/list", "cwds", f->cwd, true);
+        } else if (f->agent == APP_AGENT_AGY) {
+            cmd_fetch_send_rpc(f->proc, 2, "session/new", "cwd", f->cwd[0] ? f->cwd : ".", false);
+        }
+    } else if (should_stop && f->proc) {
+        if (f->agent == APP_AGENT_AGY && close_sid[0]) {
+            cmd_fetch_send_rpc(f->proc, 3, "session/close", "sessionId", close_sid, false);
+        }
+        mcode_proc_close_stdin(f->proc);
+        mcode_proc_stop(f->proc);
+    }
+}
+
+static void on_cmd_fetch_bytes(const char *data, size_t len, bool is_stderr, void *user) {
+    if (is_stderr) return;
+    mcode_cmd_fetch *f = (mcode_cmd_fetch *)user;
+    for (size_t i = 0; i < len; ++i) {
+        if (data[i] == '\n') {
+            cmd_fetch_handle_line(f, mcode_str_cstr(&f->out_line));
+            mcode_str_clear(&f->out_line);
+        } else if (f->out_line.len < MCODE_CMD_LINE_MAX_BYTES) {
+            mcode_str_append(&f->out_line, &data[i], 1);
+        }
+    }
+}
+
+static void on_cmd_fetch_exit(int exit_code, bool killed, void *user) {
+    (void)exit_code;
+    (void)killed;
+    mcode_cmd_fetch *f = (mcode_cmd_fetch *)user;
+    if (f->out_line.len > 0) {
+        cmd_fetch_handle_line(f, mcode_str_cstr(&f->out_line));
+        mcode_str_clear(&f->out_line);
+    }
+    mcode_mutex_lock(&f->mu);
+    f->finished = true;
+    mcode_mutex_unlock(&f->mu);
+}
+
+static void cmd_fetch_destroy(mcode_cmd_fetch *f) {
+    if (!f) return;
+    if (f->proc) mcode_proc_destroy(f->proc);
+    mcode_str_free(&f->out_line);
+    free(f->cmds);
+    mcode_mutex_destroy(&f->mu);
+    free(f);
+}
+
+static bool launch_cmd_fetch_now(mcode_command_catalog *cat, const mcode_cli_status *clis,
+                                 app_agent_kind agent, const char *cwd) {
+    if (!cat || !clis || agent < 0 || agent >= APP_AGENT_COUNT) return false;
+    if (!clis->available[agent] || !clis->resolved_path[agent][0]) return false;
+    if (cat->fetch[agent]) return true;
+
+    mcode_cmd_fetch *f = calloc(1, sizeof *f);
+    if (!f) return false;
+    f->agent = agent;
+    f->started_mono = mcode_now_mono();
+    if (cwd && cwd[0]) mcode_normalize_path(f->cwd, sizeof f->cwd, cwd);
+    mcode_mutex_init(&f->mu);
+    mcode_str_init(&f->out_line);
+
+    const char *argv[8];
+    int n = 0;
+    argv[n++] = clis->resolved_path[agent];
+    if (agent == APP_AGENT_CLAUDE) {
+        argv[n++] = "--output-format"; argv[n++] = "stream-json";
+        argv[n++] = "--input-format";  argv[n++] = "stream-json";
+        argv[n++] = "--verbose";
+    } else if (agent == APP_AGENT_CODEX) {
+        argv[n++] = "app-server"; argv[n++] = "--listen"; argv[n++] = "stdio://";
+    } else {
+        argv[n++] = "acp"; argv[n++] = "--stdio";
+    }
+    argv[n] = NULL;
+
+    f->proc = mcode_proc_spawn(&(mcode_proc_desc){
+        .argv = argv, .cwd = f->cwd[0] ? f->cwd : NULL,
+        .merge_stderr = false, .open_stdin = true,
+        .on_bytes = on_cmd_fetch_bytes, .on_exit = on_cmd_fetch_exit, .user = f,
+    });
+    if (!f->proc) {
+        cmd_fetch_destroy(f);
+        cat->retry_after[agent] = mcode_now_mono() + 10.0;
+        return false;
+    }
+
+    static const char *const k_init_frames[APP_AGENT_COUNT] = {
+        "{\"type\":\"control_request\",\"request_id\":\"mcode_cmds\",\"request\":{\"subtype\":\"initialize\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"mcode\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"mcode\",\"version\":\"0.1.0\"}}}\n",
+    };
+    if (agent == APP_AGENT_AGY) agy_note_immediate_launch(mcode_now_mono());
+    mcode_proc_write(f->proc, k_init_frames[agent], strlen(k_init_frames[agent]));
+
+    cat->fetch[agent] = f;
+    cat->loading[agent] = true;
+    return true;
+}
+
+void mcode_command_catalog_init(mcode_command_catalog *cat) {
+    if (cat) memset(cat, 0, sizeof *cat);
+}
+
+void mcode_command_catalog_invalidate(mcode_command_catalog *cat, app_agent_kind agent) {
+    if (!cat) return;
+    int lo = (agent >= 0 && agent < APP_AGENT_COUNT) ? (int)agent : 0;
+    int hi = (agent >= 0 && agent < APP_AGENT_COUNT) ? (int)agent + 1 : (int)APP_AGENT_COUNT;
+    for (int i = lo; i < hi; ++i) {
+        cat->loaded[i] = false;
+        cat->retry_after[i] = 0.0;
+    }
+}
+
+void mcode_command_catalog_set(mcode_command_catalog *cat, app_agent_kind agent,
+                               const char *workdir,
+                               const mcode_provider_cmd *cmds, int count) {
+    if (!cat || agent < 0 || agent >= APP_AGENT_COUNT) return;
+    if (count < 0) count = 0;
+    if (count > MCODE_MAX_PROVIDER_COMMANDS) count = MCODE_MAX_PROVIDER_COMMANDS;
+    mcode_provider_cmd *copy = NULL;
+    if (count > 0 && cmds) {
+        copy = malloc((size_t)count * sizeof *copy);
+        if (!copy) return;
+        memcpy(copy, cmds, (size_t)count * sizeof *copy);
+    }
+    free(cat->items[agent]);
+    cat->items[agent] = copy;
+    cat->count[agent] = copy ? count : 0;
+    if (workdir && workdir[0]) mcode_normalize_path(cat->workdir[agent], sizeof cat->workdir[agent], workdir);
+    else cat->workdir[agent][0] = '\0';
+    cat->loaded[agent] = true;
+    cat->retry_after[agent] = 0.0;
+}
+
+void mcode_command_catalog_refresh(mcode_command_catalog *cat, const mcode_cli_status *clis,
+                                   app_agent_kind agent, const char *workdir) {
+    if (!cat || !clis || agent < 0 || agent >= APP_AGENT_COUNT) return;
+    if (!clis->available[agent] || !clis->resolved_path[agent][0]) return;
+
+    char norm_wd[MCODE_PATH_MAX] = "";
+    if (workdir && workdir[0]) mcode_normalize_path(norm_wd, sizeof norm_wd, workdir);
+
+    if (cat->fetch[agent]) {
+        if (strcmp(cat->fetch[agent]->cwd, norm_wd) == 0) return;
+        if (cat->fetch[agent]->proc) mcode_proc_kill(cat->fetch[agent]->proc);
+        cmd_fetch_destroy(cat->fetch[agent]);
+        cat->fetch[agent] = NULL;
+    }
+    if (strcmp(cat->workdir[agent], norm_wd) != 0) {
+        free(cat->items[agent]);
+        cat->items[agent] = NULL;
+        cat->count[agent] = 0;
+        snprintf(cat->workdir[agent], sizeof cat->workdir[agent], "%s", norm_wd);
+        cat->loaded[agent] = false;
+    }
+
+    cat->retry_after[agent] = 0.0;
+    if (agent == APP_AGENT_AGY) {
+        double now = mcode_now_mono();
+        double slot = agy_reserve_launch_slot(now);
+        if (slot > now + 0.001) {
+            cat->launch_pending[agent] = true;
+            cat->launch_after_mono[agent] = slot;
+            snprintf(cat->pending_cwd[agent], sizeof cat->pending_cwd[agent], "%s", norm_wd);
+            cat->loading[agent] = true;
+            return;
+        }
+    }
+    cat->launch_pending[agent] = false;
+    (void)launch_cmd_fetch_now(cat, clis, agent, norm_wd);
+}
+
+void mcode_command_catalog_ensure(mcode_command_catalog *cat, const mcode_cli_status *clis,
+                                  app_agent_kind agent, const char *workdir) {
+    if (!cat || !clis || agent < 0 || agent >= APP_AGENT_COUNT) return;
+    if (!clis->available[agent] || !clis->resolved_path[agent][0]) return;
+
+    char norm_wd[MCODE_PATH_MAX] = "";
+    if (workdir && workdir[0]) mcode_normalize_path(norm_wd, sizeof norm_wd, workdir);
+    if (cat->fetch[agent]) {
+        if (strcmp(cat->fetch[agent]->cwd, norm_wd) == 0) return;
+    } else if (cat->launch_pending[agent]) {
+        snprintf(cat->pending_cwd[agent], sizeof cat->pending_cwd[agent], "%s", norm_wd);
+        return;
+    }
+    bool same_wd = (strcmp(cat->workdir[agent], norm_wd) == 0);
+    if (same_wd && (cat->loaded[agent] || mcode_now_mono() < cat->retry_after[agent])) return;
+    mcode_command_catalog_refresh(cat, clis, agent, norm_wd);
+}
+
+bool mcode_command_catalog_is_loading(const mcode_command_catalog *cat) {
+    if (!cat) return false;
+    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+        if (cat->loading[i] || cat->launch_pending[i] || cat->fetch[i] != NULL) return true;
+    }
+    return false;
+}
+
+bool mcode_command_catalog_poll(mcode_command_catalog *cat, const mcode_cli_status *clis) {
+    if (!cat) return false;
+    bool updated = false;
+    double now = mcode_now_mono();
+
+    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+        if (cat->launch_pending[i] && !cat->fetch[i] && now >= cat->launch_after_mono[i]) {
+            cat->launch_pending[i] = false;
+            if (!clis || !launch_cmd_fetch_now(cat, clis, (app_agent_kind)i, cat->pending_cwd[i])) {
+                cat->loading[i] = false;
+            }
+            updated = true;
+        }
+        mcode_cmd_fetch *f = cat->fetch[i];
+        if (!f) continue;
+
+        mcode_mutex_lock(&f->mu);
+        bool finished = f->finished;
+        double opened_at = f->agy_session_opened_at;
+        bool got_cmds = f->got_commands;
+        mcode_mutex_unlock(&f->mu);
+
+        if (!finished) {
+            bool agy_quiet = (i == APP_AGENT_AGY && opened_at > 0.0 && !got_cmds && (now - opened_at) > 3.0);
+            if (!f->timed_out && ((now - f->started_mono) > 18.0 || agy_quiet)) {
+                f->timed_out = true;
+                if (f->proc) { mcode_proc_close_stdin(f->proc); mcode_proc_stop(f->proc); }
+            }
+            continue;
+        }
+
+        cat->loading[i] = false;
+        if (f->got_commands) {
+            mcode_command_catalog_set(cat, (app_agent_kind)i, f->cwd, f->cmds, f->cmd_count);
+        } else {
+            snprintf(cat->workdir[i], sizeof cat->workdir[i], "%s", f->cwd);
+            cat->retry_after[i] = now + 10.0;
+        }
+        cmd_fetch_destroy(f);
+        cat->fetch[i] = NULL;
+        updated = true;
+    }
+    return updated;
+}
+
+void mcode_command_catalog_begin_shutdown(mcode_command_catalog *cat) {
+    if (!cat) return;
+    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+        cat->launch_pending[i] = false;
+        if (cat->fetch[i] && cat->fetch[i]->proc) mcode_proc_kill(cat->fetch[i]->proc);
+    }
+}
+
+void mcode_command_catalog_free(mcode_command_catalog *cat) {
+    if (!cat) return;
+    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+        cmd_fetch_destroy(cat->fetch[i]);
+        free(cat->items[i]);
+    }
+    memset(cat, 0, sizeof *cat);
+}
+
+static bool resolve_codex_skill(const mcode_command_catalog *commands, const char *prompt,
+                                char *name_out, size_t name_cap,
+                                char *path_out, size_t path_cap,
+                                const char **rest_args_out) {
+    if (name_out && name_cap) name_out[0] = '\0';
+    if (path_out && path_cap) path_out[0] = '\0';
+    if (rest_args_out) *rest_args_out = "";
+    if (!commands || !prompt) return false;
+    char tok[MCODE_CMD_NAME_MAX];
+    const char *rest = "";
+    if (!split_leading_slash_cmd(prompt, tok, sizeof tok, &rest)) return false;
+    const mcode_provider_cmd *items = commands->items[APP_AGENT_CODEX];
+    for (int i = 0; i < commands->count[APP_AGENT_CODEX]; ++i) {
+        if (!items[i].skill_path[0] || !str_eq_ci_local(items[i].cmd, tok)) continue;
+        const char *bare = items[i].cmd[0] == '/' ? items[i].cmd + 1 : items[i].cmd;
+        if (name_out && name_cap) snprintf(name_out, name_cap, "%s", bare);
+        if (path_out && path_cap) snprintf(path_out, path_cap, "%s", items[i].skill_path);
+        if (rest_args_out) *rest_args_out = rest;
+        return true;
+    }
+    return false;
+}
+
 const char *mcode_agent_label(app_agent_kind kind) {
     switch (kind) {
     case APP_AGENT_CLAUDE: return "Claude Code";
@@ -7414,6 +8403,7 @@ bool mcode_agent_format_prior_context(const mcode_thread *thread, size_t max_byt
 
 mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *settings,
                                       const mcode_project *project,
+                                      const mcode_command_catalog *commands,
                                       const char *prompt,
                                       const char *const *images, int image_count,
                                       char *err, size_t err_cap) {
@@ -7540,28 +8530,98 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     }
     argv[n] = NULL;
 
+    /* Resolve Codex native RPC commands (/review, /compact, /goal, /shell, /mcp, /init)
+     * and live skills (UserInput::Skill). */
+    codex_rpc_action codex_action = CODEX_ACT_TURN;
+    char *codex_action_arg = NULL;
+    char codex_skill_name[MCODE_CMD_NAME_MAX] = "";
+    char codex_skill_path[MCODE_PATH_MAX] = "";
+    const char *wire_prompt = prompt;
+    char codex_skill_fallback[MCODE_CMD_NAME_MAX + 4] = "";
+    if (thread->agent == APP_AGENT_CODEX) {
+        char scmd[MCODE_CMD_NAME_MAX];
+        const char *sargs = "";
+        if (split_leading_slash_cmd(prompt, scmd, sizeof scmd, &sargs)) {
+            const char *a = sargs ? sargs : "";
+            while (*a && isspace((unsigned char)*a)) ++a;
+            size_t alen = strlen(a);
+            while (alen > 0 && isspace((unsigned char)a[alen - 1])) --alen;
+
+            if (str_eq_ci_local(scmd, "/review")) {
+                codex_action = CODEX_ACT_REVIEW;
+                if (alen > 0) codex_action_arg = dup_slice(a, alen);
+            } else if (str_eq_ci_local(scmd, "/compact")) {
+                codex_action = CODEX_ACT_COMPACT;
+            } else if (str_eq_ci_local(scmd, "/goal")) {
+                if (alen == 0) codex_action = CODEX_ACT_GOAL_GET;
+                else if ((alen == 5 && ag_starts_with_icase(a, "clear")) ||
+                         (alen == 3 && ag_starts_with_icase(a, "off")) ||
+                         (alen == 4 && ag_starts_with_icase(a, "none"))) codex_action = CODEX_ACT_GOAL_CLEAR;
+                else { codex_action = CODEX_ACT_GOAL_SET; codex_action_arg = dup_slice(a, alen); }
+            } else if (str_eq_ci_local(scmd, "/shell")) {
+                if (alen == 0) {
+                    if (err && err_cap) snprintf(err, err_cap, "Usage: /shell <command>");
+                    mcode_str_free(&merged_inst);
+                    for (int i = 0; i < env_count; ++i) free(env_owned[i]);
+                    return NULL;
+                }
+                codex_action = CODEX_ACT_SHELL;
+                codex_action_arg = dup_slice(a, alen);
+            } else if (str_eq_ci_local(scmd, "/mcp")) {
+                codex_action = CODEX_ACT_MCP_LIST;
+            } else if (str_eq_ci_local(scmd, "/init")) {
+                wire_prompt = "Generate a concise AGENTS.md at the repository root documenting "
+                              "the codebase structure, build/test commands, and conventions for Codex.";
+            } else if (commands) {
+                const char *rest_args = "";
+                if (resolve_codex_skill(commands, prompt, codex_skill_name, sizeof codex_skill_name,
+                                        codex_skill_path, sizeof codex_skill_path, &rest_args)) {
+                    if (rest_args && rest_args[0]) wire_prompt = rest_args;
+                    else {
+                        snprintf(codex_skill_fallback, sizeof codex_skill_fallback, "$%s", codex_skill_name);
+                        wire_prompt = codex_skill_fallback;
+                    }
+                }
+            }
+        }
+    }
+
+    const char *p_trim = wire_prompt;
+    while (*p_trim == ' ' || *p_trim == '\t') ++p_trim;
+    bool agy_slash_cmd = (thread->agent == APP_AGENT_AGY && p_trim[0] == '/');
+
     /* Prepend custom instructions (Codex/AGY) and prior transcript context (fork/rewind
-     * when starting a fresh CLI session) while keeping the raw prompt clean in the UI turn. */
+     * when starting a fresh CLI session) while keeping the raw prompt clean in the UI turn.
+     * For AGY slash commands, keep the leading `/cmd` first so ACP recognizes it natively. */
     mcode_str effective_prompt;
     mcode_str_init(&effective_prompt);
-    if (merged_inst.len > 0 && thread->agent != APP_AGENT_CLAUDE && !thread->session_id[0]) {
-        mcode_str_append_cstr(&effective_prompt, "[Custom Instructions]\n");
-        mcode_str_append_cstr(&effective_prompt, mcode_str_cstr(&merged_inst));
-        mcode_str_append_cstr(&effective_prompt, "\n\n");
-    }
-    if (!thread->session_id[0] && thread->turn_count > 0) {
-        mcode_str prior_ctx;
-        mcode_str_init(&prior_ctx);
-        if (mcode_agent_format_prior_context(thread, 24576, &prior_ctx) && prior_ctx.len > 0) {
-            mcode_str_append(&effective_prompt, prior_ctx.data, prior_ctx.len);
-            mcode_str_append_cstr(&effective_prompt, "\n\n[Current User Request]\n");
+    if (agy_slash_cmd) {
+        mcode_str_append_cstr(&effective_prompt, p_trim);
+        if (merged_inst.len > 0 && !thread->session_id[0]) {
+            mcode_str_append_cstr(&effective_prompt, "\n\n[Custom Instructions]\n");
+            mcode_str_append_cstr(&effective_prompt, mcode_str_cstr(&merged_inst));
         }
-        mcode_str_free(&prior_ctx);
+    } else {
+        if (merged_inst.len > 0 && thread->agent != APP_AGENT_CLAUDE && !thread->session_id[0]) {
+            mcode_str_append_cstr(&effective_prompt, "[Custom Instructions]\n");
+            mcode_str_append_cstr(&effective_prompt, mcode_str_cstr(&merged_inst));
+            mcode_str_append_cstr(&effective_prompt, "\n\n");
+        }
+        if (!thread->session_id[0] && thread->turn_count > 0) {
+            mcode_str prior_ctx;
+            mcode_str_init(&prior_ctx);
+            if (mcode_agent_format_prior_context(thread, 24576, &prior_ctx) && prior_ctx.len > 0) {
+                mcode_str_append(&effective_prompt, prior_ctx.data, prior_ctx.len);
+                mcode_str_append_cstr(&effective_prompt, "\n\n[Current User Request]\n");
+            }
+            mcode_str_free(&prior_ctx);
+        }
+        mcode_str_append_cstr(&effective_prompt, wire_prompt);
     }
-    mcode_str_append_cstr(&effective_prompt, prompt);
 
     mcode_agent_run *run = calloc(1, sizeof *run);
     if (!run) {
+        free(codex_action_arg);
         mcode_str_free(&merged_inst);
         mcode_str_free(&effective_prompt);
         for (int i = 0; i < env_count; ++i) free(env_owned[i]);
@@ -7569,8 +8629,14 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     }
     run->agent = thread->agent;
     run->proto = proto;
+    run->codex_action = codex_action;
+    run->codex_action_arg = codex_action_arg;
     run->next_rpc_id = 100;
     run->init_prompt = dup_or_null(mcode_str_cstr(&effective_prompt));
+    if (codex_skill_name[0]) {
+        snprintf(run->init_skill_name, sizeof run->init_skill_name, "%s", codex_skill_name);
+        snprintf(run->init_skill_path, sizeof run->init_skill_path, "%s", codex_skill_path);
+    }
     mcode_str_free(&effective_prompt);
     mcode_image_list_init(&run->init_images);
     if (has_imgs) {
@@ -7594,6 +8660,7 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
 
     mcode_turn *turn = mcode_thread_add_turn(thread, prompt);
     if (!turn) {
+        free(run->codex_action_arg);
         free(run->init_prompt);
         mcode_image_list_free(&run->init_images);
         mcode_cond_destroy(&run->write_cond);
@@ -7635,6 +8702,7 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
         turn->failed = true;
         snprintf(thread->status_text, sizeof thread->status_text, "Launch failed");
         if (err && err_cap) snprintf(err, err_cap, "Failed to spawn %s.", bin);
+        free(run->codex_action_arg);
         free(run->init_prompt);
         mcode_image_list_free(&run->init_images);
         mcode_cond_destroy(&run->write_cond);
@@ -7689,7 +8757,8 @@ static bool claude_ctl_send_interrupt(mcode_agent_run *run) {
 }
 
 bool mcode_agent_poll(mcode_agent_run *run, mcode_thread *thread,
-                      mcode_usage_tracker *usage, bool *out_finished) {
+                      mcode_usage_tracker *usage, mcode_command_catalog *commands,
+                      bool *out_finished) {
     if (out_finished) *out_finished = false;
     if (!run || !thread || thread->turn_count == 0) return false;
 
@@ -7723,7 +8792,7 @@ bool mcode_agent_poll(mcode_agent_run *run, mcode_thread *thread,
     mcode_turn *turn = &thread->turns[thread->turn_count - 1];
     while (list) {
         agent_ev *next = list->next;
-        apply_event(thread, turn, usage, list);
+        apply_event(thread, turn, usage, commands, list);
         ev_free(list);
         list = next;
         changed = true;
@@ -7761,7 +8830,8 @@ bool mcode_agent_supports_live_steer(const mcode_agent_run *run) {
 }
 
 static bool buffer_live_steer_locked(mcode_agent_run *run, const char *message,
-                                     const char *const *images, int image_count) {
+                                     const char *const *images, int image_count,
+                                     const char *skill_name, const char *skill_path) {
     if (run->pending_live_steer_count >= run->pending_live_steer_cap) {
         int nc = run->pending_live_steer_cap ? run->pending_live_steer_cap * 2 : 4;
         agent_steer_payload *grown = realloc(run->pending_live_steers, (size_t)nc * sizeof *grown);
@@ -7772,13 +8842,17 @@ static bool buffer_live_steer_locked(mcode_agent_run *run, const char *message,
     char *dup = strdup(message ? message : "");
     if (!dup) return false;
     agent_steer_payload *sp = &run->pending_live_steers[run->pending_live_steer_count++];
+    memset(sp, 0, sizeof *sp);
     sp->text = dup;
+    if (skill_name && skill_name[0]) snprintf(sp->skill_name, sizeof sp->skill_name, "%s", skill_name);
+    if (skill_path && skill_path[0]) snprintf(sp->skill_path, sizeof sp->skill_path, "%s", skill_path);
     mcode_image_list_init(&sp->images);
     if (images && image_count > 0) mcode_image_list_append_from(&sp->images, images, image_count);
     return true;
 }
 
 mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
+                                     const mcode_command_catalog *commands,
                                      const char *message,
                                      const char *const *images, int image_count) {
     bool has_text = (message && message[0]);
@@ -7827,8 +8901,22 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
     if (run->proto == AGENT_PROTO_CODEX_RPC) {
         char sid[MCODE_SESSION_MAX] = "";
         char tid[128] = "";
-        bool buffered = false;
-        bool buf_oom = false;
+        bool buffered = false, buf_oom = false;
+        char sk_name[MCODE_CMD_NAME_MAX] = "";
+        char sk_path[MCODE_PATH_MAX] = "";
+        const char *wire_msg = message;
+        char sk_fallback[MCODE_CMD_NAME_MAX + 4] = "";
+        if (commands) {
+            const char *rest_args = "";
+            if (resolve_codex_skill(commands, message, sk_name, sizeof sk_name,
+                                    sk_path, sizeof sk_path, &rest_args)) {
+                if (rest_args && rest_args[0]) wire_msg = rest_args;
+                else {
+                    snprintf(sk_fallback, sizeof sk_fallback, "$%s", sk_name);
+                    wire_msg = sk_fallback;
+                }
+            }
+        }
 
         mcode_mutex_lock(&run->mu);
         if (run->rpc_turn_done || run->finished) {
@@ -7838,17 +8926,15 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
         snprintf(sid, sizeof sid, "%s", run->active_session_id);
         snprintf(tid, sizeof tid, "%s", run->active_turn_id);
         if (!tid[0]) {
-            if (buffer_live_steer_locked(run, message, images, image_count)) buffered = true;
+            if (buffer_live_steer_locked(run, wire_msg, images, image_count, sk_name, sk_path)) buffered = true;
             else buf_oom = true;
         }
         mcode_mutex_unlock(&run->mu);
 
         if (buffered) return MCODE_STEER_INJECTED;
         if (buf_oom) return MCODE_STEER_FAILED;
-        if (codex_rpc_send_turn_steer(run, sid, tid, message, images, image_count)) {
-            return MCODE_STEER_INJECTED;
-        }
-        return MCODE_STEER_INTERRUPTING;
+        return codex_rpc_send_turn_steer(run, sid, tid, wire_msg, images, image_count, sk_name, sk_path)
+            ? MCODE_STEER_INJECTED : MCODE_STEER_INTERRUPTING;
     }
 
     if (run->proto == AGENT_PROTO_CLAUDE_CTL) {
@@ -7921,7 +9007,7 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
         prompt_sent = run->rpc_prompt_sent;
         snprintf(sid, sizeof sid, "%s", run->active_session_id);
         if (!prompt_sent || !sid[0]) {
-            if (buffer_live_steer_locked(run, message, images, image_count)) buffered = true;
+            if (buffer_live_steer_locked(run, message, images, image_count, NULL, NULL)) buffered = true;
             else buf_oom = true;
         }
         mcode_mutex_unlock(&run->mu);
@@ -8333,6 +9419,7 @@ void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms) {
         ev_free(cur);
         cur = next;
     }
+    free(run->codex_action_arg);
     free(run->init_prompt);
     mcode_image_list_free(&run->init_images);
     mcode_str_free(&run->out_line);
@@ -9507,7 +10594,7 @@ void mcode_agent_parse_line_for_test(app_agent_kind agent, mcode_thread *thread,
     agent_ev *cur = run.head;
     while (cur) {
         agent_ev *next = cur->next;
-        apply_event(thread, turn, NULL, cur);
+        apply_event(thread, turn, NULL, NULL, cur);
         ev_free(cur);
         cur = next;
     }

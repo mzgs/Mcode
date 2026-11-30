@@ -582,14 +582,21 @@ int main(int argc, char **argv) {
     CHECK(term1_id > h.mcode.terms[0].id);
 
     thread = mcode_store_selected_thread(&h.mcode.store);
-    focus_composer_and_type(&h, thread, "/pl");
+    {
+        static const mcode_provider_cmd k_t8_cmds[] = {
+            { "/compact",     "Free up context by summarizing conversation", "<instructions>", "" },
+            { "/code-review", "Review current diff for bugs and regressions", "[focus]", "" },
+        };
+        mcode_command_catalog_set(&h.mcode.commands, thread->agent, repo_dir, k_t8_cmds, 2);
+    }
+    focus_composer_and_type(&h, thread, "/co");
     CHECK(h.mcode.chat_autocomplete_open);
     save_screenshot(&h, "06_chat_autocomplete_terminal.png");
     press_key(&h, CUI_KEY_TAB, 0);
-    CHECK_STR(thread->composer_draft, "/plan");
-    press_key(&h, CUI_KEY_ENTER, 0);
-    CHECK(thread->perm_mode == MCODE_PERM_PLAN);
-    CHECK_STR(thread->composer_draft, "");
+    CHECK_STR(thread->composer_draft, "/compact ");
+    CHECK(!h.mcode.chat_autocomplete_open);
+    thread->composer_draft[0] = '\0';
+    step_frames(&h, 1);
 
     type_text(&h, "inspect @z_target");
     step_frames(&h, 2);
@@ -694,17 +701,16 @@ int main(int argc, char **argv) {
         CHECK_STR(thread->composer_draft, "@src/platform/platform_win32.c ");
     }
 
-    /* Click slash autocomplete row with mouse */
-    focus_composer_and_type(&h, thread, "/full");
+    /* Escape dismisses provider slash autocomplete cleanly */
+    focus_composer_and_type(&h, thread, "/code");
     CHECK(h.mcode.chat_autocomplete_open);
     cui_rect ac_row_rect = { 0 };
     get_indexed_id(h.ui, 0, "sac-row", &ac_row_rect);
     CHECK(ac_row_rect.w > 0.0f && ac_row_rect.h > 0.0f);
-    if (ac_row_rect.w > 0.0f) {
-        click_rect_center(&h, ac_row_rect);
-        CHECK(thread->perm_mode == MCODE_PERM_FULL_ACCESS);
-        CHECK_STR(thread->composer_draft, "");
-    }
+    press_key(&h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h.mcode.chat_autocomplete_open);
+    thread->composer_draft[0] = '\0';
+    step_frames(&h, 1);
 
     /* TEST 9: Multi-tab terminal close tab 0 + terminal find bar Escape */
     mcode_ui_close_terminal_tab(&h.mcode, 0);
@@ -1200,11 +1206,18 @@ int main(int argc, char **argv) {
             CHECK(nt2->perm_mode == MCODE_PERM_SUPERVISED && !nt2->auto_approve);
         }
 
-        /* Switching permission via /plan slash command also saves and applies to next new thread */
+        /* Switching permission to Plan via permission selector also saves and applies to next new thread */
         if (nt2) {
-            focus_composer_and_type(&h, nt2, "/plan");
-            press_key(&h, CUI_KEY_ENTER, 0);
+            cui_rect pbtn2_r = cui_get_rect(h.ui, cui_make_id(h.ui, "perm-mode-btn"));
+            CHECK(pbtn2_r.w > 20.0f && pbtn2_r.h > 20.0f);
+            click_rect_center(&h, pbtn2_r);
             step_frames(&h, 2);
+            cui_rect plan2_row = get_popover_indexed_rect(h.ui, "perm-mode-pop", 0, "pm-row");
+            CHECK(plan2_row.w > 40.0f && plan2_row.h > 20.0f);
+            if (plan2_row.w > 0.0f) {
+                click_rect_center(&h, plan2_row);
+                step_frames(&h, 2);
+            }
             CHECK(nt2->perm_mode == MCODE_PERM_PLAN);
             CHECK(h.chrome.settings.mcode.default_permission_mode == APP_PERM_PLAN);
             nt2->is_draft = false;
@@ -2586,6 +2599,308 @@ int main(int argc, char **argv) {
             CHECK_STR(h.chrome.last_notify_message, "Changes and files refreshed.");
             CHECK(h.chrome.last_notify_tone == CUI_TONE_INFO);
         }
+    }
+
+    /* TEST 20: Provider-native slash commands retrieved from AGY, Claude Code, and Codex */
+    {
+        char prev_claude[sizeof h.chrome.settings.mcode.claude_bin];
+        char prev_codex[sizeof h.chrome.settings.mcode.codex_bin];
+        char prev_agy[sizeof h.chrome.settings.mcode.agy_bin];
+        snprintf(prev_claude, sizeof prev_claude, "%s", h.chrome.settings.mcode.claude_bin);
+        snprintf(prev_codex, sizeof prev_codex, "%s", h.chrome.settings.mcode.codex_bin);
+        snprintf(prev_agy, sizeof prev_agy, "%s", h.chrome.settings.mcode.agy_bin);
+
+        char mock_claude[MCODE_PATH_MAX], mock_codex[MCODE_PATH_MAX], mock_agy[MCODE_PATH_MAX];
+#ifdef _WIN32
+        snprintf(mock_claude, sizeof mock_claude, "%s/mock-claude-cmd.cmd", tmp_base);
+        snprintf(mock_codex, sizeof mock_codex, "%s/mock-codex-cmd.cmd", tmp_base);
+        snprintf(mock_agy, sizeof mock_agy, "%s/mock-agy-cmd.cmd", tmp_base);
+        write_text_file(mock_claude, "@more >nul\r\n");
+        write_text_file(mock_codex, "@more >nul\r\n");
+        write_text_file(mock_agy, "@more >nul\r\n");
+#else
+        snprintf(mock_claude, sizeof mock_claude, "%s/mock-claude-cmd.sh", tmp_base);
+        snprintf(mock_codex, sizeof mock_codex, "%s/mock-codex-cmd.sh", tmp_base);
+        snprintf(mock_agy, sizeof mock_agy, "%s/mock-agy-cmd.sh", tmp_base);
+
+        write_text_file(mock_claude,
+            "#!/bin/sh\n"
+            "while IFS= read -r line; do\n"
+            "  case \"$line\" in\n"
+            "    *'\"subtype\":\"initialize\"'*)\n"
+            "      printf '%s\\n' '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"mcode_cmds\",\"response\":{\"commands\":["
+            "{\"name\":\"code-review\",\"description\":\"Review the current diff, PR, or path for bugs and regressions\",\"argumentHint\":\"[low|medium|high|xhigh|max] [--fix] [--comment] [<target>]\",\"builtin\":true},"
+            "{\"name\":\"compact\",\"description\":\"Free up context by summarizing the conversation so far\",\"argumentHint\":\"<optional instructions>\",\"builtin\":true},"
+            "{\"name\":\"simplify\",\"description\":\"Review changed code for reuse, quality, and efficiency\",\"argumentHint\":\"[<target>]\",\"builtin\":true},"
+            "{\"name\":\"security-review\",\"description\":\"Complete a security review of pending changes\",\"argumentHint\":\"\",\"builtin\":true},"
+            "{\"name\":\"context\",\"description\":\"Show current context usage\",\"argumentHint\":\"\",\"builtin\":true},"
+            "{\"name\":\"doctor\",\"description\":\"Health-check your Claude Code setup\",\"argumentHint\":\"\",\"builtin\":true},"
+            "{\"name\":\"__remote-workflow\",\"description\":\"Internal server command\",\"argumentHint\":\"\",\"builtin\":true}"
+            "]}}}'\n"
+            "      exit 0\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n");
+        (void)chmod(mock_claude, 0755);
+
+        write_text_file(mock_codex,
+            "#!/bin/sh\n"
+            "while IFS= read -r line; do\n"
+            "  case \"$line\" in\n"
+            "    *'\"method\":\"initialize\"'*)\n"
+            "      printf '%s\\n' '{\"id\":1,\"result\":{\"userAgent\":\"mock\"}}'\n"
+            "      ;;\n"
+            "    *'\"method\":\"skills/list\"'*)\n"
+            "      printf '%s\\n' '{\"id\":2,\"result\":{\"data\":[{\"cwd\":\".\",\"skills\":["
+            "{\"name\":\"animate\",\"description\":\"Build smooth animations from scratch\",\"path\":\"/tmp/skills/animate/SKILL.md\",\"enabled\":true},"
+            "{\"name\":\"rust-review\",\"description\":\"Audit Rust code for idiom and safety\",\"path\":\"/tmp/skills/rust-review/SKILL.md\",\"enabled\":true}"
+            "]}]}}'\n"
+            "      exit 0\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n");
+        (void)chmod(mock_codex, 0755);
+
+        write_text_file(mock_agy,
+            "#!/bin/sh\n"
+            "while IFS= read -r line; do\n"
+            "  case \"$line\" in\n"
+            "    *'\"method\":\"initialize\"'*)\n"
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\n"
+            "      ;;\n"
+            "    *'\"method\":\"session/new\"'*)\n"
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy_ui_1\"}}'\n"
+            "      printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy_ui_1\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":["
+            "{\"name\":\"goal\",\"description\":\"Run until the specified goal is completely finished.\"},"
+            "{\"name\":\"compact\",\"description\":\"Compact the conversation now to free up context.\"},"
+            "{\"name\":\"schedule\",\"description\":\"Run an instruction on a recurring schedule or timer.\"},"
+            "{\"name\":\"browser\",\"description\":\"Invoke a browser agent for web tasks.\"},"
+            "{\"name\":\"plan\",\"description\":\"Plan carefully before executing a task.\"},"
+            "{\"name\":\"grill-me\",\"description\":\"Interview me to align on a plan.\"},"
+            "{\"name\":\"teamwork\",\"description\":\"Invoke a team of agents to tackle large projects.\"},"
+            "{\"name\":\"learn\",\"description\":\"Capture reusable skills or rules from recent work.\"},"
+            "{\"name\":\"boost\",\"description\":\"Invoke the Boost multi-agent orchestrator.\"},"
+            "{\"name\":\"animate\",\"description\":\"Build fluid UI transitions and springs.\"}"
+            "]}}}'\n"
+            "      ;;\n"
+            "    *'\"method\":\"session/close\"'*)\n"
+            "      exit 0\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n");
+        (void)chmod(mock_agy, 0755);
+#endif
+
+        snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin, "%s", mock_claude);
+        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", mock_codex);
+        snprintf(h.chrome.settings.mcode.agy_bin, sizeof h.chrome.settings.mcode.agy_bin, "%s", mock_agy);
+        h.chrome.settings.mcode.busy_submit_mode = APP_BUSY_SUBMIT_QUEUE;
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+
+#ifndef _WIN32
+        mcode_command_catalog_refresh(&h.mcode.commands, &h.mcode.cli_status, APP_AGENT_AGY, repo_dir);
+        mcode_command_catalog_refresh(&h.mcode.commands, &h.mcode.cli_status, APP_AGENT_CLAUDE, repo_dir);
+        mcode_command_catalog_refresh(&h.mcode.commands, &h.mcode.cli_status, APP_AGENT_CODEX, repo_dir);
+        for (int w = 0; w < 400 && mcode_command_catalog_is_loading(&h.mcode.commands); ++w) {
+            usleep(10000);
+            step_frame(&h);
+        }
+        CHECK(!mcode_command_catalog_is_loading(&h.mcode.commands));
+        CHECK(h.mcode.commands.count[APP_AGENT_AGY] == 10);
+        CHECK(h.mcode.commands.count[APP_AGENT_CLAUDE] == 6);
+        int cx_builtins = mcode_agent_codex_builtin_commands(NULL, 0);
+        CHECK(h.mcode.commands.count[APP_AGENT_CODEX] == cx_builtins + 2);
+#else
+        static const mcode_provider_cmd k_win_agy[] = {
+            { "/goal", "Run until the specified goal is completely finished.", "", "" },
+            { "/compact", "Compact the conversation now to free up context.", "", "" },
+            { "/schedule", "Run an instruction on a recurring schedule or timer.", "", "" },
+            { "/browser", "Invoke a browser agent for web tasks.", "", "" },
+            { "/plan", "Plan carefully before executing a task.", "", "" },
+            { "/grill-me", "Interview me to align on a plan.", "", "" },
+            { "/teamwork", "Invoke a team of agents to tackle large projects.", "", "" },
+            { "/learn", "Capture reusable skills or rules from recent work.", "", "" },
+            { "/boost", "Invoke the Boost multi-agent orchestrator.", "", "" },
+            { "/animate", "Build fluid UI transitions and springs.", "", "" },
+        };
+        static const mcode_provider_cmd k_win_cl[] = {
+            { "/code-review", "Review the current diff, PR, or path for bugs and regressions", "[low|medium|high|xhigh|max] [--fix]", "" },
+            { "/compact", "Free up context by summarizing the conversation so far", "<optional instructions>", "" },
+        };
+        mcode_provider_cmd win_cx[24];
+        int win_cx_n = mcode_agent_codex_builtin_commands(win_cx, 22);
+        win_cx[win_cx_n++] = (mcode_provider_cmd){
+            "/animate", "Build smooth animations from scratch", "", "/tmp/skills/animate/SKILL.md"
+        };
+        win_cx[win_cx_n++] = (mcode_provider_cmd){
+            "/rust-review", "Audit Rust code for idiom and safety", "", "/tmp/skills/rust-review/SKILL.md"
+        };
+        mcode_command_catalog_set(&h.mcode.commands, APP_AGENT_AGY, repo_dir, k_win_agy, 10);
+        mcode_command_catalog_set(&h.mcode.commands, APP_AGENT_CLAUDE, repo_dir, k_win_cl, 2);
+        mcode_command_catalog_set(&h.mcode.commands, APP_AGENT_CODEX, repo_dir, win_cx, win_cx_n);
+#endif
+
+        mcode_project *p0 = mcode_store_find_project_by_path(&h.mcode.store, repo_dir);
+        CHECK(p0 != NULL);
+        mcode_thread *pt = p0 ? mcode_store_add_thread(&h.mcode.store, p0, "Provider slash test",
+                                                       APP_AGENT_AGY, "", false, p0->path, "main") : NULL;
+        CHECK(pt != NULL);
+        if (pt) {
+            snprintf(h.mcode.store.selected_thread_id, sizeof h.mcode.store.selected_thread_id, "%s", pt->id);
+            h.mcode.active_tab = -1;
+            h.mcode.store.show_diff_panel = false;
+            h.mcode.store.show_terminal_panel = false;
+            step_frames(&h, 3);
+
+            /* 1. AGY thread: bare "/" shows AGY's original commands in provider order + sliding window */
+            focus_composer_and_type(&h, pt, "/");
+            CHECK(h.mcode.chat_autocomplete_open);
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "26_slash_provider_agy_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "27_slash_provider_agy_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            for (int k = 0; k < 9; ++k) press_key(&h, CUI_KEY_DOWN, 0);
+            CHECK(h.mcode.chat_autocomplete_idx == 9);
+            CHECK(h.mcode.chat_autocomplete_scroll == 2);
+
+            /* 2. Tab completes "/goal ", user adds args, Enter sends original "/goal ship v2" to AGY */
+            focus_composer_and_type(&h, pt, "/go");
+            CHECK(h.mcode.chat_autocomplete_open);
+            press_key(&h, CUI_KEY_TAB, 0);
+            CHECK_STR(pt->composer_draft, "/goal ");
+            CHECK(!h.mcode.chat_autocomplete_open);
+            type_text(&h, "ship v2");
+            CHECK_STR(pt->composer_draft, "/goal ship v2");
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 4);
+            CHECK_STR(pt->composer_draft, "");
+            CHECK(pt->turn_count == 1);
+            if (pt->turn_count == 1) {
+                CHECK_STR(mcode_str_cstr(&pt->turns[0].prompt), "/goal ship v2");
+            }
+            if (pt->active_run) {
+                mcode_agent_destroy_timeout(pt->active_run, 200);
+                pt->active_run = NULL;
+            }
+
+            /* 3. Switch to Claude Code thread: "/" shows Claude's original commands (not AGY's!) */
+            pt->agent = APP_AGENT_CLAUDE;
+            step_frames(&h, 2);
+            focus_composer_and_type(&h, pt, "/");
+            CHECK(h.mcode.chat_autocomplete_open);
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "28_slash_provider_claude_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "29_slash_provider_claude_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* AGY-only "/grill-me" must NOT appear on Claude thread */
+            focus_composer_and_type(&h, pt, "/grill");
+            CHECK(!h.mcode.chat_autocomplete_open);
+
+            /* Clicking "/code-review" sends "/code-review" straight to Claude; clicking "/compact" while busy queues it */
+            focus_composer_and_type(&h, pt, "/code-");
+            CHECK(h.mcode.chat_autocomplete_open);
+            cui_rect cl_row_r = { 0 };
+            get_indexed_id(h.ui, 0, "sac-row", &cl_row_r);
+            CHECK(cl_row_r.w > 0.0f && cl_row_r.h > 0.0f);
+            if (cl_row_r.w > 0.0f) {
+                click_rect_center(&h, cl_row_r);
+                step_frames(&h, 4);
+                CHECK_STR(pt->composer_draft, "");
+                CHECK(pt->turn_count == 2);
+                if (pt->turn_count == 2) {
+                    CHECK_STR(mcode_str_cstr(&pt->turns[1].prompt), "/code-review");
+                }
+            }
+            if (pt->active_run) {
+                focus_composer_and_type(&h, pt, "/comp");
+                CHECK(h.mcode.chat_autocomplete_open);
+                press_key(&h, CUI_KEY_ENTER, 0);
+                step_frames(&h, 3);
+                CHECK_STR(pt->composer_draft, "");
+                CHECK(pt->queued_count == 1);
+                if (pt->queued_count == 1) {
+                    CHECK_STR(mcode_str_cstr(&pt->queued_msgs[0].text), "/compact");
+                }
+                mcode_agent_destroy_timeout(pt->active_run, 200);
+                pt->active_run = NULL;
+                mcode_thread_queue_clear(pt);
+            }
+
+            /* 4. Switch to Codex thread: "/" shows Codex's full native commands + live skills */
+            pt->agent = APP_AGENT_CODEX;
+            step_frames(&h, 2);
+            focus_composer_and_type(&h, pt, "/");
+            CHECK(h.mcode.chat_autocomplete_open);
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "30_slash_provider_codex_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "31_slash_provider_codex_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Codex mode commands execute natively on Codex thread */
+            focus_composer_and_type(&h, pt, "/plan");
+            CHECK(h.mcode.chat_autocomplete_open);
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 2);
+            CHECK(pt->perm_mode == MCODE_PERM_PLAN);
+            CHECK_STR(pt->composer_draft, "");
+
+            focus_composer_and_type(&h, pt, "/fast on");
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 2);
+            CHECK(pt->speed_mode == MCODE_SPEED_FAST);
+
+            focus_composer_and_type(&h, pt, "/fast off");
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 2);
+            CHECK(pt->speed_mode == MCODE_SPEED_STANDARD);
+
+            /* Bare /shell prepares "/shell " in composer so user can type the command */
+            focus_composer_and_type(&h, pt, "/sh");
+            CHECK(h.mcode.chat_autocomplete_open);
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 2);
+            CHECK_STR(pt->composer_draft, "/shell ");
+
+            /* Live Codex skills still complete right alongside native commands */
+            focus_composer_and_type(&h, pt, "/an");
+            CHECK(h.mcode.chat_autocomplete_open);
+            press_key(&h, CUI_KEY_TAB, 0);
+            CHECK_STR(pt->composer_draft, "/animate ");
+            pt->composer_draft[0] = '\0';
+            step_frames(&h, 1);
+
+            /* 5. Loading indicator renders cleanly when provider catalog is loading and empty */
+            free(h.mcode.commands.items[APP_AGENT_CODEX]);
+            h.mcode.commands.items[APP_AGENT_CODEX] = NULL;
+            h.mcode.commands.count[APP_AGENT_CODEX] = 0;
+            h.mcode.commands.loading[APP_AGENT_CODEX] = true;
+            focus_composer_and_type(&h, pt, "/");
+            CHECK(!h.mcode.chat_autocomplete_open);
+            cui_rect load_box = cui_get_rect(h.ui, cui_make_id(h.ui, "slash-ac-box"));
+            CHECK(load_box.w > 100.0f && load_box.h > 20.0f);
+            h.mcode.commands.loading[APP_AGENT_CODEX] = false;
+            pt->composer_draft[0] = '\0';
+            step_frames(&h, 1);
+        }
+
+        snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin, "%s", prev_claude);
+        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", prev_codex);
+        snprintf(h.chrome.settings.mcode.agy_bin, sizeof h.chrome.settings.mcode.agy_bin, "%s", prev_agy);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
     }
 
     mcode_app_shutdown(&h.mcode);

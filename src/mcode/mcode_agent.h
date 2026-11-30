@@ -71,8 +71,60 @@ typedef struct {
     mcode_model_fetch *agy_fetch;
 } mcode_model_catalog;
 
+enum {
+    MCODE_CMD_NAME_MAX = 96,
+    MCODE_CMD_DESC_MAX = 200,
+    MCODE_CMD_HINT_MAX = 96,
+    MCODE_MAX_PROVIDER_COMMANDS = 512,
+};
+
+typedef struct {
+    char cmd[MCODE_CMD_NAME_MAX];      /* leading '/', e.g. "/compact", "/goal", "/code-review" */
+    char desc[MCODE_CMD_DESC_MAX];     /* concise single-line description from provider */
+    char arg_hint[MCODE_CMD_HINT_MAX]; /* optional argument hint from provider */
+    char skill_path[MCODE_PATH_MAX];   /* Codex SKILL.md path when backed by a Codex skill */
+} mcode_provider_cmd;
+
+typedef struct mcode_cmd_fetch mcode_cmd_fetch;
+
+typedef struct {
+    mcode_provider_cmd *items[APP_AGENT_COUNT];
+    int count[APP_AGENT_COUNT];
+    char workdir[APP_AGENT_COUNT][MCODE_PATH_MAX];
+    bool loaded[APP_AGENT_COUNT];
+    bool loading[APP_AGENT_COUNT];
+    double retry_after[APP_AGENT_COUNT];
+    bool launch_pending[APP_AGENT_COUNT];
+    double launch_after_mono[APP_AGENT_COUNT];
+    char pending_cwd[APP_AGENT_COUNT][MCODE_PATH_MAX];
+    mcode_cmd_fetch *fetch[APP_AGENT_COUNT];
+} mcode_command_catalog;
+
 /* Detect installed CLI binaries for Claude Code, Codex, and Antigravity CLI. */
 void mcode_agent_detect_clis(const app_settings *settings, mcode_cli_status *out);
+
+/* Live provider slash command catalog fetched once per (agent, workdir) from each CLI:
+ * Claude Code `control_request: initialize` (`commands`), Antigravity CLI `agy acp`
+ * (`available_commands_update`), and Codex built-in RPC/mode commands + `skills/list`. */
+void mcode_command_catalog_init(mcode_command_catalog *cat);
+void mcode_command_catalog_ensure(mcode_command_catalog *cat, const mcode_cli_status *clis,
+                                  app_agent_kind agent, const char *workdir);
+void mcode_command_catalog_refresh(mcode_command_catalog *cat, const mcode_cli_status *clis,
+                                   app_agent_kind agent, const char *workdir);
+void mcode_command_catalog_invalidate(mcode_command_catalog *cat, app_agent_kind agent);
+bool mcode_command_catalog_poll(mcode_command_catalog *cat, const mcode_cli_status *clis);
+bool mcode_command_catalog_is_loading(const mcode_command_catalog *cat);
+void mcode_command_catalog_set(mcode_command_catalog *cat, app_agent_kind agent,
+                               const char *workdir,
+                               const mcode_provider_cmd *cmds, int count);
+void mcode_command_catalog_begin_shutdown(mcode_command_catalog *cat);
+void mcode_command_catalog_free(mcode_command_catalog *cat);
+
+/* Populate Codex's built-in slash commands (returns count written). */
+int mcode_agent_codex_builtin_commands(mcode_provider_cmd *out, int max_out);
+/* True if `prompt` invokes a Codex app-server RPC command (/review, /compact, /goal,
+ * /shell, /mcp) that executes as its own RPC rather than `turn/steer` text input. */
+bool mcode_agent_is_codex_rpc_command(const char *prompt);
 
 /* Initialize / refresh / poll / free the per-agent model catalog.
  * Loads Claude presets, Codex local models cache (~/.codex/models_cache.json),
@@ -152,6 +204,12 @@ void mcode_agent_parse_codex_config_toml(const char *toml,
 void mcode_agent_parse_claude_settings_json(const char *json, size_t len,
                                             char *model_out, size_t model_cap,
                                             char *effort_out, size_t effort_cap);
+int mcode_agent_parse_claude_commands_json(const char *json, size_t len,
+                                           mcode_provider_cmd *out, int max_out);
+int mcode_agent_parse_codex_skills_json(const char *json, size_t len,
+                                        mcode_provider_cmd *out, int max_out);
+int mcode_agent_parse_agy_commands_json(const char *json, size_t len,
+                                        mcode_provider_cmd *out, int max_out);
 
 /* Human-readable display name & short badge for an agent kind. */
 const char *mcode_agent_label(app_agent_kind kind);
@@ -162,17 +220,19 @@ const char *mcode_agent_icon(app_agent_kind kind);
  * Appends a new running mcode_turn to `thread` and returns its live run handle. */
 mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *settings,
                                       const mcode_project *project,
+                                      const mcode_command_catalog *commands,
                                       const char *prompt,
                                       const char *const *images, int image_count,
                                       char *err, size_t err_cap);
 
 /* Poll queued streaming events from `run` into `thread` on the UI thread.
  * Returns true if any new state arrived (or the run completed).
- * If `usage` is non-NULL, live provider rate-limit events are merged into it.
+ * If `usage` or `commands` is non-NULL, live provider rate-limit / command events are merged into it.
  * When *out_finished is set to true, caller should call mcode_agent_destroy(run)
  * and clear thread->active_run. */
 bool mcode_agent_poll(mcode_agent_run *run, mcode_thread *thread,
-                      mcode_usage_tracker *usage, bool *out_finished);
+                      mcode_usage_tracker *usage, mcode_command_catalog *commands,
+                      bool *out_finished);
 
 /* Request stopping an active agent run. */
 void mcode_agent_stop(mcode_agent_run *run);
@@ -189,6 +249,7 @@ typedef enum {
  *   into the active turn without canceling (falling back to next turn if rejected,
  *   unstarted before exit, or blocked on an approval prompt). */
 mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
+                                     const mcode_command_catalog *commands,
                                      const char *message,
                                      const char *const *images, int image_count);
 

@@ -1633,8 +1633,8 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     char err[256] = "";
     const app_settings *settings = app_chrome_settings(app->chrome);
     const mcode_project *proj_cfg = mcode_store_find_project(&app->store, thread->project_id);
-    if (!mcode_agent_start_ex(thread, settings, proj_cfg, prompt, images, image_count,
-                              err, sizeof err)) {
+    if (!mcode_agent_start_ex(thread, settings, proj_cfg, &app->commands,
+                              prompt, images, image_count, err, sizeof err)) {
         if (ui) app_chrome_notify(app->chrome, ui, err[0] ? err : "Could not start agent.", CUI_TONE_DANGER);
         return false;
     }
@@ -1724,7 +1724,8 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
         return;
     }
 
-    mcode_steer_result res = mcode_agent_steer(thread->active_run, thread, prompt, images, image_count);
+    mcode_steer_result res = mcode_agent_steer(thread->active_run, thread, &app->commands,
+                                               prompt, images, image_count);
     if (res == MCODE_STEER_INJECTED) {
         if (thread->turn_count > 0) {
             mcode_block *b = mcode_turn_add_block(&thread->turns[thread->turn_count - 1],
@@ -1945,6 +1946,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     mcode_cli_updates_init(&app->cli_updates);
     mcode_model_catalog_init(&app->models);
     mcode_model_catalog_refresh(&app->models, &app->cli_status);
+    mcode_command_catalog_init(&app->commands);
     mcode_usage_tracker_init(&app->usage);
     app->usage_tab = 0;
     app->usage_scope = 2; /* All */
@@ -1973,6 +1975,7 @@ void mcode_app_shutdown(mcode_app *app) {
     double shutdown_start = mcode_now_mono();
     mcode_usage_tracker_begin_shutdown(&app->usage);
     mcode_model_catalog_begin_shutdown(&app->models);
+    mcode_command_catalog_begin_shutdown(&app->commands);
     mcode_cli_updates_begin_shutdown(&app->cli_updates);
     mcode_ui_images_shutdown(app);
     if (app->clone_proc) {
@@ -2008,6 +2011,7 @@ void mcode_app_shutdown(mcode_app *app) {
     }
     mcode_usage_tracker_free(&app->usage);
     mcode_model_catalog_free(&app->models);
+    mcode_command_catalog_free(&app->commands);
     mcode_cli_updates_free(&app->cli_updates);
 
     /* Reap active agent turns, git ops, and clones sharing a single short grace budget. */
@@ -2179,7 +2183,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
         bool had_approval = t->pending_approval.active;
         bool had_question = t->pending_question.active;
         bool finished = false;
-        (void)mcode_agent_poll(t->active_run, t, &app->usage, &finished);
+        (void)mcode_agent_poll(t->active_run, t, &app->usage, &app->commands, &finished);
         const app_settings *nset = app->chrome ? app_chrome_settings(app->chrome) : NULL;
         bool bg_notify = (nset && nset->mcode.notify_when_unfocused &&
                           app->chrome && !app->chrome->env_screenshot_mode &&
@@ -2405,7 +2409,16 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     }
 
     bool catalog_updated = mcode_model_catalog_poll(&app->models);
+    bool cmds_updated = mcode_command_catalog_poll(&app->commands, &app->cli_status);
     bool usage_updated = mcode_usage_tracker_poll(&app->usage, &app->cli_status);
+    if (!(app->chrome && app->chrome->env_screenshot_mode)) {
+        mcode_thread *sel_cmd = mcode_store_selected_thread(&app->store);
+        if (sel_cmd && sel_cmd->agent >= 0 && sel_cmd->agent < APP_AGENT_COUNT) {
+            const mcode_project *sp = mcode_store_find_project(&app->store, sel_cmd->project_id);
+            const char *wd = sel_cmd->workdir[0] ? sel_cmd->workdir : (sp ? sp->path : "");
+            mcode_command_catalog_ensure(&app->commands, &app->cli_status, sel_cmd->agent, wd);
+        }
+    }
     bool cli_updates_changed = mcode_cli_updates_poll(&app->cli_updates, &app->cli_status);
     bool images_loading = false;
     bool images_updated = mcode_ui_images_poll(app, &images_loading);
@@ -2423,6 +2436,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
             mcode_agent_detect_clis(app_chrome_settings(app->chrome), &app->cli_status);
             app->cli_checked_at = mcode_now_mono();
             mcode_model_catalog_refresh(&app->models, &app->cli_status);
+            mcode_command_catalog_invalidate(&app->commands, APP_AGENT_COUNT);
         }
         if (ui && cli_upd_res.message[0]) {
             app_chrome_notify(app->chrome, ui, cli_upd_res.message,
@@ -2489,10 +2503,11 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                term_visible_running || images_loading) {
         cui_request_wakeup(ui, 0.033f);
     } else if (title_running > 0 || app->models.loading_agy ||
+               mcode_command_catalog_is_loading(&app->commands) ||
                mcode_usage_tracker_is_loading(&app->usage) ||
                mcode_cli_updates_is_busy(&app->cli_updates)) {
         cui_request_wakeup(ui, 0.1f);
-    } else if (any_finished || catalog_updated || usage_updated || cli_updates_changed) {
+    } else if (any_finished || catalog_updated || cmds_updated || usage_updated || cli_updates_changed) {
         cui_request_redraw(ui);
     }
 
@@ -2528,6 +2543,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
         if (app->cli_status.available[APP_AGENT_AGY] &&
             (!prev_clis.available[APP_AGENT_AGY] || !app->models.loaded_agy)) {
             mcode_model_catalog_refresh(&app->models, &app->cli_status);
+            mcode_command_catalog_invalidate(&app->commands, APP_AGENT_COUNT);
         }
         if (!(app->chrome && app->chrome->env_screenshot_mode)) {
             for (int i = 0; i < APP_AGENT_COUNT; ++i) {
@@ -2542,6 +2558,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                 if (avail != had || path_changed) {
                     mcode_cli_updates_check_agent(&app->cli_updates, &app->cli_status,
                                                   (app_agent_kind)i, false);
+                    mcode_command_catalog_invalidate(&app->commands, (app_agent_kind)i);
                 }
             }
         }

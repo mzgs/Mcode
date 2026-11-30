@@ -1255,6 +1255,396 @@ static void test_git_sync_op_messages(void) {
     CHECK(!ok && msg[0] != '\0');
 }
 
+static void write_exec_script(const char *path, const char *body) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(body, 1, strlen(body), f);
+    fclose(f);
+#ifndef _WIN32
+    (void)chmod(path, 0755);
+#endif
+}
+
+static void test_provider_commands(void) {
+    /* 1. Pure JSON parsers for Claude, Codex, and Antigravity */
+    mcode_provider_cmd out[16];
+
+    const char *claude_json =
+        "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\","
+        "\"request_id\":\"mcode_cmds\",\"response\":{\"commands\":["
+        "{\"name\":\"code-review\",\"description\":\"Review the current diff\\nwith checks\",\"argumentHint\":\"[focus]\",\"builtin\":true},"
+        "{\"name\":\"__remote-workflow\",\"description\":\"Internal server only\",\"argumentHint\":\"\"},"
+        "{\"name\":\"/compact\",\"description\":\"  Free up context  \",\"argumentHint\":\"<instructions>\"},"
+        "{\"name\":\"compact\",\"description\":\"Duplicate ignored\",\"argumentHint\":\"\"}"
+        "]}}}";
+    int n_cl = mcode_agent_parse_claude_commands_json(claude_json, strlen(claude_json), out, 16);
+    CHECK(n_cl == 2);
+    if (n_cl == 2) {
+        CHECK_STR(out[0].cmd, "/code-review");
+        CHECK_STR(out[0].desc, "Review the current diff with checks");
+        CHECK_STR(out[0].arg_hint, "[focus]");
+        CHECK_STR(out[1].cmd, "/compact");
+        CHECK_STR(out[1].desc, "Free up context");
+        CHECK_STR(out[1].arg_hint, "<instructions>");
+    }
+
+    const char *codex_json =
+        "{\"id\":2,\"result\":{\"data\":[{\"cwd\":\"/tmp/repo\",\"skills\":["
+        "{\"name\":\"animate\",\"description\":\"Full desc\",\"shortDescription\":null,"
+        "\"interface\":{\"shortDescription\":\"Build smooth animations\"},"
+        "\"path\":\"/tmp/skills/animate/SKILL.md\",\"scope\":\"user\",\"enabled\":true},"
+        "{\"name\":\"disabled-skill\",\"description\":\"Skip me\",\"path\":\"/tmp/x\",\"enabled\":false},"
+        "{\"name\":\"rust-review\",\"description\":\"Audit Rust idioms\\nand safety\",\"path\":\"/tmp/skills/rust/SKILL.md\",\"enabled\":true}"
+        "]}]}}";
+    int n_cx = mcode_agent_parse_codex_skills_json(codex_json, strlen(codex_json), out, 16);
+    CHECK(n_cx == 2);
+    if (n_cx == 2) {
+        CHECK_STR(out[0].cmd, "/animate");
+        CHECK_STR(out[0].desc, "Build smooth animations");
+        CHECK_STR(out[0].skill_path, "/tmp/skills/animate/SKILL.md");
+        CHECK_STR(out[1].cmd, "/rust-review");
+        CHECK_STR(out[1].desc, "Audit Rust idioms and safety");
+        CHECK_STR(out[1].skill_path, "/tmp/skills/rust/SKILL.md");
+    }
+
+    int n_cx_bi = mcode_agent_codex_builtin_commands(NULL, 0);
+    CHECK(n_cx_bi == 8);
+    mcode_provider_cmd cx_bi[16];
+    CHECK(mcode_agent_codex_builtin_commands(cx_bi, 16) == n_cx_bi);
+    CHECK_STR(cx_bi[0].cmd, "/review");
+    CHECK(cx_bi[0].skill_path[0] == '\0');
+    CHECK(mcode_agent_is_codex_rpc_command("/review"));
+    CHECK(mcode_agent_is_codex_rpc_command("/review base main"));
+    CHECK(mcode_agent_is_codex_rpc_command("/compact"));
+    CHECK(mcode_agent_is_codex_rpc_command("/goal ship v2"));
+    CHECK(mcode_agent_is_codex_rpc_command("/shell ls"));
+    CHECK(mcode_agent_is_codex_rpc_command("/mcp"));
+    CHECK(!mcode_agent_is_codex_rpc_command("/plan build auth"));
+    CHECK(!mcode_agent_is_codex_rpc_command("/animate"));
+
+    const char *agy_json =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\","
+        "\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":["
+        "{\"name\":\"goal\",\"description\":\"Run until complete\",\"input\":{\"hint\":\"<goal>\"}},"
+        "{\"name\":\"compact\",\"description\":\"Compact conversation\"},"
+        "{\"name\":\"plan\",\"description\":\"Plan carefully\"}"
+        "]}}}";
+    int n_ag = mcode_agent_parse_agy_commands_json(agy_json, strlen(agy_json), out, 16);
+    CHECK(n_ag == 3);
+    if (n_ag == 3) {
+        CHECK_STR(out[0].cmd, "/goal");
+        CHECK_STR(out[0].desc, "Run until complete");
+        CHECK_STR(out[0].arg_hint, "<goal>");
+        CHECK_STR(out[1].cmd, "/compact");
+        CHECK_STR(out[2].cmd, "/plan");
+    }
+
+#ifndef _WIN32
+    /* 2. End-to-end async provider catalog fetch against mock Claude, Codex, and AGY CLIs */
+    char dir[MCODE_PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "prov-cmds");
+
+    char claude_mock[MCODE_PATH_MAX], codex_mock[MCODE_PATH_MAX], agy_mock[MCODE_PATH_MAX];
+    char codex_stdin_log[MCODE_PATH_MAX], agy_stdin_log[MCODE_PATH_MAX];
+    snprintf(claude_mock, sizeof claude_mock, "%s/mock-claude.sh", dir);
+    snprintf(codex_mock, sizeof codex_mock, "%s/mock-codex.sh", dir);
+    snprintf(agy_mock, sizeof agy_mock, "%s/mock-agy.sh", dir);
+    snprintf(codex_stdin_log, sizeof codex_stdin_log, "%s/codex_in.log", dir);
+    snprintf(agy_stdin_log, sizeof agy_stdin_log, "%s/agy_in.log", dir);
+
+    write_exec_script(claude_mock,
+        "#!/bin/sh\n"
+        "while IFS= read -r line; do\n"
+        "  case \"$line\" in\n"
+        "    *'\"subtype\":\"initialize\"'*)\n"
+        "      printf '%s\\n' '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"mcode_cmds\",\"response\":{\"commands\":[{\"name\":\"compact\",\"description\":\"Compact Claude session\",\"argumentHint\":\"[focus]\"},{\"name\":\"security-review\",\"description\":\"Audit pending changes\",\"argumentHint\":\"\"}]}}}'\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "  esac\n"
+        "done\n");
+
+    char codex_script[4096];
+    snprintf(codex_script, sizeof codex_script,
+        "#!/bin/sh\n"
+        "while IFS= read -r line; do\n"
+        "  printf '%%s\\n' \"$line\" >> '%s'\n"
+        "  case \"$line\" in\n"
+        "    *'\"method\":\"initialize\"'*)\n"
+        "      printf '%%s\\n' '{\"id\":1,\"result\":{\"userAgent\":\"mock\"}}'\n"
+        "      ;;\n"
+        "    *'\"method\":\"skills/list\"'*)\n"
+        "      printf '%%s\\n' '{\"id\":2,\"result\":{\"data\":[{\"cwd\":\".\",\"skills\":[{\"name\":\"animate\",\"description\":\"Smooth motion\",\"path\":\"/tmp/animate/SKILL.md\",\"enabled\":true}]}]}}'\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "    *'\"method\":\"thread/start\"'*)\n"
+        "      printf '%%s\\n' '{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_1\"}}}'\n"
+        "      ;;\n"
+        "    *'\"method\":\"turn/start\"'*|*'\"method\":\"review/start\"'*)\n"
+        "      printf '%%s\\n' '{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_1\"}}}'\n"
+        "      printf '%%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr_1\",\"turn\":{\"id\":\"turn_1\",\"status\":\"completed\"}}}'\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "    *'\"method\":\"thread/compact/start\"'*)\n"
+        "      printf '%%s\\n' '{\"id\":3,\"result\":{}}'\n"
+        "      printf '%%s\\n' '{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"contextCompaction\",\"id\":\"c1\"}}}'\n"
+        "      printf '%%s\\n' '{\"method\":\"thread/compacted\",\"params\":{\"threadId\":\"thr_1\"}}'\n"
+        "      printf '%%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr_1\",\"turn\":{\"id\":\"turn_c\",\"status\":\"completed\"}}}'\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "    *'\"method\":\"thread/goal/set\"'*)\n"
+        "      printf '%%s\\n' '{\"id\":3,\"result\":{\"goal\":{\"objective\":\"ship v2\",\"status\":\"active\"}}}'\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "    *'\"method\":\"thread/goal/get\"'*)\n"
+        "      printf '%%s\\n' '{\"id\":3,\"result\":{\"goal\":{\"objective\":\"ship v2\",\"status\":\"active\"}}}'\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "    *'\"method\":\"thread/goal/clear\"'*)\n"
+        "      printf '%%s\\n' '{\"id\":3,\"result\":{\"cleared\":true}}'\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "    *'\"method\":\"thread/shellCommand\"'*)\n"
+        "      printf '%%s\\n' '{\"id\":3,\"result\":{}}'\n"
+        "      printf '%%s\\n' '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr_1\",\"turn\":{\"id\":\"turn_s\",\"status\":\"completed\"}}}'\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "    *'\"method\":\"mcpServerStatus/list\"'*)\n"
+        "      printf '%%s\\n' '{\"id\":3,\"result\":{\"data\":[{\"name\":\"node_repl\",\"runtimeStatus\":\"connected\",\"authStatus\":\"unsupported\",\"tools\":{\"js\":{},\"js_reset\":{}}}]}}'\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "  esac\n"
+        "done\n", codex_stdin_log);
+    write_exec_script(codex_mock, codex_script);
+
+    char agy_script[2048];
+    snprintf(agy_script, sizeof agy_script,
+        "#!/bin/sh\n"
+        "while IFS= read -r line; do\n"
+        "  printf '%%s\\n' \"$line\" >> '%s'\n"
+        "  case \"$line\" in\n"
+        "    *'\"method\":\"initialize\"'*)\n"
+        "      printf '%%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'\n"
+        "      ;;\n"
+        "    *'\"method\":\"session/new\"'*)\n"
+        "      printf '%%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy_s1\"}}'\n"
+        "      printf '%%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy_s1\",\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"goal\",\"description\":\"Run until done\"},{\"name\":\"boost\",\"description\":\"Multi-agent boost\"}]}}}'\n"
+        "      ;;\n"
+        "    *'\"method\":\"session/prompt\"'*)\n"
+        "      printf '%%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"stopReason\":\"end_turn\"}}'\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "    *'\"method\":\"session/close\"'*)\n"
+        "      exit 0\n"
+        "      ;;\n"
+        "  esac\n"
+        "done\n", agy_stdin_log);
+    write_exec_script(agy_mock, agy_script);
+
+    mcode_cli_status clis;
+    memset(&clis, 0, sizeof clis);
+    clis.available[APP_AGENT_CLAUDE] = true;
+    clis.available[APP_AGENT_CODEX] = true;
+    clis.available[APP_AGENT_AGY] = true;
+    snprintf(clis.resolved_path[APP_AGENT_CLAUDE], sizeof clis.resolved_path[APP_AGENT_CLAUDE], "%s", claude_mock);
+    snprintf(clis.resolved_path[APP_AGENT_CODEX], sizeof clis.resolved_path[APP_AGENT_CODEX], "%s", codex_mock);
+    snprintf(clis.resolved_path[APP_AGENT_AGY], sizeof clis.resolved_path[APP_AGENT_AGY], "%s", agy_mock);
+
+    mcode_command_catalog cat;
+    mcode_command_catalog_init(&cat);
+    mcode_command_catalog_refresh(&cat, &clis, APP_AGENT_CLAUDE, dir);
+    mcode_command_catalog_refresh(&cat, &clis, APP_AGENT_CODEX, dir);
+    mcode_command_catalog_refresh(&cat, &clis, APP_AGENT_AGY, dir);
+    for (int w = 0; w < 400 && mcode_command_catalog_is_loading(&cat); ++w) {
+        usleep(10000);
+        (void)mcode_command_catalog_poll(&cat, &clis);
+    }
+    CHECK(!mcode_command_catalog_is_loading(&cat));
+    CHECK(cat.loaded[APP_AGENT_CLAUDE] && cat.count[APP_AGENT_CLAUDE] == 2);
+    CHECK(cat.loaded[APP_AGENT_CODEX] && cat.count[APP_AGENT_CODEX] == n_cx_bi + 1);
+    CHECK(cat.loaded[APP_AGENT_AGY] && cat.count[APP_AGENT_AGY] == 2);
+    if (cat.count[APP_AGENT_CLAUDE] == 2) CHECK_STR(cat.items[APP_AGENT_CLAUDE][0].cmd, "/compact");
+    if (cat.count[APP_AGENT_CODEX] == n_cx_bi + 1) {
+        CHECK_STR(cat.items[APP_AGENT_CODEX][0].cmd, "/review");
+        CHECK_STR(cat.items[APP_AGENT_CODEX][n_cx_bi].cmd, "/animate");
+        CHECK_STR(cat.items[APP_AGENT_CODEX][n_cx_bi].skill_path, "/tmp/animate/SKILL.md");
+    }
+    if (cat.count[APP_AGENT_AGY] == 2) CHECK_STR(cat.items[APP_AGENT_AGY][0].cmd, "/goal");
+
+    /* 3. Verify Codex skill invocation sends native UserInput::Skill JSON */
+    remove(codex_stdin_log);
+    app_settings st;
+    memset(&st, 0, sizeof st);
+    snprintf(st.mcode.codex_bin, sizeof st.mcode.codex_bin, "%s", codex_mock);
+    snprintf(st.mcode.agy_bin, sizeof st.mcode.agy_bin, "%s", agy_mock);
+
+    mcode_project proj;
+    memset(&proj, 0, sizeof proj);
+    snprintf(proj.path, sizeof proj.path, "%s", dir);
+    snprintf(proj.custom_instructions, sizeof proj.custom_instructions, "Keep diffs small.");
+
+    mcode_thread cx_t;
+    memset(&cx_t, 0, sizeof cx_t);
+    cx_t.agent = APP_AGENT_CODEX;
+    snprintf(cx_t.workdir, sizeof cx_t.workdir, "%s", dir);
+    char err[160] = "";
+    mcode_agent_run *cx_run = mcode_agent_start_ex(&cx_t, &st, NULL, &cat,
+                                                   "/animate make popover bouncy",
+                                                   NULL, 0, err, sizeof err);
+    CHECK(cx_run != NULL);
+    if (cx_run) {
+        bool fin = false;
+        for (int w = 0; w < 300 && !fin; ++w) {
+            usleep(10000);
+            (void)mcode_agent_poll(cx_run, &cx_t, NULL, &cat, &fin);
+        }
+        CHECK(fin);
+        mcode_agent_destroy(cx_run);
+        cx_t.active_run = NULL;
+    }
+    mcode_thread_free(&cx_t);
+
+    FILE *lf = fopen(codex_stdin_log, "rb");
+    CHECK(lf != NULL);
+    if (lf) {
+        char buf[4096] = "";
+        size_t nr = fread(buf, 1, sizeof buf - 1, lf);
+        buf[nr] = '\0';
+        fclose(lf);
+        CHECK(strstr(buf, "\"type\":\"skill\"") != NULL);
+        CHECK(strstr(buf, "\"name\":\"animate\"") != NULL);
+        CHECK(strstr(buf, "\"path\":\"/tmp/animate/SKILL.md\"") != NULL);
+        CHECK(strstr(buf, "\"text\":\"make popover bouncy\"") != NULL);
+    }
+
+    /* 3b. Verify Codex native RPC commands */
+    struct {
+        const char *prompt;
+        const char *expect_wire_a;
+        const char *expect_wire_b;
+        const char *expect_text;
+        bool expect_no_thread_start;
+    } cx_cases[] = {
+        { "/review", "\"method\":\"review/start\"", "\"type\":\"uncommittedChanges\"", NULL, false },
+        { "/review base main", "\"method\":\"review/start\"", "\"branch\":\"main\"", NULL, false },
+        { "/review commit abc1234", "\"method\":\"review/start\"", "\"sha\":\"abc1234\"", NULL, false },
+        { "/review check leaks", "\"method\":\"review/start\"", "\"instructions\":\"check leaks\"", NULL, false },
+        { "/compact", "\"method\":\"thread/compact/start\"", "\"threadId\":\"thr_1\"", NULL, false },
+        { "/goal ship v2", "\"method\":\"thread/goal/set\"", "\"objective\":\"ship v2\"", "ship v2", false },
+        { "/goal", "\"method\":\"thread/goal/get\"", "\"threadId\":\"thr_1\"", "ship v2", false },
+        { "/goal clear", "\"method\":\"thread/goal/clear\"", "\"origin\":\"user\"", NULL, false },
+        { "/shell echo hi", "\"method\":\"thread/shellCommand\"", "\"command\":\"echo hi\"", NULL, false },
+        { "/mcp", "\"method\":\"mcpServerStatus/list\"", "\"detail\":\"toolsAndAuthOnly\"", "node_repl", true },
+        { "/init", "\"method\":\"turn/start\"", "AGENTS.md", NULL, false },
+    };
+    for (size_t ci = 0; ci < sizeof cx_cases / sizeof cx_cases[0]; ++ci) {
+        remove(codex_stdin_log);
+        mcode_thread ct;
+        memset(&ct, 0, sizeof ct);
+        ct.agent = APP_AGENT_CODEX;
+        snprintf(ct.workdir, sizeof ct.workdir, "%s", dir);
+        mcode_agent_run *cr = mcode_agent_start_ex(&ct, &st, NULL, &cat,
+                                                   cx_cases[ci].prompt, NULL, 0, err, sizeof err);
+        CHECK(cr != NULL);
+        if (cr) {
+            bool fin = false;
+            for (int w = 0; w < 300 && !fin; ++w) {
+                usleep(10000);
+                (void)mcode_agent_poll(cr, &ct, NULL, &cat, &fin);
+            }
+            CHECK(fin);
+            mcode_agent_destroy(cr);
+            ct.active_run = NULL;
+        }
+        CHECK(ct.turn_count == 1);
+        if (ct.turn_count == 1) {
+            CHECK_STR(mcode_str_cstr(&ct.turns[0].prompt), cx_cases[ci].prompt);
+            if (strcmp(cx_cases[ci].prompt, "/compact") == 0) {
+                int notices = 0;
+                for (int bi = 0; bi < ct.turns[0].block_count; ++bi) {
+                    if (ct.turns[0].blocks[bi].kind == MCODE_BLOCK_NOTICE) ++notices;
+                }
+                CHECK(notices == 1);
+            }
+            if (cx_cases[ci].expect_text) {
+                bool found = false;
+                for (int bi = 0; bi < ct.turns[0].block_count; ++bi) {
+                    if (ct.turns[0].blocks[bi].kind == MCODE_BLOCK_TEXT &&
+                        strstr(mcode_str_cstr(&ct.turns[0].blocks[bi].text), cx_cases[ci].expect_text)) {
+                        found = true;
+                        break;
+                    }
+                }
+                CHECK(found);
+            }
+        }
+        mcode_thread_free(&ct);
+
+        FILE *cf = fopen(codex_stdin_log, "rb");
+        CHECK(cf != NULL);
+        if (cf) {
+            char cbuf[4096] = "";
+            size_t cnr = fread(cbuf, 1, sizeof cbuf - 1, cf);
+            cbuf[cnr] = '\0';
+            fclose(cf);
+            CHECK(strstr(cbuf, cx_cases[ci].expect_wire_a) != NULL);
+            CHECK(strstr(cbuf, cx_cases[ci].expect_wire_b) != NULL);
+            if (cx_cases[ci].expect_no_thread_start) {
+                CHECK(strstr(cbuf, "\"method\":\"thread/start\"") == NULL);
+            }
+        }
+    }
+
+    /* Blank /shell fails cleanly with usage error without adding a turn */
+    {
+        mcode_thread ct;
+        memset(&ct, 0, sizeof ct);
+        ct.agent = APP_AGENT_CODEX;
+        snprintf(ct.workdir, sizeof ct.workdir, "%s", dir);
+        err[0] = '\0';
+        mcode_agent_run *cr = mcode_agent_start_ex(&ct, &st, NULL, &cat,
+                                                   "/shell   ", NULL, 0, err, sizeof err);
+        CHECK(cr == NULL);
+        CHECK(strstr(err, "/shell") != NULL);
+        CHECK(ct.turn_count == 0);
+        mcode_thread_free(&ct);
+    }
+
+    /* 4. Verify AGY slash command preserves leading `/plan` before custom instructions */
+    remove(agy_stdin_log);
+    mcode_thread ag_t;
+    memset(&ag_t, 0, sizeof ag_t);
+    ag_t.agent = APP_AGENT_AGY;
+    snprintf(ag_t.workdir, sizeof ag_t.workdir, "%s", dir);
+    mcode_agent_run *ag_run = mcode_agent_start_ex(&ag_t, &st, &proj, &cat,
+                                                   "/plan build auth",
+                                                   NULL, 0, err, sizeof err);
+    CHECK(ag_run != NULL);
+    if (ag_run) {
+        bool fin = false;
+        for (int w = 0; w < 300 && !fin; ++w) {
+            usleep(10000);
+            (void)mcode_agent_poll(ag_run, &ag_t, NULL, &cat, &fin);
+        }
+        CHECK(fin);
+        mcode_agent_destroy(ag_run);
+        ag_t.active_run = NULL;
+    }
+    mcode_thread_free(&ag_t);
+
+    lf = fopen(agy_stdin_log, "rb");
+    CHECK(lf != NULL);
+    if (lf) {
+        char buf[4096] = "";
+        size_t nr = fread(buf, 1, sizeof buf - 1, lf);
+        buf[nr] = '\0';
+        fclose(lf);
+        CHECK(strstr(buf, "\"text\":\"/plan build auth\\n\\n[Custom Instructions]") != NULL);
+    }
+
+    mcode_command_catalog_free(&cat);
+#endif
+}
+
 int main(void) {
     test_agent_parsers();
     test_prior_context_after_fork_and_rewind();
@@ -1262,6 +1652,7 @@ int main(void) {
     test_store_sqlite();
     test_store_pagination_lazy_fts_and_usage();
     test_files_crud_and_search();
+    test_provider_commands();
     test_git_workflows();
     test_git_sync_op_messages();
     test_default_projects_dir();

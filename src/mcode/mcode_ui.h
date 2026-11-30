@@ -172,6 +172,7 @@ typedef struct {
     bool cli_updates_open_requested;
     bool cli_updates_manual_check_pending;
     mcode_model_catalog models;
+    mcode_command_catalog commands;
     mcode_usage_tracker usage;
     double usage_checked_at;
     int usage_tab;   /* 0 = Limits, 1 = Activity */
@@ -325,6 +326,7 @@ typedef struct {
     char chat_find_query[128];
     int chat_find_match_idx;
     int chat_autocomplete_idx;
+    int chat_autocomplete_scroll;
     bool chat_autocomplete_open;
     char chat_autocomplete_dismissed[128];
     char chat_autocomplete_last_query[128];

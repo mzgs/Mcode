@@ -16,7 +16,7 @@ Mcode orchestrates **Claude Code**, **OpenAI Codex**, and **Antigravity CLI** si
   - Project file explorer with New File, New Folder, Rename, Delete, and `.gitignore`-aware status badges.
   - Fuzzy **Quick Open** (`Cmd/Ctrl+P`), **Project-wide Text Search** (`Cmd/Ctrl+Shift+G`), **Find in Chat** (`Cmd/Ctrl+F`), and full-text sidebar thread search.
 - **Chat & Terminal Ergonomics**:
-  - Clipboard image paste (`Cmd/Ctrl+V`), drag-and-drop file/image attachments, `@` file mention autocomplete, and `/` slash commands (`/plan`, `/accept-edits`, `/full-access`, `/supervised`, `/fork`, `/export`, `/diff`, `/terminal`, `/branch`, `/open`, `/search`, `/find`, `/clear`, `/help`).
+  - Clipboard image paste (`Cmd/Ctrl+V`), drag-and-drop file/image attachments, `@` file mention autocomplete, and live provider-native `/` slash command autocomplete retrieved directly from Claude Code, Antigravity CLI, and Codex.
   - Thread forking, turn editing/rewinding with automatic non-destructive Git tree checkpoints, and Markdown transcript export.
   - Multi-tab integrated terminal (`cui::vterm`) with project quick actions and scrollback search.
   - Global & per-project custom instructions, environment variables, MCP config paths, provider usage & rate-limit tracking, CLI auto-update checks, and background OS notifications with optional alert sounds.
