@@ -845,15 +845,15 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
 
             bool btn_disabled = (mode == SC_BTN_BUSY) || (app->git_op != NULL);
             if (cui_button(ui, btn_label,
-                           .variant = CUI_BUTTON_PRIMARY,
+                           .variant = btn_disabled ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                            .size = CUI_SIZE_SM,
                            .font_size = 13.0f,
                            .icon = btn_icon,
                            .disabled = btn_disabled,
                            .loading = (mode == SC_BTN_BUSY),
                            .full_width = true,
-                           .bg = active_bg,
-                           .color = active_fg,
+                           .bg = btn_disabled ? (cui_color){ 0 } : active_bg,
+                           .color = btn_disabled ? (cui_color){ 0 } : active_fg,
                            .radius = 6.0f,
                            .tooltip = btn_tooltip)) {
                 if (mode == SC_BTN_SYNC) {
@@ -863,24 +863,32 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
                 }
             }
         } else {
-            cui_color accent_bg = has_changes
-                ? active_bg
-                : cui_mix(active_bg, mcode_ui_chrome_bg(ui), dark ? 0.58f : 0.50f);
-            cui_color btn_fg = has_changes
-                ? active_fg
-                : cui_alpha(active_fg, 0.72f);
+            /* CUI dims disabled buttons via per-primitive opacity (0.45), so using
+             * dark accent_foreground on a chrome-mixed dark fill collapses contrast.
+             * Paint the muted split pill on the row and use theme foreground text. */
+            cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
+            cui_color disabled_bg = cui_mix(mcode_ui_chrome_bg(ui), active_bg,
+                                            dark ? 0.16f : 0.10f);
+            cui_color disabled_bdr = cui_mix(mcode_ui_chrome_bg(ui), active_bg,
+                                             dark ? 0.30f : 0.22f);
+            cui_color div_bg = has_changes
+                ? cui_alpha(active_fg, 0.22f)
+                : cui_alpha(fg, dark ? 0.14f : 0.12f);
 
             cui_row(ui, .width = CUI_FILL, .gap = 0, .radius = 6.0f, .clip = true,
+                    .bg = has_changes ? active_bg : disabled_bg,
+                    .border = has_changes ? 0.0f : 1.0f,
+                    .border_color = disabled_bdr,
                     .align = CUI_ALIGN_STRETCH) {
                 if (cui_button(ui, "Commit###sc-primary-action",
-                               .variant = CUI_BUTTON_PRIMARY,
+                               .variant = has_changes ? CUI_BUTTON_PRIMARY : CUI_BUTTON_GHOST,
                                .size = CUI_SIZE_SM,
                                .font_size = 13.0f,
                                .icon = CUI_ICON_CHECK,
                                .disabled = !has_changes,
                                .full_width = true,
-                               .bg = accent_bg,
-                               .color = btn_fg,
+                               .bg = has_changes ? active_bg : (cui_color){ 0 },
+                               .color = has_changes ? active_fg : fg,
                                .radius = -1.0f,
                                .tooltip = has_changes
                                    ? (staged_count > 0 ? "Commit Staged Changes" : "Commit All Changes")
@@ -889,14 +897,14 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
                 }
 
                 cui_box(ui, .width = CUI_PX(1), .height = CUI_FILL,
-                        .bg = cui_alpha(active_fg, 0.22f)) {}
+                        .bg = div_bg) {}
 
                 if (cui_icon_button(ui, CUI_ICON_CHEVRON_DOWN,
-                                    .variant = CUI_BUTTON_PRIMARY,
+                                    .variant = has_changes ? CUI_BUTTON_PRIMARY : CUI_BUTTON_GHOST,
                                     .size = CUI_SIZE_SM,
                                     .width = CUI_PX(28),
-                                    .bg = accent_bg,
-                                    .color = btn_fg,
+                                    .bg = has_changes ? active_bg : (cui_color){ 0 },
+                                    .color = has_changes ? active_fg : cui_alpha(fg, 0.72f),
                                     .radius = -1.0f,
                                     .tooltip = "More Commit Actions")) {
                     cui_popover_toggle(ui, "sc-commit-more-pop");

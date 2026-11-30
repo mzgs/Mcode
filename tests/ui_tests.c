@@ -247,6 +247,41 @@ static void save_screenshot(ui_harness *h, const char *name) {
     CHECK(cui_write_png(path, h->pixels, h->width, h->height, h->width * 4));
 }
 
+static float srgb_rel_lum(uint8_t r, uint8_t g, uint8_t b) {
+    float c[3] = { r / 255.0f, g / 255.0f, b / 255.0f };
+    for (int i = 0; i < 3; ++i) {
+        c[i] = (c[i] <= 0.04045f) ? (c[i] / 12.92f) : powf((c[i] + 0.055f) / 1.055f, 2.4f);
+    }
+    return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+}
+
+static float rect_max_contrast(ui_harness *h, cui_rect r) {
+    const cui_draw_data *dd = cui_get_draw_data(h->ui);
+    if (!dd || r.w < 12.0f || r.h < 10.0f) return 0.0f;
+    cui_sw_render(h->sw, dd, h->pixels, h->width, h->height, h->width * 4, CUI_SW_RGBA);
+    int x0 = (int)floorf(r.x) + 4, y0 = (int)floorf(r.y) + 3;
+    int x1 = (int)ceilf(r.x + r.w) - 4, y1 = (int)ceilf(r.y + r.h) - 3;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > h->width) x1 = h->width;
+    if (y1 > h->height) y1 = h->height;
+    if (x0 >= x1 || y0 >= y1) return 0.0f;
+    const uint8_t *bg = h->pixels + ((size_t)y0 * (size_t)h->width + (size_t)x0) * 4u;
+    float lbg = srgb_rel_lum(bg[0], bg[1], bg[2]);
+    float best = 1.0f;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const uint8_t *px = h->pixels + ((size_t)y * (size_t)h->width + (size_t)x) * 4u;
+            float lp = srgb_rel_lum(px[0], px[1], px[2]);
+            float hi = lp > lbg ? lp : lbg;
+            float lo = lp > lbg ? lbg : lp;
+            float cr = (hi + 0.05f) / (lo + 0.05f);
+            if (cr > best) best = cr;
+        }
+    }
+    return best;
+}
+
 static void setup_test_repo(const char *repo_dir) {
     char p[MCODE_PATH_MAX];
     static const char *const k_dirs[] = { "src", "src/platform", "docs", "assets" };
@@ -2528,9 +2563,36 @@ int main(int argc, char **argv) {
             /* Move mouse away from toast so hover does not distort screenshot */
             cui_input_mouse_move(h.ui, 40.0f, 40.0f);
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 12);
+            cui_rect dis_commit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
+            CHECK(dis_commit_r.w > 100.0f && dis_commit_r.h > 20.0f);
+            CHECK(rect_max_contrast(&h, dis_commit_r) >= 2.2f);
             save_screenshot(&h, "42_git_sync_pushed_dark.png");
+
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 12);
+            CHECK(rect_max_contrast(&h, dis_commit_r) >= 2.0f);
             save_screenshot(&h, "43_git_sync_pushed_light.png");
+
+            /* Verify disabled Commit button readability on accented preset themes (Tokyo Night & Latte) */
+            cui_accent saved_accent = h.chrome.settings.appearance.accent;
+            h.chrome.settings.appearance.accent = CUI_ACCENT_NEUTRAL;
+            h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
+            step_frames(&h, 12);
+            dis_commit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
+            CHECK(rect_max_contrast(&h, dis_commit_r) >= 2.4f);
+            uint64_t seq_dis = h.chrome.last_notify_seq;
+            click_rect_center(&h, dis_commit_r);
+            CHECK(h.chrome.last_notify_seq == seq_dis);
+            cui_input_mouse_move(h.ui, 40.0f, 40.0f);
+            save_screenshot(&h, "42b_disabled_commit_tokyo_night.png");
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_CATPPUCCIN_LATTE;
+            step_frames(&h, 12);
+            CHECK(rect_max_contrast(&h, dis_commit_r) >= 1.7f);
+            save_screenshot(&h, "42c_disabled_commit_catppuccin_latte.png");
+
+            h.chrome.settings.appearance.accent = saved_accent;
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
         }
 
