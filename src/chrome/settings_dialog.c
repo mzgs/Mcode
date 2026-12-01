@@ -397,7 +397,7 @@ static bool draw_appearance_section(app_chrome *chrome, cui_ctx *ui, bool compac
 
     int theme_count = 0;
     const app_theme_mode *order = app_theme_display_order(&theme_count);
-    cui_box(ui, .dir = CUI_GRID, .columns = compact ? 2 : 3,
+    cui_box(ui, .dir = CUI_GRID, .columns = compact ? 2 : 4,
             .min_column_width = 148, .gap = 8, .width = CUI_FILL) {
         for (int i = 0; i < theme_count; ++i) {
             app_theme_mode mode = order[i];

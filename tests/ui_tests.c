@@ -1394,6 +1394,35 @@ int main(int argc, char **argv) {
             step_frames(&h, 3);
             save_screenshot(&h, "15b_settings_appearance_tokyo_night.png");
 
+            /* Verify Appearance themes lay out 4 per row at standard window width */
+            {
+                int theme_count = 0;
+                const app_theme_mode *order = app_theme_display_order(&theme_count);
+                CHECK(theme_count >= 8);
+                cui_rect card_rects[APP_THEME_COUNT];
+                cui_push_id_int(h.ui, (int)dlg_id);
+                for (int i = 0; i < theme_count && i < APP_THEME_COUNT; ++i) {
+                    cui_push_id(h.ui, app_theme_spec_get(order[i])->id);
+                    card_rects[i] = cui_get_rect(h.ui, cui_make_id(h.ui, "theme-card"));
+                    cui_pop_id(h.ui);
+                    CHECK(card_rects[i].w >= 148.0f && card_rects[i].h > 40.0f);
+                }
+                cui_pop_id(h.ui);
+                for (int i = 0; i < theme_count && i < APP_THEME_COUNT; ++i) {
+                    int row = i / 4;
+                    int col = i % 4;
+                    CHECK(fabsf(card_rects[i].w - card_rects[0].w) < 1.0f);
+                    if (col > 0) {
+                        CHECK(fabsf(card_rects[i].y - card_rects[row * 4].y) < 1.0f);
+                        CHECK(card_rects[i].x > card_rects[i - 1].x + card_rects[i - 1].w);
+                    }
+                    if (row > 0) {
+                        CHECK(fabsf(card_rects[i].x - card_rects[col].x) < 1.0f);
+                        CHECK(card_rects[i].y > card_rects[(row - 1) * 4].y + card_rects[(row - 1) * 4].h);
+                    }
+                }
+            }
+
             cui_push_id_int(h.ui, (int)dlg_id);
             cui_push_id(h.ui, app_theme_spec_get(APP_THEME_CATPPUCCIN_LATTE)->id);
             cui_rect latte_r = cui_get_rect(h.ui, cui_make_id(h.ui, "theme-card"));
