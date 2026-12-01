@@ -693,6 +693,9 @@ static bool load_file_into_tab(mcode_inspector_tab *tab, const char *root_path, 
     tab->disk_changed = false;
     tab->disk_deleted = false;
     tab->reload_gen++;
+    tab->editor_cursor = 0;
+    tab->editor_anchor = 0;
+    tab->editor_line = 0;
     tab->img_path[0] = '\0';
     memset(&tab->img_view, 0, sizeof tab->img_view);
     snprintf(tab->workdir, sizeof tab->workdir, "%s", root_path);

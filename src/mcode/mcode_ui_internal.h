@@ -164,6 +164,19 @@ bool mcode_ui_paste_clipboard_image(mcode_app *app, char *out_path, size_t out_c
 void mcode_ui_set_test_clipboard_files(const char *const *paths, int count);
 bool mcode_ui_attach_composer_path(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                    const char *fpath, bool *out_was_image);
+bool mcode_ui_extract_selection_lines(const char *text, int cursor, int anchor,
+                                      int *out_start, int *out_end,
+                                      int *out_start_line, int *out_end_line);
+bool mcode_ui_append_chat_snippet(char *draft, size_t cap,
+                                  const char *header, const char *lang,
+                                  const char *snippet, size_t snippet_len,
+                                  bool *out_truncated);
+bool mcode_ui_send_path_to_chat(mcode_app *app, cui_ctx *ui,
+                                const char *path, int line, bool is_dir);
+bool mcode_ui_send_snippet_to_chat(mcode_app *app, cui_ctx *ui,
+                                   const char *header, const char *lang,
+                                   const char *snippet, size_t snippet_len,
+                                   const char *toast_label);
 bool mcode_ui_images_poll(mcode_app *app, bool *out_loading);
 bool mcode_image_is_http_url(const char *s);
 bool mcode_image_has_supported_ext(const char *path);
@@ -194,6 +207,8 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,
                                           const char *full_path, const char *workdir,
                                           int line, bool is_image, const char *label);
+void mcode_ui_open_terminal_context_menu(mcode_app *app, cui_ctx *ui,
+                                         const char *cwd, const char *project_id);
 void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *thread);

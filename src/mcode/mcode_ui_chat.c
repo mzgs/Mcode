@@ -3423,11 +3423,14 @@ static int read_composer_clipboard_files(char (*out_paths)[4096], int max_paths)
     return app_clipboard_get_file_paths(out_paths, max_paths);
 }
 
-static void append_attached_path_to_draft(mcode_thread *thread, const char *fpath) {
-    if (!thread || !fpath || !fpath[0]) return;
+static bool append_attached_path_to_draft_ex(mcode_thread *thread, const char *fpath, int line) {
+    if (!thread || !fpath || !fpath[0]) return false;
     size_t cur_len = strlen(thread->composer_draft);
     const char *rel = fpath;
     size_t wd_len = strlen(thread->workdir);
+    while (wd_len > 0 && (thread->workdir[wd_len - 1] == '/' || thread->workdir[wd_len - 1] == '\\')) {
+        wd_len--;
+    }
     if (wd_len > 0 && strncmp(fpath, thread->workdir, wd_len) == 0 &&
         (fpath[wd_len] == '/' || fpath[wd_len] == '\\')) {
         rel = fpath + wd_len + 1;
@@ -3439,16 +3442,22 @@ static void append_attached_path_to_draft(mcode_thread *thread, const char *fpat
             break;
         }
     }
+    char line_suffix[24] = "";
+    if (line > 0) snprintf(line_suffix, sizeof line_suffix, ":L%d", line);
     bool need_sep = (cur_len > 0 && !isspace((unsigned char)thread->composer_draft[cur_len - 1]));
+    size_t rem = sizeof thread->composer_draft - cur_len;
+    int needed = need_quotes
+        ? snprintf(NULL, 0, "%s@\"%s\"%s ", need_sep ? " " : "", rel, line_suffix)
+        : snprintf(NULL, 0, "%s@%s%s ", need_sep ? " " : "", rel, line_suffix);
+    if (needed <= 0 || (size_t)needed >= rem) return false;
     if (need_quotes) {
-        snprintf(thread->composer_draft + cur_len,
-                 sizeof thread->composer_draft - cur_len,
-                 "%s@\"%s\" ", need_sep ? " " : "", rel);
+        snprintf(thread->composer_draft + cur_len, rem,
+                 "%s@\"%s\"%s ", need_sep ? " " : "", rel, line_suffix);
     } else {
-        snprintf(thread->composer_draft + cur_len,
-                 sizeof thread->composer_draft - cur_len,
-                 "%s@%s ", need_sep ? " " : "", rel);
+        snprintf(thread->composer_draft + cur_len, rem,
+                 "%s@%s%s ", need_sep ? " " : "", rel, line_suffix);
     }
+    return true;
 }
 
 bool mcode_ui_attach_composer_path(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
@@ -3472,9 +3481,242 @@ bool mcode_ui_attach_composer_path(mcode_app *app, cui_ctx *ui, mcode_thread *th
         if (ui) cui_request_redraw(ui);
         return true;
     }
-    append_attached_path_to_draft(thread, fpath);
+    if (!append_attached_path_to_draft_ex(thread, fpath, 0)) {
+        if (ui && app && app->chrome) {
+            app_chrome_notify(app->chrome, ui, "Composer draft is full.", CUI_TONE_WARNING);
+        }
+        return false;
+    }
     if (app) app->composer_cursor_to_end = true;
     if (ui) cui_request_redraw(ui);
+    return true;
+}
+
+bool mcode_ui_extract_selection_lines(const char *text, int cursor, int anchor,
+                                      int *out_start, int *out_end,
+                                      int *out_start_line, int *out_end_line) {
+    if (!text || !text[0]) return false;
+    int len = (int)strlen(text);
+    if (cursor < 0) cursor = 0;
+    if (cursor > len) cursor = len;
+    if (anchor < 0) anchor = 0;
+    if (anchor > len) anchor = len;
+    int s0 = cursor < anchor ? cursor : anchor;
+    int s1 = cursor < anchor ? anchor : cursor;
+    if (s0 >= s1) return false;
+
+    int start_line = 1;
+    for (int i = 0; i < s0; ++i) {
+        if (text[i] == '\n') start_line++;
+    }
+    int last = s1;
+    if (last > s0 && text[last - 1] == '\n') last--;
+    if (last > s0 && text[last - 1] == '\r') last--;
+    int end_line = start_line;
+    for (int i = s0; i < last; ++i) {
+        if (text[i] == '\n') end_line++;
+    }
+    if (out_start) *out_start = s0;
+    if (out_end) *out_end = s1;
+    if (out_start_line) *out_start_line = start_line;
+    if (out_end_line) *out_end_line = end_line;
+    return true;
+}
+
+bool mcode_ui_append_chat_snippet(char *draft, size_t cap,
+                                  const char *header, const char *lang,
+                                  const char *snippet, size_t snippet_len,
+                                  bool *out_truncated) {
+    if (out_truncated) *out_truncated = false;
+    if (!draft || cap < 16) return false;
+    size_t cur = strlen(draft);
+    if (cur >= cap) return false;
+
+    /* Inline text append (no code fence) when snippet is NULL */
+    if (!snippet) {
+        if (!header || !header[0]) return false;
+        bool need_sep = (cur > 0 && !isspace((unsigned char)draft[cur - 1]));
+        size_t rem = cap - cur;
+        int needed = snprintf(NULL, 0, "%s%s ", need_sep ? " " : "", header);
+        if (needed <= 0 || (size_t)needed >= rem) return false;
+        snprintf(draft + cur, rem, "%s%s ", need_sep ? " " : "", header);
+        return true;
+    }
+
+    while (snippet_len > 0 && (snippet[snippet_len - 1] == '\n' || snippet[snippet_len - 1] == '\r')) {
+        snippet_len--;
+    }
+    bool any_non_ws = false;
+    for (size_t i = 0; i < snippet_len; ++i) {
+        if (!isspace((unsigned char)snippet[i])) {
+            any_non_ws = true;
+            break;
+        }
+    }
+    if (!any_non_ws) return false;
+
+    /* Pick a fence longer than any backtick run inside the snippet. */
+    int max_ticks = 0;
+    int run = 0;
+    for (size_t i = 0; i < snippet_len; ++i) {
+        if (snippet[i] == '`') {
+            if (++run > max_ticks) max_ticks = run;
+        } else {
+            run = 0;
+        }
+    }
+    int fence_len = max_ticks >= 3 ? max_ticks + 1 : 3;
+    if (fence_len > 8) fence_len = 8;
+    char fence[9];
+    memset(fence, '`', (size_t)fence_len);
+    fence[fence_len] = '\0';
+
+    const char *sep = "";
+    if (cur > 0) {
+        if (cur >= 2 && draft[cur - 1] == '\n' && draft[cur - 2] == '\n') sep = "";
+        else if (draft[cur - 1] == '\n') sep = "\n";
+        else sep = "\n\n";
+    }
+    const char *safe_lang = (lang && lang[0] && strcmp(lang, "text") != 0) ? lang : "";
+
+    char prefix[768];
+    int pn = (header && header[0])
+        ? snprintf(prefix, sizeof prefix, "%s%s\n%s%s\n", sep, header, fence, safe_lang)
+        : snprintf(prefix, sizeof prefix, "%s%s%s\n", sep, fence, safe_lang);
+    if (pn <= 0 || (size_t)pn >= sizeof prefix) return false;
+
+    char suffix[24];
+    int sn = snprintf(suffix, sizeof suffix, "\n%s\n", fence);
+    if (sn <= 0 || (size_t)sn >= sizeof suffix) return false;
+
+    size_t overhead = (size_t)pn + (size_t)sn;
+    if (cur + overhead + 1 >= cap) return false;
+
+    size_t avail = cap - 1 - cur - overhead;
+    static const char k_trunc[] = "\n... (truncated)";
+    const size_t trunc_len = sizeof(k_trunc) - 1;
+    size_t keep = snippet_len;
+    bool truncated = false;
+    if (keep > avail) {
+        if (avail <= trunc_len) return false;
+        keep = avail - trunc_len;
+        /* Never cut in the middle of a multi-byte UTF-8 sequence. */
+        while (keep > 0 && (((unsigned char)snippet[keep] & 0xC0u) == 0x80u)) {
+            keep--;
+        }
+        /* Prefer ending on a nearby newline so truncation stays readable. */
+        size_t min_nl = keep > 128 ? keep - 128 : 0;
+        for (size_t i = keep; i > min_nl; --i) {
+            if (snippet[i - 1] == '\n') {
+                keep = i - 1;
+                break;
+            }
+        }
+        if (keep > 0 && snippet[keep - 1] == '\r') keep--;
+        if (keep == 0) return false;
+        truncated = true;
+    }
+
+    char *dst = draft + cur;
+    memcpy(dst, prefix, (size_t)pn);
+    dst += pn;
+    memcpy(dst, snippet, keep);
+    dst += keep;
+    if (truncated) {
+        memcpy(dst, k_trunc, trunc_len);
+        dst += trunc_len;
+    }
+    memcpy(dst, suffix, (size_t)sn);
+    dst += sn;
+    *dst = '\0';
+    if (out_truncated) *out_truncated = truncated;
+    return true;
+}
+
+static mcode_thread *resolve_chat_target_thread(mcode_app *app, cui_ctx *ui) {
+    if (!app) return NULL;
+    mcode_thread *t = mcode_store_selected_thread(&app->store);
+    if (t) return t;
+    mcode_project *proj = app->store.selected_project_id[0]
+        ? mcode_store_find_project(&app->store, app->store.selected_project_id)
+        : NULL;
+    if (!proj && app->store.project_count > 0) proj = &app->store.projects[0];
+    if (proj && !app->unsaved_dialog_open) {
+        t = mcode_ui_quick_new_thread(app, ui, proj);
+        if (t) return t;
+    }
+    if (ui && app->chrome && !app->unsaved_dialog_open) {
+        app_chrome_notify(app->chrome, ui, "Select or create a thread first.", CUI_TONE_WARNING);
+    }
+    return NULL;
+}
+
+bool mcode_ui_send_path_to_chat(mcode_app *app, cui_ctx *ui,
+                                const char *path, int line, bool is_dir) {
+    if (!app || !path || !path[0]) return false;
+    mcode_thread *thread = resolve_chat_target_thread(app, ui);
+    if (!thread) return false;
+
+    bool was_img = false;
+    if (!is_dir && line <= 0 && mcode_image_has_supported_ext(path)) {
+        if (!mcode_ui_attach_composer_path(app, ui, thread, path, &was_img)) {
+            return false;
+        }
+    } else {
+        if (!append_attached_path_to_draft_ex(thread, path, line)) {
+            if (ui && app->chrome) {
+                app_chrome_notify(app->chrome, ui, "Composer draft is full.", CUI_TONE_WARNING);
+            }
+            return false;
+        }
+    }
+
+    app->active_tab = -1;
+    app->composer_cursor_to_end = true;
+    mcode_ui_focus_composer(app, ui);
+    mcode_ui_mark_dirty(app);
+    if (ui && app->chrome) {
+        app_chrome_notify(app->chrome, ui,
+                          was_img ? "Attached image to chat." : "Mentioned in chat.",
+                          CUI_TONE_INFO);
+    }
+    return true;
+}
+
+bool mcode_ui_send_snippet_to_chat(mcode_app *app, cui_ctx *ui,
+                                   const char *header, const char *lang,
+                                   const char *snippet, size_t snippet_len,
+                                   const char *toast_label) {
+    if (!app) return false;
+    mcode_thread *thread = resolve_chat_target_thread(app, ui);
+    if (!thread) return false;
+
+    bool truncated = false;
+    if (!mcode_ui_append_chat_snippet(thread->composer_draft, sizeof thread->composer_draft,
+                                      header, lang, snippet, snippet_len, &truncated)) {
+        if (ui && app->chrome) {
+            app_chrome_notify(app->chrome, ui,
+                              snippet ? "Could not add selection to chat (draft full or empty)."
+                                      : "Composer draft is full.",
+                              CUI_TONE_WARNING);
+        }
+        return false;
+    }
+
+    app->active_tab = -1;
+    app->composer_cursor_to_end = true;
+    mcode_ui_focus_composer(app, ui);
+    mcode_ui_mark_dirty(app);
+    if (ui && app->chrome) {
+        char msg[160];
+        const char *base = (toast_label && toast_label[0]) ? toast_label : "Sent to chat.";
+        if (truncated) {
+            snprintf(msg, sizeof msg, "%s (truncated to fit draft)", base);
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+        } else {
+            app_chrome_notify(app->chrome, ui, base, CUI_TONE_INFO);
+        }
+    }
     return true;
 }
 

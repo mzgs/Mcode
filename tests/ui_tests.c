@@ -4822,6 +4822,372 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
     }
 
+    /* 26. Send to Chat from Editor, Diff, and Files/Changes */
+    {
+        /* 26a. Pure unit checks for selection line extraction & snippet formatting */
+        {
+            const char *sample = "line1\nline2\nline3\nline4\n";
+            int s0 = 0, s1 = 0, l0 = 0, l1 = 0;
+            CHECK(!mcode_ui_extract_selection_lines(sample, 6, 6, &s0, &s1, &l0, &l1));
+            /* Forward selection covering full lines 2..3 including trailing '\n' -> L2-L3 (not L4) */
+            CHECK(mcode_ui_extract_selection_lines(sample, 6, 18, &s0, &s1, &l0, &l1));
+            CHECK(s0 == 6 && s1 == 18 && l0 == 2 && l1 == 3);
+            /* Reversed selection within single line 2 */
+            CHECK(mcode_ui_extract_selection_lines(sample, 10, 6, &s0, &s1, &l0, &l1));
+            CHECK(s0 == 6 && s1 == 10 && l0 == 2 && l1 == 2);
+            /* Out-of-bounds clamping */
+            CHECK(mcode_ui_extract_selection_lines(sample, -5, 999, &s0, &s1, &l0, &l1));
+            CHECK(s0 == 0 && s1 == (int)strlen(sample) && l0 == 1 && l1 == 4);
+
+            char buf[512] = "";
+            bool trunc = false;
+            CHECK(!mcode_ui_append_chat_snippet(buf, sizeof buf, "Hdr", "c", "  \n\t ", 5, &trunc));
+            CHECK(buf[0] == '\0');
+            /* Nested triple backticks escalate outer fence to 4 backticks */
+            const char *nested = "```js\nconsole.log(1);\n```\n";
+            CHECK(mcode_ui_append_chat_snippet(buf, sizeof buf, "@docs/a.md:L1-L3", "markdown",
+                                               nested, strlen(nested), &trunc));
+            CHECK(!trunc);
+            CHECK(strstr(buf, "@docs/a.md:L1-L3\n````markdown\n") != NULL);
+            CHECK(strstr(buf, "\n````\n") != NULL);
+            /* Inline append (snippet == NULL) */
+            CHECK(mcode_ui_append_chat_snippet(buf, sizeof buf, "commit deadbeef", NULL, NULL, 0, &trunc));
+            CHECK(strstr(buf, "commit deadbeef ") != NULL);
+
+            /* UTF-8-safe truncation inside tight buffer */
+            char tight[96] = "Fix this:";
+            const char *utf8_long = "alpha \xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9 "
+                                    "beta gamma delta epsilon zeta eta theta iota kappa";
+            CHECK(mcode_ui_append_chat_snippet(tight, sizeof tight, "@src/a.c:L1-L2", "c",
+                                               utf8_long, strlen(utf8_long), &trunc));
+            CHECK(trunc);
+            CHECK(strstr(tight, "Fix this:\n\n@src/a.c:L1-L2\n```c\n") != NULL);
+            CHECK(strstr(tight, "\n... (truncated)\n```\n") != NULL);
+            /* Full buffer refuses cleanly without corrupting content */
+            char full_buf[24] = "01234567890123456789";
+            CHECK(!mcode_ui_append_chat_snippet(full_buf, sizeof full_buf, "H", "c", "x", 1, &trunc));
+            CHECK_STR(full_buf, "01234567890123456789");
+        }
+
+        /* Select a thread belonging to repo_dir so git_files & file_tree point at repo_dir */
+        for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+            if (strcmp(h.mcode.store.threads[ti].workdir, repo_dir) == 0) {
+                mcode_ui_select_thread(&h.mcode, h.mcode.store.threads[ti].id);
+                break;
+            }
+        }
+        mcode_thread *st = mcode_store_selected_thread(&h.mcode.store);
+        CHECK(st != NULL && strcmp(st->workdir, repo_dir) == 0);
+        if (st) {
+            st->composer_draft[0] = '\0';
+            mcode_image_list_clear(&st->composer_images);
+            h.mcode.store.show_diff_panel = true;
+            h.mcode.store.changes_expanded = true;
+            h.mcode.store.files_expanded = true;
+            h.mcode.store.show_terminal_panel = false;
+            mcode_ui_close_inspector(&h.mcode);
+            mcode_ui_refresh_workspace_git(&h.mcode);
+            step_frames(&h, 3);
+
+            /* 26b. Open a clean multi-line file, select lines 3..5, capture screenshots, test right-click Copy & Send */
+            char demo_path[MCODE_PATH_MAX];
+            snprintf(demo_path, sizeof demo_path, "%s/src/send_demo.c", repo_dir);
+            write_text_file(demo_path,
+                            "#include <stdio.h>\n\n"
+                            "static int helper_a(int x) {\n"
+                            "    return x + 1;\n"
+                            "}\n\n"
+                            "int demo_entry(void) {\n"
+                            "    return helper_a(41);\n"
+                            "}\n");
+            mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/send_demo.c");
+            step_frames(&h, 3);
+            CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+            mcode_inspector_tab *ftab = (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count)
+                ? &h.mcode.tabs[h.mcode.active_tab] : NULL;
+            CHECK(ftab != NULL && ftab->kind == MCODE_TAB_FILE && ftab->text != NULL);
+
+            const char *sel_start_p = (ftab && ftab->text) ? strstr(ftab->text, "static int helper_a") : NULL;
+            const char *sel_end_p = sel_start_p ? strstr(sel_start_p, "}\n") : NULL;
+            CHECK(sel_start_p != NULL && sel_end_p != NULL);
+            if (ftab && sel_start_p && sel_end_p) {
+                int sel_a = (int)(sel_start_p - ftab->text);
+                int sel_b = (int)((sel_end_p + 2) - ftab->text);
+                cui_push_id_int(h.ui, ftab->id ? ftab->id : 1);
+                cui_push_id_int(h.ui, ftab->reload_gen);
+                cui_code_editor_select(h.ui, "mcode-file-editor", sel_a, sel_b);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                step_frames(&h, 3);
+                CHECK(ftab->editor_anchor == sel_a && ftab->editor_cursor == sel_b);
+
+                /* Right-click inside editor opens MCODE_FILE_CTX_EDITOR while preserving selection */
+                cui_push_id_int(h.ui, ftab->id ? ftab->id : 1);
+                cui_push_id_int(h.ui, ftab->reload_gen);
+                cui_rect ed_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-editor"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(ed_r.w > 200.0f && ed_r.h > 100.0f);
+                right_click_point(&h, ed_r.x + 120.0f, ed_r.y + 80.0f);
+                step_frames(&h, 2);
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_EDITOR);
+                CHECK(ftab->editor_anchor == sel_a && ftab->editor_cursor == sel_b);
+
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+                save_screenshot(&h, "64_editor_send_to_chat_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 2);
+                save_screenshot(&h, "65_editor_send_to_chat_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Click Copy in editor context menu */
+                s_fake_clip_set_buf[0] = '\0';
+                cui_rect ed_copy_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ed-copy"));
+                CHECK(ed_copy_r.w > 80.0f && ed_copy_r.h >= 18.0f);
+                click_rect_center(&h, ed_copy_r);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK(strstr(s_fake_clip_set_buf, "static int helper_a") != NULL);
+
+                /* Re-open editor context menu and click Send Selection to Chat */
+                right_click_point(&h, ed_r.x + 120.0f, ed_r.y + 80.0f);
+                step_frames(&h, 2);
+                cui_rect ed_send_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ed-send-chat"));
+                CHECK(ed_send_r.w > 80.0f && ed_send_r.h >= 18.0f);
+                click_rect_center(&h, ed_send_r);
+                step_frames(&h, 3);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK(h.mcode.active_tab == -1);
+                CHECK(strstr(st->composer_draft, "@src/send_demo.c:L3-L5\n```c\n") != NULL);
+                CHECK(strstr(st->composer_draft, "static int helper_a") != NULL);
+                CHECK(cui_wants_keyboard(h.ui));
+
+                /* Click toolbar "Send to Chat" button directly from File tab while selection is active */
+                st->composer_draft[0] = '\0';
+                mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/send_demo.c");
+                step_frames(&h, 2);
+                cui_rect tb_send_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Send to Chat"));
+                CHECK(tb_send_r.w > 70.0f && tb_send_r.h >= 20.0f);
+                if (tb_send_r.w > 70.0f) {
+                    click_rect_center(&h, tb_send_r);
+                    step_frames(&h, 3);
+                    CHECK(h.mcode.active_tab == -1);
+                    CHECK(strstr(st->composer_draft, "@src/send_demo.c:L3-L5\n```c\n") != NULL);
+                }
+            }
+            mcode_ui_close_inspector(&h.mcode);
+            (void)remove(demo_path);
+            mcode_ui_refresh_workspace_git(&h.mcode);
+            step_frames(&h, 2);
+
+            /* 26c. Primary+L in File tab without selection mentions @src/z_target_needle.c and leaks no 'l' */
+            st->composer_draft[0] = '\0';
+            mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/z_target_needle.c");
+            step_frames(&h, 2);
+            ftab = (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count)
+                ? &h.mcode.tabs[h.mcode.active_tab] : NULL;
+            if (ftab) {
+                cui_push_id_int(h.ui, ftab->id ? ftab->id : 1);
+                cui_push_id_int(h.ui, ftab->reload_gen);
+                cui_code_editor_select(h.ui, "mcode-file-editor", 0, 0);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                step_frames(&h, 2);
+                cui_input_key(h.ui, CUI_KEY_L, true, CUI_MOD_PRIMARY);
+                cui_input_text(h.ui, "l");
+                step_frame(&h);
+                cui_input_key(h.ui, CUI_KEY_L, false, 0);
+                step_frames(&h, 3);
+                CHECK(h.mcode.active_tab == -1);
+                CHECK_STR(st->composer_draft, "@src/z_target_needle.c ");
+            }
+
+            /* 26d. Diff tab Primary+L mentions the diffed file in Chat */
+            int target_diff_idx = -1;
+            int logo_diff_idx = -1;
+            for (int i = 0; i < h.mcode.git_file_count; ++i) {
+                if (strcmp(h.mcode.git_files[i].path, "src/z_target_needle.c") == 0) target_diff_idx = i;
+                if (strcmp(h.mcode.git_files[i].path, "assets/logo.png") == 0) logo_diff_idx = i;
+            }
+            CHECK(target_diff_idx >= 0 && logo_diff_idx >= 0);
+            if (target_diff_idx >= 0) {
+                st->composer_draft[0] = '\0';
+                mcode_ui_open_diff_file(&h.mcode, target_diff_idx);
+                step_frames(&h, 3);
+                CHECK(h.mcode.active_tab >= 0 &&
+                      h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_DIFF);
+                press_key(&h, CUI_KEY_L, CUI_MOD_PRIMARY);
+                step_frames(&h, 2);
+                CHECK(h.mcode.active_tab == -1);
+                CHECK_STR(st->composer_draft, "@src/z_target_needle.c ");
+            }
+
+            /* 26e. Right-click Source Control change -> Mention in Chat (text) & Attach to Chat (image) */
+            if (target_diff_idx >= 0) {
+                st->composer_draft[0] = '\0';
+                cui_push_id(h.ui, "chg");
+                cui_push_id_int(h.ui, target_diff_idx);
+                cui_rect chg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(chg_r.w > 60.0f && chg_r.h >= 18.0f);
+                if (chg_r.w > 60.0f) {
+                    right_click_point(&h, chg_r.x + chg_r.w * 0.4f, chg_r.y + chg_r.h * 0.5f);
+                    step_frames(&h, 2);
+                    CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_CHANGE);
+                    cui_rect send_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chg-send-chat"));
+                    CHECK(send_r.w > 80.0f && send_r.h >= 18.0f);
+                    click_rect_center(&h, send_r);
+                    step_frames(&h, 2);
+                    CHECK(!h.mcode.file_ctx_open);
+                    CHECK_STR(st->composer_draft, "@src/z_target_needle.c ");
+                }
+            }
+            if (logo_diff_idx >= 0) {
+                mcode_image_list_clear(&st->composer_images);
+                cui_push_id(h.ui, "chg");
+                cui_push_id_int(h.ui, logo_diff_idx);
+                cui_rect img_chg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(img_chg_r.w > 60.0f && img_chg_r.h >= 18.0f);
+                if (img_chg_r.w > 60.0f) {
+                    right_click_point(&h, img_chg_r.x + img_chg_r.w * 0.4f,
+                                      img_chg_r.y + img_chg_r.h * 0.5f);
+                    step_frames(&h, 2);
+                    CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_CHANGE);
+                    cui_rect send_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chg-send-chat"));
+                    CHECK(send_r.w > 80.0f && send_r.h >= 18.0f);
+                    click_rect_center(&h, send_r);
+                    step_frames(&h, 2);
+                    CHECK(!h.mcode.file_ctx_open);
+                    CHECK(st->composer_images.count == 1 &&
+                          strstr(st->composer_images.items[0], "assets/logo.png") != NULL);
+                    mcode_image_list_clear(&st->composer_images);
+                }
+            }
+
+            /* 26f. Right-click File Explorer node -> Mention in Chat */
+            if (h.mcode.file_tree.count > 0) {
+                st->composer_draft[0] = '\0';
+                cui_push_id(h.ui, "src");
+                cui_rect node_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-row"));
+                cui_pop_id(h.ui);
+                CHECK(node_r.w > 60.0f && node_r.h >= 18.0f);
+                if (node_r.w > 60.0f) {
+                    right_click_point(&h, node_r.x + node_r.w * 0.4f, node_r.y + node_r.h * 0.5f);
+                    step_frames(&h, 2);
+                    CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TREE);
+                    cui_rect fs_send_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-send-chat"));
+                    CHECK(fs_send_r.w > 80.0f && fs_send_r.h >= 18.0f);
+                    click_rect_center(&h, fs_send_r);
+                    step_frames(&h, 2);
+                    CHECK(!h.mcode.file_ctx_open);
+                    CHECK_STR(st->composer_draft, "@src ");
+                }
+            }
+
+            mcode_ui_close_inspector(&h.mcode);
+            st->composer_draft[0] = '\0';
+            step_frames(&h, 2);
+
+            /* 27. Terminal context menu: compact width, closes on empty-area click, Copy & Find work */
+            mcode_ui_destroy_all_terminals(&h.mcode);
+            cui_vterm_desc vt_desc;
+            memset(&vt_desc, 0, sizeof vt_desc);
+            vt_desc.no_pty = true;
+            vt_desc.scrollback_lines = 200;
+            cui_vterm_session *vt = cui_vterm_create(&vt_desc);
+            CHECK(vt != NULL);
+            if (vt) {
+                const char *term_out = "$ echo hello\r\nhello world\r\n";
+                cui_vterm_feed(vt, term_out, strlen(term_out));
+                memset(&h.mcode.terms[0], 0, sizeof h.mcode.terms[0]);
+                h.mcode.terms[0].id = 1;
+                h.mcode.terms[0].session = vt;
+                snprintf(h.mcode.terms[0].cwd, sizeof h.mcode.terms[0].cwd, "%s", repo_dir);
+                snprintf(h.mcode.terms[0].label, sizeof h.mcode.terms[0].label, "test #1");
+                h.mcode.term_count = 1;
+                h.mcode.active_term = 0;
+                h.mcode.store.show_terminal_panel = true;
+                step_frames(&h, 3);
+
+                cui_push_id_int(h.ui, 1);
+                cui_rect term_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-term"));
+                cui_pop_id(h.ui);
+                CHECK(term_r.w > 350.0f && term_r.h > 80.0f);
+
+                /* Right-click inside terminal -> opens compact floating menu with zero frame-1->2 jump */
+                cui_input_mouse_move(h.ui, term_r.x + 80.0f, term_r.y + 40.0f);
+                step_frame(&h);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_RIGHT, true);
+                step_frame(&h);
+                cui_rect tmenu_f1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                cui_input_mouse_button(h.ui, CUI_MOUSE_RIGHT, false);
+                step_frames(&h, 2);
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TERM);
+                cui_rect tmenu_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                CHECK(tmenu_f1.w > 0.0f && fabsf(tmenu_f1.y - tmenu_r.y) < 0.5f);
+                CHECK(fabsf(tmenu_f1.h - tmenu_r.h) < 0.5f);
+                CHECK(tmenu_r.w >= 170.0f && tmenu_r.w <= 210.0f && tmenu_r.w < term_r.w * 0.6f);
+                CHECK(tmenu_r.h >= 120.0f && tmenu_r.h <= 220.0f);
+
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+                save_screenshot(&h, "66_term_ctx_menu_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 2);
+                save_screenshot(&h, "67_term_ctx_menu_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Left-click empty area of terminal outside menu -> closes immediately */
+                float empty_x = tmenu_r.x + tmenu_r.w + 40.0f;
+                if (empty_x > term_r.x + term_r.w - 16.0f) empty_x = term_r.x + 16.0f;
+                float empty_y = term_r.y + term_r.h * 0.6f;
+                cui_input_mouse_move(h.ui, empty_x, empty_y);
+                step_frame(&h);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+                step_frame(&h);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+
+                /* Select terminal text, right-click, click Copy -> copies selection without clearing prematurely */
+                cui_vterm_select_all(vt);
+                step_frames(&h, 2);
+                CHECK(cui_vterm_has_selection(vt));
+                right_click_point(&h, term_r.x + 80.0f, term_r.y + 40.0f);
+                step_frames(&h, 2);
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TERM);
+                s_fake_clip_set_buf[0] = '\0';
+                cui_rect tcopy_r = cui_get_rect(h.ui, cui_make_id(h.ui, "term-copy"));
+                CHECK(tcopy_r.w > 80.0f && tcopy_r.h >= 18.0f);
+                click_rect_center(&h, tcopy_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK(strstr(s_fake_clip_set_buf, "hello world") != NULL);
+                CHECK(!cui_vterm_has_selection(vt));
+
+                /* Right-click -> Find... opens terminal search bar */
+                right_click_point(&h, term_r.x + 80.0f, term_r.y + 40.0f);
+                step_frames(&h, 2);
+                cui_rect tfind_r = cui_get_rect(h.ui, cui_make_id(h.ui, "term-find"));
+                CHECK(tfind_r.w > 80.0f && tfind_r.h >= 18.0f);
+                click_rect_center(&h, tfind_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK(h.mcode.term_search_open);
+                h.mcode.term_search_open = false;
+
+                h.mcode.store.show_terminal_panel = false;
+                mcode_ui_destroy_all_terminals(&h.mcode);
+                step_frames(&h, 2);
+            }
+        }
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

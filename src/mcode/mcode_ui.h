@@ -90,6 +90,9 @@ typedef struct {
     bool disk_deleted;
     int reload_gen;
     int pending_goto_line;
+    int editor_cursor;
+    int editor_anchor;
+    int editor_line;
 
     /* Image preview & visual before/after image diff */
     cui_image_view img_view;
@@ -135,6 +138,8 @@ typedef enum {
     MCODE_FILE_CTX_CHANGE,
     MCODE_FILE_CTX_FILES_HDR,
     MCODE_FILE_CTX_CHAT,
+    MCODE_FILE_CTX_EDITOR,
+    MCODE_FILE_CTX_TERM,
 } mcode_file_ctx_kind;
 
 typedef enum {

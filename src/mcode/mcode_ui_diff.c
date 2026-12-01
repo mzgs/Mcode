@@ -279,6 +279,12 @@ static float context_menu_width(void) {
 #endif
 }
 
+static float context_menu_row_height(cui_ctx *ui) {
+    float scale = (ui && cui_theme_get(ui)->font_scale > 0.0f)
+        ? cui_theme_get(ui)->font_scale : 1.0f;
+    return (float)(int)(13.0f * scale * 1.45f + 0.5f) + 10.0f;
+}
+
 static bool draw_context_menu_item(cui_ctx *ui, const char *id, const char *icon,
                                    const char *label, bool disabled) {
     cui_id cid = cui_make_id(ui, id);
@@ -293,8 +299,9 @@ static bool draw_context_menu_item(cui_ctx *ui, const char *id, const char *icon
         .dir = CUI_ROW,
         .align = CUI_ALIGN_CENTER,
         .width = CUI_FILL,
+        .height = CUI_PX(context_menu_row_height(ui)),
         .pad_x = 8,
-        .pad_y = 5,
+        .pad_y = 0,
         .gap = 7,
         .hoverable = !disabled,
         .border = -1.0f,
@@ -310,7 +317,8 @@ static bool draw_context_menu_item(cui_ctx *ui, const char *id, const char *icon
 }
 
 static void draw_context_menu_sep(cui_ctx *ui) {
-    cui_box(ui, .width = CUI_FILL, .pad_x = 4, .pad_y = 2) {
+    cui_box(ui, .width = CUI_FILL, .height = CUI_PX(5.0f),
+            .pad_x = 4, .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
         cui_separator(ui);
     }
 }
@@ -1681,6 +1689,132 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     }
 }
 
+static mcode_inspector_tab *find_inspector_tab_by_id(mcode_app *app, int tab_id) {
+    if (!app || tab_id <= 0) return NULL;
+    for (int i = 0; i < app->tab_count; ++i) {
+        if (app->tabs[i].id == tab_id) return &app->tabs[i];
+    }
+    return NULL;
+}
+
+static bool path_needs_mention_quotes(const char *path) {
+    if (!path) return false;
+    for (const char *p = path; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (isspace(c) || c == '"' || c == '\'' || c == ',' || c == ';' ||
+            c == '(' || c == ')' || c == '[' || c == ']') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void format_file_range_header(const mcode_thread *thread, const char *workdir,
+                                     const char *rel_path, int start_line, int end_line,
+                                     char *out, size_t cap) {
+    char display[MCODE_PATH_MAX + 512];
+    const char *src = rel_path ? rel_path : "";
+    if (workdir && workdir[0] && thread && thread->workdir[0] &&
+        strcmp(workdir, thread->workdir) != 0) {
+        snprintf(display, sizeof display, "%s/%s", workdir, src);
+        src = display;
+    }
+    bool quoted = path_needs_mention_quotes(src);
+    if (start_line > 0 && end_line > start_line) {
+        snprintf(out, cap, quoted ? "@\"%s\":L%d-L%d" : "@%s:L%d-L%d",
+                 src, start_line, end_line);
+    } else if (start_line > 0) {
+        snprintf(out, cap, quoted ? "@\"%s\":L%d" : "@%s:L%d", src, start_line);
+    } else {
+        snprintf(out, cap, quoted ? "@\"%s\"" : "@%s", src);
+    }
+}
+
+static bool send_inspector_tab_to_chat(mcode_app *app, cui_ctx *ui,
+                                       const mcode_inspector_tab *tab) {
+    if (!app || !tab) return false;
+    mcode_tab_kind kind = tab->kind;
+    char workdir[MCODE_PATH_MAX];
+    char rel_path[512];
+    char commit_hash[48];
+    char diff_status[4];
+    snprintf(workdir, sizeof workdir, "%s", tab->workdir);
+    snprintf(rel_path, sizeof rel_path, "%s", tab->rel_path);
+    snprintf(commit_hash, sizeof commit_hash, "%s", tab->commit_hash);
+    snprintf(diff_status, sizeof diff_status, "%s", tab->diff_status);
+
+    if (kind == MCODE_TAB_FILE) {
+        int s0 = 0, s1 = 0, l0 = 0, l1 = 0;
+        if (!tab->is_binary && tab->text &&
+            mcode_ui_extract_selection_lines(tab->text, tab->editor_cursor, tab->editor_anchor,
+                                             &s0, &s1, &l0, &l1)) {
+            const mcode_thread *t = mcode_store_selected_thread(&app->store);
+            char hdr[MCODE_PATH_MAX + 560];
+            format_file_range_header(t, workdir, rel_path, l0, l1, hdr, sizeof hdr);
+            return mcode_ui_send_snippet_to_chat(app, ui, hdr, mcode_lang_from_path(rel_path),
+                                                 tab->text + s0, (size_t)(s1 - s0),
+                                                 "Sent selection to chat.");
+        }
+        char target[MCODE_PATH_MAX + 512];
+        if (workdir[0]) snprintf(target, sizeof target, "%s/%s", workdir, rel_path);
+        else snprintf(target, sizeof target, "%s", rel_path);
+        return mcode_ui_send_path_to_chat(app, ui, target, 0, false);
+    }
+
+    if (kind == MCODE_TAB_DIFF) {
+        char target[MCODE_PATH_MAX + 512];
+        if (workdir[0] && strcmp(diff_status, "D") != 0) {
+            snprintf(target, sizeof target, "%s/%s", workdir, rel_path);
+        } else {
+            snprintf(target, sizeof target, "%s", rel_path);
+        }
+        return mcode_ui_send_path_to_chat(app, ui, target, 0, false);
+    }
+
+    if (kind == MCODE_TAB_COMMIT) {
+        int s0 = 0, s1 = 0, l0 = 0, l1 = 0;
+        char hdr[96];
+        if (tab->text &&
+            mcode_ui_extract_selection_lines(tab->text, tab->editor_cursor, tab->editor_anchor,
+                                             &s0, &s1, &l0, &l1)) {
+            snprintf(hdr, sizeof hdr, "Commit %.8s:", commit_hash[0] ? commit_hash : "diff");
+            return mcode_ui_send_snippet_to_chat(app, ui, hdr, "diff",
+                                                 tab->text + s0, (size_t)(s1 - s0),
+                                                 "Sent commit excerpt to chat.");
+        }
+        snprintf(hdr, sizeof hdr, "commit %.8s", commit_hash[0] ? commit_hash : "HEAD");
+        return mcode_ui_send_snippet_to_chat(app, ui, hdr, NULL, NULL, 0,
+                                             "Mentioned commit in chat.");
+    }
+    return false;
+}
+
+static void copy_editor_selection_to_clipboard(cui_ctx *ui, const mcode_inspector_tab *tab) {
+    if (!ui || !tab || !tab->text) return;
+    int s0 = 0, s1 = 0;
+    if (!mcode_ui_extract_selection_lines(tab->text, tab->editor_cursor, tab->editor_anchor,
+                                          &s0, &s1, NULL, NULL)) {
+        return;
+    }
+    size_t n = (size_t)(s1 - s0);
+    char *tmp = malloc(n + 1);
+    if (!tmp) return;
+    memcpy(tmp, tab->text + s0, n);
+    tmp[n] = '\0';
+    cui_clipboard_set(ui, tmp);
+    free(tmp);
+}
+
+void mcode_ui_open_terminal_context_menu(mcode_app *app, cui_ctx *ui,
+                                         const char *cwd, const char *project_id) {
+    if (!app || !ui) return;
+    open_file_context_menu(app, ui, MCODE_FILE_CTX_TERM, 0,
+                           false, false, false, false, false, false,
+                           cwd, "");
+    snprintf(app->file_ctx_label, sizeof app->file_ctx_label, "%s",
+             project_id ? project_id : "");
+}
+
 void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     if (!app || !ui) return;
     if (!app->file_ctx_open) {
@@ -1734,16 +1868,35 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     char ed_lbl[64];
     mcode_ui_editor_action_label(app, ed_lbl, sizeof ed_lbl);
 
+    mcode_inspector_tab *editor_ctx_tab = NULL;
+    bool editor_ctx_has_sel = false;
+    cui_vterm_session *term_ctx = NULL;
+    if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR) {
+        editor_ctx_tab = find_inspector_tab_by_id(app, app->file_ctx_index);
+        if (!editor_ctx_tab) {
+            app->file_ctx_open = false;
+            return;
+        }
+        editor_ctx_has_sel = (!editor_ctx_tab->is_binary && editor_ctx_tab->text &&
+                              editor_ctx_tab->editor_cursor != editor_ctx_tab->editor_anchor);
+    } else if (app->file_ctx_kind == MCODE_FILE_CTX_TERM) {
+        term_ctx = app->store.show_terminal_panel ? mcode_ui_active_terminal(app) : NULL;
+        if (!term_ctx) {
+            app->file_ctx_open = false;
+            return;
+        }
+    }
+
     int item_count = 0;
     int sep_count = 0;
     if (app->file_ctx_kind == MCODE_FILE_CTX_TREE) {
-        item_count = app->file_ctx_is_dir ? 3 : (tree_diff_idx >= 0 ? 2 : 1);
+        item_count = (app->file_ctx_is_dir ? 3 : (tree_diff_idx >= 0 ? 2 : 1)) + 1;
         if (has_workdir) {
             item_count += 5;
             sep_count = 2;
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHANGE) {
-        item_count = 1 + (!app->file_ctx_is_deleted && has_workdir ? 1 : 0);
+        item_count = 1 + (!app->file_ctx_is_deleted && has_workdir ? 1 : 0) + 1;
         if (has_workdir) {
             sep_count = 1;
             item_count += 1 + (!app->file_ctx_is_staged ? 1 : 0) +
@@ -1756,17 +1909,32 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT) {
         if (!app->file_ctx_is_dir) {
             item_count += 1 + (tree_diff_idx >= 0 ? 1 : 0);
-            sep_count += 1;
         }
+        item_count += 1;
+        sep_count += 1;
         item_count += 3;
         sep_count += 1;
         item_count += 1 + (has_rel ? 1 : 0);
+    } else if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR) {
+        item_count = 1 + (editor_ctx_has_sel ? 1 : 0);
+        if (editor_ctx_tab->kind == MCODE_TAB_FILE && has_workdir) {
+            sep_count = 1;
+            item_count += 2;
+        } else if (editor_ctx_tab->kind == MCODE_TAB_COMMIT && editor_ctx_tab->commit_hash[0]) {
+            sep_count = 1;
+            item_count += 1;
+        }
+    } else if (app->file_ctx_kind == MCODE_FILE_CTX_TERM) {
+        item_count = 6;
+        sep_count = 1;
     }
 
     float w = context_menu_width();
-    float est_h = (!just_opened && menu_rect.h > 0.0f)
-        ? menu_rect.h
-        : ((float)item_count * 26.0f + (float)sep_count * 5.0f + 10.0f);
+    float row_h = context_menu_row_height(ui);
+    int total_rows = item_count + sep_count;
+    float exact_h = (float)item_count * row_h + (float)sep_count * 5.0f +
+                    (float)(total_rows > 1 ? total_rows - 1 : 0) * 1.0f + 8.0f;
+    float est_h = (!just_opened && menu_rect.h > 0.0f) ? menu_rect.h : exact_h;
 
     cui_rect root_r = cui_get_rect(ui, cui_make_id(ui, "mcode-root-stack"));
     cui_vec2 vp = cui_app_size(NULL);
@@ -1840,6 +2008,18 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                             close_now = true;
                         }
                     }
+                    {
+                        bool is_img = !app->file_ctx_is_dir && mcode_image_has_supported_ext(rel_path);
+                        if (draw_context_menu_item(ui, "fs-send-chat", CUI_ICON_MESSAGE_SQUARE,
+                                                   is_img ? "Attach to Chat" : "Mention in Chat",
+                                                   false)) {
+                            char full[MCODE_PATH_MAX + 512];
+                            if (has_workdir) snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                            else snprintf(full, sizeof full, "%s", rel_path);
+                            mcode_ui_send_path_to_chat(app, ui, full, 0, app->file_ctx_is_dir);
+                            close_now = true;
+                        }
+                    }
                     if (has_workdir) {
                         draw_context_menu_sep(ui);
                         if (draw_context_menu_item(ui, "fs-rename", CUI_ICON_PENCIL,
@@ -1885,6 +2065,21 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                     if (!app->file_ctx_is_deleted && has_workdir) {
                         if (draw_context_menu_item(ui, "chg-open", CUI_ICON_FILE_TEXT, "Open / Edit File", false)) {
                             mcode_ui_open_file_preview(app, ui, workdir, rel_path);
+                            close_now = true;
+                        }
+                    }
+                    {
+                        bool is_img = !app->file_ctx_is_deleted && mcode_image_has_supported_ext(rel_path);
+                        if (draw_context_menu_item(ui, "chg-send-chat", CUI_ICON_MESSAGE_SQUARE,
+                                                   is_img ? "Attach to Chat" : "Mention in Chat",
+                                                   false)) {
+                            char target[MCODE_PATH_MAX + 512];
+                            if (has_workdir && !app->file_ctx_is_deleted) {
+                                snprintf(target, sizeof target, "%s/%s", workdir, rel_path);
+                            } else {
+                                snprintf(target, sizeof target, "%s", rel_path);
+                            }
+                            mcode_ui_send_path_to_chat(app, ui, target, 0, false);
                             close_now = true;
                         }
                     }
@@ -2022,8 +2217,19 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                             mcode_ui_open_diff_file(app, tree_diff_idx);
                             close_now = true;
                         }
-                        draw_context_menu_sep(ui);
                     }
+                    {
+                        bool is_img = !app->file_ctx_is_dir && app->file_ctx_line <= 0 &&
+                                      (app->file_ctx_is_image || mcode_image_has_supported_ext(full_path));
+                        if (draw_context_menu_item(ui, "chat-send-chat", CUI_ICON_MESSAGE_SQUARE,
+                                                   is_img ? "Attach to Chat" : "Mention in Chat",
+                                                   false)) {
+                            mcode_ui_send_path_to_chat(app, ui, full_path,
+                                                       app->file_ctx_line, app->file_ctx_is_dir);
+                            close_now = true;
+                        }
+                    }
+                    draw_context_menu_sep(ui);
                     if (draw_context_menu_item(ui, "chat-reveal", CUI_ICON_FOLDER_OPEN,
                                                app_reveal_in_file_manager_label(), false)) {
                         reveal_in_file_manager(app, ui, full_path);
@@ -2052,6 +2258,93 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                                "Copy Relative Path", false)) {
                         cui_clipboard_set(ui, rel_path);
                         app_chrome_notify(app->chrome, ui, "Copied relative path.", CUI_TONE_INFO);
+                        close_now = true;
+                    }
+                } else if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR && editor_ctx_tab) {
+                    const char *send_lbl = editor_ctx_has_sel
+                        ? "Send Selection to Chat"
+                        : (editor_ctx_tab->kind == MCODE_TAB_COMMIT
+                               ? "Mention Commit in Chat"
+                               : "Mention File in Chat");
+                    if (draw_context_menu_item(ui, "ed-send-chat", CUI_ICON_MESSAGE_SQUARE,
+                                               send_lbl, false)) {
+                        send_inspector_tab_to_chat(app, ui, editor_ctx_tab);
+                        close_now = true;
+                    }
+                    if (editor_ctx_has_sel &&
+                        draw_context_menu_item(ui, "ed-copy", CUI_ICON_COPY, "Copy", false)) {
+                        copy_editor_selection_to_clipboard(ui, editor_ctx_tab);
+                        close_now = true;
+                    }
+                    if (editor_ctx_tab->kind == MCODE_TAB_FILE && has_workdir) {
+                        draw_context_menu_sep(ui);
+                        if (draw_context_menu_item(ui, "ed-open-ext", CUI_ICON_CODE,
+                                                   ed_lbl, false)) {
+                            char full[MCODE_PATH_MAX + 512];
+                            snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                            mcode_ui_open_in_editor(app, ui, full, workdir,
+                                                    editor_ctx_tab->editor_line, false);
+                            close_now = true;
+                        }
+                        if (draw_context_menu_item(ui, "ed-copy-rel", CUI_ICON_COPY,
+                                                   "Copy Relative Path", false)) {
+                            cui_clipboard_set(ui, rel_path);
+                            app_chrome_notify(app->chrome, ui, "Copied relative path.", CUI_TONE_INFO);
+                            close_now = true;
+                        }
+                    } else if (editor_ctx_tab->kind == MCODE_TAB_COMMIT &&
+                               editor_ctx_tab->commit_hash[0]) {
+                        draw_context_menu_sep(ui);
+                        if (draw_context_menu_item(ui, "ed-copy-hash", CUI_ICON_COPY,
+                                                   "Copy Commit Hash", false)) {
+                            cui_clipboard_set(ui, editor_ctx_tab->commit_hash);
+                            app_chrome_notify(app->chrome, ui, "Copied commit hash.", CUI_TONE_INFO);
+                            close_now = true;
+                        }
+                    }
+                } else if (app->file_ctx_kind == MCODE_FILE_CTX_TERM && term_ctx) {
+                    bool has_sel = cui_vterm_has_selection(term_ctx);
+                    if (draw_context_menu_item(ui, "term-copy", CUI_ICON_COPY,
+                                               "Copy", !has_sel)) {
+                        char *sel = cui_vterm_copy_selection(term_ctx);
+                        if (sel) {
+                            cui_clipboard_set(ui, sel);
+                            free(sel);
+                            cui_vterm_clear_selection(term_ctx);
+                        }
+                        app->term_want_focus = true;
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "term-paste", CUI_ICON_CLIPBOARD,
+                                               "Paste", false)) {
+                        const char *clip = cui_clipboard_get(ui);
+                        if (clip && clip[0]) cui_vterm_paste(term_ctx, clip);
+                        app->term_want_focus = true;
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "term-selall", CUI_ICON_SQUARE_CHECK,
+                                               "Select All", false)) {
+                        cui_vterm_select_all(term_ctx);
+                        app->term_want_focus = true;
+                        close_now = true;
+                    }
+                    draw_context_menu_sep(ui);
+                    if (draw_context_menu_item(ui, "term-new", CUI_ICON_PLUS,
+                                               "New Terminal Tab",
+                                               app->term_count >= MCODE_MAX_TERM_TABS)) {
+                        mcode_ui_add_terminal_tab(app, workdir, app->file_ctx_label);
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "term-find", CUI_ICON_SEARCH,
+                                               "Find...", false)) {
+                        app->term_search_open = true;
+                        app->term_search_want_focus = true;
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "term-clear", CUI_ICON_TRASH_2,
+                                               "Clear", false)) {
+                        cui_vterm_clear(term_ctx, true);
+                        app->term_want_focus = true;
                         close_now = true;
                     }
                 }
@@ -2227,6 +2520,16 @@ static cui_code_editor_result draw_code_editor_pane(mcode_app *app, cui_ctx *ui,
     }
     cui_code_editor_result er = cui_code_editor(
         ui, id, buf, cap, .lang = lang, .read_only = read_only, .height = -1, .size = font_size);
+    cui_id ed_id = cui_last_id(ui);
+    tab->editor_cursor = er.cursor;
+    tab->editor_anchor = er.anchor;
+    tab->editor_line = er.line;
+    if (!mcode_ui_any_modal_open(app) && cui_mouse_clicked(ui, CUI_MOUSE_RIGHT) &&
+        rect_contains(cui_get_rect(ui, ed_id), cui_mouse_pos(ui))) {
+        open_file_context_menu(app, ui, MCODE_FILE_CTX_EDITOR, tab->id,
+                               false, false, false, false, false, false,
+                               tab->workdir, tab->rel_path);
+    }
     /* Primary+F opens editor Find even when editor wasn't focused yet */
     if (!mcode_ui_any_modal_open(app) && cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_F)) {
         cui_code_editor_find(ui, id, "");
@@ -2464,7 +2767,22 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                             }
                         }
                     }
-                    if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
+                    if (cur && cur->kind == MCODE_TAB_DIFF) {
+                        if (cui_icon_button(ui, CUI_ICON_MESSAGE_SQUARE, .size = CUI_SIZE_SM,
+                                            .variant = CUI_BUTTON_GHOST,
+                                            .tooltip = "Mention File in Chat",
+#ifdef __APPLE__
+                                            .shortcut = "Cmd L")) {
+#else
+                                            .shortcut = "Ctrl L")) {
+#endif
+                            send_inspector_tab_to_chat(app, ui, cur);
+                            cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
+                                ? &app->tabs[app->active_tab] : NULL;
+                        }
+                    }
+                    if (cur && cur->kind == MCODE_TAB_DIFF &&
+                        cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
                                         .variant = CUI_BUTTON_GHOST,
 #ifdef __APPLE__
                                         .tooltip = "Refresh Diff", .shortcut = "Cmd R")) {
@@ -2510,6 +2828,23 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         }
                     }
                     if (cur && cur->kind == MCODE_TAB_FILE) {
+                        bool has_sel = (!cur->is_binary && cur->text &&
+                                        cur->editor_cursor != cur->editor_anchor);
+                        if (cui_button(ui, "Send to Chat",
+                                       .variant = has_sel ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST,
+                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_MESSAGE_SQUARE,
+                                       .tooltip = has_sel ? "Send Selection to Chat" : "Mention File in Chat",
+#ifdef __APPLE__
+                                       .shortcut = "Cmd L")) {
+#else
+                                       .shortcut = "Ctrl L")) {
+#endif
+                            send_inspector_tab_to_chat(app, ui, cur);
+                            cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
+                                ? &app->tabs[app->active_tab] : NULL;
+                        }
+                    }
+                    if (cur && cur->kind == MCODE_TAB_FILE) {
                         cui_copy_button(ui, "ws-copy-path", cur->rel_path);
                         cui_tooltip(ui, "Copy Relative Path");
                         if (cur->workdir[0]) {
@@ -2532,14 +2867,31 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         }
                     }
                 } else if (cur->kind == MCODE_TAB_COMMIT) {
-                    cui_copy_button(ui, "ws-copy-hash", cur->commit_hash);
-                    cui_tooltip(ui, "Copy Commit Hash");
+                    bool has_sel = (cur->text && cur->editor_cursor != cur->editor_anchor);
+                    if (cui_button(ui, "Send to Chat",
+                                   .variant = has_sel ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST,
+                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_MESSAGE_SQUARE,
+                                   .tooltip = has_sel ? "Send Selection to Chat" : "Mention Commit in Chat",
+#ifdef __APPLE__
+                                   .shortcut = "Cmd L")) {
+#else
+                                   .shortcut = "Ctrl L")) {
+#endif
+                        send_inspector_tab_to_chat(app, ui, cur);
+                        cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
+                            ? &app->tabs[app->active_tab] : NULL;
+                    }
+                    if (cur && cur->kind == MCODE_TAB_COMMIT) {
+                        cui_copy_button(ui, "ws-copy-hash", cur->commit_hash);
+                        cui_tooltip(ui, "Copy Commit Hash");
+                    }
                 }
             }
             cui_separator(ui);
         }
 
-        /* Re-fetch active tab after toolbar actions (which may open/close/refresh tabs) */
+        /* Re-fetch active tab & thread after toolbar actions (which may open/close tabs or create a thread) */
+        thread = mcode_store_selected_thread(&app->store);
         cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
             ? &app->tabs[app->active_tab] : NULL;
         if (!cur) {
@@ -2751,6 +3103,16 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
             cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 8, .gap = 6) {
                 (void)draw_code_editor_pane(app, ui, cur, "mcode-commit-diff", "diff", true, 12.0f);
             }
+        }
+
+        /* Primary+L sends the active inspector selection/file/commit to Chat */
+        cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
+            ? &app->tabs[app->active_tab] : NULL;
+        if (cur && !mcode_ui_any_modal_open(app) &&
+            cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_L)) {
+            cui_key_consume(ui, CUI_KEY_L);
+            cui_input_text_consume(ui);
+            send_inspector_tab_to_chat(app, ui, cur);
         }
     }
 }

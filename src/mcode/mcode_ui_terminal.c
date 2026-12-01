@@ -419,34 +419,9 @@ void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             if (tr.clicked_link) {
                 cui_app_open_url(tr.clicked_link);
             }
-            cui_context_menu(ui, "mcode-term-ctx") {
-                if (cui_menu_item(ui, "Copy", .disabled = !tr.has_selection)) {
-                    char *sel = cui_vterm_copy_selection(term);
-                    if (sel) {
-                        cui_clipboard_set(ui, sel);
-                        free(sel);
-                        cui_vterm_clear_selection(term);
-                    }
-                }
-                if (cui_menu_item(ui, "Paste")) {
-                    const char *clip = cui_clipboard_get(ui);
-                    if (clip && clip[0]) cui_vterm_paste(term, clip);
-                }
-                if (cui_menu_item(ui, "Select All")) {
-                    cui_vterm_select_all(term);
-                }
-                cui_menu_separator(ui);
-                if (cui_menu_item(ui, "New Terminal Tab",
-                                  .disabled = app->term_count >= MCODE_MAX_TERM_TABS)) {
-                    mcode_ui_add_terminal_tab(app, cwd, proj_id);
-                }
-                if (cui_menu_item(ui, "Find...")) {
-                    app->term_search_open = true;
-                    app->term_search_want_focus = true;
-                }
-                if (cui_menu_item(ui, "Clear")) {
-                    cui_vterm_clear(term, true);
-                }
+            if (!mcode_ui_any_modal_open(app) && cui_last_hovered(ui) &&
+                cui_mouse_clicked(ui, CUI_MOUSE_RIGHT)) {
+                mcode_ui_open_terminal_context_menu(app, ui, cwd, proj_id);
             }
         } else {
             cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
