@@ -3808,6 +3808,7 @@ int main(int argc, char **argv) {
         char script[2048];
         snprintf(script, sizeof script,
                  "#!/bin/sh\n"
+                 "printf 'ARGV: %%s\\n' \"$*\" >> '%s'\n"
                  "while IFS= read -r line; do\n"
                  "  printf '%%s\\n' \"$line\" >> '%s'\n"
                  "  case \"$line\" in\n"
@@ -3819,7 +3820,7 @@ int main(int argc, char **argv) {
                  "      ;;\n"
                  "  esac\n"
                  "done\n",
-                 attn_log);
+                 attn_log, attn_log);
         write_text_file(attn_cli, script);
         (void)chmod(attn_cli, 0755);
 #endif
@@ -3999,17 +4000,22 @@ int main(int argc, char **argv) {
 #ifndef _WIN32
                 {
                     bool saw_allow = false;
+                    bool saw_stdio_flag = false;
                     for (int w = 0; w < 100; ++w) {
                         char *txt = read_text_file(attn_log);
                         if (txt) {
+                            if (strstr(txt, "--permission-prompt-tool stdio")) {
+                                saw_stdio_flag = true;
+                            }
                             if (strstr(txt, "\"req_appr_1\"") && strstr(txt, "\"allow\"")) {
                                 saw_allow = true;
                             }
                             free(txt);
-                            if (saw_allow) break;
+                            if (saw_allow && saw_stdio_flag) break;
                         }
                         usleep(10000);
                     }
+                    CHECK(saw_stdio_flag);
                     CHECK(saw_allow);
                 }
 #endif
@@ -4090,6 +4096,280 @@ int main(int argc, char **argv) {
 
         snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
                  "%s", prev_claude);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+        step_frames(&h, 2);
+    }
+
+    /* TEST 28: Antigravity ACP elicitation/create interactive question card (single + multi + other + dismiss) */
+    {
+        char agy_cli[MCODE_PATH_MAX];
+        char agy_log[MCODE_PATH_MAX];
+        snprintf(agy_log, sizeof agy_log, "%s/agy_elicit_stdin.log", tmp_base);
+        (void)remove(agy_log);
+#ifdef _WIN32
+        snprintf(agy_cli, sizeof agy_cli, "%s/mock-agy-elicit.cmd", tmp_base);
+        write_text_file(agy_cli, "@more >nul\r\n");
+#else
+        snprintf(agy_cli, sizeof agy_cli, "%s/mock-agy-elicit.sh", tmp_base);
+        char script[4096];
+        snprintf(script, sizeof script,
+                 "#!/bin/sh\n"
+                 "if [ \"$1\" = \"--version\" ]; then echo '1.5.20'; exit 0; fi\n"
+                 "while IFS= read -r line; do\n"
+                 "  printf '%%s\\n' \"$line\" >> '%s'\n"
+                 "  case \"$line\" in\n"
+                 "    *'\"method\":\"initialize\"'*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"method\":\"session/new\"'*|*'\"method\":\"session/load\"'*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"ses_elicit_1\"}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"method\":\"session/prompt\"'*DISMISS_ME*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":\"elicit_2\",\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"ses_elicit_1\",\"toolCallId\":\"call_q2\",\"mode\":\"form\",\"message\":\"The agent has a question.\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"q1\":{\"type\":\"string\",\"title\":\"Pick one to dismiss:\",\"oneOf\":[{\"const\":\"1\",\"title\":\"Alpha\"},{\"const\":\"2\",\"title\":\"Beta\"}]},\"q1_other\":{\"type\":\"string\",\"title\":\"Other\"}}}}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"method\":\"session/prompt\"'*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ses_elicit_1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_q1\",\"name\":\"ask_question\",\"title\":\"Run ask_question\",\"status\":\"in_progress\",\"rawInput\":{\"questions\":[{\"question\":\"Which option would you like to go with?\",\"is_multi_select\":false,\"options\":[\"(Recommended) Turn test.html into an interactive mini-app\",\"Style test.html into a responsive landing page\"]}]}}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":\"elicit_1\",\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"ses_elicit_1\",\"toolCallId\":\"call_q1\",\"mode\":\"form\",\"message\":\"The agent has 2 questions.\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"q1\":{\"type\":\"string\",\"title\":\"Which option would you like to go with?\",\"oneOf\":[{\"const\":\"1\",\"title\":\"(Recommended) Turn test.html into an interactive mini-app\"},{\"const\":\"2\",\"title\":\"Style test.html into a responsive landing page\"}]},\"q1_other\":{\"type\":\"string\",\"title\":\"Other\"},\"q2\":{\"type\":\"array\",\"title\":\"Include extras?\",\"items\":{\"anyOf\":[{\"const\":\"1\",\"title\":\"Dark/light theme toggle\"},{\"const\":\"2\",\"title\":\"Automated smoke test\"}]}},\"q2_other\":{\"type\":\"string\",\"title\":\"Other\"}}}}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"id\":\"elicit_1\"'*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ses_elicit_1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_q1\",\"name\":\"ask_question\",\"status\":\"completed\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ses_elicit_1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Proceeding with your selected options.\"}}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"stopReason\":\"end_turn\"}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"id\":\"elicit_2\"'*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"ses_elicit_1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Question dismissed.\"}}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"stopReason\":\"end_turn\"}}\\n'\n"
+                 "      ;;\n"
+                 "  esac\n"
+                 "done\n",
+                 agy_log);
+        write_text_file(agy_cli, script);
+        (void)chmod(agy_cli, 0755);
+#endif
+
+        char prev_agy[sizeof h.chrome.settings.mcode.agy_bin];
+        snprintf(prev_agy, sizeof prev_agy, "%s", h.chrome.settings.mcode.agy_bin);
+        snprintf(h.chrome.settings.mcode.agy_bin, sizeof h.chrome.settings.mcode.agy_bin,
+                 "%s", agy_cli);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+
+        mcode_project *ap = mcode_store_find_project(&h.mcode.store, h.mcode.store.selected_project_id);
+        if (!ap && h.mcode.store.project_count > 0) ap = &h.mcode.store.projects[0];
+        CHECK(ap != NULL);
+        if (ap) {
+            mcode_thread *tq = mcode_store_add_thread(&h.mcode.store, ap, "AGY Elicitation",
+                                                      APP_AGENT_AGY, "", false, ap->path, "main");
+            CHECK(tq != NULL);
+            if (tq) {
+                char tid_q[MCODE_ID_MAX];
+                snprintf(tid_q, sizeof tid_q, "%s", tq->id);
+                mcode_ui_select_thread(&h.mcode, tid_q);
+                step_frames(&h, 2);
+
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                mcode_ui_send_prompt_ex(&h.mcode, h.ui, tq, "recommend me options", NULL, 0);
+
+#ifdef _WIN32
+                step_frames(&h, 4);
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                if (tq) {
+                    tq->pending_question.active = true;
+                    tq->pending_question.count = 2;
+                    snprintf(tq->pending_question.items[0].id, sizeof tq->pending_question.items[0].id, "q1");
+                    snprintf(tq->pending_question.items[0].other_id, sizeof tq->pending_question.items[0].other_id, "q1_other");
+                    snprintf(tq->pending_question.items[0].question, sizeof tq->pending_question.items[0].question,
+                             "Which option would you like to go with?");
+                    tq->pending_question.items[0].allow_other = true;
+                    tq->pending_question.items[0].option_count = 2;
+                    snprintf(tq->pending_question.items[0].options[0].label, sizeof tq->pending_question.items[0].options[0].label,
+                             "(Recommended) Turn test.html into an interactive mini-app");
+                    snprintf(tq->pending_question.items[0].options[0].value, sizeof tq->pending_question.items[0].options[0].value, "1");
+                    snprintf(tq->pending_question.items[0].options[1].label, sizeof tq->pending_question.items[0].options[1].label,
+                             "Style test.html into a responsive landing page");
+                    snprintf(tq->pending_question.items[0].options[1].value, sizeof tq->pending_question.items[0].options[1].value, "2");
+                    snprintf(tq->pending_question.items[1].id, sizeof tq->pending_question.items[1].id, "q2");
+                    snprintf(tq->pending_question.items[1].other_id, sizeof tq->pending_question.items[1].other_id, "q2_other");
+                    snprintf(tq->pending_question.items[1].question, sizeof tq->pending_question.items[1].question,
+                             "Include extras?");
+                    tq->pending_question.items[1].multi_select = true;
+                    tq->pending_question.items[1].allow_other = true;
+                    tq->pending_question.items[1].option_count = 2;
+                    snprintf(tq->pending_question.items[1].options[0].label, sizeof tq->pending_question.items[1].options[0].label,
+                             "Dark/light theme toggle");
+                    snprintf(tq->pending_question.items[1].options[0].value, sizeof tq->pending_question.items[1].options[0].value, "1");
+                    snprintf(tq->pending_question.items[1].options[1].label, sizeof tq->pending_question.items[1].options[1].label,
+                             "Automated smoke test");
+                    snprintf(tq->pending_question.items[1].options[1].value, sizeof tq->pending_question.items[1].options[1].value, "2");
+                }
+#else
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                    if (tq && tq->pending_question.active && tq->pending_question.count == 2) {
+                        break;
+                    }
+                    usleep(10000);
+                }
+#endif
+                step_frames(&h, 4);
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                CHECK(tq && tq->pending_question.active && tq->pending_question.count == 2);
+
+                /* Locate question card and option controls inside the active turn scope */
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, tid_q);
+                cui_push_id_int(h.ui, 0);
+                cui_rect qcard_r = cui_get_rect(h.ui, cui_make_id(h.ui, "question-card"));
+                cui_push_id_int(h.ui, 0);
+                cui_push_id_int(h.ui, 0);
+                cui_rect q1_opt0_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qopt"));
+                cui_pop_id(h.ui);
+                cui_push_id_int(h.ui, 1);
+                cui_rect q1_opt1_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qopt"));
+                cui_pop_id(h.ui);
+                cui_rect q1_other_r = cui_get_rect(h.ui, cui_make_id(h.ui, "q-other"));
+                cui_pop_id(h.ui);
+                cui_push_id_int(h.ui, 1);
+                cui_push_id_int(h.ui, 0);
+                cui_rect q2_opt0_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qopt"));
+                cui_pop_id(h.ui);
+                cui_push_id_int(h.ui, 1);
+                cui_rect q2_opt1_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qopt"));
+                cui_pop_id(h.ui);
+                cui_rect q2_other_r = cui_get_rect(h.ui, cui_make_id(h.ui, "q-other"));
+                cui_pop_id(h.ui);
+                cui_rect submit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Submit Answer"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+
+                CHECK(qcard_r.w > 200.0f && qcard_r.h > 120.0f);
+                CHECK(q1_opt0_r.w > 100.0f && q1_opt1_r.w > 100.0f && q1_other_r.w > 100.0f);
+                CHECK(q2_opt0_r.w > 100.0f && q2_opt1_r.w > 100.0f && q2_other_r.w > 100.0f);
+                CHECK(submit_r.w > 60.0f && submit_r.h >= 24.0f);
+
+                /* Single-select toggle + typing in q1_other clears radio selection */
+                click_rect_center(&h, q1_opt0_r);
+                step_frames(&h, 2);
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                CHECK(tq && tq->pending_question.items[0].selected_mask == 1u);
+                click_rect_center(&h, q1_other_r);
+                type_text(&h, "Temp");
+                step_frames(&h, 2);
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                CHECK(tq && tq->pending_question.items[0].selected_mask == 0u);
+
+                /* Now select Q1 option 2, Q2 options 1 & 2, and type "Custom" in Q2 other */
+                click_rect_center(&h, q1_opt1_r);
+                click_rect_center(&h, q2_opt0_r);
+                click_rect_center(&h, q2_opt1_r);
+                click_rect_center(&h, q2_other_r);
+                type_text(&h, "Custom");
+                step_frames(&h, 3);
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                CHECK(tq && tq->pending_question.items[0].selected_mask == 2u);
+                CHECK(tq && tq->pending_question.items[0].other_text[0] == '\0');
+                CHECK(tq && tq->pending_question.items[1].selected_mask == 3u);
+                CHECK(tq && strcmp(tq->pending_question.items[1].other_text, "Custom") == 0);
+
+                /* Capture dark & light screenshots of the interactive question card */
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 3);
+                save_screenshot(&h, "54_agy_question_card_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "55_agy_question_card_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Re-query Submit button rect after theme frames and click it */
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, tid_q);
+                cui_push_id_int(h.ui, 0);
+                submit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Submit Answer"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                click_rect_center(&h, submit_r);
+                step_frames(&h, 3);
+
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                CHECK(tq && !tq->pending_question.active);
+
+#ifndef _WIN32
+                /* Wait for mock AGY turn to finish and verify exact ACP JSON-RPC payloads */
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                    if (tq && !tq->active_run) break;
+                    usleep(10000);
+                }
+                step_frames(&h, 2);
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                CHECK(tq && !tq->active_run && tq->turn_count == 1);
+                {
+                    char *txt = read_text_file(agy_log);
+                    CHECK(txt != NULL);
+                    if (txt) {
+                        CHECK(strstr(txt, "\"elicitation\":{\"form\":{}}") != NULL);
+                        CHECK(strstr(txt, "\"id\":\"elicit_1\"") != NULL);
+                        CHECK(strstr(txt, "\"action\":\"accept\"") != NULL);
+                        CHECK(strstr(txt, "\"q1\":\"2\"") != NULL);
+                        CHECK(strstr(txt, "\"q2\":[\"1\",\"2\"]") != NULL);
+                        CHECK(strstr(txt, "\"q2_other\":\"Custom\"") != NULL);
+                        free(txt);
+                    }
+                }
+
+                /* Second turn: Dismiss sends {"action":"cancel"} */
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                mcode_ui_send_prompt_ex(&h.mcode, h.ui, tq, "DISMISS_ME", NULL, 0);
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                    if (tq && tq->pending_question.active && tq->pending_question.count == 1) break;
+                    usleep(10000);
+                }
+                step_frames(&h, 4);
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                CHECK(tq && tq->pending_question.active && tq->pending_question.count == 1);
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, tid_q);
+                cui_push_id_int(h.ui, 1);
+                cui_rect dismiss_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Dismiss"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(dismiss_r.w > 50.0f && dismiss_r.h >= 24.0f);
+                click_rect_center(&h, dismiss_r);
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                    if (tq && !tq->active_run) break;
+                    usleep(10000);
+                }
+                step_frames(&h, 2);
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                CHECK(tq && !tq->active_run && !tq->pending_question.active);
+                {
+                    char *txt = read_text_file(agy_log);
+                    CHECK(txt != NULL);
+                    if (txt) {
+                        CHECK(strstr(txt, "\"id\":\"elicit_2\"") != NULL);
+                        CHECK(strstr(txt, "\"action\":\"cancel\"") != NULL);
+                        free(txt);
+                    }
+                }
+#else
+                tq = mcode_store_find_thread(&h.mcode.store, tid_q);
+                if (tq && tq->active_run) mcode_ui_stop_thread(&h.mcode, h.ui, tq);
+                step_frames(&h, 4);
+#endif
+            }
+        }
+
+        snprintf(h.chrome.settings.mcode.agy_bin, sizeof h.chrome.settings.mcode.agy_bin,
+                 "%s", prev_agy);
         mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
         step_frames(&h, 2);
     }

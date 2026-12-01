@@ -273,6 +273,74 @@ static void test_agent_parsers(void) {
         mcode_thread_free(&thr);
     }
 
+    /* 10b. AGY ACP elicitation/create form schema + ask_question tool detail */
+    {
+        mcode_thread thr;
+        memset(&thr, 0, sizeof thr);
+        snprintf(thr.id, sizeof thr.id, "t_agy_elicit");
+        thr.agent = APP_AGENT_AGY;
+        mcode_turn *turn = mcode_thread_add_turn(&thr, "recommend options");
+        CHECK(turn != NULL);
+        const char *tc_line =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\","
+            "\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_q1\","
+            "\"name\":\"ask_question\",\"title\":\"Run ask_question\",\"status\":\"in_progress\","
+            "\"rawInput\":{\"questions\":[{\"question\":\"Which direction?\",\"is_multi_select\":false,"
+            "\"options\":[\"Mini-app\",\"Landing page\"]}]}}}}";
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, tc_line, false);
+        CHECK(turn->block_count == 1);
+        CHECK_STR(turn->blocks[0].tool_detail, "Which direction?");
+
+        const char *elicit_line =
+            "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"elicitation/create\",\"params\":{"
+            "\"sessionId\":\"s1\",\"toolCallId\":\"call_q1\",\"mode\":\"form\","
+            "\"message\":\"The agent has 2 questions.\",\"requestedSchema\":{\"type\":\"object\","
+            "\"properties\":{"
+            "\"q1\":{\"type\":\"string\",\"title\":\"Which direction?\","
+            "\"oneOf\":[{\"const\":\"1\",\"title\":\"Mini-app\"},{\"const\":\"2\",\"title\":\"Landing page\"}]},"
+            "\"q1_other\":{\"type\":\"string\",\"title\":\"Other\"},"
+            "\"q2\":{\"type\":\"array\",\"title\":\"Extra features?\","
+            "\"items\":{\"anyOf\":[{\"const\":\"1\",\"title\":\"Dark mode\"},{\"const\":\"2\",\"title\":\"Tests\"}]}},"
+            "\"q2_other\":{\"type\":\"string\",\"title\":\"Other\"},"
+            "\"confirm\":{\"type\":\"boolean\",\"title\":\"Create commit?\"},"
+            "\"retries\":{\"type\":\"integer\",\"title\":\"Retry count\"}"
+            "}}}}";
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, elicit_line, false);
+        CHECK(thr.pending_question.active);
+        CHECK(thr.pending_question.count == 4);
+        CHECK_STR(thr.pending_question.items[0].id, "q1");
+        CHECK_STR(thr.pending_question.items[0].other_id, "q1_other");
+        CHECK_STR(thr.pending_question.items[0].question, "Which direction?");
+        CHECK(!thr.pending_question.items[0].multi_select);
+        CHECK(thr.pending_question.items[0].allow_other);
+        CHECK(thr.pending_question.items[0].option_count == 2);
+        CHECK_STR(thr.pending_question.items[0].options[0].label, "Mini-app");
+        CHECK_STR(thr.pending_question.items[0].options[0].value, "1");
+        CHECK_STR(thr.pending_question.items[0].options[1].value, "2");
+        CHECK_STR(thr.pending_question.items[1].id, "q2");
+        CHECK_STR(thr.pending_question.items[1].other_id, "q2_other");
+        CHECK(thr.pending_question.items[1].multi_select);
+        CHECK(thr.pending_question.items[1].allow_other);
+        CHECK(thr.pending_question.items[1].option_count == 2);
+        CHECK_STR(thr.pending_question.items[1].options[1].label, "Tests");
+        CHECK_STR(thr.pending_question.items[1].options[1].value, "2");
+        CHECK(thr.pending_question.items[2].value_kind == MCODE_QVAL_BOOL);
+        CHECK(thr.pending_question.items[2].option_count == 2);
+        CHECK_STR(thr.pending_question.items[2].options[0].value, "true");
+        CHECK(!thr.pending_question.items[2].allow_other);
+        CHECK(thr.pending_question.items[3].value_kind == MCODE_QVAL_INT);
+        CHECK(thr.pending_question.items[3].allow_other);
+
+        /* Non-form mode must not activate the form question card */
+        memset(&thr.pending_question, 0, sizeof thr.pending_question);
+        const char *url_elicit =
+            "{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"method\":\"elicitation/create\","
+            "\"params\":{\"mode\":\"url\",\"url\":\"https://example.com\"}}";
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, url_elicit, false);
+        CHECK(!thr.pending_question.active);
+        mcode_thread_free(&thr);
+    }
+
     {
         mcode_thread thr;
         memset(&thr, 0, sizeof thr);

@@ -2256,6 +2256,13 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                           app->chrome && !app->chrome->env_screenshot_mode &&
                           !app_window_is_focused(app->chrome->native_window,
                                                  app->chrome->window_backend));
+        if (!finished &&
+            ((!had_approval && t->pending_approval.active) ||
+             (!had_question && t->pending_question.active))) {
+            if (t->scroll_at_bottom || !t->has_scroll_y) {
+                t->scroll_to_bottom_frames = 3;
+            }
+        }
         if (bg_notify && !finished) {
             if (!had_approval && t->pending_approval.active) {
                 app_notify_os("Mcode — Approval Needed", t->title, nset->mcode.notify_sound);

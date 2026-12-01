@@ -9,6 +9,7 @@
 #include <yyjson.h>
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,6 +73,7 @@ typedef enum {
     QUESTION_KIND_CODEX,
     QUESTION_KIND_CLAUDE,
     QUESTION_KIND_AGY,
+    QUESTION_KIND_AGY_ELICIT,
 } question_rpc_kind;
 
 typedef struct agent_ev {
@@ -632,6 +634,159 @@ static bool parse_questions_array(yyjson_val *q_arr, bool is_claude, mcode_pendi
         }
         if (qi->option_count == 0) {
             qi->allow_other = true;
+        }
+        out->count++;
+    }
+    out->active = (out->count > 0);
+    return out->active;
+}
+
+static void schema_val_to_str(yyjson_val *v, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!v) return;
+    if (yyjson_is_str(v)) {
+        snprintf(out, cap, "%s", yyjson_get_str(v));
+    } else if (yyjson_is_sint(v)) {
+        snprintf(out, cap, "%lld", (long long)yyjson_get_sint(v));
+    } else if (yyjson_is_uint(v)) {
+        snprintf(out, cap, "%llu", (unsigned long long)yyjson_get_uint(v));
+    } else if (yyjson_is_real(v)) {
+        snprintf(out, cap, "%g", yyjson_get_real(v));
+    } else if (yyjson_is_bool(v)) {
+        snprintf(out, cap, "%s", yyjson_get_bool(v) ? "true" : "false");
+    }
+}
+
+static void add_schema_const_options(yyjson_val *arr, mcode_question_item *qi) {
+    if (!yyjson_is_arr(arr) || !qi) return;
+    size_t i, max;
+    yyjson_val *ov;
+    yyjson_arr_foreach(arr, i, max, ov) {
+        if (qi->option_count >= MCODE_MAX_QUESTION_OPTIONS || !yyjson_is_obj(ov)) continue;
+        char cval[128] = "";
+        schema_val_to_str(yyjson_obj_get(ov, "const"), cval, sizeof cval);
+        const char *lbl = jstr(ov, "title");
+        if (!lbl || !lbl[0]) lbl = jstr(ov, "label");
+        if ((!lbl || !lbl[0]) && cval[0]) lbl = cval;
+        if (!lbl || !lbl[0]) continue;
+        const char *desc = jstr(ov, "description");
+        mcode_question_option *qo = &qi->options[qi->option_count++];
+        snprintf(qo->label, sizeof qo->label, "%s", lbl);
+        snprintf(qo->value, sizeof qo->value, "%s", cval[0] ? cval : lbl);
+        if (desc && desc[0]) {
+            snprintf(qo->description, sizeof qo->description, "%s", desc);
+        }
+    }
+}
+
+static void add_schema_enum_options(yyjson_val *enum_arr, yyjson_val *names_arr,
+                                    mcode_question_item *qi) {
+    if (!yyjson_is_arr(enum_arr) || !qi) return;
+    size_t i, max;
+    yyjson_val *ev;
+    yyjson_arr_foreach(enum_arr, i, max, ev) {
+        if (qi->option_count >= MCODE_MAX_QUESTION_OPTIONS) break;
+        char cval[128] = "";
+        schema_val_to_str(ev, cval, sizeof cval);
+        if (!cval[0]) continue;
+        yyjson_val *nv = yyjson_is_arr(names_arr) ? yyjson_arr_get(names_arr, i) : NULL;
+        const char *lbl = (nv && yyjson_is_str(nv) && yyjson_get_str(nv)[0])
+            ? yyjson_get_str(nv) : cval;
+        mcode_question_option *qo = &qi->options[qi->option_count++];
+        snprintf(qo->label, sizeof qo->label, "%s", lbl);
+        snprintf(qo->value, sizeof qo->value, "%s", cval);
+    }
+}
+
+/* Parse ACP `elicitation/create` (mode: "form") JSON Schema properties into question items. */
+static bool parse_acp_elicitation_schema(yyjson_val *params, mcode_pending_question *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (!yyjson_is_obj(params)) return false;
+
+    yyjson_val *schema = yyjson_obj_get(params, "requestedSchema");
+    yyjson_val *props = yyjson_is_obj(schema) ? yyjson_obj_get(schema, "properties") : NULL;
+    if (!yyjson_is_obj(props)) return false;
+
+    size_t prop_count = yyjson_obj_size(props);
+    const char *top_msg = jstr(params, "message");
+    size_t idx, max;
+    yyjson_val *key_v, *prop_v;
+    yyjson_obj_foreach(props, idx, max, key_v, prop_v) {
+        const char *key = yyjson_is_str(key_v) ? yyjson_get_str(key_v) : NULL;
+        if (!key || !key[0] || !yyjson_is_obj(prop_v)) continue;
+
+        const char *ptype = jstr(prop_v, "type");
+        bool is_plain_str = (!ptype || !ptype[0] || strcmp(ptype, "string") == 0) &&
+                            !yyjson_obj_get(prop_v, "oneOf") &&
+                            !yyjson_obj_get(prop_v, "anyOf") &&
+                            !yyjson_obj_get(prop_v, "enum");
+        size_t klen = strlen(key);
+        if (is_plain_str && klen > 6 && strcmp(key + klen - 6, "_other") == 0) {
+            size_t base_len = klen - 6;
+            bool attached = false;
+            for (int k = 0; k < out->count; ++k) {
+                if (!out->items[k].other_id[0] &&
+                    strlen(out->items[k].id) == base_len &&
+                    strncmp(out->items[k].id, key, base_len) == 0) {
+                    snprintf(out->items[k].other_id, sizeof out->items[k].other_id, "%s", key);
+                    out->items[k].allow_other = true;
+                    attached = true;
+                    break;
+                }
+            }
+            if (attached) continue;
+        }
+
+        if (out->count >= MCODE_MAX_QUESTIONS) continue;
+        mcode_question_item *qi = &out->items[out->count];
+        snprintf(qi->id, sizeof qi->id, "%s", key);
+
+        const char *qtitle = jstr(prop_v, "title");
+        const char *qdesc = jstr(prop_v, "description");
+        const char *qtxt = (qtitle && qtitle[0]) ? qtitle
+                         : ((qdesc && qdesc[0]) ? qdesc
+                         : ((prop_count == 1 && top_msg && top_msg[0]) ? top_msg : key));
+        snprintf(qi->question, sizeof qi->question, "%s", qtxt);
+
+        if (ptype && strcmp(ptype, "array") == 0) {
+            qi->multi_select = true;
+            yyjson_val *items = yyjson_obj_get(prop_v, "items");
+            if (yyjson_is_obj(items)) {
+                yyjson_val *any_of = yyjson_obj_get(items, "anyOf");
+                if (!any_of) any_of = yyjson_obj_get(items, "oneOf");
+                if (yyjson_is_arr(any_of)) {
+                    add_schema_const_options(any_of, qi);
+                } else {
+                    add_schema_enum_options(yyjson_obj_get(items, "enum"),
+                                            yyjson_obj_get(items, "enumNames"), qi);
+                }
+            }
+            if (qi->option_count == 0) qi->allow_other = true;
+        } else if (ptype && strcmp(ptype, "boolean") == 0) {
+            qi->value_kind = MCODE_QVAL_BOOL;
+            snprintf(qi->options[0].label, sizeof qi->options[0].label, "Yes");
+            snprintf(qi->options[0].value, sizeof qi->options[0].value, "true");
+            snprintf(qi->options[1].label, sizeof qi->options[1].label, "No");
+            snprintf(qi->options[1].value, sizeof qi->options[1].value, "false");
+            qi->option_count = 2;
+            qi->allow_other = false;
+        } else if (ptype && (strcmp(ptype, "integer") == 0 || strcmp(ptype, "number") == 0)) {
+            qi->value_kind = (strcmp(ptype, "integer") == 0) ? MCODE_QVAL_INT : MCODE_QVAL_NUMBER;
+            qi->allow_other = true;
+        } else {
+            yyjson_val *one_of = yyjson_obj_get(prop_v, "oneOf");
+            if (!one_of) one_of = yyjson_obj_get(prop_v, "anyOf");
+            if (yyjson_is_arr(one_of)) {
+                add_schema_const_options(one_of, qi);
+            } else {
+                add_schema_enum_options(yyjson_obj_get(prop_v, "enum"),
+                                        yyjson_obj_get(prop_v, "enumNames"), qi);
+            }
+            if (qi->option_count == 0) qi->allow_other = true;
+            const char *fmt = jstr(prop_v, "format");
+            if (fmt && strcmp(fmt, "password") == 0) qi->is_secret = true;
         }
         out->count++;
     }
@@ -1423,6 +1578,15 @@ static void summarize_tool_input(yyjson_val *input, char *detail, size_t cap) {
             return;
         }
     }
+    yyjson_val *qs = yyjson_obj_get(input, "questions");
+    if (yyjson_is_arr(qs)) {
+        yyjson_val *q0 = yyjson_arr_get_first(qs);
+        const char *qt = yyjson_is_obj(q0) ? jstr(q0, "question") : NULL;
+        if (qt && qt[0]) {
+            summarize_command_detail(qt, detail, cap);
+            return;
+        }
+    }
 }
 
 static char *stringify_json_val(yyjson_val *val) {
@@ -1690,8 +1854,8 @@ static void parse_claude_json(mcode_agent_run *run, yyjson_val *root) {
 
             /* Interactive AskUserQuestion tool: present structured options UI instead of raw JSON */
             if (strcmp(tname, "AskUserQuestion") == 0 && yyjson_is_obj(inp)) {
-                mcode_pending_question pq;
-                if (parse_questions_array(yyjson_obj_get(inp, "questions"), true, &pq)) {
+                mcode_pending_question *pq = calloc(1, sizeof *pq);
+                if (pq && parse_questions_array(yyjson_obj_get(inp, "questions"), true, pq)) {
                     char *compact_inp = yyjson_val_write(inp, 0, NULL);
                     mcode_mutex_lock(&run->mu);
                     run->question_pending = true;
@@ -1701,9 +1865,11 @@ static void parse_claude_json(mcode_agent_run *run, yyjson_val *root) {
                     free(run->question_payload_json);
                     run->question_payload_json = compact_inp ? compact_inp : strdup("{}");
                     mcode_mutex_unlock(&run->mu);
-                    emit_question_request_ev(run, &pq);
+                    emit_question_request_ev(run, pq);
+                    free(pq);
                     return;
                 }
+                free(pq);
             }
 
             /* ExitPlanMode: emit proposed plan block if included and ask cleanly */
@@ -3481,9 +3647,9 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
         }
 
         if (strcmp(method, "item/tool/requestUserInput") == 0) {
-            mcode_pending_question pq;
+            mcode_pending_question *pq = calloc(1, sizeof *pq);
             yyjson_val *q_arr = yyjson_is_obj(params) ? yyjson_obj_get(params, "questions") : NULL;
-            if (parse_questions_array(q_arr, false, &pq)) {
+            if (pq && parse_questions_array(q_arr, false, pq)) {
                 mcode_mutex_lock(&run->mu);
                 run->question_pending = true;
                 run->question_kind = QUESTION_KIND_CODEX;
@@ -3498,9 +3664,11 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
                 free(run->question_payload_json);
                 run->question_payload_json = NULL;
                 mcode_mutex_unlock(&run->mu);
-                emit_question_request_ev(run, &pq);
+                emit_question_request_ev(run, pq);
+                free(pq);
                 return;
             }
+            free(pq);
         }
 
         if (strcmp(method, "execCommandApproval") == 0 ||
@@ -4057,7 +4225,11 @@ static void agy_acp_send_initialize(mcode_agent_run *run) {
     yyjson_mut_obj_add_str(doc, root, "method", "initialize");
     yyjson_mut_val *params = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_int(doc, params, "protocolVersion", 1);
-    yyjson_mut_obj_add_val(doc, params, "clientCapabilities", yyjson_mut_obj(doc));
+    yyjson_mut_val *caps = yyjson_mut_obj(doc);
+    yyjson_mut_val *elicit = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_val(doc, elicit, "form", yyjson_mut_obj(doc));
+    yyjson_mut_obj_add_val(doc, caps, "elicitation", elicit);
+    yyjson_mut_obj_add_val(doc, params, "clientCapabilities", caps);
     yyjson_mut_obj_add_val(doc, root, "params", params);
     send_json_doc(run->proc, doc);
     yyjson_mut_doc_free(doc);
@@ -4412,6 +4584,25 @@ static char *extract_acp_tool_output(yyjson_val *upd) {
 
 static int parse_agy_commands_val(yyjson_val *cmds_arr, mcode_provider_cmd *out, int max_out);
 
+static void agy_acp_send_elicitation_decline(mcode_agent_run *run, yyjson_val *id_val) {
+    if (!run || !run->proc || !id_val) return;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+    if (yyjson_is_str(id_val)) {
+        yyjson_mut_obj_add_strcpy(doc, root, "id", yyjson_get_str(id_val));
+    } else {
+        yyjson_mut_obj_add_sint(doc, root, "id", yyjson_get_sint(id_val));
+    }
+    yyjson_mut_val *res = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_str(doc, res, "action", "decline");
+    yyjson_mut_obj_add_val(doc, root, "result", res);
+    send_json_doc(run->proc, doc);
+    yyjson_mut_doc_free(doc);
+}
+
 static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
     const char *method = jstr(root, "method");
     yyjson_val *id_val = yyjson_obj_get(root, "id");
@@ -4602,56 +4793,89 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
         return;
     }
 
-    /* Interactive user question request from Antigravity ACP */
+    /* Interactive ACP form elicitation (e.g. Antigravity ask_question) */
+    if (strcmp(method, "elicitation/create") == 0 && id_val && !yyjson_is_null(id_val)) {
+        const char *mode = jstr(params, "mode");
+        if (mode && mode[0] && strcmp(mode, "form") != 0) {
+            agy_acp_send_elicitation_decline(run, id_val);
+            return;
+        }
+        mcode_pending_question *pq = calloc(1, sizeof *pq);
+        if (pq && parse_acp_elicitation_schema(params, pq)) {
+            mcode_mutex_lock(&run->mu);
+            run->question_pending = true;
+            run->question_kind = QUESTION_KIND_AGY_ELICIT;
+            if (yyjson_is_str(id_val)) {
+                run->question_rpc_id_is_str = true;
+                snprintf(run->question_rpc_id_str, sizeof run->question_rpc_id_str,
+                         "%s", yyjson_get_str(id_val));
+            } else {
+                run->question_rpc_id_is_str = false;
+                run->question_rpc_id_num = yyjson_get_sint(id_val);
+            }
+            free(run->question_payload_json);
+            run->question_payload_json = NULL;
+            mcode_mutex_unlock(&run->mu);
+            emit_question_request_ev(run, pq);
+            free(pq);
+            return;
+        }
+        free(pq);
+        agy_acp_send_elicitation_decline(run, id_val);
+        return;
+    }
+
+    /* Interactive user question request from Antigravity ACP (legacy custom methods) */
     if ((strcmp(method, "session/ask_user") == 0 ||
          strcmp(method, "session/request_user_input") == 0 ||
          strcmp(method, "ask_user") == 0 ||
          strcmp(method, "request_user_input") == 0 ||
          strcmp(method, "user/input") == 0) &&
         id_val && !yyjson_is_null(id_val)) {
-        mcode_pending_question pq;
-        memset(&pq, 0, sizeof pq);
+        mcode_pending_question *pq = calloc(1, sizeof *pq);
         bool parsed = false;
-        yyjson_val *q_arr = yyjson_is_obj(params) ? yyjson_obj_get(params, "questions") : NULL;
-        if (q_arr) {
-            parsed = parse_questions_array(q_arr, true, &pq);
-        } else if (yyjson_is_obj(params)) {
-            const char *qtxt = jstr(params, "question");
-            if (!qtxt || !qtxt[0]) qtxt = jstr(params, "prompt");
-            if (!qtxt || !qtxt[0]) qtxt = jstr(params, "message");
-            if (qtxt && qtxt[0]) {
-                mcode_question_item *qi = &pq.items[0];
-                const char *qid = jstr(params, "id");
-                const char *hdr = jstr(params, "header");
-                snprintf(qi->id, sizeof qi->id, "%s", (qid && qid[0]) ? qid : "q0");
-                if (hdr && hdr[0]) snprintf(qi->header, sizeof qi->header, "%s", hdr);
-                snprintf(qi->question, sizeof qi->question, "%s", qtxt);
-                yyjson_val *ms_v = yyjson_obj_get(params, "multiSelect");
-                if (!ms_v) ms_v = yyjson_obj_get(params, "multi_select");
-                qi->multi_select = yyjson_is_bool(ms_v) && yyjson_get_bool(ms_v);
-                yyjson_val *ao_v = yyjson_obj_get(params, "allowOther");
-                qi->allow_other = yyjson_is_bool(ao_v) ? yyjson_get_bool(ao_v) : true;
-                yyjson_val *opts = yyjson_obj_get(params, "options");
-                if (yyjson_is_arr(opts)) {
-                    size_t oi, omax;
-                    yyjson_val *ov;
-                    yyjson_arr_foreach(opts, oi, omax, ov) {
-                        if (qi->option_count >= MCODE_MAX_QUESTION_OPTIONS) break;
-                        const char *olbl = yyjson_is_str(ov) ? yyjson_get_str(ov) : jstr(ov, "label");
-                        if (!olbl || !olbl[0]) olbl = jstr(ov, "title");
-                        const char *odesc = yyjson_is_obj(ov) ? jstr(ov, "description") : NULL;
-                        if (olbl && olbl[0]) {
-                            mcode_question_option *qo = &qi->options[qi->option_count++];
-                            snprintf(qo->label, sizeof qo->label, "%s", olbl);
-                            if (odesc && odesc[0]) {
-                                snprintf(qo->description, sizeof qo->description, "%s", odesc);
+        if (pq) {
+            yyjson_val *q_arr = yyjson_is_obj(params) ? yyjson_obj_get(params, "questions") : NULL;
+            if (q_arr) {
+                parsed = parse_questions_array(q_arr, true, pq);
+            } else if (yyjson_is_obj(params)) {
+                const char *qtxt = jstr(params, "question");
+                if (!qtxt || !qtxt[0]) qtxt = jstr(params, "prompt");
+                if (!qtxt || !qtxt[0]) qtxt = jstr(params, "message");
+                if (qtxt && qtxt[0]) {
+                    mcode_question_item *qi = &pq->items[0];
+                    const char *qid = jstr(params, "id");
+                    const char *hdr = jstr(params, "header");
+                    snprintf(qi->id, sizeof qi->id, "%s", (qid && qid[0]) ? qid : "q0");
+                    if (hdr && hdr[0]) snprintf(qi->header, sizeof qi->header, "%s", hdr);
+                    snprintf(qi->question, sizeof qi->question, "%s", qtxt);
+                    yyjson_val *ms_v = yyjson_obj_get(params, "multiSelect");
+                    if (!ms_v) ms_v = yyjson_obj_get(params, "multi_select");
+                    qi->multi_select = yyjson_is_bool(ms_v) && yyjson_get_bool(ms_v);
+                    yyjson_val *ao_v = yyjson_obj_get(params, "allowOther");
+                    qi->allow_other = yyjson_is_bool(ao_v) ? yyjson_get_bool(ao_v) : true;
+                    yyjson_val *opts = yyjson_obj_get(params, "options");
+                    if (yyjson_is_arr(opts)) {
+                        size_t oi, omax;
+                        yyjson_val *ov;
+                        yyjson_arr_foreach(opts, oi, omax, ov) {
+                            if (qi->option_count >= MCODE_MAX_QUESTION_OPTIONS) break;
+                            const char *olbl = yyjson_is_str(ov) ? yyjson_get_str(ov) : jstr(ov, "label");
+                            if (!olbl || !olbl[0]) olbl = jstr(ov, "title");
+                            const char *odesc = yyjson_is_obj(ov) ? jstr(ov, "description") : NULL;
+                            if (olbl && olbl[0]) {
+                                mcode_question_option *qo = &qi->options[qi->option_count++];
+                                snprintf(qo->label, sizeof qo->label, "%s", olbl);
+                                if (odesc && odesc[0]) {
+                                    snprintf(qo->description, sizeof qo->description, "%s", odesc);
+                                }
                             }
                         }
                     }
+                    pq->active = true;
+                    pq->count = 1;
+                    parsed = true;
                 }
-                pq.active = true;
-                pq.count = 1;
-                parsed = true;
             }
         }
         if (parsed) {
@@ -4669,9 +4893,11 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
             free(run->question_payload_json);
             run->question_payload_json = NULL;
             mcode_mutex_unlock(&run->mu);
-            emit_question_request_ev(run, &pq);
+            emit_question_request_ev(run, pq);
+            free(pq);
             return;
         }
+        free(pq);
     }
 
     if (strcmp(method, "session/update") != 0) return;
@@ -8498,6 +8724,9 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
             argv[n++] = "--mcp-config";
             argv[n++] = mcp_path;
         }
+        /* Route AskUserQuestion (and permission prompts when not bypassed) over stdio control RPC. */
+        argv[n++] = "--permission-prompt-tool";
+        argv[n++] = "stdio";
         if (full_access) {
             argv[n++] = "--dangerously-skip-permissions";
         } else {
@@ -9342,6 +9571,93 @@ bool mcode_agent_respond_question(mcode_agent_run *run, mcode_thread *thread, bo
                 yyjson_mut_obj_add_strcpy(doc, res, "answer", mcode_str_cstr(&first_answer));
             }
             mcode_str_free(&first_answer);
+            yyjson_mut_obj_add_val(doc, root, "result", res);
+            ok = send_json_doc(run->proc, doc);
+        } else if (kind == QUESTION_KIND_AGY_ELICIT) {
+            yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+            rpc_add_saved_id(doc, root, id_is_str, id_str, id_num);
+            yyjson_mut_val *res = yyjson_mut_obj(doc);
+            if (!submit) {
+                yyjson_mut_obj_add_str(doc, res, "action", "cancel");
+            } else {
+                yyjson_mut_obj_add_str(doc, res, "action", "accept");
+                yyjson_mut_val *content = yyjson_mut_obj(doc);
+                for (int i = 0; i < snap.count; ++i) {
+                    const mcode_question_item *qi = &snap.items[i];
+                    const char *key = qi->id[0] ? qi->id : "q1";
+                    const char *ot = qi->other_text;
+                    while (*ot == ' ' || *ot == '\t') ++ot;
+                    if (qi->multi_select) {
+                        if (qi->selected_mask != 0 || (ot[0] && !qi->other_id[0])) {
+                            yyjson_mut_val *arr = yyjson_mut_arr(doc);
+                            for (int oi = 0; oi < qi->option_count; ++oi) {
+                                if (qi->selected_mask & (1u << oi)) {
+                                    const char *val = qi->options[oi].value[0]
+                                        ? qi->options[oi].value : qi->options[oi].label;
+                                    yyjson_mut_arr_add_strcpy(doc, arr, val);
+                                }
+                            }
+                            if (ot[0] && !qi->other_id[0]) {
+                                yyjson_mut_arr_add_strcpy(doc, arr, ot);
+                            }
+                            yyjson_mut_val *qk = yyjson_mut_strcpy(doc, key);
+                            if (qk) yyjson_mut_obj_put(content, qk, arr);
+                        }
+                        if (ot[0] && qi->other_id[0]) {
+                            yyjson_mut_val *ok_k = yyjson_mut_strcpy(doc, qi->other_id);
+                            yyjson_mut_val *ok_v = yyjson_mut_strcpy(doc, ot);
+                            if (ok_k && ok_v) yyjson_mut_obj_put(content, ok_k, ok_v);
+                        }
+                    } else if (qi->selected_mask != 0) {
+                        for (int oi = 0; oi < qi->option_count; ++oi) {
+                            if (qi->selected_mask & (1u << oi)) {
+                                const char *val = qi->options[oi].value[0]
+                                    ? qi->options[oi].value : qi->options[oi].label;
+                                yyjson_mut_val *qk = yyjson_mut_strcpy(doc, key);
+                                if (qk) {
+                                    if (qi->value_kind == MCODE_QVAL_BOOL) {
+                                        yyjson_mut_obj_put(content, qk,
+                                            yyjson_mut_bool(doc, strcmp(val, "true") == 0));
+                                    } else {
+                                        yyjson_mut_val *qv = yyjson_mut_strcpy(doc, val);
+                                        if (qv) yyjson_mut_obj_put(content, qk, qv);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    } else if (ot[0]) {
+                        const char *okey = qi->other_id[0] ? qi->other_id
+                                         : (qi->option_count == 0 ? key : NULL);
+                        if (okey) {
+                            yyjson_mut_val *ok_k = yyjson_mut_strcpy(doc, okey);
+                            if (ok_k) {
+                                if (!qi->other_id[0] && qi->value_kind == MCODE_QVAL_INT) {
+                                    char *end = NULL;
+                                    long long iv = strtoll(ot, &end, 10);
+                                    if (end && end != ot && *end == '\0') {
+                                        yyjson_mut_obj_put(content, ok_k, yyjson_mut_sint(doc, (int64_t)iv));
+                                    } else {
+                                        yyjson_mut_obj_put(content, ok_k, yyjson_mut_strcpy(doc, ot));
+                                    }
+                                } else if (!qi->other_id[0] && qi->value_kind == MCODE_QVAL_NUMBER) {
+                                    char *end = NULL;
+                                    double dv = strtod(ot, &end);
+                                    if (end && end != ot && *end == '\0' && isfinite(dv)) {
+                                        yyjson_mut_obj_put(content, ok_k, yyjson_mut_real(doc, dv));
+                                    } else {
+                                        yyjson_mut_obj_put(content, ok_k, yyjson_mut_strcpy(doc, ot));
+                                    }
+                                } else {
+                                    yyjson_mut_val *ok_v = yyjson_mut_strcpy(doc, ot);
+                                    if (ok_v) yyjson_mut_obj_put(content, ok_k, ok_v);
+                                }
+                            }
+                        }
+                    }
+                }
+                yyjson_mut_obj_add_val(doc, res, "content", content);
+            }
             yyjson_mut_obj_add_val(doc, root, "result", res);
             ok = send_json_doc(run->proc, doc);
         }

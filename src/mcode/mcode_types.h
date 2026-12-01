@@ -112,8 +112,8 @@ typedef struct {
 
 enum {
     MCODE_MAX_PLAN_STEPS = 32,
-    MCODE_MAX_QUESTIONS = 4,
-    MCODE_MAX_QUESTION_OPTIONS = 6,
+    MCODE_MAX_QUESTIONS = 6,
+    MCODE_MAX_QUESTION_OPTIONS = 8,
 };
 
 typedef struct {
@@ -253,13 +253,22 @@ typedef struct {
     bool can_allow_session;
 } mcode_pending_approval;
 
+typedef enum {
+    MCODE_QVAL_STRING = 0,
+    MCODE_QVAL_BOOL,
+    MCODE_QVAL_INT,
+    MCODE_QVAL_NUMBER,
+} mcode_question_value_kind;
+
 typedef struct {
-    char label[128];
+    char label[256];
+    char value[128];
     char description[256];
 } mcode_question_option;
 
 typedef struct {
     char id[96];
+    char other_id[96];
     char header[96];
     char question[512];
     mcode_question_option options[MCODE_MAX_QUESTION_OPTIONS];
@@ -267,6 +276,7 @@ typedef struct {
     bool multi_select;
     bool allow_other;
     bool is_secret;
+    mcode_question_value_kind value_kind;
     uint32_t selected_mask;
     char other_text[512];
 } mcode_question_item;

@@ -1723,15 +1723,17 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                     mcode_question_item *item = &pq->items[qi];
                     cui_push_id_int(ui, qi);
                     cui_column(ui, .width = CUI_FILL, .gap = 6) {
-                        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
-                            if (item->header[0]) {
-                                cui_badge(ui, item->header,
-                                          .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO,
-                                          .size = CUI_SIZE_SM);
-                            }
-                            if (item->multi_select) {
-                                cui_text(ui, "Select one or more", .size = 11.5f,
-                                         .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                        if (item->header[0] || item->multi_select) {
+                            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                                if (item->header[0]) {
+                                    cui_badge(ui, item->header,
+                                              .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO,
+                                              .size = CUI_SIZE_SM);
+                                }
+                                if (item->multi_select) {
+                                    cui_text(ui, "Select one or more", .size = 11.5f,
+                                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                                }
                             }
                         }
                         cui_text(ui, item->question, .font = CUI_FONT_MEDIUM, .size = 13.0f,
@@ -1791,7 +1793,8 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                                         if (item->multi_select) {
                                             item->selected_mask ^= (1u << oi);
                                         } else {
-                                            item->selected_mask = (1u << oi);
+                                            item->selected_mask = sel ? 0u : (1u << oi);
+                                            if (!sel) item->other_text[0] = '\0';
                                         }
                                     }
                                 }
@@ -1806,6 +1809,11 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                                                 .password = item->is_secret,
                                                 .size = CUI_SIZE_SM,
                                                 .width = CUI_FILL);
+                            if (!item->multi_select && (inf & CUI_CHANGED)) {
+                                const char *p = item->other_text;
+                                while (*p == ' ' || *p == '\t') ++p;
+                                if (p[0] != '\0') item->selected_mask = 0;
+                            }
                             if ((inf & CUI_SUBMITTED) && pq->count == 1) {
                                 submit_now = true;
                             }
