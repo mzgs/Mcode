@@ -13,45 +13,7 @@ static void setting_row_begin(cui_ctx *ui, const char *label, bool compact, bool
 }
 
 static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) {
-    static const char *const agent_labels[APP_AGENT_COUNT] = {
-        "Claude Code", "Codex", "Antigravity CLI"
-    };
     bool changed = false;
-
-    setting_row_begin(ui, "Default agent", compact, true);
-    int agent = (int)chrome->settings.mcode.default_agent;
-    bool agent_changed = compact
-        ? cui_select(ui, "default-agent", agent_labels, APP_AGENT_COUNT, &agent, .width = CUI_FILL)
-        : cui_segmented(ui, "default-agent", agent_labels, APP_AGENT_COUNT, &agent);
-    if (agent_changed) {
-        chrome->settings.mcode.default_agent = (app_agent_kind)agent;
-        changed = true;
-    }
-    cui_box_end(ui);
-
-    static const app_permission_mode perm_modes[APP_PERM_COUNT] = {
-        APP_PERM_PLAN, APP_PERM_SUPERVISED, APP_PERM_ACCEPT_EDITS, APP_PERM_FULL_ACCESS
-    };
-    static const char *const perm_labels[APP_PERM_COUNT] = {
-        "Plan", "Supervised", "Auto-accept edits", "Full access"
-    };
-    static const char *const perm_icons[APP_PERM_COUNT] = {
-        CUI_ICON_COMPASS, CUI_ICON_LOCK, CUI_ICON_SQUARE_PEN, CUI_ICON_TRIANGLE_ALERT
-    };
-    app_permission_mode cur_perm = app_settings_effective_perm_mode(&chrome->settings);
-    int perm_idx = 2;
-    for (int i = 0; i < APP_PERM_COUNT; ++i) {
-        if (perm_modes[i] == cur_perm) { perm_idx = i; break; }
-    }
-    setting_row_begin(ui, "Default permissions", compact, true);
-    if (cui_select(ui, "default-perm-mode", perm_labels, APP_PERM_COUNT, &perm_idx,
-                   .icons = perm_icons, .width = CUI_FILL)) {
-        chrome->settings.mcode.default_permission_mode = perm_modes[perm_idx];
-        chrome->settings.mcode.auto_approve_permissions =
-            (perm_modes[perm_idx] == APP_PERM_FULL_ACCESS);
-        changed = true;
-    }
-    cui_box_end(ui);
 
     if (cui_switch(ui, "OS notifications when unfocused",
                    &chrome->settings.mcode.notify_when_unfocused,
@@ -70,6 +32,13 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
     if (cui_switch(ui, "Keep-awake while agents run",
                    &chrome->settings.mcode.keep_awake_while_running,
                    .description = "Prevent the system from sleeping while an agent is running")) {
+        cui_request_redraw(ui);
+        changed = true;
+    }
+
+    if (cui_switch(ui, "Collapse projects only with caret",
+                   &chrome->settings.mcode.project_collapse_caret_only,
+                   .description = "Only the caret button collapses or expands projects; clicking a project title opens it without toggling")) {
         cui_request_redraw(ui);
         changed = true;
     }

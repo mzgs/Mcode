@@ -58,6 +58,7 @@ int main(void) {
     s.mcode.notify_when_unfocused = true;
     s.mcode.notify_sound = false;
     s.mcode.keep_awake_while_running = true;
+    s.mcode.project_collapse_caret_only = true;
     snprintf(s.mcode.claude_bin, sizeof s.mcode.claude_bin, "/usr/local/bin/claude");
     snprintf(s.mcode.default_claude_model, sizeof s.mcode.default_claude_model, "claude-opus-4-6");
     snprintf(s.mcode.default_codex_model, sizeof s.mcode.default_codex_model, "gpt-5.4");
@@ -100,6 +101,7 @@ int main(void) {
     CHECK(loaded.mcode.notify_when_unfocused);
     CHECK(!loaded.mcode.notify_sound);
     CHECK(loaded.mcode.keep_awake_while_running);
+    CHECK(loaded.mcode.project_collapse_caret_only);
     CHECK_STR(loaded.mcode.claude_bin, "/usr/local/bin/claude");
     CHECK_STR(loaded.mcode.default_claude_model, "claude-opus-4-6");
     CHECK_STR(loaded.mcode.default_codex_model, "gpt-5.4");
@@ -322,6 +324,7 @@ int main(void) {
         CHECK(app_settings_load(&def_load, NULL));
         CHECK(def_load.mcode.default_agent == APP_AGENT_AGY);
         CHECK(!def_load.mcode.keep_awake_while_running);
+        CHECK(!def_load.mcode.project_collapse_caret_only);
         CHECK(def_load.appearance.theme_mode == APP_THEME_NORD);
 
 #ifdef _WIN32

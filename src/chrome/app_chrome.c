@@ -27,6 +27,7 @@ static const app_settings k_default_settings = {
         .notify_when_unfocused = true,
         .notify_sound = true,
         .keep_awake_while_running = false,
+        .project_collapse_caret_only = false,
         .claude_bin = "claude",
         .codex_bin = "codex",
         .agy_bin = "agy",

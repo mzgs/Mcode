@@ -369,6 +369,8 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
     }
     if (out_visible) *out_visible = true;
 
+    const app_settings *settings = app->chrome ? app_chrome_settings(app->chrome) : NULL;
+    bool caret_only = settings && settings->mcode.project_collapse_caret_only;
     bool expanded = searching || !p->collapsed;
     bool is_active_proj = has_selected_thread ||
                           (strcmp(app->store.selected_project_id, proj_id) == 0);
@@ -381,13 +383,43 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
     cui_column(ui, .width = CUI_FILL, .gap = 3) {
         /* Project header row: clickable toggle + new thread screen + subtle 1-click "+" action */
         cui_vec2 mp = cui_mouse_pos(ui);
+        cui_id cid = cui_make_id(ui, "pcaret");
         cui_id hid = cui_make_id(ui, "phdr");
         cui_id pid = cui_make_id(ui, "padd");
+        bool caret_hov = caret_only && rect_contains(cui_get_rect(ui, cid), mp);
         bool hdr_hov = rect_contains(cui_get_rect(ui, hid), mp);
         bool add_hov = rect_contains(cui_get_rect(ui, pid), mp);
-        bool row_hov = hdr_hov || add_hov;
+        bool row_hov = caret_hov || hdr_hov || add_hov;
 
         cui_row(ui, .width = CUI_FILL, .gap = 2, .align = CUI_ALIGN_CENTER) {
+            bool caret_clicked = false;
+            if (caret_only) {
+                cui_color caret_bg = caret_hov
+                    ? sidebar_hover_bg(ui, dark ? 0.12f : 0.08f)
+                    : CUI_RGBA(0x00000001u);
+                cui_color caret_ic = caret_hov
+                    ? CUI_COLOR_FOREGROUND
+                    : cui_alpha(fg, row_hov ? 0.65f : 0.40f);
+                caret_clicked = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "pcaret",
+                    .width = CUI_PX(24),
+                    .height = CUI_PX(24),
+                    .pad = 1,
+                    .hoverable = true,
+                    .radius = 6.0f,
+                    .bg = caret_bg,
+                    .border = -1.0f,
+                });
+                cui_box(ui, .width = CUI_FILL, .height = CUI_FILL,
+                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                    cui_icon(ui, expanded ? CUI_ICON_CHEVRON_DOWN : CUI_ICON_CHEVRON_RIGHT,
+                             12.5f, caret_ic);
+                }
+                cui_card_end(ui);
+                cui_tooltip(ui, searching ? "Expanded while filtering"
+                                          : (expanded ? "Collapse project" : "Expand project"));
+            }
+
             cui_color hbg = hdr_hov
                 ? sidebar_hover_bg(ui, dark ? 0.065f : 0.045f)
                 : CUI_RGBA(0x00000001u);
@@ -397,7 +429,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                 .dir = CUI_ROW,
                 .align = CUI_ALIGN_CENTER,
                 .width = CUI_FILL,
-                .pad_x = 6,
+                .pad_x = caret_only ? 5 : 6,
                 .pad_y = 4,
                 .gap = 6,
                 .hoverable = true,
@@ -405,8 +437,10 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                 .radius = 7.0f,
                 .bg = hbg,
             });
-            cui_icon(ui, expanded ? CUI_ICON_CHEVRON_DOWN : CUI_ICON_CHEVRON_RIGHT,
-                     12.5f, cui_alpha(fg, hdr_hov ? 0.65f : 0.40f));
+            if (!caret_only) {
+                cui_icon(ui, expanded ? CUI_ICON_CHEVRON_DOWN : CUI_ICON_CHEVRON_RIGHT,
+                         12.5f, cui_alpha(fg, hdr_hov ? 0.65f : 0.40f));
+            }
 
             mcode_ui_draw_project_badge(ui, p->name, 19.0f);
 
@@ -484,10 +518,21 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                 }
             }
 
+            if (caret_clicked && !removed && !searching) {
+                mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
+                if (cur) {
+                    cur->collapsed = !cur->collapsed;
+                    mcode_ui_mark_dirty(app);
+                    cui_request_redraw(ui);
+                }
+            }
+
             if (hdr_clicked && !removed) {
                 mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                 if (cur) {
-                    bool next_collapsed = searching ? cur->collapsed : !cur->collapsed;
+                    bool next_collapsed = (searching || caret_only)
+                        ? cur->collapsed
+                        : !cur->collapsed;
                     mcode_ui_quick_new_thread(app, ui, cur);
                     cur = mcode_store_find_project(&app->store, proj_id);
                     if (cur) {

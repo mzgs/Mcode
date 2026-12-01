@@ -613,6 +613,11 @@ bool app_settings_load(app_settings *settings, const char *override) {
             loaded.mcode.keep_awake_while_running = yyjson_get_bool(ka);
             applied = true;
         }
+        yyjson_val *pcc = yyjson_obj_get(mcode, "project_collapse_caret_only");
+        if (yyjson_is_bool(pcc)) {
+            loaded.mcode.project_collapse_caret_only = yyjson_get_bool(pcc);
+            applied = true;
+        }
         size_t len = 0;
         const char *text = json_cstr(yyjson_obj_get(mcode, "claude_bin"), &len);
         if (text && len < sizeof loaded.mcode.claude_bin) {
@@ -830,6 +835,7 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         yyjson_mut_obj_add_bool(doc, mcode, "notify_when_unfocused", settings->mcode.notify_when_unfocused) &&
         yyjson_mut_obj_add_bool(doc, mcode, "notify_sound", settings->mcode.notify_sound) &&
         yyjson_mut_obj_add_bool(doc, mcode, "keep_awake_while_running", settings->mcode.keep_awake_while_running) &&
+        yyjson_mut_obj_add_bool(doc, mcode, "project_collapse_caret_only", settings->mcode.project_collapse_caret_only) &&
         yyjson_mut_obj_add_str(doc, mcode, "claude_bin", settings->mcode.claude_bin) &&
         yyjson_mut_obj_add_str(doc, mcode, "codex_bin", settings->mcode.codex_bin) &&
         yyjson_mut_obj_add_str(doc, mcode, "agy_bin", settings->mcode.agy_bin) &&

@@ -1370,15 +1370,19 @@ int main(int argc, char **argv) {
                       raised.g == spec->surface_raised.g &&
                       raised.b == spec->surface_raised.b);
                 if (tm == APP_THEME_DARK) {
-                    /* Default Models text inputs must not appear in Settings -> General */
+                    /* Default Agent, Models, and Permissions controls must not appear in Settings -> General */
                     cui_push_id_int(h.ui, (int)dlg_id);
                     cui_rect dm_claude = cui_get_rect(h.ui, cui_make_id(h.ui, "default-claude-model"));
                     cui_rect dm_codex = cui_get_rect(h.ui, cui_make_id(h.ui, "default-codex-model"));
                     cui_rect dm_agy = cui_get_rect(h.ui, cui_make_id(h.ui, "default-agy-model"));
+                    cui_rect dp_mode = cui_get_rect(h.ui, cui_make_id(h.ui, "default-perm-mode"));
+                    cui_rect da_mode = cui_get_rect(h.ui, cui_make_id(h.ui, "default-agent"));
                     cui_pop_id(h.ui);
                     CHECK(dm_claude.w == 0.0f && dm_claude.h == 0.0f);
                     CHECK(dm_codex.w == 0.0f && dm_codex.h == 0.0f);
                     CHECK(dm_agy.w == 0.0f && dm_agy.h == 0.0f);
+                    CHECK(dp_mode.w == 0.0f && dp_mode.h == 0.0f);
+                    CHECK(da_mode.w == 0.0f && da_mode.h == 0.0f);
                     save_screenshot(&h, "14_settings_defaults_dark.png");
                 }
                 if (tm == APP_THEME_LIGHT) save_screenshot(&h, "15_settings_defaults_light.png");
@@ -4372,6 +4376,221 @@ int main(int argc, char **argv) {
                  "%s", prev_agy);
         mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
         step_frames(&h, 2);
+    }
+
+    /* Interactive test: "Collapse projects only with caret" setting & sidebar project header */
+    {
+        h.mcode.store.show_sidebar = true;
+        h.mcode.thread_search[0] = '\0';
+        h.chrome.settings_open = false;
+        h.chrome.settings.mcode.project_collapse_caret_only = false;
+        step_frames(&h, 3);
+
+        /* Scroll sidebar back to top so the first project header is visible */
+        cui_rect sb_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sidebar-threads"));
+        CHECK(sb_r.w > 100.0f && sb_r.h > 200.0f);
+        if (sb_r.w > 100.0f && sb_r.h > 200.0f) {
+            cui_input_mouse_move(h.ui, sb_r.x + sb_r.w * 0.5f, sb_r.y + sb_r.h * 0.5f);
+            for (int sc = 0; sc < 25; ++sc) {
+                cui_input_scroll(h.ui, 0.0f, 240.0f);
+                step_frame(&h);
+            }
+            step_frames(&h, 2);
+        }
+
+        CHECK(h.mcode.store.project_count >= 1);
+        if (h.mcode.store.project_count >= 1) {
+            char proj_id[MCODE_ID_MAX];
+            snprintf(proj_id, sizeof proj_id, "%s", h.mcode.store.projects[0].id);
+            h.mcode.store.projects[0].collapsed = false;
+            step_frames(&h, 3);
+
+            /* 1. Default mode (setting OFF): clicking project header toggles collapsed */
+            cui_push_id(h.ui, proj_id);
+            cui_rect phdr_def = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            CHECK(phdr_def.w > 80.0f && phdr_def.h >= 20.0f);
+            if (phdr_def.w > 80.0f && phdr_def.h >= 20.0f) {
+                click_rect_center(&h, phdr_def);
+                step_frames(&h, 3);
+                mcode_project *p = mcode_store_find_project(&h.mcode.store, proj_id);
+                CHECK(p && p->collapsed);
+                /* Clicking again expands it back */
+                click_rect_center(&h, phdr_def);
+                step_frames(&h, 3);
+                p = mcode_store_find_project(&h.mcode.store, proj_id);
+                CHECK(p && !p->collapsed);
+            }
+
+            /* 2. Enable setting via Settings -> General switch and verify persistence */
+            h.chrome.settings_open = true;
+            h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+            step_frames(&h, 3);
+            cui_id dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+            cui_push_id_int(h.ui, (int)dlg_id);
+            cui_rect page_r = cui_get_rect(h.ui, cui_make_id(h.ui, "settings-page"));
+            cui_pop_id(h.ui);
+            if (page_r.w > 200.0f && page_r.h > 200.0f) {
+                cui_input_mouse_move(h.ui, page_r.x + page_r.w * 0.5f, page_r.y + page_r.h * 0.5f);
+                for (int si = 0; si < 20; ++si) {
+                    cui_input_scroll(h.ui, 0.0f, 12.0f);
+                    step_frame(&h);
+                }
+                step_frames(&h, 2);
+            }
+            cui_push_id_int(h.ui, (int)dlg_id);
+            cui_rect cc_r = cui_get_rect(
+                h.ui, cui_make_id(h.ui, "Collapse projects only with caret") ^ 0x5D17C002u);
+            cui_pop_id(h.ui);
+            CHECK(cc_r.w > 100.0f && cc_r.h >= 20.0f);
+            if (cc_r.w > 100.0f && cc_r.h >= 20.0f) {
+                click_rect_center(&h, cc_r);
+                step_frames(&h, 3);
+                CHECK(h.chrome.settings.mcode.project_collapse_caret_only);
+
+                app_settings saved_cc;
+                memset(&saved_cc, 0, sizeof saved_cc);
+                CHECK(app_settings_load(&saved_cc, settings_path));
+                CHECK(saved_cc.mcode.project_collapse_caret_only);
+
+                /* Capture Settings -> General screenshots in dark and light themes */
+                cui_input_mouse_move(h.ui, 40.0f, 40.0f);
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 3);
+                save_screenshot(&h, "56_settings_caret_only_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "57_settings_caret_only_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+            }
+            h.chrome.settings_open = false;
+            step_frames(&h, 3);
+
+            /* 3. Caret-only mode: verify pcaret, phdr, and padd interactions */
+            cui_push_id(h.ui, proj_id);
+            cui_rect pcaret_r = cui_get_rect(h.ui, cui_make_id(h.ui, "pcaret"));
+            cui_rect phdr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_rect padd_r = cui_get_rect(h.ui, cui_make_id(h.ui, "padd"));
+            cui_pop_id(h.ui);
+            CHECK(pcaret_r.w >= 20.0f && pcaret_r.h >= 20.0f);
+            CHECK(phdr_r.w > 60.0f && phdr_r.h >= 20.0f);
+            CHECK(padd_r.w >= 20.0f && padd_r.h >= 20.0f);
+            /* pcaret sits to the left of phdr without overlapping */
+            CHECK(pcaret_r.x + pcaret_r.w <= phdr_r.x + 0.5f);
+
+            /* Select a non-draft thread so we can verify caret click does NOT switch threads */
+            char active_tid[MCODE_ID_MAX] = "";
+            for (int i = h.mcode.store.thread_count - 1; i >= 0; --i) {
+                if (!h.mcode.store.threads[i].is_draft &&
+                    h.mcode.store.threads[i].state != MCODE_THREAD_SETTLED) {
+                    snprintf(active_tid, sizeof active_tid, "%s", h.mcode.store.threads[i].id);
+                    break;
+                }
+            }
+            CHECK(active_tid[0] != '\0');
+            if (active_tid[0]) {
+                mcode_ui_select_thread(&h.mcode, active_tid);
+                step_frames(&h, 2);
+            }
+
+            /* Hover caret button and capture expanded sidebar screenshots in dark & light */
+            cui_input_mouse_move(h.ui, pcaret_r.x + pcaret_r.w * 0.5f,
+                                 pcaret_r.y + pcaret_r.h * 0.5f);
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "58_sidebar_caret_only_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "59_sidebar_caret_only_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* 3a. Clicking project title while expanded does NOT collapse, and opens project */
+            click_rect_center(&h, phdr_r);
+            step_frames(&h, 3);
+            {
+                mcode_project *p = mcode_store_find_project(&h.mcode.store, proj_id);
+                CHECK(p && !p->collapsed);
+                CHECK_STR(h.mcode.store.selected_project_id, proj_id);
+            }
+
+            /* 3b. Clicking caret button collapses project WITHOUT changing active thread */
+            if (active_tid[0]) {
+                mcode_ui_select_thread(&h.mcode, active_tid);
+                step_frames(&h, 2);
+            }
+            click_rect_center(&h, pcaret_r);
+            step_frames(&h, 3);
+            {
+                mcode_project *p = mcode_store_find_project(&h.mcode.store, proj_id);
+                CHECK(p && p->collapsed);
+                if (active_tid[0]) CHECK_STR(h.mcode.store.selected_thread_id, active_tid);
+            }
+
+            /* 3c. Clicking project title while collapsed does NOT expand, and opens project */
+            click_rect_center(&h, phdr_r);
+            step_frames(&h, 3);
+            {
+                mcode_project *p = mcode_store_find_project(&h.mcode.store, proj_id);
+                CHECK(p && p->collapsed);
+                CHECK_STR(h.mcode.store.selected_project_id, proj_id);
+            }
+
+            /* 3d. Clicking caret button while filtering does NOT mutate collapsed state */
+            snprintf(h.mcode.thread_search, sizeof h.mcode.thread_search, "%s",
+                     h.mcode.store.projects[0].name);
+            step_frames(&h, 3);
+            cui_push_id(h.ui, proj_id);
+            cui_rect pcaret_filt = cui_get_rect(h.ui, cui_make_id(h.ui, "pcaret"));
+            cui_pop_id(h.ui);
+            click_rect_center(&h, pcaret_filt);
+            step_frames(&h, 3);
+            {
+                mcode_project *p = mcode_store_find_project(&h.mcode.store, proj_id);
+                CHECK(p && p->collapsed);
+            }
+            h.mcode.thread_search[0] = '\0';
+            step_frames(&h, 3);
+
+            /* 3e. Clicking caret button expands project WITHOUT switching active thread */
+            if (active_tid[0]) {
+                mcode_ui_select_thread(&h.mcode, active_tid);
+                step_frames(&h, 2);
+            }
+            cui_push_id(h.ui, proj_id);
+            pcaret_r = cui_get_rect(h.ui, cui_make_id(h.ui, "pcaret"));
+            padd_r = cui_get_rect(h.ui, cui_make_id(h.ui, "padd"));
+            cui_pop_id(h.ui);
+            click_rect_center(&h, pcaret_r);
+            step_frames(&h, 3);
+            {
+                mcode_project *p = mcode_store_find_project(&h.mcode.store, proj_id);
+                CHECK(p && !p->collapsed);
+                if (active_tid[0]) CHECK_STR(h.mcode.store.selected_thread_id, active_tid);
+            }
+
+            /* 3f. Keyboard Space on focused caret button toggles collapse */
+            press_key(&h, CUI_KEY_SPACE, 0);
+            step_frames(&h, 3);
+            {
+                mcode_project *p = mcode_store_find_project(&h.mcode.store, proj_id);
+                CHECK(p && p->collapsed);
+            }
+
+            /* 3g. Clicking "+" button on a collapsed project still expands it */
+            click_rect_center(&h, padd_r);
+            step_frames(&h, 3);
+            {
+                mcode_project *p = mcode_store_find_project(&h.mcode.store, proj_id);
+                CHECK(p && !p->collapsed);
+            }
+
+            /* Reset setting back to default */
+            h.chrome.settings.mcode.project_collapse_caret_only = false;
+            (void)app_settings_save(&h.chrome.settings, settings_path);
+            step_frames(&h, 2);
+        }
     }
 
     mcode_app_shutdown(&h.mcode);

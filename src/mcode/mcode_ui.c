@@ -1093,7 +1093,16 @@ void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first
         nav_history_jump(app, ui, nav_idx);
     } else if (act == MCODE_UNSAVED_QUICK_NEW_THREAD && target_id[0]) {
         mcode_project *p = mcode_store_find_project(&app->store, target_id);
-        if (p) mcode_ui_quick_new_thread(app, ui, p);
+        if (p) {
+            const app_settings *s = app->chrome ? app_chrome_settings(app->chrome) : NULL;
+            bool preserve_collapsed = (s && s->mcode.project_collapse_caret_only);
+            bool was_collapsed = p->collapsed;
+            mcode_ui_quick_new_thread(app, ui, p);
+            if (preserve_collapsed) {
+                p = mcode_store_find_project(&app->store, target_id);
+                if (p) p->collapsed = was_collapsed;
+            }
+        }
     }
 }
 
