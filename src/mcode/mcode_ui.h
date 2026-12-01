@@ -79,6 +79,7 @@ typedef struct {
     bool dirty;
     bool is_binary;
     bool truncated;
+    bool full_loaded;
     int64_t file_size;
     int64_t disk_mtime_sec;
     int64_t disk_mtime_nsec;
@@ -323,8 +324,15 @@ typedef struct {
     bool project_search_open;
     bool project_search_want_focus;
     char project_search_query[160];
+    char project_search_replace[160];
+    char project_search_include[160];
+    char project_search_exclude[160];
     char project_search_last_query[160];
+    char project_search_err[192];
+    char project_search_status[160];
     bool project_search_case;
+    bool project_search_regex;
+    bool project_search_confirm_replace;
     mcode_search_hit project_search_hits[MCODE_MAX_SEARCH_HITS];
     int project_search_hit_count;
 
@@ -380,6 +388,16 @@ typedef struct {
     bool staged_expanded;
     uint64_t last_focus_generation;
     double last_focus_refresh_at;
+    struct app_fs_watch *fs_watch;
+    char fs_watch_root[MCODE_PATH_MAX];
+    mcode_mutex fs_watch_mu;
+    uint64_t fs_watch_dirty_seq;
+    uint64_t fs_watch_handled_seq;
+    double fs_watch_last_event_mono;
+    double last_fs_refresh_at;
+    void *fs_watch_native_win;
+    const char *fs_watch_backend;
+    bool fs_watch_can_wake;
     char sidebar_commit_msg[512];
     bool sidebar_commit_want_focus;
     mcode_commit_msg_run *commit_gen_run;

@@ -35,6 +35,7 @@ typedef struct mcode_model_fetch mcode_model_fetch;
 typedef struct mcode_usage_fetch mcode_usage_fetch;
 typedef struct mcode_reset_consume mcode_reset_consume;
 typedef struct mcode_simple_fetch mcode_simple_fetch;
+typedef struct mcode_claude_limits_fetch mcode_claude_limits_fetch;
 typedef struct mcode_claude_scan mcode_claude_scan;
 
 typedef enum {
@@ -52,6 +53,7 @@ typedef struct {
     mcode_reset_consume *codex_reset;
     mcode_simple_fetch *agy_fetch;
     mcode_simple_fetch *claude_fetch;
+    mcode_claude_limits_fetch *claude_limits_fetch;
     mcode_claude_scan *claude_scan;
     bool agy_refresh_pending;
     double agy_launch_after_mono;
@@ -69,6 +71,9 @@ typedef struct {
     bool loading_agy;
     bool loaded_agy;
     mcode_model_fetch *agy_fetch;
+    bool loading_claude;
+    bool loaded_claude;
+    mcode_model_fetch *claude_fetch;
 } mcode_model_catalog;
 
 enum {
@@ -193,6 +198,11 @@ bool mcode_agent_parse_agy_usage_json(const char *json, size_t len,
                                       mcode_provider_quota *out);
 bool mcode_agent_parse_claude_auth_json(const char *json, size_t len,
                                         mcode_provider_quota *out);
+bool mcode_agent_parse_claude_usage_json(const char *json, size_t len,
+                                         mcode_provider_quota *out);
+int mcode_agent_parse_claude_models_json(const char *json, size_t len,
+                                         mcode_model_option *out, int max_out,
+                                         char *default_model_out, size_t default_model_cap);
 int mcode_agent_parse_codex_models_json(const char *json, size_t len,
                                         mcode_model_option *out, int max_out);
 int mcode_agent_parse_agy_models_text(const char *text,
@@ -210,6 +220,9 @@ int mcode_agent_parse_codex_skills_json(const char *json, size_t len,
                                         mcode_provider_cmd *out, int max_out);
 int mcode_agent_parse_agy_commands_json(const char *json, size_t len,
                                         mcode_provider_cmd *out, int max_out);
+int mcode_agent_format_codex_mcp_overrides(const char *json, size_t len,
+                                           char **out_overrides, int max_out);
+char *mcode_agent_build_acp_mcp_servers_json(const char *json, size_t len);
 
 /* Human-readable display name & short badge for an agent kind. */
 const char *mcode_agent_label(app_agent_kind kind);

@@ -10,10 +10,13 @@
 #include "mcode_proc.h"
 #include "mcode_store.h"
 #include "mcode_ui_internal.h"
+#include "platform.h"
 
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <yyjson.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1089,9 +1092,19 @@ static void test_prior_context_after_fork_and_rewind(void) {
     mcode_block *b2_txt = mcode_turn_add_block(t2, MCODE_BLOCK_TEXT);
     mcode_str_set(&b2_txt->text, "Updated verify_token() and added unit tests.");
 
-    /* Fork resets session_id; prior context formatter preserves full transcript for new session. */
+    /* Full Claude fork preserves session_id with pending native --fork-session. */
     mcode_thread *forked = mcode_store_fork_thread(&s, t, -1, "Auth refactor (Fork)");
-    CHECK(forked != NULL && forked->session_id[0] == '\0' && forked->turn_count == 2);
+    CHECK(forked != NULL && forked->turn_count == 2);
+    CHECK_STR(forked->session_id, "sess_original_123");
+    CHECK(forked->session_fork_pending);
+    CHECK_STR(forked->fork_last_turn_id, "");
+
+    /* Partial Claude fork clears session_id and replays bounded prior context. */
+    mcode_thread *partial = mcode_store_fork_thread(&s, t, 1, "Auth refactor (Partial)");
+    CHECK(partial != NULL && partial->session_id[0] == '\0' &&
+          !partial->session_fork_pending && partial->turn_count == 1);
+
+    /* Prior context formatter preserves full transcript when replaying into a fresh session. */
     mcode_str ctx;
     mcode_str_init(&ctx);
     CHECK(mcode_agent_format_prior_context(forked, 24576, &ctx));
@@ -1110,9 +1123,9 @@ static void test_prior_context_after_fork_and_rewind(void) {
     CHECK(strstr(cs, "Updated verify_token()") != NULL);
     CHECK(strstr(cs, "Inspect auth.c for token bugs") == NULL);
 
-    /* Rewind (truncate) keeps only remaining turns in context. */
+    /* Rewind (truncate) on Claude clears session_id + fork_pending and keeps only remaining turns. */
     CHECK(mcode_store_truncate_turns(forked, 1));
-    CHECK(forked->session_id[0] == '\0' && forked->turn_count == 1);
+    CHECK(forked->session_id[0] == '\0' && !forked->session_fork_pending && forked->turn_count == 1);
     CHECK(mcode_agent_format_prior_context(forked, 24576, &ctx));
     cs = mcode_str_cstr(&ctx);
     CHECK(strstr(cs, "Inspect auth.c for token bugs") != NULL);
@@ -1971,7 +1984,7 @@ static void test_text_gen_resolution_and_dispatch(void) {
                     "printf '%%s\\n' \"$@\" > '%s'\n"
                     "printf 'hit\\n' >> '%s'\n"
                     "cat >/dev/null\n"
-                    "printf '{\"result\":\"Fallback Chat Title\"}\\n'\n",
+                    "printf '{\"type\":\"result\",\"result\":\"Fallback Chat Title\"}\\n'\n",
                     claude_args, stop_marker);
                 fclose(f);
                 (void)chmod(ok_claude, 0755);
@@ -1985,7 +1998,7 @@ static void test_text_gen_resolution_and_dispatch(void) {
                     "cat >/dev/null\n"
                     "case \" $* \" in\n"
                     "  *\" --model bad-haiku \"*) echo 'unknown model' >&2; exit 1 ;;\n"
-                    "  *\" --effort low \"*\" --model opus \"*) printf '{\"result\":\"Same Provider Fallback\"}\\n'; exit 0 ;;\n"
+                    "  *\" --effort low --model opus \"*) printf '{\"type\":\"result\",\"result\":\"Same Provider Fallback\"}\\n'; exit 0 ;;\n"
                     "esac\n"
                     "exit 2\n");
                 fclose(f);
@@ -2323,14 +2336,879 @@ static void test_external_editor_and_detached_launch(void) {
 #endif
 }
 
+static void test_mcp_config_translation(void) {
+    const char *mcp_json =
+        "{"
+        "  \"mcpServers\": {"
+        "    \"fs-tools\": {"
+        "      \"command\": \"npx\","
+        "      \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/tmp/dir\"],"
+        "      \"env\": {\"API_KEY\": \"secret\\\"1\"},"
+        "      \"cwd\": \"/tmp/work\""
+        "    },"
+        "    \"my.http server\": {"
+        "      \"url\": \"https://mcp.example.com/rpc\","
+        "      \"headers\": {\"X-Api-Key\": \"tok123\"}"
+        "    },"
+        "    \"sse-srv\": {"
+        "      \"type\": \"sse\","
+        "      \"url\": \"https://mcp.example.com/sse\","
+        "      \"http_headers\": {\"Authorization\": \"Bearer abc\"}"
+        "    },"
+        "    \"off-disabled\": {\"command\": \"echo\", \"disabled\": true},"
+        "    \"off-enabled\": {\"command\": \"echo\", \"enabled\": false}"
+        "  }"
+        "}";
+
+    /* 1. Codex -c TOML inline-table overrides */
+    char *overrides[16];
+    int n = mcode_agent_format_codex_mcp_overrides(mcp_json, strlen(mcp_json), overrides, 16);
+    CHECK(n == 3);
+    bool found_fs = false, found_http = false, found_sse = false;
+    for (int i = 0; i < n; ++i) {
+        if (strncmp(overrides[i], "mcp_servers.fs-tools={", 22) == 0) {
+            found_fs = true;
+            CHECK(strstr(overrides[i], "command=\"npx\"") != NULL);
+            CHECK(strstr(overrides[i], "args=[\"-y\",\"@modelcontextprotocol/server-filesystem\",\"/tmp/dir\"]") != NULL);
+            CHECK(strstr(overrides[i], "env={\"API_KEY\"=\"secret\\\"1\"}") != NULL);
+            CHECK(strstr(overrides[i], "cwd=\"/tmp/work\"") != NULL);
+        } else if (strncmp(overrides[i], "mcp_servers.my_http_server={", 28) == 0) {
+            found_http = true;
+            CHECK(strstr(overrides[i], "url=\"https://mcp.example.com/rpc\"") != NULL);
+            CHECK(strstr(overrides[i], "http_headers={\"X-Api-Key\"=\"tok123\"}") != NULL);
+        } else if (strncmp(overrides[i], "mcp_servers.sse-srv={", 21) == 0) {
+            found_sse = true;
+            CHECK(strstr(overrides[i], "url=\"https://mcp.example.com/sse\"") != NULL);
+            CHECK(strstr(overrides[i], "http_headers={\"Authorization\"=\"Bearer abc\"}") != NULL);
+        }
+        free(overrides[i]);
+    }
+    CHECK(found_fs && found_http && found_sse);
+
+    /* 2. Antigravity ACP mcpServers JSON array */
+    char *acp_json = mcode_agent_build_acp_mcp_servers_json(mcp_json, strlen(mcp_json));
+    CHECK(acp_json != NULL);
+    if (acp_json) {
+        yyjson_doc *doc = yyjson_read(acp_json, strlen(acp_json), 0);
+        CHECK(doc != NULL);
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            CHECK(yyjson_is_arr(root) && yyjson_arr_size(root) == 3);
+            bool saw_fs = false, saw_http = false, saw_sse = false;
+            size_t idx, max;
+            yyjson_val *item;
+            yyjson_arr_foreach(root, idx, max, item) {
+                const char *nm = yyjson_get_str(yyjson_obj_get(item, "name"));
+                if (nm && strcmp(nm, "fs-tools") == 0) {
+                    saw_fs = true;
+                    CHECK_STR(yyjson_get_str(yyjson_obj_get(item, "command")), "npx");
+                    CHECK(yyjson_arr_size(yyjson_obj_get(item, "args")) == 3);
+                    yyjson_val *env = yyjson_obj_get(item, "env");
+                    CHECK(yyjson_is_arr(env) && yyjson_arr_size(env) == 1);
+                    yyjson_val *e0 = yyjson_arr_get_first(env);
+                    CHECK_STR(yyjson_get_str(yyjson_obj_get(e0, "name")), "API_KEY");
+                    CHECK_STR(yyjson_get_str(yyjson_obj_get(e0, "value")), "secret\"1");
+                } else if (nm && strcmp(nm, "my.http server") == 0) {
+                    saw_http = true;
+                    CHECK_STR(yyjson_get_str(yyjson_obj_get(item, "type")), "http");
+                    CHECK_STR(yyjson_get_str(yyjson_obj_get(item, "url")), "https://mcp.example.com/rpc");
+                    yyjson_val *hdrs = yyjson_obj_get(item, "headers");
+                    CHECK(yyjson_is_arr(hdrs) && yyjson_arr_size(hdrs) == 1);
+                } else if (nm && strcmp(nm, "sse-srv") == 0) {
+                    saw_sse = true;
+                    CHECK_STR(yyjson_get_str(yyjson_obj_get(item, "type")), "sse");
+                    CHECK_STR(yyjson_get_str(yyjson_obj_get(item, "url")), "https://mcp.example.com/sse");
+                }
+            }
+            CHECK(saw_fs && saw_http && saw_sse);
+            yyjson_doc_free(doc);
+        }
+        free(acp_json);
+    }
+
+    /* 3. Alternate root key "servers" also accepted */
+    const char *alt_json = "{\"servers\":{\"local\":{\"command\":\"python3\"}}}";
+    int alt_n = mcode_agent_format_codex_mcp_overrides(alt_json, strlen(alt_json), overrides, 16);
+    CHECK(alt_n == 1);
+    if (alt_n == 1) {
+        CHECK(strstr(overrides[0], "mcp_servers.local={command=\"python3\"}") != NULL);
+        free(overrides[0]);
+    }
+}
+
+static void test_claude_models_and_usage_parsers(void) {
+    /* 1. Dynamic Claude model list from control_response: initialize */
+    const char *models_json =
+        "{"
+        "  \"type\": \"control_response\","
+        "  \"response\": {"
+        "    \"subtype\": \"success\","
+        "    \"request_id\": \"mcode_models\","
+        "    \"response\": {"
+        "      \"models\": ["
+        "        {\"value\":\"default\",\"resolvedModel\":\"claude-opus-4-7[1m]\",\"displayName\":\"Default\"},"
+        "        {\"value\":\"opus[1m]\",\"resolvedModel\":\"claude-opus-4-7[1m]\","
+        "         \"displayName\":\"Opus (1M context)\",\"description\":\"Opus 4.7 with 1M context\","
+        "         \"supportsEffort\":true,\"supportedEffortLevels\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],"
+        "         \"supportsFastMode\":true},"
+        "        {\"value\":\"sonnet\",\"resolvedModel\":\"claude-sonnet-4-6\","
+        "         \"displayName\":\"Sonnet 4.6\",\"description\":\"Everyday model\","
+        "         \"supportedEffortLevels\":[\"low\",\"medium\",\"high\"]},"
+        "        {\"value\":\"haiku\",\"resolvedModel\":\"claude-haiku-4-5\","
+        "         \"displayName\":\"Haiku 4.5\",\"supportsEffort\":false,"
+        "         \"supportedEffortLevels\":[\"low\"]}"
+        "      ]"
+        "    }"
+        "  }"
+        "}";
+    mcode_model_option opts[16];
+    char def_model[APP_MODEL_NAME_MAX] = "";
+    int cnt = mcode_agent_parse_claude_models_json(models_json, strlen(models_json),
+                                                   opts, 16, def_model, sizeof def_model);
+    CHECK(cnt == 3);
+    CHECK_STR(def_model, "opus[1m]");
+    if (cnt == 3) {
+        CHECK_STR(opts[0].id, "opus[1m]");
+        CHECK_STR(opts[0].label, "Claude Opus (1M context)");
+        CHECK(opts[0].context_window == 1000000);
+        CHECK(opts[0].effort_count == 5);
+        CHECK_STR(opts[0].efforts[4], "max");
+        CHECK(!opts[0].supports_fast); /* Disabled unless SDK opt-in */
+
+        CHECK_STR(opts[1].id, "sonnet");
+        CHECK(opts[1].context_window == 200000);
+        CHECK(opts[1].effort_count == 3);
+
+        CHECK_STR(opts[2].id, "haiku");
+        CHECK(opts[2].effort_count == 0);
+    }
+
+    /* 2. On-demand Claude rate limits from control_response: get_usage */
+    const char *usage_json =
+        "{"
+        "  \"type\": \"control_response\","
+        "  \"response\": {"
+        "    \"subtype\": \"success\","
+        "    \"request_id\": \"mcode_usage\","
+        "    \"response\": {"
+        "      \"subscription_type\": \"max\","
+        "      \"rate_limits_available\": true,"
+        "      \"rate_limits\": {"
+        "        \"five_hour\": {\"utilization\": 42.5, \"resets_at\": \"2026-12-01T21:00:00Z\"},"
+        "        \"seven_day\": {\"utilization\": 0.25, \"resets_at\": 1800000000}"
+        "      }"
+        "    }"
+        "  }"
+        "}";
+    mcode_provider_quota q;
+    memset(&q, 0, sizeof q);
+    CHECK(mcode_agent_parse_claude_usage_json(usage_json, strlen(usage_json), &q));
+    CHECK(q.available);
+    CHECK_STR(q.plan, "max");
+    CHECK(q.primary.available && q.primary.window_mins == 300);
+    CHECK(q.primary.used_percent == 43);
+    CHECK(q.primary.resets_at > 1700000000);
+    CHECK(q.secondary.available && q.secondary.window_mins == 10080);
+    CHECK(q.secondary.used_percent == 25);
+    CHECK(q.secondary.resets_at == 1800000000);
+
+    const char *unavail_json =
+        "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\","
+        "\"response\":{\"rate_limits_available\":false,\"rate_limits\":{}}}}";
+    memset(&q, 0, sizeof q);
+    CHECK(!mcode_agent_parse_claude_usage_json(unavail_json, strlen(unavail_json), &q));
+}
+
+static void test_native_fork_rewind_store_and_migration(void) {
+    char tmp_dir[MCODE_PATH_MAX], v1_path[MCODE_PATH_MAX], v2_path[MCODE_PATH_MAX];
+    make_temp_dir(tmp_dir, sizeof tmp_dir, "store-v2");
+    snprintf(v1_path, sizeof v1_path, "%s/v1.db", tmp_dir);
+    snprintf(v2_path, sizeof v2_path, "%s/v2.db", tmp_dir);
+
+    /* 1. Explicit schema v1 -> v2 SQLite migration */
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(v1_path, &db) == SQLITE_OK && db != NULL);
+    if (db) {
+        const char *v1_sql =
+            "PRAGMA foreign_keys = ON;"
+            "CREATE TABLE app_state ("
+            "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+            "  selected_project_id TEXT NOT NULL DEFAULT '',"
+            "  selected_thread_id TEXT NOT NULL DEFAULT '',"
+            "  default_project_dir TEXT NOT NULL DEFAULT '',"
+            "  sidebar_ratio REAL NOT NULL DEFAULT 0.21,"
+            "  diff_ratio REAL NOT NULL DEFAULT 0.74,"
+            "  right_split_ratio REAL NOT NULL DEFAULT 0.30,"
+            "  terminal_ratio REAL NOT NULL DEFAULT 0.72,"
+            "  show_sidebar INTEGER NOT NULL DEFAULT 1,"
+            "  show_diff_panel INTEGER NOT NULL DEFAULT 1,"
+            "  show_terminal_panel INTEGER NOT NULL DEFAULT 0,"
+            "  diff_inline_mode INTEGER NOT NULL DEFAULT 0,"
+            "  settled_expanded INTEGER NOT NULL DEFAULT 0,"
+            "  changes_expanded INTEGER NOT NULL DEFAULT 1,"
+            "  files_expanded INTEGER NOT NULL DEFAULT 1"
+            ");"
+            "CREATE TABLE projects ("
+            "  id TEXT PRIMARY KEY, position INTEGER NOT NULL DEFAULT 0,"
+            "  name TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '',"
+            "  default_branch TEXT NOT NULL DEFAULT '', remote_url TEXT NOT NULL DEFAULT '',"
+            "  is_git_repo INTEGER NOT NULL DEFAULT 0, collapsed INTEGER NOT NULL DEFAULT 0,"
+            "  custom_instructions TEXT NOT NULL DEFAULT '', env_vars TEXT NOT NULL DEFAULT '',"
+            "  mcp_config_path TEXT NOT NULL DEFAULT '', actions_json TEXT NOT NULL DEFAULT '[]'"
+            ");"
+            "CREATE TABLE threads ("
+            "  id TEXT PRIMARY KEY, position INTEGER NOT NULL DEFAULT 0,"
+            "  project_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',"
+            "  agent INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL DEFAULT '',"
+            "  reasoning_effort TEXT NOT NULL DEFAULT '', speed_mode TEXT NOT NULL DEFAULT '',"
+            "  permission_mode TEXT NOT NULL DEFAULT 'accept_edits',"
+            "  auto_approve INTEGER NOT NULL DEFAULT 0, workdir TEXT NOT NULL DEFAULT '',"
+            "  branch TEXT NOT NULL DEFAULT '', is_worktree INTEGER NOT NULL DEFAULT 0,"
+            "  worktree_base TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '',"
+            "  state INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0,"
+            "  updated_at INTEGER NOT NULL DEFAULT 0, scroll_y REAL,"
+            "  scroll_at_bottom INTEGER NOT NULL DEFAULT 0,"
+            "  queued_messages_json TEXT NOT NULL DEFAULT '[]',"
+            "  turn_count INTEGER NOT NULL DEFAULT 0, last_turn_failed INTEGER NOT NULL DEFAULT 0"
+            ");"
+            "CREATE TABLE turns ("
+            "  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,"
+            "  turn_index INTEGER NOT NULL, prompt TEXT NOT NULL DEFAULT '',"
+            "  prompt_images_json TEXT NOT NULL DEFAULT '[]',"
+            "  created_at INTEGER NOT NULL DEFAULT 0, duration_sec REAL NOT NULL DEFAULT 0,"
+            "  failed INTEGER NOT NULL DEFAULT 0, steered INTEGER NOT NULL DEFAULT 0,"
+            "  input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,"
+            "  cached_tokens INTEGER NOT NULL DEFAULT 0, context_tokens INTEGER NOT NULL DEFAULT 0,"
+            "  context_window INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,"
+            "  checkpoint_tree TEXT NOT NULL DEFAULT '', plan_title TEXT NOT NULL DEFAULT '',"
+            "  plan_steps_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '[]',"
+            "  PRIMARY KEY (thread_id, turn_index)"
+            ");"
+            "CREATE VIRTUAL TABLE thread_fts USING fts5(thread_id UNINDEXED, title, branch, project_name, body);"
+            "INSERT INTO app_state(id, selected_project_id, selected_thread_id) VALUES(1, 'p1', 't1');"
+            "INSERT INTO projects(id, position, name, path) VALUES('p1', 1, 'v1proj', '/tmp/v1proj');"
+            "INSERT INTO threads(id, position, project_id, title, agent, session_id, turn_count) "
+            "  VALUES('t1', 1, 'p1', 'Legacy v1 thread', 1, 'sess_v1', 1);"
+            "INSERT INTO turns(thread_id, turn_index, prompt) VALUES('t1', 0, 'hello from v1');"
+            "PRAGMA user_version = 1;";
+        CHECK(sqlite3_exec(db, v1_sql, NULL, NULL, NULL) == SQLITE_OK);
+        sqlite3_close(db);
+    }
+
+    mcode_store mig;
+    mcode_store_init(&mig);
+    CHECK(mcode_store_load(&mig, v1_path));
+    CHECK(mig.thread_count == 1);
+    if (mig.thread_count == 1) {
+        CHECK_STR(mig.threads[0].title, "Legacy v1 thread");
+        CHECK_STR(mig.threads[0].session_id, "sess_v1");
+        CHECK(!mig.threads[0].session_fork_pending);
+        CHECK(mcode_store_ensure_turns_loaded(&mig, &mig.threads[0]));
+        CHECK(mig.threads[0].turn_count == 1);
+        CHECK_STR(mcode_str_cstr(&mig.threads[0].turns[0].prompt), "hello from v1");
+        CHECK_STR(mig.threads[0].turns[0].provider_turn_id, "");
+    }
+    mcode_store_free(&mig);
+
+    /* 2. Codex native fork/partial-fork/rewind + SQLite v2 round-trip */
+    mcode_store s;
+    mcode_store_init(&s);
+    mcode_project *p = mcode_store_add_project(&s, "/tmp/codex-fork", "codex-fork");
+    CHECK(p != NULL);
+    mcode_thread *orig = mcode_store_add_thread(&s, p, "Codex thread", APP_AGENT_CODEX,
+                                                "gpt-5.4", false, "/tmp/codex-fork", "main");
+    CHECK(orig != NULL);
+    snprintf(orig->session_id, sizeof orig->session_id, "codex_sess_1");
+    mcode_turn *ct1 = mcode_thread_add_turn(orig, "First step");
+    snprintf(ct1->provider_turn_id, sizeof ct1->provider_turn_id, "turn_1");
+    mcode_turn *ct2 = mcode_thread_add_turn(orig, "Second step");
+    snprintf(ct2->provider_turn_id, sizeof ct2->provider_turn_id, "turn_2");
+
+    /* Full Codex fork */
+    mcode_thread *ff = mcode_store_fork_thread(&s, orig, -1, "Full Fork");
+    CHECK(ff != NULL && ff->turn_count == 2);
+    CHECK_STR(ff->session_id, "codex_sess_1");
+    CHECK(ff->session_fork_pending);
+    CHECK_STR(ff->fork_last_turn_id, "");
+    CHECK_STR(ff->turns[1].provider_turn_id, "turn_2");
+
+    /* Partial Codex fork preserves session_id + fork_last_turn_id */
+    mcode_thread *pf = mcode_store_fork_thread(&s, orig, 1, "Partial Fork");
+    CHECK(pf != NULL && pf->turn_count == 1);
+    CHECK_STR(pf->session_id, "codex_sess_1");
+    CHECK(pf->session_fork_pending);
+    CHECK_STR(pf->fork_last_turn_id, "turn_1");
+
+    /* Rewinding a pending-forked Codex thread narrows fork_last_turn_id */
+    CHECK(mcode_store_truncate_turns(ff, 1));
+    CHECK_STR(ff->session_id, "codex_sess_1");
+    CHECK(ff->session_fork_pending);
+    CHECK_STR(ff->fork_last_turn_id, "turn_1");
+    CHECK_STR(ff->revert_before_turn_id, "");
+
+    /* Rewinding a non-forked Codex thread sets revert_before_turn_id */
+    orig = mcode_store_find_thread(&s, orig->id);
+    CHECK(orig != NULL && mcode_store_truncate_turns(orig, 1));
+    CHECK_STR(orig->session_id, "codex_sess_1");
+    CHECK(!orig->session_fork_pending);
+    CHECK_STR(orig->revert_before_turn_id, "turn_2");
+
+    /* Rewinding when the dropped turn lacks provider_turn_id falls back to clearing session_id */
+    mcode_thread *noid = mcode_store_add_thread(&s, p, "Legacy Codex", APP_AGENT_CODEX,
+                                                "gpt-5.4", false, "/tmp/codex-fork", "main");
+    snprintf(noid->session_id, sizeof noid->session_id, "codex_old");
+    (void)mcode_thread_add_turn(noid, "Turn A");
+    (void)mcode_thread_add_turn(noid, "Turn B");
+    CHECK(mcode_store_truncate_turns(noid, 1));
+    CHECK_STR(noid->session_id, "");
+    CHECK_STR(noid->revert_before_turn_id, "");
+
+    /* Persist & reload v2 fields */
+    char orig_id[MCODE_ID_MAX], pf_id[MCODE_ID_MAX];
+    snprintf(orig_id, sizeof orig_id, "%s", orig->id);
+    snprintf(pf_id, sizeof pf_id, "%s", pf->id);
+    CHECK(mcode_store_save(&s, v2_path));
+
+    mcode_store s2;
+    mcode_store_init(&s2);
+    CHECK(mcode_store_load(&s2, v2_path));
+    mcode_thread *orig2 = mcode_store_find_or_load_thread(&s2, orig_id);
+    mcode_thread *pf2 = mcode_store_find_or_load_thread(&s2, pf_id);
+    CHECK(orig2 != NULL && pf2 != NULL);
+    if (orig2) {
+        CHECK_STR(orig2->session_id, "codex_sess_1");
+        CHECK_STR(orig2->revert_before_turn_id, "turn_2");
+        CHECK(mcode_store_ensure_turns_loaded(&s2, orig2));
+        CHECK(orig2->turn_count == 1);
+        CHECK_STR(orig2->turns[0].provider_turn_id, "turn_1");
+    }
+    if (pf2) {
+        CHECK_STR(pf2->session_id, "codex_sess_1");
+        CHECK(pf2->session_fork_pending);
+        CHECK_STR(pf2->fork_last_turn_id, "turn_1");
+    }
+
+    mcode_store_free(&s2);
+    mcode_store_free(&s);
+}
+
+#ifndef _WIN32
+static void poll_agent_run_to_completion(mcode_agent_run *run, mcode_thread *thr) {
+    bool finished = false;
+    for (int w = 0; w < 300 && !finished; ++w) {
+        usleep(10000);
+        mcode_agent_poll(run, thr, NULL, NULL, &finished);
+    }
+    CHECK(finished);
+    mcode_agent_destroy(run);
+}
+
+static void read_small_file(const char *path, char *buf, size_t cap) {
+    buf[0] = '\0';
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t nr = fread(buf, 1, cap - 1, f);
+    buf[nr] = '\0';
+    fclose(f);
+}
+
+static void test_live_claude_codex_agy_session_flows(void) {
+    char tmp_dir[MCODE_PATH_MAX];
+    make_temp_dir(tmp_dir, sizeof tmp_dir, "live-sess");
+
+    char mcp_file[MCODE_PATH_MAX];
+    snprintf(mcp_file, sizeof mcp_file, "%s/mcp.json", tmp_dir);
+    FILE *f = fopen(mcp_file, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        fprintf(f,
+            "{\"mcpServers\":{"
+            "\"fs_tools\":{\"command\":\"npx\",\"args\":[\"-y\",\"server-fs\"]},"
+            "\"remote.api\":{\"url\":\"https://mcp.example.com/v1\",\"headers\":{\"X-Tok\":\"k1\"}}"
+            "}}\n");
+        fclose(f);
+    }
+
+    /* 1. Mock Claude script: logs argv + first stdin line, emits init session + result */
+    char mock_claude[MCODE_PATH_MAX], claude_args[MCODE_PATH_MAX], claude_in[MCODE_PATH_MAX];
+    snprintf(mock_claude, sizeof mock_claude, "%s/mock-claude.sh", tmp_dir);
+    snprintf(claude_args, sizeof claude_args, "%s/claude.args", tmp_dir);
+    snprintf(claude_in, sizeof claude_in, "%s/claude.stdin", tmp_dir);
+    f = fopen(mock_claude, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        fprintf(f,
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$@\" > '%s'\n"
+            "IFS= read -r line\n"
+            "printf '%%s\\n' \"$line\" > '%s'\n"
+            "printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude_new_42\"}\\n'\n"
+            "printf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"Done\",\"is_error\":false}\\n'\n",
+            claude_args, claude_in);
+        fclose(f);
+        (void)chmod(mock_claude, 0755);
+    }
+
+    app_settings st;
+    memset(&st, 0, sizeof st);
+    snprintf(st.mcode.claude_bin, sizeof st.mcode.claude_bin, "%s", mock_claude);
+    snprintf(st.mcode.mcp_config_path, sizeof st.mcode.mcp_config_path, "%s", mcp_file);
+
+    /* 1a. Claude prior-context replay after rewind/partial fork (empty session_id, existing turns) */
+    {
+        mcode_thread t;
+        memset(&t, 0, sizeof t);
+        t.agent = APP_AGENT_CLAUDE;
+        snprintf(t.workdir, sizeof t.workdir, "%s", tmp_dir);
+        mcode_turn *prev = mcode_thread_add_turn(&t, "Audit token.c");
+        mcode_block *pb = mcode_turn_add_block(prev, MCODE_BLOCK_TEXT);
+        mcode_str_set(&pb->text, "Found nil deref in parse_jwt()");
+
+        char err[128] = "";
+        mcode_agent_run *run = mcode_agent_start_ex(&t, &st, NULL, NULL,
+                                                    "Patch parse_jwt now", NULL, 0,
+                                                    err, sizeof err);
+        CHECK(run != NULL);
+        if (run) poll_agent_run_to_completion(run, &t);
+
+        char stdin_buf[8192];
+        read_small_file(claude_in, stdin_buf, sizeof stdin_buf);
+        CHECK(strstr(stdin_buf, "[Prior Conversation Context]") != NULL);
+        CHECK(strstr(stdin_buf, "Audit token.c") != NULL);
+        CHECK(strstr(stdin_buf, "Found nil deref in parse_jwt()") != NULL);
+        CHECK(strstr(stdin_buf, "Patch parse_jwt now") != NULL);
+        CHECK_STR(t.session_id, "claude_new_42");
+        mcode_thread_free(&t);
+    }
+
+    /* 1b. Claude native --fork-session clears session_fork_pending and avoids prior-ctx duplication */
+    {
+        mcode_thread t;
+        memset(&t, 0, sizeof t);
+        t.agent = APP_AGENT_CLAUDE;
+        snprintf(t.workdir, sizeof t.workdir, "%s", tmp_dir);
+        snprintf(t.session_id, sizeof t.session_id, "claude_orig_1");
+        t.session_fork_pending = true;
+        (void)mcode_thread_add_turn(&t, "Prior question");
+
+        char err[128] = "";
+        mcode_agent_run *run = mcode_agent_start_ex(&t, &st, NULL, NULL,
+                                                    "Explore alternative", NULL, 0,
+                                                    err, sizeof err);
+        CHECK(run != NULL);
+        if (run) poll_agent_run_to_completion(run, &t);
+
+        char args_buf[4096], stdin_buf[4096];
+        read_small_file(claude_args, args_buf, sizeof args_buf);
+        read_small_file(claude_in, stdin_buf, sizeof stdin_buf);
+        CHECK(strstr(args_buf, "--resume\nclaude_orig_1\n") != NULL);
+        CHECK(strstr(args_buf, "--fork-session\n") != NULL);
+        CHECK(strstr(stdin_buf, "[Prior Conversation Context]") == NULL);
+        CHECK(strstr(stdin_buf, "Explore alternative") != NULL);
+        CHECK_STR(t.session_id, "claude_new_42");
+        CHECK(!t.session_fork_pending);
+        mcode_thread_free(&t);
+    }
+
+    /* 2. Mock Codex app-server: tests -c mcp_servers.*, thread/fork, thread/revert, and error fallback */
+    char mock_codex[MCODE_PATH_MAX], codex_args[MCODE_PATH_MAX], codex_rpc[MCODE_PATH_MAX];
+    snprintf(mock_codex, sizeof mock_codex, "%s/mock-codex-rpc.sh", tmp_dir);
+    snprintf(codex_args, sizeof codex_args, "%s/codex-rpc.args", tmp_dir);
+    snprintf(codex_rpc, sizeof codex_rpc, "%s/codex-rpc.log", tmp_dir);
+    f = fopen(mock_codex, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        fprintf(f,
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$@\" > '%s'\n"
+            ": > '%s'\n"
+            "while IFS= read -r line; do\n"
+            "  printf '%%s\\n' \"$line\" >> '%s'\n"
+            "  case \"$line\" in\n"
+            "    *'\"method\":\"initialize\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"mock\"}}\\n'\n"
+            "      ;;\n"
+            "    *'\"method\":\"thread/fork\"'*'\"threadId\":\"fail_fork\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-1,\"message\":\"rollout missing\"}}\\n'\n"
+            "      ;;\n"
+            "    *'\"method\":\"thread/fork\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"codex_forked_9\"}}}\\n'\n"
+            "      ;;\n"
+            "    *'\"method\":\"thread/resume\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"codex_resumed_7\"}}}\\n'\n"
+            "      ;;\n"
+            "    *'\"method\":\"thread/revert\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":25,\"result\":{}}\\n'\n"
+            "      ;;\n"
+            "    *'\"method\":\"thread/start\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":20,\"result\":{\"thread\":{\"id\":\"codex_fresh_1\"}}}\\n'\n"
+            "      ;;\n"
+            "    *'\"method\":\"turn/start\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_live_1\"}}}\\n'\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn_live_1\"}}}\\n'\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"ok\"}}\\n'\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}\\n'\n"
+            "      exit 0\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n",
+            codex_args, codex_rpc, codex_rpc);
+        fclose(f);
+        (void)chmod(mock_codex, 0755);
+    }
+    snprintf(st.mcode.codex_bin, sizeof st.mcode.codex_bin, "%s", mock_codex);
+
+    /* 2a. Codex partial fork + MCP -c overrides + provider_turn_id capture */
+    {
+        mcode_thread t;
+        memset(&t, 0, sizeof t);
+        t.agent = APP_AGENT_CODEX;
+        snprintf(t.workdir, sizeof t.workdir, "%s", tmp_dir);
+        snprintf(t.session_id, sizeof t.session_id, "codex_orig_1");
+        t.session_fork_pending = true;
+        snprintf(t.fork_last_turn_id, sizeof t.fork_last_turn_id, "turn_1");
+        (void)mcode_thread_add_turn(&t, "Prior turn");
+
+        char err[128] = "";
+        mcode_agent_run *run = mcode_agent_start_ex(&t, &st, NULL, NULL,
+                                                    "Branch from turn 1", NULL, 0,
+                                                    err, sizeof err);
+        CHECK(run != NULL);
+        if (run) poll_agent_run_to_completion(run, &t);
+
+        char args_buf[4096], rpc_buf[8192];
+        read_small_file(codex_args, args_buf, sizeof args_buf);
+        read_small_file(codex_rpc, rpc_buf, sizeof rpc_buf);
+        CHECK(strstr(args_buf, "mcp_servers.fs_tools={command=\"npx\"") != NULL);
+        CHECK(strstr(args_buf, "mcp_servers.remote_api={url=\"https://mcp.example.com/v1\"") != NULL);
+        CHECK(strstr(rpc_buf, "\"method\":\"thread/fork\"") != NULL);
+        CHECK(strstr(rpc_buf, "\"lastTurnId\":\"turn_1\"") != NULL);
+        CHECK_STR(t.session_id, "codex_forked_9");
+        CHECK(!t.session_fork_pending);
+        CHECK_STR(t.fork_last_turn_id, "");
+        CHECK(t.turn_count == 2);
+        CHECK_STR(t.turns[1].provider_turn_id, "turn_live_1");
+        mcode_thread_free(&t);
+    }
+
+    /* 2b. Codex native thread/revert after rewind */
+    {
+        mcode_thread t;
+        memset(&t, 0, sizeof t);
+        t.agent = APP_AGENT_CODEX;
+        snprintf(t.workdir, sizeof t.workdir, "%s", tmp_dir);
+        snprintf(t.session_id, sizeof t.session_id, "codex_resumed_7");
+        snprintf(t.revert_before_turn_id, sizeof t.revert_before_turn_id, "turn_2");
+        (void)mcode_thread_add_turn(&t, "Kept turn");
+
+        char err[128] = "";
+        mcode_agent_run *run = mcode_agent_start_ex(&t, &st, NULL, NULL,
+                                                    "Retry turn 2", NULL, 0,
+                                                    err, sizeof err);
+        CHECK(run != NULL);
+        if (run) poll_agent_run_to_completion(run, &t);
+
+        char rpc_buf[8192];
+        read_small_file(codex_rpc, rpc_buf, sizeof rpc_buf);
+        CHECK(strstr(rpc_buf, "\"method\":\"thread/resume\"") != NULL);
+        CHECK(strstr(rpc_buf, "\"method\":\"thread/revert\"") != NULL);
+        CHECK(strstr(rpc_buf, "\"beforeTurnId\":\"turn_2\"") != NULL);
+        CHECK_STR(t.revert_before_turn_id, "");
+        mcode_thread_free(&t);
+    }
+
+    /* 2c. Codex thread/fork RPC error falls back to fresh thread/start with prior context */
+    {
+        mcode_thread t;
+        memset(&t, 0, sizeof t);
+        t.agent = APP_AGENT_CODEX;
+        snprintf(t.workdir, sizeof t.workdir, "%s", tmp_dir);
+        snprintf(t.session_id, sizeof t.session_id, "fail_fork");
+        t.session_fork_pending = true;
+        mcode_turn *prev = mcode_thread_add_turn(&t, "Earlier Codex question");
+        mcode_block *pb = mcode_turn_add_block(prev, MCODE_BLOCK_TEXT);
+        mcode_str_set(&pb->text, "Earlier Codex answer");
+
+        char err[128] = "";
+        mcode_agent_run *run = mcode_agent_start_ex(&t, &st, NULL, NULL,
+                                                    "Continue after fallback", NULL, 0,
+                                                    err, sizeof err);
+        CHECK(run != NULL);
+        if (run) poll_agent_run_to_completion(run, &t);
+
+        char rpc_buf[8192];
+        read_small_file(codex_rpc, rpc_buf, sizeof rpc_buf);
+        CHECK(strstr(rpc_buf, "\"method\":\"thread/fork\"") != NULL);
+        CHECK(strstr(rpc_buf, "\"method\":\"thread/start\"") != NULL);
+        CHECK(strstr(rpc_buf, "[Prior Conversation Context]") != NULL);
+        CHECK(strstr(rpc_buf, "Earlier Codex question") != NULL);
+        CHECK_STR(t.session_id, "codex_fresh_1");
+        CHECK(!t.session_fork_pending);
+        mcode_thread_free(&t);
+    }
+
+    /* 3. Mock Antigravity ACP: verifies mcpServers array populated in session/new */
+    char mock_agy[MCODE_PATH_MAX], agy_rpc[MCODE_PATH_MAX];
+    snprintf(mock_agy, sizeof mock_agy, "%s/mock-agy-acp.sh", tmp_dir);
+    snprintf(agy_rpc, sizeof agy_rpc, "%s/agy-acp.log", tmp_dir);
+    f = fopen(mock_agy, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        fprintf(f,
+            "#!/bin/sh\n"
+            ": > '%s'\n"
+            "while IFS= read -r line; do\n"
+            "  printf '%%s\\n' \"$line\" >> '%s'\n"
+            "  case \"$line\" in\n"
+            "    *'\"method\":\"initialize\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'\n"
+            "      ;;\n"
+            "    *'\"method\":\"session/new\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy_s1\"}}\\n'\n"
+            "      ;;\n"
+            "    *'\"method\":\"session/prompt\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"stopReason\":\"end_turn\"}}\\n'\n"
+            "      exit 0\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n",
+            agy_rpc, agy_rpc);
+        fclose(f);
+        (void)chmod(mock_agy, 0755);
+    }
+    snprintf(st.mcode.agy_bin, sizeof st.mcode.agy_bin, "%s", mock_agy);
+    {
+        mcode_thread t;
+        memset(&t, 0, sizeof t);
+        t.agent = APP_AGENT_AGY;
+        snprintf(t.workdir, sizeof t.workdir, "%s", tmp_dir);
+
+        char err[128] = "";
+        mcode_agent_run *run = mcode_agent_start_ex(&t, &st, NULL, NULL,
+                                                    "Ping ACP MCP", NULL, 0,
+                                                    err, sizeof err);
+        CHECK(run != NULL);
+        if (run) poll_agent_run_to_completion(run, &t);
+
+        char rpc_buf[8192];
+        read_small_file(agy_rpc, rpc_buf, sizeof rpc_buf);
+        CHECK(strstr(rpc_buf, "\"method\":\"session/new\"") != NULL);
+        CHECK(strstr(rpc_buf, "\"name\":\"fs_tools\"") != NULL);
+        CHECK(strstr(rpc_buf, "\"command\":\"npx\"") != NULL);
+        CHECK(strstr(rpc_buf, "\"name\":\"remote.api\"") != NULL);
+        CHECK(strstr(rpc_buf, "\"type\":\"http\"") != NULL);
+        CHECK_STR(t.session_id, "agy_s1");
+        mcode_thread_free(&t);
+    }
+}
+#endif
+
+typedef struct {
+    mcode_mutex mu;
+    int hits;
+} fs_watch_test_ctx;
+
+static void on_fs_watch_test_hit(void *user) {
+    fs_watch_test_ctx *c = (fs_watch_test_ctx *)user;
+    mcode_mutex_lock(&c->mu);
+    c->hits++;
+    mcode_mutex_unlock(&c->mu);
+}
+
+static void test_search_replace_large_files_and_fs_watch(void) {
+    /* 1. Glob matching & include/exclude filtering */
+    CHECK(mcode_glob_match("*.c", "main.c"));
+    CHECK(mcode_glob_match("*.c", "src/sub/main.c"));
+    CHECK(!mcode_glob_match("*.c", "src/sub/main.h"));
+    CHECK(mcode_glob_match("src/**/*.c", "src/a.c"));
+    CHECK(mcode_glob_match("src/**/*.c", "src/deep/nested/b.c"));
+    CHECK(!mcode_glob_match("src/**/*.c", "tests/a.c"));
+    CHECK(mcode_glob_match("src/", "src/foo/bar.h"));
+    CHECK(mcode_glob_match("a?c.txt", "abc.txt"));
+    CHECK(!mcode_glob_match("a?c.txt", "a/c.txt"));
+
+    CHECK(mcode_path_matches_globs("src/app.c", "*.c, *.h", "tests/*"));
+    CHECK(!mcode_path_matches_globs("tests/app.c", "*.c, *.h", "tests/*"));
+    CHECK(!mcode_path_matches_globs("src/app_gen.c", "*.c, !*_gen.c", ""));
+    CHECK(mcode_path_matches_globs("src/app.c", "*.c, !*_gen.c", ""));
+
+    /* 2. Regex search, glob filters, invalid regex error, and regex capture replace */
+    char dir[MCODE_PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "sr-large");
+    char err[192] = "";
+    const char *alpha_src = "int fn_foo(42);\nint fn_bar(99);\n// old_token\n";
+    const char *beta_src = "int fn_hdr(7);\n";
+    const char *tst_src = "int fn_tst(1);\n";
+    CHECK(mcode_file_write(dir, "src/alpha.c", alpha_src, strlen(alpha_src), err, sizeof err));
+    CHECK(mcode_file_write(dir, "src/beta.h", beta_src, strlen(beta_src), err, sizeof err));
+    CHECK(mcode_file_write(dir, "tests/alpha_test.c", tst_src, strlen(tst_src), err, sizeof err));
+    /* Binary file should be skipped by replace */
+    {
+        char bin_path[MCODE_PATH_MAX + 32];
+        snprintf(bin_path, sizeof bin_path, "%s/src/blob.bin", dir);
+        FILE *bf = fopen(bin_path, "wb");
+        CHECK(bf != NULL);
+        if (bf) {
+            const unsigned char raw[] = { 'f', 'n', '_', 'z', '(', '1', ')', '\0', 0xFF, 0x01 };
+            fwrite(raw, 1, sizeof raw, bf);
+            fclose(bf);
+        }
+    }
+
+    mcode_search_hit hits[32];
+    mcode_search_opts opts = {
+        .case_sensitive = true,
+        .use_regex = true,
+        .include_glob = "src/**",
+        .exclude_glob = "*.h, *.bin",
+    };
+    int nh = mcode_project_search_text_ex(dir, false, "fn_([a-z]+)\\(([0-9]+)\\)", &opts,
+                                          hits, 32, err, sizeof err);
+    CHECK(nh == 2);
+    CHECK_STR(err, "");
+    if (nh == 2) {
+        CHECK_STR(hits[0].rel_path, "src/alpha.c");
+        CHECK(hits[0].line == 1);
+        CHECK_STR(hits[1].rel_path, "src/alpha.c");
+        CHECK(hits[1].line == 2);
+    }
+
+    int bad = mcode_project_search_text_ex(dir, false, "[unclosed", &opts,
+                                           hits, 32, err, sizeof err);
+    CHECK(bad == -1);
+    CHECK(err[0] != '\0');
+
+    mcode_replace_result rres;
+    CHECK(mcode_project_replace_text(dir, false, "fn_([a-z]+)\\(([0-9]+)\\)",
+                                     "call_$1(arg=$2, $$1)", &opts,
+                                     &rres, err, sizeof err));
+    CHECK(rres.files_changed == 1);
+    CHECK(rres.replacements == 2);
+
+    char *buf = NULL;
+    size_t cap = 0;
+    bool is_bin = false, trunc = false;
+    int64_t fsz = 0;
+    CHECK(mcode_file_read_preview(dir, "src/alpha.c", &buf, &cap, &is_bin, &trunc, &fsz));
+    CHECK(buf != NULL && strstr(buf, "call_foo(arg=42, $1)") != NULL);
+    CHECK(buf != NULL && strstr(buf, "call_bar(arg=99, $1)") != NULL);
+    free(buf);
+    /* Excluded header and tests file must remain untouched */
+    CHECK(mcode_file_read_preview(dir, "src/beta.h", &buf, &cap, &is_bin, &trunc, &fsz));
+    CHECK(buf != NULL && strstr(buf, "fn_hdr(7)") != NULL);
+    free(buf);
+    CHECK(mcode_file_read_preview(dir, "tests/alpha_test.c", &buf, &cap, &is_bin, &trunc, &fsz));
+    CHECK(buf != NULL && strstr(buf, "fn_tst(1)") != NULL);
+    free(buf);
+
+    /* Literal case-insensitive replace */
+    mcode_search_opts lit_opts = { .case_sensitive = false, .use_regex = false };
+    CHECK(mcode_project_replace_text(dir, false, "OLD_TOKEN", "NEW_TOKEN", &lit_opts,
+                                     &rres, err, sizeof err));
+    CHECK(rres.files_changed == 1 && rres.replacements == 1);
+    CHECK(mcode_file_read_preview(dir, "src/alpha.c", &buf, &cap, &is_bin, &trunc, &fsz));
+    CHECK(buf != NULL && strstr(buf, "NEW_TOKEN") != NULL);
+    free(buf);
+
+    /* 3. Large file limits: 700 KB opens editable by default; 4.2 MB truncates at 4 MB then loads full */
+    {
+        size_t sz700 = 700u * 1024u;
+        char *big700 = malloc(sz700 + 1);
+        CHECK(big700 != NULL);
+        if (big700) {
+            memset(big700, 'a', sz700);
+            for (size_t k = 79; k < sz700; k += 80) big700[k] = '\n';
+            memcpy(big700 + sz700 - 12, "END_700K_OK\n", 12);
+            big700[sz700] = '\0';
+            CHECK(mcode_file_write(dir, "big700.txt", big700, sz700, err, sizeof err));
+            free(big700);
+
+            CHECK(mcode_file_read_preview(dir, "big700.txt", &buf, &cap, &is_bin, &trunc, &fsz));
+            CHECK(!is_bin && !trunc && fsz == (int64_t)sz700);
+            CHECK(buf != NULL && strstr(buf + sz700 - 32, "END_700K_OK") != NULL);
+            free(buf);
+        }
+
+        size_t sz42 = (size_t)MCODE_FS_DEFAULT_MAX_BYTES + 128u * 1024u;
+        char *big42 = malloc(sz42 + 1);
+        CHECK(big42 != NULL);
+        if (big42) {
+            memset(big42, 'b', sz42);
+            for (size_t k = 79; k < sz42; k += 80) big42[k] = '\n';
+            memcpy(big42 + sz42 - 12, "END_42MB_OK\n", 12);
+            big42[sz42] = '\0';
+            CHECK(mcode_file_write(dir, "big42.txt", big42, sz42, err, sizeof err));
+            free(big42);
+
+            CHECK(mcode_file_read_preview(dir, "big42.txt", &buf, &cap, &is_bin, &trunc, &fsz));
+            CHECK(!is_bin && trunc && fsz == (int64_t)sz42);
+            free(buf);
+
+            CHECK(mcode_file_read_preview_ex(dir, "big42.txt", MCODE_FS_FULL_MAX_BYTES,
+                                             &buf, &cap, &is_bin, &trunc, &fsz));
+            CHECK(!is_bin && !trunc && fsz == (int64_t)sz42);
+            CHECK(buf != NULL && strstr(buf + sz42 - 32, "END_42MB_OK") != NULL);
+            free(buf);
+        }
+    }
+
+    /* 4. Live OS filesystem watcher filter & real event notification */
+    CHECK(app_fs_watch_path_is_relevant("src/main.c"));
+    CHECK(app_fs_watch_path_is_relevant(".git/HEAD"));
+    CHECK(app_fs_watch_path_is_relevant(".git/index"));
+    CHECK(app_fs_watch_path_is_relevant(".git/refs/heads/main"));
+    CHECK(!app_fs_watch_path_is_relevant(".git/index.lock"));
+    CHECK(!app_fs_watch_path_is_relevant(".git/objects/ab/123456"));
+    CHECK(!app_fs_watch_path_is_relevant(".git/logs/HEAD"));
+    CHECK(!app_fs_watch_path_is_relevant("node_modules/foo/index.js"));
+    CHECK(!app_fs_watch_path_is_relevant("build/CMakeCache.txt"));
+    CHECK(!app_fs_watch_path_is_relevant("src/main.c.mcode.a1b2c3"));
+
+    fs_watch_test_ctx wctx;
+    memset(&wctx, 0, sizeof wctx);
+    mcode_mutex_init(&wctx.mu);
+    app_fs_watch *w = app_fs_watch_start(dir, on_fs_watch_test_hit, &wctx);
+    CHECK(w != NULL);
+    if (w) {
+#ifdef _WIN32
+        Sleep(100);
+#else
+        usleep(100000);
+#endif
+        CHECK(mcode_file_write(dir, "src/live_watched.c", "int live = 1;\n", 14, err, sizeof err));
+        int got_hits = 0;
+        for (int i = 0; i < 150; ++i) {
+            mcode_mutex_lock(&wctx.mu);
+            got_hits = wctx.hits;
+            mcode_mutex_unlock(&wctx.mu);
+            if (got_hits > 0) break;
+#ifdef _WIN32
+            Sleep(20);
+#else
+            usleep(20000);
+#endif
+        }
+        CHECK(got_hits > 0);
+        app_fs_watch_stop(w);
+    }
+    mcode_mutex_destroy(&wctx.mu);
+}
+
 int main(void) {
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
     test_prior_context_after_fork_and_rewind();
+    test_mcp_config_translation();
+    test_claude_models_and_usage_parsers();
+    test_native_fork_rewind_store_and_migration();
+#ifndef _WIN32
+    test_live_claude_codex_agy_session_flows();
+#endif
     test_cli_updates_helpers();
     test_store_sqlite();
     test_store_pagination_lazy_fts_and_usage();
     test_files_crud_and_search();
+    test_search_replace_large_files_and_fs_watch();
     test_provider_commands();
     test_git_workflows();
     test_git_sync_op_messages();

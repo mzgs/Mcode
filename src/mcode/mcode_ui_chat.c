@@ -956,11 +956,11 @@ static void format_tool_detail(const char *raw, const char *workdir, char *out, 
         quote = *p++;
     }
 
-    const char *home = getenv("HOME");
+    const char *home = mcode_home_dir();
     size_t home_len = (home && home[0]) ? strlen(home) : 0;
     size_t wd_len = (workdir && workdir[0]) ? strlen(workdir) : 0;
-    while (wd_len > 1 && workdir[wd_len - 1] == '/') --wd_len;
-    while (home_len > 1 && home[home_len - 1] == '/') --home_len;
+    while (wd_len > 1 && (workdir[wd_len - 1] == '/' || workdir[wd_len - 1] == '\\')) --wd_len;
+    while (home_len > 1 && (home[home_len - 1] == '/' || home[home_len - 1] == '\\')) --home_len;
 
     if (max_chars >= cap) max_chars = cap - 1;
     size_t w = 0;
@@ -2262,9 +2262,10 @@ static model_picker_result draw_model_picker_columns(mcode_app *app, cui_ctx *ui
             }
 
             cui_spacer(ui);
-            if (spec->agent == APP_AGENT_AGY && app->models.loading_agy) {
+            if ((spec->agent == APP_AGENT_AGY && app->models.loading_agy) ||
+                (spec->agent == APP_AGENT_CLAUDE && app->models.loading_claude)) {
                 cui_spinner(ui, 13);
-            } else if (spec->agent == APP_AGENT_CODEX || spec->agent == APP_AGENT_AGY) {
+            } else {
                 if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
                                     .variant = CUI_BUTTON_GHOST,
                                     .tooltip = "Refresh available models")) {
@@ -3137,8 +3138,10 @@ static void draw_composer_options_strip(mcode_app *app, cui_ctx *ui, mcode_threa
                       .tone = CUI_TONE_DANGER, .size = CUI_SIZE_SM);
         }
         if (show_session) {
-            char sshort[32];
-            snprintf(sshort, sizeof sshort, "Session %.8s", thread->session_id);
+            char sshort[36];
+            snprintf(sshort, sizeof sshort,
+                     thread->session_fork_pending ? "Fork of %.8s" : "Session %.8s",
+                     thread->session_id);
             cui_muted(ui, sshort);
         }
     }

@@ -25,6 +25,8 @@
 
 typedef enum {
     EV_SESSION = 0,
+    EV_TURN_ID,
+    EV_SESSION_REVERTED,
     EV_TEXT_DELTA,
     EV_TEXT_FALLBACK,
     EV_REASONING_DELTA,
@@ -143,16 +145,21 @@ struct mcode_agent_run {
     char *codex_action_arg;
     bool codex_emitted_compacted;
     char *init_prompt;
+    char *fallback_prompt;
     char init_skill_name[MCODE_CMD_NAME_MAX];
     char init_skill_path[MCODE_PATH_MAX];
     mcode_image_list init_images;
     char init_cwd[MCODE_PATH_MAX];
+    char init_mcp_path[MCODE_PATH_MAX];
     char init_model[APP_MODEL_NAME_MAX];
     char resolved_model[APP_MODEL_NAME_MAX];
     char init_effort[32];
     mcode_speed_mode init_speed;
     mcode_permission_mode init_perm_mode;
     char init_session_id[MCODE_SESSION_MAX];
+    bool init_fork_session;
+    char init_fork_last_turn_id[128];
+    char init_revert_before_turn_id[128];
     char active_session_id[MCODE_SESSION_MAX];
     char active_turn_id[128];
     int next_rpc_id;
@@ -2894,17 +2901,29 @@ static void codex_append_prompt_inputs(yyjson_mut_doc *doc, yyjson_mut_val *inp,
     }
 }
 
-static void codex_rpc_send_thread_open(mcode_agent_run *run, bool resume, int rpc_id) {
+typedef enum {
+    CODEX_OPEN_START = 0,
+    CODEX_OPEN_RESUME,
+    CODEX_OPEN_FORK,
+} codex_open_mode;
+
+static void codex_rpc_send_thread_open(mcode_agent_run *run, codex_open_mode mode, int rpc_id) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) return;
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
     yyjson_mut_obj_add_int(doc, root, "id", rpc_id);
-    yyjson_mut_obj_add_str(doc, root, "method", resume ? "thread/resume" : "thread/start");
+    const char *method = (mode == CODEX_OPEN_FORK)   ? "thread/fork"
+                       : (mode == CODEX_OPEN_RESUME) ? "thread/resume"
+                                                     : "thread/start";
+    yyjson_mut_obj_add_str(doc, root, "method", method);
     yyjson_mut_val *params = yyjson_mut_obj(doc);
-    if (resume) {
+    if (mode == CODEX_OPEN_RESUME || mode == CODEX_OPEN_FORK) {
         yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->init_session_id);
+    }
+    if (mode == CODEX_OPEN_FORK && run->init_fork_last_turn_id[0]) {
+        yyjson_mut_obj_add_strcpy(doc, params, "lastTurnId", run->init_fork_last_turn_id);
     }
     if (run->init_cwd[0]) {
         yyjson_mut_obj_add_strcpy(doc, params, "cwd", run->init_cwd);
@@ -2925,6 +2944,29 @@ static void codex_rpc_send_thread_open(mcode_agent_run *run, bool resume, int rp
     yyjson_mut_obj_add_val(doc, root, "params", params);
     send_json_doc(run->proc, doc);
     yyjson_mut_doc_free(doc);
+}
+
+static void codex_rpc_send_thread_revert(mcode_agent_run *run, int rpc_id) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+    yyjson_mut_obj_add_int(doc, root, "id", rpc_id);
+    yyjson_mut_obj_add_str(doc, root, "method", "thread/revert");
+    yyjson_mut_val *params = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strcpy(doc, params, "threadId", run->active_session_id);
+    yyjson_mut_obj_add_strcpy(doc, params, "beforeTurnId", run->init_revert_before_turn_id);
+    yyjson_mut_obj_add_val(doc, root, "params", params);
+    send_json_doc(run->proc, doc);
+    yyjson_mut_doc_free(doc);
+}
+
+static void agent_run_activate_fallback_prompt(mcode_agent_run *run) {
+    if (!run || !run->fallback_prompt) return;
+    free(run->init_prompt);
+    run->init_prompt = run->fallback_prompt;
+    run->fallback_prompt = NULL;
 }
 
 static bool is_git_sha_token(const char *s, size_t len) {
@@ -3226,6 +3268,7 @@ static void codex_rpc_set_active_turn(mcode_agent_run *run, const char *turn_id)
         run->pending_live_steer_cap = 0;
     }
     mcode_mutex_unlock(&run->mu);
+    emit_simple(run, EV_TURN_ID, turn_id);
 
     for (int i = 0; i < queued_n; ++i) {
         if ((queued[i].text && queued[i].text[0]) || queued[i].images.count > 0) {
@@ -3348,7 +3391,11 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
             if (run->codex_action == CODEX_ACT_MCP_LIST) {
                 codex_rpc_send_turn_start(run);
             } else {
-                codex_rpc_send_thread_open(run, run->init_session_id[0] != '\0', 2);
+                codex_open_mode mode = CODEX_OPEN_START;
+                if (run->init_session_id[0]) {
+                    mode = run->init_fork_session ? CODEX_OPEN_FORK : CODEX_OPEN_RESUME;
+                }
+                codex_rpc_send_thread_open(run, mode, 2);
             }
             return;
         }
@@ -3356,9 +3403,14 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
         if (rid == 2 || rid == 20) {
             if (err_v) {
                 if (rid == 2 && run->init_session_id[0]) {
-                    /* Stale/unknown session ID: start a fresh thread cleanly */
+                    /* Stale/unknown session ID or unsupported fork: start a fresh thread cleanly */
                     run->init_session_id[0] = '\0';
-                    codex_rpc_send_thread_open(run, false, 20);
+                    run->init_fork_session = false;
+                    run->init_fork_last_turn_id[0] = '\0';
+                    run->init_revert_before_turn_id[0] = '\0';
+                    agent_run_activate_fallback_prompt(run);
+                    emit_simple(run, EV_SESSION_REVERTED, NULL);
+                    codex_rpc_send_thread_open(run, CODEX_OPEN_START, 20);
                     return;
                 }
                 const char *emsg = jstr(err_v, "message");
@@ -3377,11 +3429,29 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
                 snprintf(run->active_session_id, sizeof run->active_session_id, "%s", tid);
                 mcode_mutex_unlock(&run->mu);
                 emit_simple(run, EV_SESSION, tid);
-                codex_rpc_send_turn_start(run);
+                if (rid == 2 && run->init_revert_before_turn_id[0]) {
+                    codex_rpc_send_thread_revert(run, 25);
+                } else {
+                    codex_rpc_send_turn_start(run);
+                }
             } else {
                 emit_simple(run, EV_ERROR, "Codex did not return a thread ID.");
                 codex_rpc_finish_turn(run);
             }
+            return;
+        }
+
+        if (rid == 25) {
+            run->init_revert_before_turn_id[0] = '\0';
+            emit_simple(run, EV_SESSION_REVERTED, NULL);
+            if (err_v) {
+                /* Native thread/revert failed (e.g. legacy rollout): fall back to fresh thread with prior context */
+                run->init_session_id[0] = '\0';
+                agent_run_activate_fallback_prompt(run);
+                codex_rpc_send_thread_open(run, CODEX_OPEN_START, 20);
+                return;
+            }
+            codex_rpc_send_turn_start(run);
             return;
         }
 
@@ -4235,6 +4305,274 @@ static void agy_acp_send_initialize(mcode_agent_run *run) {
     yyjson_mut_doc_free(doc);
 }
 
+/* ---- Shared MCP config (mcp.json) translation for Codex (-c) and Antigravity ACP ---- */
+
+static void expand_leading_tilde(const char *src, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!src || !src[0]) return;
+    if (src[0] == '~' && (src[1] == '/' || src[1] == '\\' || src[1] == '\0')) {
+        const char *home = mcode_home_dir();
+        if (home && home[0]) {
+            snprintf(out, cap, "%s%s", home, src + 1);
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", src);
+}
+
+static char *read_text_file_bounded(const char *path, size_t max_bytes, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!path || !path[0]) return NULL;
+    char resolved[MCODE_PATH_MAX];
+    expand_leading_tilde(path, resolved, sizeof resolved);
+    FILE *f = fopen(resolved, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz <= 0 || (size_t)sz > max_bytes) { fclose(f); return NULL; }
+    rewind(f);
+    char *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[got] = '\0';
+    if (out_len) *out_len = got;
+    return buf;
+}
+
+static yyjson_val *mcp_servers_root_obj(yyjson_val *root) {
+    if (!yyjson_is_obj(root)) return NULL;
+    yyjson_val *s = yyjson_obj_get(root, "mcpServers");
+    if (yyjson_is_obj(s)) return s;
+    s = yyjson_obj_get(root, "servers");
+    if (yyjson_is_obj(s)) return s;
+    return NULL;
+}
+
+static bool mcp_server_is_disabled(yyjson_val *cfg) {
+    if (!yyjson_is_obj(cfg)) return true;
+    yyjson_val *dis = yyjson_obj_get(cfg, "disabled");
+    if (yyjson_is_bool(dis) && yyjson_get_bool(dis)) return true;
+    yyjson_val *en = yyjson_obj_get(cfg, "enabled");
+    if (yyjson_is_bool(en) && !yyjson_get_bool(en)) return true;
+    return false;
+}
+
+static void append_toml_quoted(mcode_str *out, const char *s) {
+    mcode_str_append_cstr(out, "\"");
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; ++p) {
+        switch (*p) {
+        case '\\': mcode_str_append_cstr(out, "\\\\"); break;
+        case '"':  mcode_str_append_cstr(out, "\\\""); break;
+        case '\n': mcode_str_append_cstr(out, "\\n"); break;
+        case '\r': mcode_str_append_cstr(out, "\\r"); break;
+        case '\t': mcode_str_append_cstr(out, "\\t"); break;
+        default:
+            if (*p < 0x20) {
+                char esc[8];
+                snprintf(esc, sizeof esc, "\\u%04x", (unsigned)*p);
+                mcode_str_append_cstr(out, esc);
+            } else {
+                char ch = (char)*p;
+                mcode_str_append(out, &ch, 1);
+            }
+            break;
+        }
+    }
+    mcode_str_append_cstr(out, "\"");
+}
+
+static void append_toml_str_map(mcode_str *out, yyjson_val *obj) {
+    mcode_str_append_cstr(out, "{");
+    size_t idx, max;
+    yyjson_val *k, *v;
+    bool first = true;
+    yyjson_obj_foreach(obj, idx, max, k, v) {
+        const char *ks = yyjson_get_str(k);
+        const char *vs = yyjson_get_str(v);
+        if (!ks || !ks[0] || !vs) continue;
+        if (!first) mcode_str_append_cstr(out, ",");
+        append_toml_quoted(out, ks);
+        mcode_str_append_cstr(out, "=");
+        append_toml_quoted(out, vs);
+        first = false;
+    }
+    mcode_str_append_cstr(out, "}");
+}
+
+static bool sanitize_codex_mcp_name(const char *raw, char *out, size_t cap) {
+    if (!raw || !out || cap < 2) return false;
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)raw; *p && w + 1 < cap; ++p) {
+        if (isalnum(*p) || *p == '_' || *p == '-') out[w++] = (char)*p;
+        else out[w++] = '_';
+    }
+    out[w] = '\0';
+    return w > 0;
+}
+
+int mcode_agent_format_codex_mcp_overrides(const char *json, size_t len,
+                                           char **out_overrides, int max_out) {
+    if (!json || len == 0 || !out_overrides || max_out <= 0) return 0;
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return 0;
+    yyjson_val *servers = mcp_servers_root_obj(yyjson_doc_get_root(doc));
+    if (!servers) {
+        yyjson_doc_free(doc);
+        return 0;
+    }
+
+    int count = 0;
+    size_t idx, max;
+    yyjson_val *k, *cfg;
+    yyjson_obj_foreach(servers, idx, max, k, cfg) {
+        if (count >= max_out) break;
+        const char *raw_name = yyjson_get_str(k);
+        if (!raw_name || !raw_name[0] || mcp_server_is_disabled(cfg)) continue;
+        char safe_name[128];
+        if (!sanitize_codex_mcp_name(raw_name, safe_name, sizeof safe_name)) continue;
+
+        const char *url = jstr(cfg, "url");
+        const char *cmd = jstr(cfg, "command");
+        if ((!url || !url[0]) && (!cmd || !cmd[0])) continue;
+
+        mcode_str ov;
+        mcode_str_init(&ov);
+        mcode_str_append_cstr(&ov, "mcp_servers.");
+        mcode_str_append_cstr(&ov, safe_name);
+        mcode_str_append_cstr(&ov, "={");
+        if (url && url[0]) {
+            mcode_str_append_cstr(&ov, "url=");
+            append_toml_quoted(&ov, url);
+            yyjson_val *hdrs = yyjson_obj_get(cfg, "headers");
+            if (!yyjson_is_obj(hdrs)) hdrs = yyjson_obj_get(cfg, "http_headers");
+            if (yyjson_is_obj(hdrs) && yyjson_obj_size(hdrs) > 0) {
+                mcode_str_append_cstr(&ov, ",http_headers=");
+                append_toml_str_map(&ov, hdrs);
+            }
+        } else {
+            mcode_str_append_cstr(&ov, "command=");
+            append_toml_quoted(&ov, cmd);
+            yyjson_val *args = yyjson_obj_get(cfg, "args");
+            if (yyjson_is_arr(args) && yyjson_arr_size(args) > 0) {
+                mcode_str_append_cstr(&ov, ",args=[");
+                size_t ai, amax;
+                yyjson_val *av;
+                bool first = true;
+                yyjson_arr_foreach(args, ai, amax, av) {
+                    const char *as = yyjson_get_str(av);
+                    if (!as) continue;
+                    if (!first) mcode_str_append_cstr(&ov, ",");
+                    append_toml_quoted(&ov, as);
+                    first = false;
+                }
+                mcode_str_append_cstr(&ov, "]");
+            }
+            yyjson_val *env = yyjson_obj_get(cfg, "env");
+            if (yyjson_is_obj(env) && yyjson_obj_size(env) > 0) {
+                mcode_str_append_cstr(&ov, ",env=");
+                append_toml_str_map(&ov, env);
+            }
+            const char *cwd = jstr(cfg, "cwd");
+            if (cwd && cwd[0]) {
+                mcode_str_append_cstr(&ov, ",cwd=");
+                append_toml_quoted(&ov, cwd);
+            }
+        }
+        mcode_str_append_cstr(&ov, "}");
+        if (ov.data && ov.len > 0) {
+            out_overrides[count++] = ov.data;
+        } else {
+            mcode_str_free(&ov);
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return count;
+}
+
+static void append_acp_kv_array(yyjson_mut_doc *doc, yyjson_mut_val *parent,
+                                const char *field_name, yyjson_val *obj) {
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    if (yyjson_is_obj(obj)) {
+        size_t idx, max;
+        yyjson_val *k, *v;
+        yyjson_obj_foreach(obj, idx, max, k, v) {
+            const char *ks = yyjson_get_str(k);
+            const char *vs = yyjson_get_str(v);
+            if (!ks || !ks[0] || !vs) continue;
+            yyjson_mut_val *pair = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, pair, "name", ks);
+            yyjson_mut_obj_add_strcpy(doc, pair, "value", vs);
+            yyjson_mut_arr_append(arr, pair);
+        }
+    }
+    yyjson_mut_obj_add_val(doc, parent, field_name, arr);
+}
+
+static void append_acp_mcp_servers_from_json(yyjson_mut_doc *doc, yyjson_mut_val *arr,
+                                             const char *json, size_t len) {
+    if (!doc || !arr || !json || len == 0) return;
+    yyjson_doc *src = yyjson_read(json, len, 0);
+    if (!src) return;
+    yyjson_val *servers = mcp_servers_root_obj(yyjson_doc_get_root(src));
+    if (!servers) {
+        yyjson_doc_free(src);
+        return;
+    }
+
+    size_t idx, max;
+    yyjson_val *k, *cfg;
+    yyjson_obj_foreach(servers, idx, max, k, cfg) {
+        const char *name = yyjson_get_str(k);
+        if (!name || !name[0] || mcp_server_is_disabled(cfg)) continue;
+        const char *url = jstr(cfg, "url");
+        const char *cmd = jstr(cfg, "command");
+        if (url && url[0]) {
+            const char *raw_type = jstr(cfg, "type");
+            const char *acp_type = (raw_type && str_eq_ci_local(raw_type, "sse")) ? "sse" : "http";
+            yyjson_mut_val *srv = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, srv, "type", acp_type);
+            yyjson_mut_obj_add_strcpy(doc, srv, "name", name);
+            yyjson_mut_obj_add_strcpy(doc, srv, "url", url);
+            yyjson_val *hdrs = yyjson_obj_get(cfg, "headers");
+            if (!yyjson_is_obj(hdrs)) hdrs = yyjson_obj_get(cfg, "http_headers");
+            append_acp_kv_array(doc, srv, "headers", hdrs);
+            yyjson_mut_arr_append(arr, srv);
+        } else if (cmd && cmd[0]) {
+            yyjson_mut_val *srv = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, srv, "name", name);
+            yyjson_mut_obj_add_strcpy(doc, srv, "command", cmd);
+            yyjson_mut_val *args_arr = yyjson_mut_arr(doc);
+            yyjson_val *args = yyjson_obj_get(cfg, "args");
+            if (yyjson_is_arr(args)) {
+                size_t ai, amax;
+                yyjson_val *av;
+                yyjson_arr_foreach(args, ai, amax, av) {
+                    const char *as = yyjson_get_str(av);
+                    if (as) yyjson_mut_arr_add_strcpy(doc, args_arr, as);
+                }
+            }
+            yyjson_mut_obj_add_val(doc, srv, "args", args_arr);
+            append_acp_kv_array(doc, srv, "env", yyjson_obj_get(cfg, "env"));
+            yyjson_mut_arr_append(arr, srv);
+        }
+    }
+    yyjson_doc_free(src);
+}
+
+char *mcode_agent_build_acp_mcp_servers_json(const char *json, size_t len) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return NULL;
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, arr);
+    append_acp_mcp_servers_from_json(doc, arr, json, len);
+    char *out = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
 static void agy_acp_send_session_open(mcode_agent_run *run, bool load, int rpc_id) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) return;
@@ -4248,7 +4586,16 @@ static void agy_acp_send_session_open(mcode_agent_run *run, bool load, int rpc_i
         yyjson_mut_obj_add_strcpy(doc, params, "sessionId", run->init_session_id);
     }
     yyjson_mut_obj_add_strcpy(doc, params, "cwd", run->init_cwd[0] ? run->init_cwd : ".");
-    yyjson_mut_obj_add_val(doc, params, "mcpServers", yyjson_mut_arr(doc));
+    yyjson_mut_val *mcp_arr = yyjson_mut_arr(doc);
+    if (run->init_mcp_path[0]) {
+        size_t mlen = 0;
+        char *mjson = read_text_file_bounded(run->init_mcp_path, 2 * 1024 * 1024, &mlen);
+        if (mjson) {
+            append_acp_mcp_servers_from_json(doc, mcp_arr, mjson, mlen);
+            free(mjson);
+        }
+    }
+    yyjson_mut_obj_add_val(doc, params, "mcpServers", mcp_arr);
     yyjson_mut_obj_add_val(doc, root, "params", params);
     send_json_doc(run->proc, doc);
     yyjson_mut_doc_free(doc);
@@ -4629,6 +4976,7 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
                 if (rid == 2 && run->init_session_id[0]) {
                     /* Session could not be loaded: fall back to a fresh session */
                     run->init_session_id[0] = '\0';
+                    agent_run_activate_fallback_prompt(run);
                     agy_acp_send_session_open(run, false, 20);
                     return;
                 }
@@ -5249,7 +5597,17 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
     case EV_SESSION:
         if (ev->text && ev->text[0]) {
             snprintf(thread->session_id, sizeof thread->session_id, "%s", ev->text);
+            thread->session_fork_pending = false;
+            thread->fork_last_turn_id[0] = '\0';
         }
+        break;
+    case EV_TURN_ID:
+        if (ev->text && ev->text[0]) {
+            snprintf(turn->provider_turn_id, sizeof turn->provider_turn_id, "%s", ev->text);
+        }
+        break;
+    case EV_SESSION_REVERTED:
+        thread->revert_before_turn_id[0] = '\0';
         break;
     case EV_TEXT_DELTA: {
         if (!ev->text || !ev->text[0]) break;
@@ -5635,8 +5993,15 @@ struct mcode_model_fetch {
     mcode_proc *proc;
     mcode_mutex mu;
     mcode_str stdout_buf;
+    mcode_str out_line;
+    double started_mono;
+    bool timed_out;
+    bool got_models;
     bool finished;
     int exit_code;
+    mcode_model_option parsed[MCODE_MAX_MODELS_PER_AGENT];
+    int parsed_count;
+    char parsed_default[APP_MODEL_NAME_MAX];
 };
 
 static void set_model_opt(mcode_model_option *opt, const char *id, const char *label, const char *detail) {
@@ -5965,7 +6330,7 @@ void mcode_agent_parse_claude_settings_json(const char *json, size_t len,
 
 static char *read_home_file(const char *rel_path, size_t *out_len) {
     if (out_len) *out_len = 0;
-    const char *home = getenv("HOME");
+    const char *home = mcode_home_dir();
     if (!home || !home[0] || !rel_path || !rel_path[0]) return NULL;
     char path[MCODE_PATH_MAX];
     int n = snprintf(path, sizeof path, "%s/%s", home, rel_path);
@@ -6019,6 +6384,118 @@ static bool load_codex_models_from_cache(mcode_model_catalog *cat) {
     return true;
 }
 
+int mcode_agent_parse_claude_models_json(const char *json, size_t len,
+                                         mcode_model_option *out, int max_out,
+                                         char *default_model_out, size_t default_model_cap) {
+    if (default_model_out && default_model_cap > 0) default_model_out[0] = '\0';
+    if (!json || len == 0 || !out || max_out <= 0) return 0;
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return 0;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *arr = yyjson_is_arr(root) ? root : NULL;
+    if (!arr && yyjson_is_obj(root)) {
+        arr = yyjson_obj_get(root, "models");
+        if (!yyjson_is_arr(arr)) {
+            yyjson_val *resp = yyjson_obj_get(root, "response");
+            if (yyjson_is_obj(resp)) {
+                arr = yyjson_obj_get(resp, "models");
+                if (!yyjson_is_arr(arr)) {
+                    yyjson_val *inner = yyjson_obj_get(resp, "response");
+                    if (yyjson_is_obj(inner)) arr = yyjson_obj_get(inner, "models");
+                }
+            }
+        }
+    }
+    if (!yyjson_is_arr(arr)) {
+        yyjson_doc_free(doc);
+        return 0;
+    }
+
+    char resolved_ids[MCODE_MAX_MODELS_PER_AGENT][APP_MODEL_NAME_MAX];
+    char default_resolved[APP_MODEL_NAME_MAX] = "";
+    int count = 0;
+    size_t idx, max;
+    yyjson_val *m;
+    yyjson_arr_foreach(arr, idx, max, m) {
+        if (!yyjson_is_obj(m)) continue;
+        const char *val = jstr(m, "value");
+        const char *resolved = jstr(m, "resolvedModel");
+        const char *disp = jstr(m, "displayName");
+        const char *desc = jstr(m, "description");
+        if (!val || !val[0]) continue;
+        if (strcmp(val, "default") == 0) {
+            if (resolved && resolved[0]) {
+                snprintf(default_resolved, sizeof default_resolved, "%s", resolved);
+            }
+            continue;
+        }
+        if (count >= max_out) continue;
+
+        bool dup = false;
+        for (int i = 0; i < count; ++i) {
+            if (strcmp(out[i].id, val) == 0) { dup = true; break; }
+        }
+        if (dup) continue;
+
+        char label[96];
+        if (disp && disp[0]) {
+            if (ag_starts_with_icase(disp, "claude")) {
+                snprintf(label, sizeof label, "%s", disp);
+            } else {
+                snprintf(label, sizeof label, "Claude %s", disp);
+            }
+        } else {
+            snprintf(label, sizeof label, "%s", val);
+        }
+        const char *detail = (desc && desc[0]) ? desc : (resolved ? resolved : "");
+
+        mcode_model_option *opt = &out[count];
+        set_model_opt(opt, val, label, detail);
+
+        int64_t cw = ji64(m, "contextWindow");
+        if (cw <= 0) cw = ji64(m, "context_window");
+        if (cw <= 0) cw = ji64(m, "maxContextWindow");
+        if (cw <= 0) {
+            bool is_1m = (strstr(val, "1m") != NULL || strstr(val, "1M") != NULL ||
+                          (detail && (strstr(detail, "1M") != NULL || strstr(detail, "1m ") != NULL)));
+            cw = is_1m ? 1000000 : 200000;
+        }
+        opt->context_window = cw;
+
+        yyjson_val *sup_eff = yyjson_obj_get(m, "supportsEffort");
+        bool allow_eff = !(yyjson_is_bool(sup_eff) && !yyjson_get_bool(sup_eff));
+        yyjson_val *effs = allow_eff ? yyjson_obj_get(m, "supportedEffortLevels") : NULL;
+        if (yyjson_is_arr(effs)) {
+            size_t ei, emax;
+            yyjson_val *ev;
+            yyjson_arr_foreach(effs, ei, emax, ev) {
+                if (opt->effort_count >= MCODE_MAX_EFFORTS_PER_MODEL) break;
+                const char *es = yyjson_get_str(ev);
+                if (!es || !es[0]) continue;
+                snprintf(opt->efforts[opt->effort_count++], sizeof opt->efforts[0], "%s", es);
+            }
+        }
+        if (count < MCODE_MAX_MODELS_PER_AGENT) {
+            snprintf(resolved_ids[count], sizeof resolved_ids[count], "%s", resolved ? resolved : "");
+        }
+        ++count;
+    }
+
+    if (default_model_out && default_model_cap > 0 && default_resolved[0]) {
+        const char *matched = default_resolved;
+        for (int i = 0; i < count && i < MCODE_MAX_MODELS_PER_AGENT; ++i) {
+            if (resolved_ids[i][0] && strcmp(resolved_ids[i], default_resolved) == 0) {
+                matched = out[i].id;
+                break;
+            }
+        }
+        snprintf(default_model_out, default_model_cap, "%s", matched);
+    }
+
+    yyjson_doc_free(doc);
+    return count;
+}
+
 static void on_agy_models_bytes(const char *data, size_t len, bool is_stderr, void *user) {
     if (is_stderr) return;
     mcode_model_fetch *fetch = (mcode_model_fetch *)user;
@@ -6045,8 +6522,78 @@ static void agy_fetch_destroy(mcode_model_fetch *fetch) {
         fetch->proc = NULL;
     }
     mcode_str_free(&fetch->stdout_buf);
+    mcode_str_free(&fetch->out_line);
     mcode_mutex_destroy(&fetch->mu);
     free(fetch);
+}
+
+static void claude_models_handle_line(mcode_model_fetch *fetch, const char *line) {
+    if (!fetch || !line) return;
+    while (*line && isspace((unsigned char)*line)) ++line;
+    if (*line != '{') return;
+    yyjson_doc *doc = yyjson_read(line, strlen(line), 0);
+    if (!doc) return;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool should_stop = false;
+    if (yyjson_is_obj(root)) {
+        const char *type = jstr(root, "type");
+        if (type && strcmp(type, "control_response") == 0) {
+            yyjson_val *resp = yyjson_obj_get(root, "response");
+            const char *rid = yyjson_is_obj(resp) ? jstr(resp, "request_id") : NULL;
+            if (!rid || strcmp(rid, "mcode_models") == 0) {
+                const char *sub = yyjson_is_obj(resp) ? jstr(resp, "subtype") : NULL;
+                if (!sub || strcmp(sub, "error") != 0) {
+                    mcode_model_option parsed[MCODE_MAX_MODELS_PER_AGENT];
+                    char def_m[APP_MODEL_NAME_MAX] = "";
+                    int cnt = mcode_agent_parse_claude_models_json(
+                        line, strlen(line), parsed, MCODE_MAX_MODELS_PER_AGENT,
+                        def_m, sizeof def_m);
+                    if (cnt > 0) {
+                        mcode_mutex_lock(&fetch->mu);
+                        memcpy(fetch->parsed, parsed, (size_t)cnt * sizeof parsed[0]);
+                        fetch->parsed_count = cnt;
+                        snprintf(fetch->parsed_default, sizeof fetch->parsed_default, "%s", def_m);
+                        fetch->got_models = true;
+                        mcode_mutex_unlock(&fetch->mu);
+                    }
+                }
+                should_stop = true;
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    if (should_stop && fetch->proc) {
+        mcode_proc_close_stdin(fetch->proc);
+        mcode_proc_stop(fetch->proc);
+    }
+}
+
+static void on_claude_models_bytes(const char *data, size_t len, bool is_stderr, void *user) {
+    if (is_stderr) return;
+    mcode_model_fetch *fetch = (mcode_model_fetch *)user;
+    for (size_t i = 0; i < len; ++i) {
+        char c = data[i];
+        if (c == '\r') continue;
+        if (c == '\n') {
+            claude_models_handle_line(fetch, mcode_str_cstr(&fetch->out_line));
+            mcode_str_clear(&fetch->out_line);
+        } else if (fetch->out_line.len < 2 * 1024 * 1024) {
+            mcode_str_append(&fetch->out_line, &c, 1);
+        }
+    }
+}
+
+static void on_claude_models_exit(int exit_code, bool killed, void *user) {
+    (void)killed;
+    mcode_model_fetch *fetch = (mcode_model_fetch *)user;
+    if (fetch->out_line.len > 0) {
+        claude_models_handle_line(fetch, mcode_str_cstr(&fetch->out_line));
+        mcode_str_clear(&fetch->out_line);
+    }
+    mcode_mutex_lock(&fetch->mu);
+    fetch->exit_code = exit_code;
+    fetch->finished = true;
+    mcode_mutex_unlock(&fetch->mu);
 }
 
 void mcode_model_catalog_init(mcode_model_catalog *cat) {
@@ -6087,12 +6634,53 @@ void mcode_model_catalog_refresh(mcode_model_catalog *cat, const mcode_cli_statu
     if (!load_codex_models_from_cache(cat) && cat->count[APP_AGENT_CODEX] == 0) {
         load_codex_fallback_models(cat);
     }
+    if (clis && clis->available[APP_AGENT_CLAUDE] && clis->resolved_path[APP_AGENT_CLAUDE][0] &&
+        !cat->claude_fetch) {
+        mcode_model_fetch *fetch = calloc(1, sizeof *fetch);
+        if (fetch) {
+            mcode_mutex_init(&fetch->mu);
+            mcode_str_init(&fetch->stdout_buf);
+            mcode_str_init(&fetch->out_line);
+            fetch->started_mono = mcode_now_mono();
+            const char *argv[] = {
+                clis->resolved_path[APP_AGENT_CLAUDE], "-p",
+                "--input-format", "stream-json",
+                "--output-format", "stream-json",
+                "--verbose",
+                "--no-session-persistence",
+                "--disable-slash-commands",
+                "--tools", "",
+                NULL
+            };
+            fetch->proc = mcode_proc_spawn(&(mcode_proc_desc){
+                .argv = argv,
+                .cwd = NULL,
+                .merge_stderr = false,
+                .open_stdin = true,
+                .on_bytes = on_claude_models_bytes,
+                .on_exit = on_claude_models_exit,
+                .user = fetch,
+            });
+            if (!fetch->proc) {
+                agy_fetch_destroy(fetch);
+            } else {
+                static const char k_init[] =
+                    "{\"type\":\"control_request\",\"request_id\":\"mcode_models\","
+                    "\"request\":{\"subtype\":\"initialize\"}}\n";
+                mcode_proc_write(fetch->proc, k_init, sizeof k_init - 1);
+                cat->claude_fetch = fetch;
+                cat->loading_claude = true;
+            }
+        }
+    }
     if (clis && clis->available[APP_AGENT_AGY] && clis->resolved_path[APP_AGENT_AGY][0] &&
         !cat->agy_fetch) {
         mcode_model_fetch *fetch = calloc(1, sizeof *fetch);
         if (!fetch) return;
         mcode_mutex_init(&fetch->mu);
         mcode_str_init(&fetch->stdout_buf);
+        mcode_str_init(&fetch->out_line);
+        fetch->started_mono = mcode_now_mono();
         const char *argv[] = { clis->resolved_path[APP_AGENT_AGY], "models", NULL };
         fetch->proc = mcode_proc_spawn(&(mcode_proc_desc){
             .argv = argv,
@@ -6113,28 +6701,66 @@ void mcode_model_catalog_refresh(mcode_model_catalog *cat, const mcode_cli_statu
 }
 
 bool mcode_model_catalog_poll(mcode_model_catalog *cat) {
-    if (!cat || !cat->agy_fetch) return false;
-    mcode_model_fetch *fetch = cat->agy_fetch;
-    mcode_mutex_lock(&fetch->mu);
-    bool finished = fetch->finished;
-    mcode_mutex_unlock(&fetch->mu);
-    if (!finished) return false;
-
+    if (!cat) return false;
     bool updated = false;
-    if (fetch->exit_code == 0 && fetch->stdout_buf.len > 0) {
-        mcode_model_option parsed[MCODE_MAX_MODELS_PER_AGENT];
-        int cnt = mcode_agent_parse_agy_models_text(mcode_str_cstr(&fetch->stdout_buf),
-                                                    parsed, MCODE_MAX_MODELS_PER_AGENT);
-        if (cnt > 0) {
-            memcpy(cat->items[APP_AGENT_AGY], parsed, (size_t)cnt * sizeof parsed[0]);
-            cat->count[APP_AGENT_AGY] = cnt;
-            cat->loaded_agy = true;
-            updated = true;
+
+    if (cat->agy_fetch) {
+        mcode_model_fetch *fetch = cat->agy_fetch;
+        mcode_mutex_lock(&fetch->mu);
+        bool finished = fetch->finished;
+        mcode_mutex_unlock(&fetch->mu);
+        if (finished) {
+            if (fetch->exit_code == 0 && fetch->stdout_buf.len > 0) {
+                mcode_model_option parsed[MCODE_MAX_MODELS_PER_AGENT];
+                int cnt = mcode_agent_parse_agy_models_text(mcode_str_cstr(&fetch->stdout_buf),
+                                                            parsed, MCODE_MAX_MODELS_PER_AGENT);
+                if (cnt > 0) {
+                    memcpy(cat->items[APP_AGENT_AGY], parsed, (size_t)cnt * sizeof parsed[0]);
+                    cat->count[APP_AGENT_AGY] = cnt;
+                    cat->loaded_agy = true;
+                    updated = true;
+                }
+            }
+            agy_fetch_destroy(fetch);
+            cat->agy_fetch = NULL;
+            cat->loading_agy = false;
         }
     }
-    agy_fetch_destroy(fetch);
-    cat->agy_fetch = NULL;
-    cat->loading_agy = false;
+
+    if (cat->claude_fetch) {
+        mcode_model_fetch *fetch = cat->claude_fetch;
+        mcode_mutex_lock(&fetch->mu);
+        bool finished = fetch->finished;
+        bool got_models = fetch->got_models;
+        int cnt = fetch->parsed_count;
+        mcode_mutex_unlock(&fetch->mu);
+        if (!finished) {
+            if (!fetch->timed_out && (mcode_now_mono() - fetch->started_mono) > 10.0) {
+                fetch->timed_out = true;
+                if (fetch->proc) {
+                    mcode_proc_close_stdin(fetch->proc);
+                    mcode_proc_stop(fetch->proc);
+                }
+            }
+        } else {
+            if (got_models && cnt > 0) {
+                memcpy(cat->items[APP_AGENT_CLAUDE], fetch->parsed,
+                       (size_t)cnt * sizeof fetch->parsed[0]);
+                cat->count[APP_AGENT_CLAUDE] = cnt;
+                if (!cat->cli_default_model[APP_AGENT_CLAUDE][0] && fetch->parsed_default[0]) {
+                    snprintf(cat->cli_default_model[APP_AGENT_CLAUDE],
+                             sizeof cat->cli_default_model[APP_AGENT_CLAUDE],
+                             "%s", fetch->parsed_default);
+                }
+                cat->loaded_claude = true;
+                updated = true;
+            }
+            agy_fetch_destroy(fetch);
+            cat->claude_fetch = NULL;
+            cat->loading_claude = false;
+        }
+    }
+
     return updated;
 }
 
@@ -6142,6 +6768,9 @@ void mcode_model_catalog_begin_shutdown(mcode_model_catalog *cat) {
     if (!cat) return;
     if (cat->agy_fetch && cat->agy_fetch->proc) {
         mcode_proc_kill(cat->agy_fetch->proc);
+    }
+    if (cat->claude_fetch && cat->claude_fetch->proc) {
+        mcode_proc_kill(cat->claude_fetch->proc);
     }
 }
 
@@ -6152,6 +6781,11 @@ void mcode_model_catalog_free(mcode_model_catalog *cat) {
         cat->agy_fetch = NULL;
     }
     cat->loading_agy = false;
+    if (cat->claude_fetch) {
+        agy_fetch_destroy(cat->claude_fetch);
+        cat->claude_fetch = NULL;
+    }
+    cat->loading_claude = false;
 }
 
 const char *mcode_agent_default_model(const app_settings *settings, app_agent_kind agent) {
@@ -6989,7 +7623,87 @@ bool mcode_agent_parse_claude_auth_json(const char *json, size_t len,
     return out->auth_checked;
 }
 
-#ifndef _WIN32
+static bool parse_claude_usage_window(yyjson_val *w, int64_t default_mins,
+                                      mcode_rate_window *out) {
+    if (!yyjson_is_obj(w) || !out) return false;
+    yyjson_val *uv = yyjson_obj_get(w, "utilization");
+    if (!yyjson_is_num(uv)) uv = yyjson_obj_get(w, "percent");
+    if (!yyjson_is_num(uv)) return false;
+    double u = yyjson_get_num(uv);
+    /* Claude get_usage reports 0..100 percentages; handle 0..1 ratios defensively too. */
+    int pct = clamp_percent((int)((u > 0.0 && u < 1.0 ? u * 100.0 : u) + 0.5));
+    int64_t resets = 0;
+    yyjson_val *rv = yyjson_obj_get(w, "resets_at");
+    if (!rv) rv = yyjson_obj_get(w, "resetsAt");
+    if (yyjson_is_str(rv)) {
+        resets = parse_iso8601_utc_epoch(yyjson_get_str(rv));
+    } else if (yyjson_is_num(rv)) {
+        double rnum = yyjson_get_num(rv);
+        if (rnum > 1e12) rnum /= 1000.0;
+        if (rnum > 0.0) resets = (int64_t)rnum;
+    }
+    out->available = true;
+    out->used_percent = pct;
+    out->window_mins = default_mins;
+    out->resets_at = resets;
+    return true;
+}
+
+bool mcode_agent_parse_claude_usage_json(const char *json, size_t len,
+                                         mcode_provider_quota *out) {
+    if (!json || len == 0 || !out) return false;
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return false;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *body = root;
+    if (yyjson_is_obj(root)) {
+        const char *type = jstr(root, "type");
+        if (type && strcmp(type, "control_response") == 0) {
+            yyjson_val *resp = yyjson_obj_get(root, "response");
+            const char *sub = yyjson_is_obj(resp) ? jstr(resp, "subtype") : NULL;
+            if (sub && strcmp(sub, "error") == 0) {
+                yyjson_doc_free(doc);
+                return false;
+            }
+            body = yyjson_is_obj(resp) ? yyjson_obj_get(resp, "response") : NULL;
+        } else if (!yyjson_obj_get(root, "rate_limits") &&
+                   yyjson_is_obj(yyjson_obj_get(root, "response"))) {
+            body = yyjson_obj_get(root, "response");
+        }
+    }
+    if (!yyjson_is_obj(body)) {
+        yyjson_doc_free(doc);
+        return false;
+    }
+
+    const char *sub_type = jstr(body, "subscription_type");
+    if (!sub_type || !sub_type[0]) sub_type = jstr(body, "subscriptionType");
+    if (sub_type && sub_type[0]) {
+        snprintf(out->plan, sizeof out->plan, "%s", sub_type);
+    }
+
+    bool got_any = false;
+    yyjson_val *rl = yyjson_obj_get(body, "rate_limits");
+    if (yyjson_is_obj(rl)) {
+        yyjson_val *five = yyjson_obj_get(rl, "five_hour");
+        if (!five) five = yyjson_obj_get(rl, "fiveHour");
+        yyjson_val *seven = yyjson_obj_get(rl, "seven_day");
+        if (!seven) seven = yyjson_obj_get(rl, "sevenDay");
+        if (parse_claude_usage_window(five, 300, &out->primary)) got_any = true;
+        if (parse_claude_usage_window(seven, 10080, &out->secondary)) got_any = true;
+    }
+    if (got_any) {
+        out->available = true;
+        out->auth_checked = true;
+        out->logged_in = true;
+        out->updated_mono = mcode_now_mono();
+        out->updated_epoch = mcode_now_epoch();
+        out->error[0] = '\0';
+    }
+    yyjson_doc_free(doc);
+    return got_any;
+}
+
 static bool read_jsonl_line(FILE *f, char **buf_io, size_t *cap_io, size_t *out_len) {
     size_t len = 0;
     const size_t k_max_line = 4u * 1024u * 1024u;
@@ -7079,17 +7793,18 @@ static void scan_claude_local_usage(const char *today_ymd,
     *out_today = 0;
     *out_life = 0;
     *out_cost = 0.0;
-    const char *home = getenv("HOME");
+    const char *home = mcode_home_dir();
     if (!home || !home[0]) return;
     char root_dir[MCODE_PATH_MAX];
     int rn = snprintf(root_dir, sizeof root_dir, "%s/.claude/projects", home);
     if (rn <= 0 || (size_t)rn >= sizeof root_dir) return;
 
-    DIR *d = opendir(root_dir);
-    if (!d) return;
     char *line_buf = NULL;
     size_t line_cap = 0;
     int scanned = 0;
+#ifndef _WIN32
+    DIR *d = opendir(root_dir);
+    if (!d) return;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && scanned < 256) {
         if (ent->d_name[0] == '.') continue;
@@ -7117,21 +7832,49 @@ static void scan_claude_local_usage(const char *today_ymd,
         }
         closedir(sd);
     }
-    free(line_buf);
     closedir(d);
-}
 #else
-static void scan_claude_local_usage(const char *today_ymd,
-                                    int64_t *out_today, int64_t *out_life, double *out_cost,
-                                    mcode_mutex *abort_mu, const bool *abort_flag) {
-    (void)today_ymd;
-    (void)abort_mu;
-    (void)abort_flag;
-    *out_today = 0;
-    *out_life = 0;
-    *out_cost = 0.0;
-}
+    char root_pat[MCODE_PATH_MAX + 8];
+    if (snprintf(root_pat, sizeof root_pat, "%s\\*", root_dir) >= (int)sizeof root_pat) return;
+    WIN32_FIND_DATAA ent;
+    HANDLE hd = FindFirstFileA(root_pat, &ent);
+    if (hd == INVALID_HANDLE_VALUE) return;
+    do {
+        if (scanned >= 256) break;
+        if (ent.cFileName[0] == '.') continue;
+        if (!(ent.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        char sub[MCODE_PATH_MAX];
+        int sn = snprintf(sub, sizeof sub, "%s/%s", root_dir, ent.cFileName);
+        if (sn <= 0 || (size_t)sn >= sizeof sub) continue;
+        char sub_pat[MCODE_PATH_MAX + 12];
+        if (snprintf(sub_pat, sizeof sub_pat, "%s\\*.jsonl", sub) >= (int)sizeof sub_pat) continue;
+        WIN32_FIND_DATAA fent;
+        HANDLE hsd = FindFirstFileA(sub_pat, &fent);
+        if (hsd == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (scanned >= 256) break;
+            if (abort_mu && abort_flag) {
+                mcode_mutex_lock(abort_mu);
+                bool ab = *abort_flag;
+                mcode_mutex_unlock(abort_mu);
+                if (ab) break;
+            }
+            if (fent.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            size_t flen = strlen(fent.cFileName);
+            if (flen < 7 || strcmp(fent.cFileName + flen - 6, ".jsonl") != 0) continue;
+            char fp[MCODE_PATH_MAX];
+            int fn = snprintf(fp, sizeof fp, "%s/%s", sub, fent.cFileName);
+            if (fn <= 0 || (size_t)fn >= sizeof fp) continue;
+            scan_claude_jsonl_file(fp, today_ymd, out_today, out_life, out_cost,
+                                   &line_buf, &line_cap);
+            ++scanned;
+        } while (FindNextFileA(hsd, &fent));
+        FindClose(hsd);
+    } while (FindNextFileA(hd, &ent));
+    FindClose(hd);
 #endif
+    free(line_buf);
+}
 
 struct mcode_claude_scan {
     mcode_thread_handle thread;
@@ -7342,9 +8085,138 @@ static void start_agy_usage_fetch(mcode_usage_tracker *tracker, const mcode_cli_
     spawn_agy_usage_now(tracker, clis);
 }
 
+struct mcode_claude_limits_fetch {
+    mcode_proc *proc;
+    mcode_mutex mu;
+    mcode_str out_line;
+    double started_mono;
+    bool timed_out;
+    bool got_response;
+    bool finished;
+    mcode_provider_quota result;
+};
+
+static void claude_limits_handle_line(mcode_claude_limits_fetch *f, const char *line) {
+    if (!f || !line) return;
+    while (*line && isspace((unsigned char)*line)) ++line;
+    if (*line != '{') return;
+    yyjson_doc *doc = yyjson_read(line, strlen(line), 0);
+    if (!doc) return;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool should_stop = false;
+    if (yyjson_is_obj(root)) {
+        const char *type = jstr(root, "type");
+        if (type && strcmp(type, "control_response") == 0) {
+            yyjson_val *resp = yyjson_obj_get(root, "response");
+            const char *rid = yyjson_is_obj(resp) ? jstr(resp, "request_id") : NULL;
+            if (!rid || strcmp(rid, "mcode_usage") == 0) {
+                mcode_provider_quota parsed;
+                memset(&parsed, 0, sizeof parsed);
+                bool ok = mcode_agent_parse_claude_usage_json(line, strlen(line), &parsed);
+                mcode_mutex_lock(&f->mu);
+                if (ok || parsed.plan[0]) {
+                    f->result = parsed;
+                }
+                f->got_response = true;
+                mcode_mutex_unlock(&f->mu);
+                should_stop = true;
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    if (should_stop && f->proc) {
+        mcode_proc_close_stdin(f->proc);
+        mcode_proc_stop(f->proc);
+    }
+}
+
+static void on_claude_limits_bytes(const char *data, size_t len, bool is_stderr, void *user) {
+    if (is_stderr) return;
+    mcode_claude_limits_fetch *f = (mcode_claude_limits_fetch *)user;
+    for (size_t i = 0; i < len; ++i) {
+        char c = data[i];
+        if (c == '\r') continue;
+        if (c == '\n') {
+            claude_limits_handle_line(f, mcode_str_cstr(&f->out_line));
+            mcode_str_clear(&f->out_line);
+        } else if (f->out_line.len < 2 * 1024 * 1024) {
+            mcode_str_append(&f->out_line, &c, 1);
+        }
+    }
+}
+
+static void on_claude_limits_exit(int exit_code, bool killed, void *user) {
+    (void)exit_code;
+    (void)killed;
+    mcode_claude_limits_fetch *f = (mcode_claude_limits_fetch *)user;
+    if (f->out_line.len > 0) {
+        claude_limits_handle_line(f, mcode_str_cstr(&f->out_line));
+        mcode_str_clear(&f->out_line);
+    }
+    mcode_mutex_lock(&f->mu);
+    f->finished = true;
+    mcode_mutex_unlock(&f->mu);
+}
+
+static void claude_limits_fetch_destroy(mcode_claude_limits_fetch *f) {
+    if (!f) return;
+    if (f->proc) {
+        mcode_proc_destroy(f->proc);
+        f->proc = NULL;
+    }
+    mcode_str_free(&f->out_line);
+    mcode_mutex_destroy(&f->mu);
+    free(f);
+}
+
+static bool start_claude_limits_fetch(mcode_usage_tracker *tracker, const mcode_cli_status *clis) {
+    if (!tracker || !clis) return false;
+    if (!clis->available[APP_AGENT_CLAUDE] || !clis->resolved_path[APP_AGENT_CLAUDE][0]) return false;
+    if (tracker->claude_limits_fetch) return true;
+
+    mcode_claude_limits_fetch *f = calloc(1, sizeof *f);
+    if (!f) return false;
+    mcode_mutex_init(&f->mu);
+    mcode_str_init(&f->out_line);
+    f->started_mono = mcode_now_mono();
+
+    const char *argv[] = {
+        clis->resolved_path[APP_AGENT_CLAUDE], "-p",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+        "--tools", "",
+        NULL
+    };
+    f->proc = mcode_proc_spawn(&(mcode_proc_desc){
+        .argv = argv,
+        .cwd = NULL,
+        .merge_stderr = false,
+        .open_stdin = true,
+        .on_bytes = on_claude_limits_bytes,
+        .on_exit = on_claude_limits_exit,
+        .user = f,
+    });
+    if (!f->proc) {
+        claude_limits_fetch_destroy(f);
+        return false;
+    }
+
+    static const char k_usage[] =
+        "{\"type\":\"control_request\",\"request_id\":\"mcode_usage\","
+        "\"request\":{\"subtype\":\"get_usage\",\"skip_behaviors\":true}}\n";
+    mcode_proc_write(f->proc, k_usage, sizeof k_usage - 1);
+
+    tracker->claude_limits_fetch = f;
+    tracker->quotas[APP_AGENT_CLAUDE].loading = true;
+    return true;
+}
+
 static void start_claude_usage_fetch(mcode_usage_tracker *tracker, const mcode_cli_status *clis) {
     if (!clis->available[APP_AGENT_CLAUDE] || !clis->resolved_path[APP_AGENT_CLAUDE][0]) return;
-    if (tracker->claude_fetch) return;
+    if (tracker->claude_fetch || tracker->claude_limits_fetch) return;
     const char *argv[] = {
         clis->resolved_path[APP_AGENT_CLAUDE], "auth", "status", NULL
     };
@@ -7379,6 +8251,7 @@ bool mcode_usage_tracker_is_loading(const mcode_usage_tracker *tracker) {
            tracker->agy_fetch != NULL ||
            tracker->agy_refresh_pending ||
            tracker->claude_fetch != NULL ||
+           tracker->claude_limits_fetch != NULL ||
            tracker->claude_scan != NULL;
 }
 
@@ -7576,7 +8449,7 @@ bool mcode_usage_tracker_poll(mcode_usage_tracker *tracker, const mcode_cli_stat
         tracker->agy_fetch = NULL;
     }
 
-    /* 3. Claude `claude auth status` + local session token scan */
+    /* 3. Claude `claude auth status` + on-demand `get_usage` limits + local session token scan */
     if (tracker->claude_fetch && simple_fetch_poll(tracker->claude_fetch)) {
         mcode_simple_fetch *f = tracker->claude_fetch;
         mcode_provider_quota *dst = &tracker->quotas[APP_AGENT_CLAUDE];
@@ -7597,6 +8470,10 @@ bool mcode_usage_tracker_poll(mcode_usage_tracker *tracker, const mcode_cli_stat
             updated = true;
         }
 
+        if (dst->logged_in && clis) {
+            (void)start_claude_limits_fetch(tracker, clis);
+        }
+
         char today_ymd[16] = "";
         format_local_today_ymd(today_ymd, sizeof today_ymd);
         if (!tracker->claude_scan) {
@@ -7605,6 +8482,34 @@ bool mcode_usage_tracker_poll(mcode_usage_tracker *tracker, const mcode_cli_stat
 
         simple_fetch_destroy(f);
         tracker->claude_fetch = NULL;
+    }
+
+    if (tracker->claude_limits_fetch) {
+        mcode_claude_limits_fetch *f = tracker->claude_limits_fetch;
+        mcode_mutex_lock(&f->mu);
+        bool finished = f->finished;
+        mcode_mutex_unlock(&f->mu);
+
+        if (!finished) {
+            if (!f->timed_out && (mcode_now_mono() - f->started_mono) > 10.0) {
+                f->timed_out = true;
+                if (f->proc) {
+                    mcode_proc_close_stdin(f->proc);
+                    mcode_proc_stop(f->proc);
+                }
+            }
+        } else {
+            mcode_provider_quota *dst = &tracker->quotas[APP_AGENT_CLAUDE];
+            dst->loading = false;
+            if (f->result.available || f->result.plan[0]) {
+                merge_provider_quota(dst, &f->result);
+                dst->updated_mono = mcode_now_mono();
+                dst->updated_epoch = mcode_now_epoch();
+                updated = true;
+            }
+            claude_limits_fetch_destroy(f);
+            tracker->claude_limits_fetch = NULL;
+        }
     }
 
     if (tracker->claude_scan) {
@@ -7648,6 +8553,9 @@ void mcode_usage_tracker_begin_shutdown(mcode_usage_tracker *tracker) {
     if (tracker->claude_fetch && tracker->claude_fetch->proc) {
         mcode_proc_kill(tracker->claude_fetch->proc);
     }
+    if (tracker->claude_limits_fetch && tracker->claude_limits_fetch->proc) {
+        mcode_proc_kill(tracker->claude_limits_fetch->proc);
+    }
     if (tracker->claude_scan) {
         mcode_mutex_lock(&tracker->claude_scan->mu);
         tracker->claude_scan->abort_requested = true;
@@ -7672,6 +8580,10 @@ void mcode_usage_tracker_free(mcode_usage_tracker *tracker) {
     if (tracker->claude_fetch) {
         simple_fetch_destroy(tracker->claude_fetch);
         tracker->claude_fetch = NULL;
+    }
+    if (tracker->claude_limits_fetch) {
+        claude_limits_fetch_destroy(tracker->claude_limits_fetch);
+        tracker->claude_limits_fetch = NULL;
     }
     if (tracker->claude_scan) {
         claude_scan_destroy(tracker->claude_scan);
@@ -8555,8 +9467,8 @@ static void format_prior_turn(const mcode_turn *tr, size_t max_turn_bytes, mcode
     }
 }
 
-/* shortcut: replays up to 24 KiB of prior transcript into a fresh session after fork/rewind;
- * upgrade to native provider session fork/rewind APIs if all CLIs expose them. */
+/* shortcut: replays up to 24 KiB of prior transcript when native session fork/rewind is unavailable
+ * (Claude partial fork/rewind, Antigravity ACP fork/rewind, or stale session fallback). */
 bool mcode_agent_format_prior_context(const mcode_thread *thread, size_t max_bytes,
                                       mcode_str *out) {
     if (!out) return false;
@@ -8660,9 +9572,12 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
         mcode_str_append_cstr(&merged_inst, project->custom_instructions);
     }
 
-    const char *mcp_path = "";
-    if (project && project->mcp_config_path[0]) mcp_path = project->mcp_config_path;
-    else if (settings && settings->mcode.mcp_config_path[0]) mcp_path = settings->mcode.mcp_config_path;
+    char mcp_path_buf[MCODE_PATH_MAX] = "";
+    const char *raw_mcp = "";
+    if (project && project->mcp_config_path[0]) raw_mcp = project->mcp_config_path;
+    else if (settings && settings->mcode.mcp_config_path[0]) raw_mcp = settings->mcode.mcp_config_path;
+    if (raw_mcp[0]) expand_leading_tilde(raw_mcp, mcp_path_buf, sizeof mcp_path_buf);
+    const char *mcp_path = mcp_path_buf;
 
     char *env_owned[66];
     int env_count = 0;
@@ -8686,7 +9601,10 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
 
     const char *bin = status.resolved_path[thread->agent];
     const char *model = mcode_agent_effective_model(thread, settings);
-    const char *argv[40];
+    enum { MAX_CODEX_MCP_OVERRIDES = 48 };
+    char *codex_mcp_owned[MAX_CODEX_MCP_OVERRIDES];
+    int codex_mcp_count = 0;
+    const char *argv[40 + MAX_CODEX_MCP_OVERRIDES * 2];
     int n = 0;
     agent_proto_kind proto = AGENT_PROTO_CLAUDE_CTL;
     mcode_permission_mode perm_mode = thread->perm_mode;
@@ -8707,6 +9625,9 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
         if (thread->session_id[0]) {
             argv[n++] = "--resume";
             argv[n++] = thread->session_id;
+            if (thread->session_fork_pending) {
+                argv[n++] = "--fork-session";
+            }
         }
         if (model[0]) {
             argv[n++] = "--model";
@@ -8746,6 +9667,19 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
         argv[n++] = "app-server";
         argv[n++] = "--listen";
         argv[n++] = "stdio://";
+        if (mcp_path[0]) {
+            size_t mlen = 0;
+            char *mjson = read_text_file_bounded(mcp_path, 2 * 1024 * 1024, &mlen);
+            if (mjson) {
+                codex_mcp_count = mcode_agent_format_codex_mcp_overrides(
+                    mjson, mlen, codex_mcp_owned, MAX_CODEX_MCP_OVERRIDES);
+                free(mjson);
+                for (int mi = 0; mi < codex_mcp_count; ++mi) {
+                    argv[n++] = "-c";
+                    argv[n++] = codex_mcp_owned[mi];
+                }
+            }
+        }
     } else { /* APP_AGENT_AGY */
         proto = AGENT_PROTO_AGY_ACP;
         argv[n++] = bin;
@@ -8792,6 +9726,7 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
                     if (err && err_cap) snprintf(err, err_cap, "Usage: /shell <command>");
                     mcode_str_free(&merged_inst);
                     for (int i = 0; i < env_count; ++i) free(env_owned[i]);
+                    for (int i = 0; i < codex_mcp_count; ++i) free(codex_mcp_owned[i]);
                     return NULL;
                 }
                 codex_action = CODEX_ACT_SHELL;
@@ -8848,12 +9783,37 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
         mcode_str_append_cstr(&effective_prompt, wire_prompt);
     }
 
+    /* Also prepare a fallback prompt (with prior context + custom instructions) when
+     * resuming/forking/reverting an existing Codex/ACP session in case the provider rejects it. */
+    mcode_str fallback_prompt;
+    mcode_str_init(&fallback_prompt);
+    if (!agy_slash_cmd && thread->session_id[0] && thread->agent != APP_AGENT_CLAUDE &&
+        (thread->turn_count > 0 || merged_inst.len > 0)) {
+        if (merged_inst.len > 0) {
+            mcode_str_append_cstr(&fallback_prompt, "[Custom Instructions]\n");
+            mcode_str_append_cstr(&fallback_prompt, mcode_str_cstr(&merged_inst));
+            mcode_str_append_cstr(&fallback_prompt, "\n\n");
+        }
+        if (thread->turn_count > 0) {
+            mcode_str prior_ctx;
+            mcode_str_init(&prior_ctx);
+            if (mcode_agent_format_prior_context(thread, 24576, &prior_ctx) && prior_ctx.len > 0) {
+                mcode_str_append(&fallback_prompt, prior_ctx.data, prior_ctx.len);
+                mcode_str_append_cstr(&fallback_prompt, "\n\n[Current User Request]\n");
+            }
+            mcode_str_free(&prior_ctx);
+        }
+        mcode_str_append_cstr(&fallback_prompt, wire_prompt);
+    }
+
     mcode_agent_run *run = calloc(1, sizeof *run);
     if (!run) {
         free(codex_action_arg);
         mcode_str_free(&merged_inst);
         mcode_str_free(&effective_prompt);
+        mcode_str_free(&fallback_prompt);
         for (int i = 0; i < env_count; ++i) free(env_owned[i]);
+        for (int i = 0; i < codex_mcp_count; ++i) free(codex_mcp_owned[i]);
         return NULL;
     }
     run->agent = thread->agent;
@@ -8862,16 +9822,21 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     run->codex_action_arg = codex_action_arg;
     run->next_rpc_id = 100;
     run->init_prompt = dup_or_null(mcode_str_cstr(&effective_prompt));
+    if (fallback_prompt.len > 0) {
+        run->fallback_prompt = dup_or_null(mcode_str_cstr(&fallback_prompt));
+    }
     if (codex_skill_name[0]) {
         snprintf(run->init_skill_name, sizeof run->init_skill_name, "%s", codex_skill_name);
         snprintf(run->init_skill_path, sizeof run->init_skill_path, "%s", codex_skill_path);
     }
     mcode_str_free(&effective_prompt);
+    mcode_str_free(&fallback_prompt);
     mcode_image_list_init(&run->init_images);
     if (has_imgs) {
         mcode_image_list_append_from(&run->init_images, images, image_count);
     }
     if (thread->workdir[0]) snprintf(run->init_cwd, sizeof run->init_cwd, "%s", thread->workdir);
+    if (mcp_path[0]) snprintf(run->init_mcp_path, sizeof run->init_mcp_path, "%s", mcp_path);
     if (model[0]) snprintf(run->init_model, sizeof run->init_model, "%s", model);
     if (thread->reasoning_effort[0]) {
         snprintf(run->init_effort, sizeof run->init_effort, "%s", thread->reasoning_effort);
@@ -8880,6 +9845,15 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     run->init_perm_mode = perm_mode;
     if (thread->session_id[0]) {
         snprintf(run->init_session_id, sizeof run->init_session_id, "%s", thread->session_id);
+        run->init_fork_session = thread->session_fork_pending;
+        if (thread->fork_last_turn_id[0]) {
+            snprintf(run->init_fork_last_turn_id, sizeof run->init_fork_last_turn_id,
+                     "%s", thread->fork_last_turn_id);
+        }
+        if (thread->revert_before_turn_id[0]) {
+            snprintf(run->init_revert_before_turn_id, sizeof run->init_revert_before_turn_id,
+                     "%s", thread->revert_before_turn_id);
+        }
     }
     mcode_str_init(&run->out_line);
     mcode_str_init(&run->err_line);
@@ -8891,12 +9865,14 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     if (!turn) {
         free(run->codex_action_arg);
         free(run->init_prompt);
+        free(run->fallback_prompt);
         mcode_image_list_free(&run->init_images);
         mcode_cond_destroy(&run->write_cond);
         mcode_mutex_destroy(&run->mu);
         free(run);
         mcode_str_free(&merged_inst);
         for (int i = 0; i < env_count; ++i) free(env_owned[i]);
+        for (int i = 0; i < codex_mcp_count; ++i) free(codex_mcp_owned[i]);
         return NULL;
     }
     if (run->init_images.count > 0) {
@@ -8925,6 +9901,7 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     mcode_mutex_unlock(&run->mu);
     mcode_str_free(&merged_inst);
     for (int i = 0; i < env_count; ++i) free(env_owned[i]);
+    for (int i = 0; i < codex_mcp_count; ++i) free(codex_mcp_owned[i]);
 
     if (!run->proc) {
         turn->running = false;
@@ -8933,6 +9910,7 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
         if (err && err_cap) snprintf(err, err_cap, "Failed to spawn %s.", bin);
         free(run->codex_action_arg);
         free(run->init_prompt);
+        free(run->fallback_prompt);
         mcode_image_list_free(&run->init_images);
         mcode_cond_destroy(&run->write_cond);
         mcode_mutex_destroy(&run->mu);
@@ -8945,7 +9923,8 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
         claude_make_uuid_locked(run, run->claude_init_uuid);
         run->rpc_prompt_sent = true;
         mcode_mutex_unlock(&run->mu);
-        claude_ctl_send_user_msg(run, run->claude_init_uuid, NULL, prompt,
+        claude_ctl_send_user_msg(run, run->claude_init_uuid, NULL,
+                                 run->init_prompt ? run->init_prompt : prompt,
                                  (const char *const *)run->init_images.items,
                                  run->init_images.count);
     } else if (proto == AGENT_PROTO_CODEX_RPC) {
@@ -9737,6 +10716,7 @@ void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms) {
     }
     free(run->codex_action_arg);
     free(run->init_prompt);
+    free(run->fallback_prompt);
     mcode_image_list_free(&run->init_images);
     mcode_str_free(&run->out_line);
     mcode_str_free(&run->err_line);

@@ -47,6 +47,18 @@ void app_notify_os(const char *title, const char *body, bool play_sound);
 void app_platform_set_keep_awake(bool active, const char *reason);
 bool app_platform_is_keep_awake_active(void);
 
+/* Native recursive workspace filesystem watcher (FSEvents on macOS, inotify on Linux,
+ * ReadDirectoryChangesW on Windows). `on_change` runs on a background thread. */
+typedef struct app_fs_watch app_fs_watch;
+typedef void (*app_fs_watch_cb)(void *user);
+app_fs_watch *app_fs_watch_start(const char *root_path, app_fs_watch_cb on_change, void *user);
+void app_fs_watch_stop(app_fs_watch *watch);
+bool app_fs_watch_path_is_relevant(const char *rel_path);
+
+/* Thread-safe best-effort wakeup of the OS GUI event loop. Returns true if an immediate
+ * wakeup was posted (macOS/Win32), false if the caller should use a timed fallback. */
+bool app_window_wake_event_loop(void *native_window, const char *backend);
+
 /* Native window helpers (backend is cui_app_backend(NULL)). */
 bool app_window_is_normal(void *native_window, const char *backend);
 bool app_window_get_pos(void *native_window, const char *backend, int *x, int *y);

@@ -143,11 +143,12 @@ void mcode_git_shorten_home_path(const char *path, char *out, size_t out_cap) {
     if (!out || out_cap == 0) return;
     out[0] = '\0';
     if (!path || !path[0]) return;
-    const char *home = getenv("HOME");
+    const char *home = mcode_home_dir();
     if (home && home[0]) {
         size_t hlen = strlen(home);
-        while (hlen > 1 && home[hlen - 1] == '/') --hlen;
-        if (strncmp(path, home, hlen) == 0 && (path[hlen] == '/' || path[hlen] == '\0')) {
+        while (hlen > 1 && (home[hlen - 1] == '/' || home[hlen - 1] == '\\')) --hlen;
+        if (strncmp(path, home, hlen) == 0 &&
+            (path[hlen] == '/' || path[hlen] == '\\' || path[hlen] == '\0')) {
             snprintf(out, out_cap, "~%s", path + hlen);
             return;
         }
@@ -216,8 +217,9 @@ bool mcode_git_create_project_dir(const char *parent_dir, const char *folder_nam
 
     /* Expand leading ~/ in parent_dir */
     char base[MCODE_PATH_MAX];
-    if (parent_dir[0] == '~' && (parent_dir[1] == '/' || parent_dir[1] == '\0')) {
-        const char *home = getenv("HOME");
+    if (parent_dir[0] == '~' &&
+        (parent_dir[1] == '/' || parent_dir[1] == '\\' || parent_dir[1] == '\0')) {
+        const char *home = mcode_home_dir();
         if (!home || !home[0]) {
             if (err && err_cap) snprintf(err, err_cap, "Could not resolve home directory.");
             return false;

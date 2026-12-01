@@ -802,8 +802,11 @@ bool mcode_find_executable(const char *name_or_path, char *out, size_t cap) {
     if (!name_or_path || !name_or_path[0]) return false;
 
     /* Explicit path (contains '/') or ~ expansion */
-    if (name_or_path[0] == '~' && name_or_path[1] == '/') {
+    if (name_or_path[0] == '~' && (name_or_path[1] == '/' || name_or_path[1] == '\\')) {
         const char *home = getenv("HOME");
+#ifdef _WIN32
+        if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
         if (home && home[0]) {
             char expanded[1024];
             int n = snprintf(expanded, sizeof expanded, "%s%s", home, name_or_path + 1);

@@ -5,6 +5,7 @@
 #include "mcode_files.h"
 #include "mcode_proc.h"
 
+#include <cui/cui.h>
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -24,7 +25,6 @@
 enum {
     MCODE_FS_MAX_DIR_ENTRIES = 2048,
     MCODE_FS_MAX_NODES = 32768,
-    MCODE_FS_PREVIEW_MAX_BYTES = 512 * 1024,
 };
 
 typedef struct {
@@ -503,15 +503,17 @@ bool mcode_file_stat(const char *root_path, const char *rel_path,
     return true;
 }
 
-bool mcode_file_read_preview(const char *root_path, const char *rel_path,
-                             char **out_buf, size_t *out_cap,
-                             bool *out_is_binary, bool *out_truncated,
-                             int64_t *out_file_size) {
+bool mcode_file_read_preview_ex(const char *root_path, const char *rel_path,
+                                size_t max_bytes,
+                                char **out_buf, size_t *out_cap,
+                                bool *out_is_binary, bool *out_truncated,
+                                int64_t *out_file_size) {
     if (out_buf) *out_buf = NULL;
     if (out_cap) *out_cap = 0;
     if (out_is_binary) *out_is_binary = false;
     if (out_truncated) *out_truncated = false;
     if (out_file_size) *out_file_size = 0;
+    if (max_bytes == 0) max_bytes = MCODE_FS_DEFAULT_MAX_BYTES;
 
     char full[MCODE_PATH_MAX + 512];
     if (!fs_resolve_safe(root_path, rel_path, full, sizeof full, "Invalid path.", NULL, 0)) {
@@ -535,9 +537,8 @@ bool mcode_file_read_preview(const char *root_path, const char *rel_path,
     if (out_file_size) *out_file_size = sz;
 
     bool truncated = false;
-    size_t to_read = (uint64_t)sz > (uint64_t)MCODE_FS_PREVIEW_MAX_BYTES
-        ? (size_t)MCODE_FS_PREVIEW_MAX_BYTES : (size_t)sz;
-    if ((uint64_t)sz > (uint64_t)MCODE_FS_PREVIEW_MAX_BYTES) truncated = true;
+    size_t to_read = (uint64_t)sz > (uint64_t)max_bytes ? max_bytes : (size_t)sz;
+    if ((uint64_t)sz > (uint64_t)max_bytes) truncated = true;
 
     size_t alloc_cap = to_read + 1;
     char *buf = malloc(alloc_cap);
@@ -569,6 +570,14 @@ bool mcode_file_read_preview(const char *root_path, const char *rel_path,
     if (out_is_binary) *out_is_binary = is_binary;
     if (out_truncated) *out_truncated = truncated;
     return true;
+}
+
+bool mcode_file_read_preview(const char *root_path, const char *rel_path,
+                             char **out_buf, size_t *out_cap,
+                             bool *out_is_binary, bool *out_truncated,
+                             int64_t *out_file_size) {
+    return mcode_file_read_preview_ex(root_path, rel_path, MCODE_FS_DEFAULT_MAX_BYTES,
+                                      out_buf, out_cap, out_is_binary, out_truncated, out_file_size);
 }
 
 bool mcode_mkdir_p(const char *path) {
@@ -948,7 +957,170 @@ int mcode_project_list_files(const char *root_path, bool is_git_repo,
     return count;
 }
 
+static bool glob_match_rec(const char *p, const char *s, int *steps) {
+    if (++(*steps) > 4096) return false;
+    while (*p) {
+        if (p[0] == '*' && p[1] == '*') {
+            while (p[0] == '*') ++p;
+            if (*p == '/') {
+                ++p;
+                /* double-star-slash matches zero or more leading directory segments */
+                if (glob_match_rec(p, s, steps)) return true;
+                for (const char *q = s; *q; ++q) {
+                    if (*q == '/' && glob_match_rec(p, q + 1, steps)) return true;
+                }
+                return false;
+            }
+            if (!*p) return true;
+            for (const char *q = s; ; ++q) {
+                if (glob_match_rec(p, q, steps)) return true;
+                if (!*q) break;
+            }
+            return false;
+        }
+        if (*p == '*') {
+            while (*p == '*') ++p;
+            for (const char *q = s; ; ++q) {
+                if (glob_match_rec(p, q, steps)) return true;
+                if (!*q || *q == '/') break;
+            }
+            return false;
+        }
+        if (!*s) return false;
+        if (*p == '?') {
+            if (*s == '/') return false;
+            ++p; ++s;
+            continue;
+        }
+        if (*p != *s) return false;
+        ++p; ++s;
+    }
+    return *s == '\0';
+}
+
+static void normalize_glob_str(const char *src, char *dst, size_t cap, bool expand_trailing_slash) {
+    size_t j = 0;
+    if (src[0] == '.' && (src[1] == '/' || src[1] == '\\')) src += 2;
+    while (*src == '/' || *src == '\\') ++src;
+    for (; *src && j + 4 < cap; ++src) {
+        dst[j++] = (*src == '\\') ? '/' : *src;
+    }
+    if (expand_trailing_slash && j > 0 && dst[j - 1] == '/') {
+        dst[j++] = '*';
+        dst[j++] = '*';
+    }
+    dst[j] = '\0';
+}
+
+bool mcode_glob_match(const char *pattern, const char *rel_path) {
+    if (!pattern || !pattern[0] || !rel_path || !rel_path[0]) return false;
+    char pat[256], path[512];
+    normalize_glob_str(pattern, pat, sizeof pat, true);
+    normalize_glob_str(rel_path, path, sizeof path, false);
+    if (!pat[0] || !path[0]) return false;
+
+    int steps = 0;
+    if (strchr(pat, '/') == NULL) {
+        const char *base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        return glob_match_rec(pat, base, &steps);
+    }
+    return glob_match_rec(pat, path, &steps);
+}
+
+typedef struct {
+    char items[16][160];
+    bool negate[16];
+    int count;
+} glob_list;
+
+static void parse_glob_list(const char *csv, bool force_negate, glob_list *out) {
+    if (!csv || !csv[0] || !out) return;
+    const char *p = csv;
+    while (*p && out->count < 16) {
+        while (*p && (*p == ',' || *p == ';' || isspace((unsigned char)*p))) ++p;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',' && *p != ';') ++p;
+        const char *end = p;
+        while (end > start && isspace((unsigned char)end[-1])) --end;
+        bool neg = force_negate;
+        if (end > start && *start == '!') {
+            neg = true;
+            ++start;
+            while (start < end && isspace((unsigned char)*start)) ++start;
+        }
+        size_t len = (size_t)(end - start);
+        if (len > 0 && len < sizeof out->items[0]) {
+            char raw[160];
+            memcpy(raw, start, len);
+            raw[len] = '\0';
+            normalize_glob_str(raw, out->items[out->count], sizeof out->items[0], true);
+            if (out->items[out->count][0]) {
+                out->negate[out->count] = neg;
+                out->count++;
+            }
+        }
+    }
+}
+
+bool mcode_path_matches_globs(const char *rel_path, const char *include_glob, const char *exclude_glob) {
+    if (!rel_path || !rel_path[0]) return false;
+    if ((!include_glob || !include_glob[0]) && (!exclude_glob || !exclude_glob[0])) return true;
+
+    glob_list gl;
+    memset(&gl, 0, sizeof gl);
+    parse_glob_list(include_glob, false, &gl);
+    parse_glob_list(exclude_glob, true, &gl);
+
+    bool has_include = false;
+    bool matched_include = false;
+    for (int i = 0; i < gl.count; ++i) {
+        if (gl.negate[i]) {
+            if (mcode_glob_match(gl.items[i], rel_path)) return false;
+        } else {
+            has_include = true;
+            if (!matched_include && mcode_glob_match(gl.items[i], rel_path)) {
+                matched_include = true;
+            }
+        }
+    }
+    return !has_include || matched_include;
+}
+
+static bool validate_search_regex(const char *query, bool case_sensitive, char *err, size_t err_cap) {
+    cui_regex_match rm;
+    const char *rerr = NULL;
+    int flags = CUI_REGEX_MULTILINE | (case_sensitive ? 0 : CUI_REGEX_ICASE);
+    int r = cui_regex_search(query, flags, "", 0, 0, &rm, &rerr);
+    if (r < 0) {
+        if (err && err_cap) {
+            snprintf(err, err_cap, "Invalid regex: %s", (rerr && rerr[0]) ? rerr : "syntax error");
+        }
+        return false;
+    }
+    return true;
+}
+
+static int append_rg_globs(const mcode_search_opts *opts, const char **argv, int n,
+                           char owned[][168], int max_owned) {
+    if (!opts) return n;
+    glob_list gl;
+    memset(&gl, 0, sizeof gl);
+    parse_glob_list(opts->include_glob, false, &gl);
+    parse_glob_list(opts->exclude_glob, true, &gl);
+    int oi = 0;
+    for (int i = 0; i < gl.count && oi < max_owned; ++i) {
+        if (gl.negate[i]) snprintf(owned[oi], 168, "!%s", gl.items[i]);
+        else snprintf(owned[oi], 168, "%s", gl.items[i]);
+        argv[n++] = "-g";
+        argv[n++] = owned[oi++];
+    }
+    return n;
+}
+
 static bool run_grep_tool(const char *const *argv, const char *root_path, bool has_col,
+                          const mcode_search_opts *opts,
                           mcode_search_hit *out, int max_hits, int *out_count) {
     int rc = -1;
     char *text = NULL;
@@ -957,6 +1129,8 @@ static bool run_grep_tool(const char *const *argv, const char *root_path, bool h
         free(text);
         return false;
     }
+    const char *inc = opts ? opts->include_glob : NULL;
+    const char *exc = opts ? opts->exclude_glob : NULL;
     int count = 0;
     for (char *p = text, *eol; *p && count < max_hits; p = eol ? eol + 1 : p + strlen(p)) {
         eol = strchr(p, '\n');
@@ -975,7 +1149,7 @@ static bool run_grep_tool(const char *const *argv, const char *root_path, bool h
             int line = atoi(c1 + 1), col = has_col ? atoi(c2 + 1) : 1;
             const char *snip = has_col ? (c3 + 1) : (c2 + 1);
             while (*snip == ' ' || *snip == '\t') ++snip;
-            if (path[0] && line > 0) {
+            if (path[0] && line > 0 && mcode_path_matches_globs(path, inc, exc)) {
                 mcode_search_hit *h = &out[count++];
                 memset(h, 0, sizeof *h);
                 snprintf(h->rel_path, sizeof h->rel_path, "%s", path);
@@ -1004,42 +1178,63 @@ static const char *find_substr_mode(const char *hay, const char *needle, bool ca
     return NULL;
 }
 
-int mcode_project_search_text(const char *root_path, bool is_git_repo,
-                              const char *query, bool case_sensitive,
-                              mcode_search_hit *out, int max_hits) {
+int mcode_project_search_text_ex(const char *root_path, bool is_git_repo,
+                                 const char *query, const mcode_search_opts *opts,
+                                 mcode_search_hit *out, int max_hits,
+                                 char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
     if (!root_path || !root_path[0] || !query || !query[0] || !out || max_hits <= 0) return 0;
+
+    bool case_sensitive = opts ? opts->case_sensitive : false;
+    bool use_regex = opts ? opts->use_regex : false;
+    const char *inc = opts ? opts->include_glob : NULL;
+    const char *exc = opts ? opts->exclude_glob : NULL;
+
+    if (use_regex && !validate_search_regex(query, case_sensitive, err, err_cap)) {
+        return -1;
+    }
 
     int count = 0;
     char rg_bin[512];
     if (mcode_find_executable("rg", rg_bin, sizeof rg_bin)) {
-        const char *argv[14];
+        char rg_globs[16][168];
+        const char *argv[48];
         int n = 0;
         argv[n++] = rg_bin;
         argv[n++] = "--vimgrep";
-        argv[n++] = "--fixed-strings";
+        if (!use_regex) argv[n++] = "--fixed-strings";
         argv[n++] = "--no-heading";
         argv[n++] = "--max-count";     argv[n++] = "12";
-        argv[n++] = "--max-filesize";  argv[n++] = "512K";
+        argv[n++] = "--max-filesize";  argv[n++] = "4M";
         if (!case_sensitive) argv[n++] = "-i";
+        n = append_rg_globs(opts, argv, n, rg_globs, 16);
         argv[n++] = "--"; argv[n++] = query; argv[n++] = "."; argv[n] = NULL;
-        if (run_grep_tool(argv, root_path, true, out, max_hits, &count)) return count;
+        if (run_grep_tool(argv, root_path, true, opts, out, max_hits, &count)) return count;
     }
     if (is_git_repo) {
-        const char *argv[14];
+        const char *argv[16];
         int n = 0;
         argv[n++] = "git"; argv[n++] = "-c"; argv[n++] = "core.quotepath=false";
-        argv[n++] = "grep"; argv[n++] = "-n"; argv[n++] = "-I"; argv[n++] = "-F";
+        argv[n++] = "grep"; argv[n++] = "-n"; argv[n++] = "-I";
+        argv[n++] = use_regex ? "-E" : "-F";
         argv[n++] = "--max-count"; argv[n++] = "12";
         if (!case_sensitive) argv[n++] = "-i";
         argv[n++] = "-e"; argv[n++] = query; argv[n] = NULL;
-        if (run_grep_tool(argv, root_path, false, out, max_hits, &count)) return count;
+        if (run_grep_tool(argv, root_path, false, opts, out, max_hits, &count)) return count;
     }
 
     /* Portable C fallback: scan project files */
     char (*files)[512] = NULL;
-    int fcount = mcode_project_list_files(root_path, is_git_repo, &files, 2048);
+    int fcount = mcode_project_list_files(root_path, is_git_repo, &files, 4096);
+    int rflags = case_sensitive ? 0 : CUI_REGEX_ICASE;
     int hits = 0;
     for (int i = 0; i < fcount && hits < max_hits; ++i) {
+        if (!mcode_path_matches_globs(files[i], inc, exc)) continue;
+        int64_t fsz = 0;
+        if (!mcode_file_stat(root_path, files[i], &fsz, NULL, NULL) ||
+            fsz > (int64_t)MCODE_FS_DEFAULT_MAX_BYTES) {
+            continue;
+        }
         char full[MCODE_PATH_MAX + 512];
         snprintf(full, sizeof full, "%s/%s", root_path, files[i]);
         FILE *f = fopen(full, "rb");
@@ -1048,20 +1243,31 @@ int mcode_project_search_text(const char *root_path, bool is_git_repo,
         size_t pn = fread(probe, 1, sizeof probe, f);
         if (pn > 0 && memchr(probe, '\0', pn) != NULL) { fclose(f); continue; }
         rewind(f);
-        char line[1024];
+        char line[4096];
         for (int lineno = 1, file_hits = 0;
              fgets(line, sizeof line, f) && hits < max_hits && file_hits < 12; ++lineno) {
-            const char *m = find_substr_mode(line, query, case_sensitive);
-            if (!m) continue;
+            size_t llen = strlen(line);
+            while (llen > 0 && (line[llen - 1] == '\n' || line[llen - 1] == '\r')) line[--llen] = '\0';
+            int col = 0;
+            if (use_regex) {
+                cui_regex_match rm;
+                const char *rerr = NULL;
+                int r = cui_regex_search(query, rflags, line, (int)llen, 0, &rm, &rerr);
+                if (r <= 0) continue;
+                col = rm.start + 1;
+            } else {
+                const char *m = find_substr_mode(line, query, case_sensitive);
+                if (!m) continue;
+                col = (int)(m - line) + 1;
+            }
             mcode_search_hit *h = &out[hits++];
             memset(h, 0, sizeof *h);
             snprintf(h->rel_path, sizeof h->rel_path, "%s", files[i]);
             h->line = lineno;
-            h->col = (int)(m - line) + 1;
+            h->col = col > 0 ? col : 1;
             const char *s = line;
             while (*s == ' ' || *s == '\t') ++s;
             size_t slen = strlen(s);
-            while (slen > 0 && (s[slen - 1] == '\n' || s[slen - 1] == '\r')) --slen;
             if (slen >= sizeof h->snippet) slen = sizeof h->snippet - 1;
             memcpy(h->snippet, s, slen);
             h->snippet[slen] = '\0';
@@ -1071,4 +1277,231 @@ int mcode_project_search_text(const char *root_path, bool is_git_repo,
     }
     free(files);
     return hits;
+}
+
+int mcode_project_search_text(const char *root_path, bool is_git_repo,
+                              const char *query, bool case_sensitive,
+                              mcode_search_hit *out, int max_hits) {
+    mcode_search_opts opts = { .case_sensitive = case_sensitive };
+    int n = mcode_project_search_text_ex(root_path, is_git_repo, query, &opts, out, max_hits, NULL, 0);
+    return n < 0 ? 0 : n;
+}
+
+static bool collect_candidate_files_from_cmd(const char *const *argv, const char *root_path,
+                                           char (**out_paths)[512], int *out_count, int max_files) {
+    int rc = -1;
+    char *text = NULL;
+    if (!mcode_proc_run_capture_limit(argv, root_path, false, 4u * 1024u * 1024u, &rc, &text, NULL) ||
+        (rc != 0 && rc != 1) || !text) {
+        free(text);
+        return false;
+    }
+    char (*list)[512] = NULL;
+    int count = 0, cap = 0;
+    for (char *p = text, *eol; *p && count < max_files; p = eol ? eol + 1 : p + strlen(p)) {
+        eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        while (len > 0 && p[len - 1] == '\r') --len;
+        const char *path = p;
+        if (len >= 2 && path[0] == '.' && (path[1] == '/' || path[1] == '\\')) {
+            path += 2;
+            len -= 2;
+        }
+        if (len > 0 && !push_rel_path(&list, &count, &cap, max_files, path, len)) break;
+        if (!eol) break;
+    }
+    free(text);
+    *out_paths = list;
+    *out_count = count;
+    return true;
+}
+
+static void append_regex_replacement(mcode_str *out, const char *repl,
+                                     const char *src, const cui_regex_match *rm) {
+    for (const char *p = repl; *p; ++p) {
+        if (*p == '$' && p[1]) {
+            char c = p[1];
+            if (c == '$') {
+                mcode_str_append(out, "$", 1);
+                ++p;
+                continue;
+            }
+            if (c == '&' || c == '0') {
+                if (rm->end > rm->start) {
+                    mcode_str_append(out, src + rm->start, (size_t)(rm->end - rm->start));
+                }
+                ++p;
+                continue;
+            }
+            if (c >= '1' && c <= '9') {
+                int g = c - '0';
+                if (g <= rm->groups && g < CUI_REGEX_GROUPS &&
+                    rm->group_start[g] >= 0 && rm->group_end[g] >= rm->group_start[g]) {
+                    mcode_str_append(out, src + rm->group_start[g],
+                                     (size_t)(rm->group_end[g] - rm->group_start[g]));
+                }
+                ++p;
+                continue;
+            }
+        }
+        mcode_str_append(out, p, 1);
+    }
+}
+
+bool mcode_project_replace_text(const char *root_path, bool is_git_repo,
+                                const char *query, const char *replacement,
+                                const mcode_search_opts *opts,
+                                mcode_replace_result *out_res,
+                                char *err, size_t err_cap) {
+    if (out_res) memset(out_res, 0, sizeof *out_res);
+    if (err && err_cap) err[0] = '\0';
+    if (!root_path || !root_path[0] || !query || !query[0]) {
+        if (err && err_cap) snprintf(err, err_cap, "Enter text to search.");
+        return false;
+    }
+    if (!replacement) replacement = "";
+
+    bool case_sensitive = opts ? opts->case_sensitive : false;
+    bool use_regex = opts ? opts->use_regex : false;
+    const char *inc = opts ? opts->include_glob : NULL;
+    const char *exc = opts ? opts->exclude_glob : NULL;
+
+    if (use_regex && !validate_search_regex(query, case_sensitive, err, err_cap)) {
+        return false;
+    }
+
+    /* Fast path: discover only files containing a match when rg or git grep is available. */
+    char (*files)[512] = NULL;
+    int fcount = 0;
+    bool got_candidates = false;
+    char rg_bin[512];
+    if (mcode_find_executable("rg", rg_bin, sizeof rg_bin)) {
+        char rg_globs[16][168];
+        const char *argv[48];
+        int n = 0;
+        argv[n++] = rg_bin;
+        argv[n++] = "--files-with-matches";
+        if (!use_regex) argv[n++] = "--fixed-strings";
+        argv[n++] = "--max-filesize"; argv[n++] = "4M";
+        if (!case_sensitive) argv[n++] = "-i";
+        n = append_rg_globs(opts, argv, n, rg_globs, 16);
+        argv[n++] = "--"; argv[n++] = query; argv[n++] = "."; argv[n] = NULL;
+        got_candidates = collect_candidate_files_from_cmd(argv, root_path, &files, &fcount, 4096);
+    }
+    if (!got_candidates && is_git_repo) {
+        const char *argv[16];
+        int n = 0;
+        argv[n++] = "git"; argv[n++] = "-c"; argv[n++] = "core.quotepath=false";
+        argv[n++] = "grep"; argv[n++] = "-l"; argv[n++] = "-I";
+        argv[n++] = use_regex ? "-E" : "-F";
+        if (!case_sensitive) argv[n++] = "-i";
+        argv[n++] = "-e"; argv[n++] = query; argv[n] = NULL;
+        got_candidates = collect_candidate_files_from_cmd(argv, root_path, &files, &fcount, 4096);
+    }
+    if (!got_candidates) {
+        fcount = mcode_project_list_files(root_path, is_git_repo, &files, 4096);
+    }
+
+    mcode_replace_result res;
+    memset(&res, 0, sizeof res);
+    size_t qlen = strlen(query);
+    size_t rlen = strlen(replacement);
+    int rflags = CUI_REGEX_MULTILINE | (case_sensitive ? 0 : CUI_REGEX_ICASE);
+
+    for (int i = 0; i < fcount; ++i) {
+        if (!mcode_path_matches_globs(files[i], inc, exc)) continue;
+        char *buf = NULL;
+        size_t cap = 0;
+        bool is_bin = false, trunc = false;
+        int64_t fsz = 0;
+        if (!mcode_file_read_preview_ex(root_path, files[i], MCODE_FS_DEFAULT_MAX_BYTES,
+                                        &buf, &cap, &is_bin, &trunc, &fsz)) {
+            res.files_skipped++;
+            continue;
+        }
+        if (is_bin || trunc || !buf) {
+            free(buf);
+            res.files_skipped++;
+            continue;
+        }
+
+        size_t blen = strlen(buf);
+        mcode_str out_buf;
+        mcode_str_init(&out_buf);
+        int file_repls = 0;
+        bool ok = true;
+
+        if (!use_regex) {
+            const char *cur = buf;
+            const char *end = buf + blen;
+            while (cur < end) {
+                const char *m = find_substr_mode(cur, query, case_sensitive);
+                if (!m) break;
+                if (m > cur) mcode_str_append(&out_buf, cur, (size_t)(m - cur));
+                if (rlen > 0) mcode_str_append(&out_buf, replacement, rlen);
+                cur = m + qlen;
+                file_repls++;
+            }
+            if (file_repls > 0 && cur < end) {
+                mcode_str_append(&out_buf, cur, (size_t)(end - cur));
+            }
+        } else {
+            int pos = 0;
+            int ilen = (int)blen;
+            while (pos <= ilen) {
+                cui_regex_match rm;
+                const char *rerr = NULL;
+                int r = cui_regex_search(query, rflags, buf, ilen, pos, &rm, &rerr);
+                if (r < 0) {
+                    if (err && err_cap) {
+                        snprintf(err, err_cap, "Regex failed in %s: %s",
+                                 files[i], (rerr && rerr[0]) ? rerr : "error");
+                    }
+                    ok = false;
+                    break;
+                }
+                if (r == 0) break;
+                if (rm.start > pos) mcode_str_append(&out_buf, buf + pos, (size_t)(rm.start - pos));
+                append_regex_replacement(&out_buf, replacement, buf, &rm);
+                file_repls++;
+                if (rm.end == rm.start) {
+                    if (rm.end < ilen) {
+                        mcode_str_append(&out_buf, buf + rm.end, 1);
+                        pos = rm.end + 1;
+                    } else {
+                        pos = ilen + 1;
+                    }
+                } else {
+                    pos = rm.end;
+                }
+            }
+            if (ok && file_repls > 0 && pos < ilen) {
+                mcode_str_append(&out_buf, buf + pos, (size_t)(ilen - pos));
+            }
+        }
+
+        free(buf);
+        if (!ok) {
+            mcode_str_free(&out_buf);
+            free(files);
+            if (out_res) *out_res = res;
+            return false;
+        }
+        if (file_repls > 0) {
+            if (!mcode_file_write(root_path, files[i], out_buf.data ? out_buf.data : "",
+                                  out_buf.len, err, err_cap)) {
+                mcode_str_free(&out_buf);
+                free(files);
+                if (out_res) *out_res = res;
+                return false;
+            }
+            res.files_changed++;
+            res.replacements += file_repls;
+        }
+        mcode_str_free(&out_buf);
+    }
+
+    free(files);
+    if (out_res) *out_res = res;
+    return true;
 }

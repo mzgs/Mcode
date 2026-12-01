@@ -1,13 +1,18 @@
 #import <Cocoa/Cocoa.h>
+#import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include "app_config.h"
+#include "fs_watch_filter.h"
 #include "platform.h"
+#include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int app_system_dark(void) {
@@ -1231,4 +1236,149 @@ bool app_updater_install_release(const char *repo, const char *tag,
         [fm removeItemAtPath:tmpDir error:nil];
         return ok;
     }
+}
+
+struct app_fs_watch {
+    FSEventStreamRef stream;
+    void *queue_ref;
+    app_fs_watch_cb on_change;
+    void *user;
+    char root[PATH_MAX];
+    size_t root_len;
+    atomic_bool stopped;
+};
+
+static void macos_fsevents_cb(ConstFSEventStreamRef stream_ref,
+                              void *client_info,
+                              size_t num_events,
+                              void *event_paths,
+                              const FSEventStreamEventFlags event_flags[],
+                              const FSEventStreamEventId event_ids[]) {
+    (void)stream_ref;
+    (void)event_ids;
+    app_fs_watch *w = (app_fs_watch *)client_info;
+    if (!w || atomic_load(&w->stopped) || !w->on_change) return;
+
+    char **paths = (char **)event_paths;
+    bool relevant = false;
+    for (size_t i = 0; i < num_events; ++i) {
+        FSEventStreamEventFlags fl = event_flags[i];
+        if (fl & (kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)) {
+            relevant = true;
+            break;
+        }
+        const char *p = (paths && paths[i]) ? paths[i] : "";
+        const char *rel = p;
+        if (w->root_len > 0 && strncmp(p, w->root, w->root_len) == 0 &&
+            (p[w->root_len] == '/' || p[w->root_len] == '\0')) {
+            rel = p + w->root_len;
+            if (*rel == '/') ++rel;
+        }
+        if (app_fs_watch_path_is_relevant(rel)) {
+            relevant = true;
+            break;
+        }
+    }
+    if (relevant && !atomic_load(&w->stopped)) {
+        w->on_change(w->user);
+    }
+}
+
+app_fs_watch *app_fs_watch_start(const char *root_path, app_fs_watch_cb on_change, void *user) {
+    if (!root_path || !root_path[0] || !on_change) return NULL;
+    struct stat st;
+    if (stat(root_path, &st) != 0 || !S_ISDIR(st.st_mode)) return NULL;
+
+    app_fs_watch *w = calloc(1, sizeof *w);
+    if (!w) return NULL;
+    if (!realpath(root_path, w->root)) {
+        snprintf(w->root, sizeof w->root, "%s", root_path);
+    }
+    w->root_len = strlen(w->root);
+    while (w->root_len > 1 && w->root[w->root_len - 1] == '/') {
+        w->root[--w->root_len] = '\0';
+    }
+    w->on_change = on_change;
+    w->user = user;
+    atomic_init(&w->stopped, false);
+
+    CFStringRef cf_path = CFStringCreateWithCString(kCFAllocatorDefault, w->root, kCFStringEncodingUTF8);
+    if (!cf_path) {
+        free(w);
+        return NULL;
+    }
+    CFArrayRef paths_arr = CFArrayCreate(kCFAllocatorDefault, (const void **)&cf_path, 1,
+                                         &kCFTypeArrayCallBacks);
+    CFRelease(cf_path);
+    if (!paths_arr) {
+        free(w);
+        return NULL;
+    }
+
+    FSEventStreamContext ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.info = w;
+    FSEventStreamRef stream = FSEventStreamCreate(
+        kCFAllocatorDefault, macos_fsevents_cb, &ctx, paths_arr,
+        kFSEventStreamEventIdSinceNow, 0.12,
+        kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+    CFRelease(paths_arr);
+    if (!stream) {
+        free(w);
+        return NULL;
+    }
+
+    dispatch_queue_t q = dispatch_queue_create("com.mcode.fswatch", DISPATCH_QUEUE_SERIAL);
+    if (!q) {
+        FSEventStreamRelease(stream);
+        free(w);
+        return NULL;
+    }
+    w->stream = stream;
+    w->queue_ref = (__bridge_retained void *)q;
+    FSEventStreamSetDispatchQueue(stream, q);
+    if (!FSEventStreamStart(stream)) {
+        FSEventStreamInvalidate(stream);
+        FSEventStreamRelease(stream);
+        dispatch_queue_t dq = (__bridge_transfer dispatch_queue_t)w->queue_ref;
+        (void)dq;
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+void app_fs_watch_stop(app_fs_watch *watch) {
+    if (!watch) return;
+    atomic_store(&watch->stopped, true);
+    if (watch->stream) {
+        FSEventStreamStop(watch->stream);
+        FSEventStreamInvalidate(watch->stream);
+        FSEventStreamRelease(watch->stream);
+        watch->stream = NULL;
+    }
+    if (watch->queue_ref) {
+        dispatch_queue_t q = (__bridge_transfer dispatch_queue_t)watch->queue_ref;
+        watch->queue_ref = NULL;
+        dispatch_sync(q, ^{});
+    }
+    free(watch);
+}
+
+bool app_window_wake_event_loop(void *native_window, const char *backend) {
+    (void)native_window;
+    if (!backend || strcmp(backend, "cocoa") != 0 || !NSApp) return false;
+    @autoreleasepool {
+        NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                         location:NSZeroPoint
+                                    modifierFlags:0
+                                        timestamp:0
+                                     windowNumber:0
+                                          context:nil
+                                          subtype:0
+                                            data1:0
+                                            data2:0];
+        if (ev) [NSApp postEvent:ev atStart:NO];
+    }
+    return true;
 }

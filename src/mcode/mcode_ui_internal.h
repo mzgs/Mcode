@@ -55,6 +55,7 @@ void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
 bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
 bool mcode_ui_save_inspector_tab_ex(mcode_app *app, cui_ctx *ui, int tab_idx, bool force);
 void mcode_ui_reload_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
+void mcode_ui_load_full_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
 void mcode_ui_sync_open_file_tabs(mcode_app *app, const char *workdir_filter);
 bool mcode_ui_request_close_tab(mcode_app *app, int tab_idx);
 void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first);

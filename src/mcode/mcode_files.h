@@ -65,8 +65,18 @@ bool mcode_mkdir_p(const char *path);
 bool mcode_file_stat(const char *root_path, const char *rel_path,
                      int64_t *out_size, int64_t *out_mtime_sec, int64_t *out_mtime_nsec);
 
-/* Read a project file for preview/viewing (capped at max_bytes, default 512KB).
+enum {
+    MCODE_FS_DEFAULT_MAX_BYTES = 4 * 1024 * 1024,  /* 4 MB opened editable by default */
+    MCODE_FS_FULL_MAX_BYTES    = 64 * 1024 * 1024, /* 64 MB max on explicit "Load Full File" */
+};
+
+/* Read a project file for viewing/editing (capped at max_bytes; 0 = MCODE_FS_DEFAULT_MAX_BYTES).
  * Caller owns *out_buf (freed with free()). *out_cap receives allocated buffer size (>= len + 1). */
+bool mcode_file_read_preview_ex(const char *root_path, const char *rel_path,
+                                size_t max_bytes,
+                                char **out_buf, size_t *out_cap,
+                                bool *out_is_binary, bool *out_truncated,
+                                int64_t *out_file_size);
 bool mcode_file_read_preview(const char *root_path, const char *rel_path,
                              char **out_buf, size_t *out_cap,
                              bool *out_is_binary, bool *out_truncated,
@@ -99,9 +109,39 @@ typedef struct {
     char snippet[256];
 } mcode_search_hit;
 
-/* Search text across project files (uses rg -> git grep -> C fallback). */
+typedef struct {
+    bool case_sensitive;
+    bool use_regex;
+    const char *include_glob; /* Optional comma-separated include globs (leading '!' excludes) */
+    const char *exclude_glob; /* Optional comma-separated exclude globs */
+} mcode_search_opts;
+
+typedef struct {
+    int files_changed;
+    int replacements;
+    int files_skipped;
+} mcode_replace_result;
+
+/* Match a relative path against a single glob pattern (*, **, ?), or comma-separated include/exclude lists. */
+bool mcode_glob_match(const char *pattern, const char *rel_path);
+bool mcode_path_matches_globs(const char *rel_path, const char *include_glob, const char *exclude_glob);
+
+/* Search text across project files (uses rg -> git grep -> C fallback).
+ * Returns hit count (>= 0), or -1 on invalid regex (writing message to `err`). */
+int mcode_project_search_text_ex(const char *root_path, bool is_git_repo,
+                                 const char *query, const mcode_search_opts *opts,
+                                 mcode_search_hit *out, int max_hits,
+                                 char *err, size_t err_cap);
 int mcode_project_search_text(const char *root_path, bool is_git_repo,
                               const char *query, bool case_sensitive,
                               mcode_search_hit *out, int max_hits);
+
+/* Search and replace across matching project files (atomic writes, skips binaries and files > 4 MB).
+ * In regex mode, supports $$, $0 / $&, and $1..$9 capture group substitutions. */
+bool mcode_project_replace_text(const char *root_path, bool is_git_repo,
+                                const char *query, const char *replacement,
+                                const mcode_search_opts *opts,
+                                mcode_replace_result *out_res,
+                                char *err, size_t err_cap);
 
 #endif

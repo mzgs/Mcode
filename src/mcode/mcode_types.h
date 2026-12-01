@@ -150,6 +150,8 @@ typedef struct {
 
     /* Optional Git tree hash captured before this turn for file checkpoint/rewind */
     char checkpoint_tree[64];
+    /* Optional provider-assigned turn ID (e.g. Codex turn/started id for native fork/revert) */
+    char provider_turn_id[128];
 } mcode_turn;
 
 enum {
@@ -312,6 +314,9 @@ typedef struct {
     bool is_worktree;
     char worktree_base[MCODE_PATH_MAX];
     char session_id[MCODE_SESSION_MAX];
+    bool session_fork_pending;      /* Next turn natively forks session_id (Claude --fork-session / Codex thread/fork) */
+    char fork_last_turn_id[128];    /* Optional Codex inclusive lastTurnId for partial thread/fork */
+    char revert_before_turn_id[128];/* Optional Codex beforeTurnId for native thread/revert before next turn */
     mcode_thread_state state;
     int64_t created_at;
     int64_t updated_at;
@@ -381,6 +386,8 @@ int64_t mcode_now_epoch(void);
 void mcode_gen_id(char *out, size_t cap, const char *prefix);
 /* Copy a filesystem path and strip redundant trailing slashes. */
 void mcode_normalize_path(char *out, size_t cap, const char *path);
+/* Resolve user's home directory (HOME, with USERPROFILE fallback on Windows). */
+const char *mcode_home_dir(void);
 
 /* Helper constructors / destructors for turns and blocks. */
 mcode_turn *mcode_thread_add_turn(mcode_thread *thread, const char *prompt);

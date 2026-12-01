@@ -3,6 +3,7 @@
 #endif
 
 #include "app_config.h"
+#include "fs_watch_filter.h"
 #include "platform.h"
 #include <cui/cui_app.h>
 #include <ctype.h>
@@ -12,7 +13,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +26,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/inotify.h>
+#endif
 
 #if defined(__has_include)
 #if __has_include(<X11/Xlib.h>) && __has_include(<X11/Xatom.h>) && __has_include(<X11/Xutil.h>)
@@ -465,7 +471,8 @@ static bool g_keep_awake_active = false;
 static pid_t g_inhibit_pid = -1;
 static int g_inhibit_fd = -1;
 
-/* shortcut: uses systemd-inhibit via stdin pipe; upgrade to D-Bus portal Inhibit for non-systemd Linux. */
+/* shortcut: uses systemd-inhibit/elogind-inhibit/gnome-session-inhibit via stdin pipe;
+ * upgrade to D-Bus portal Inhibit when libdbus/portal bindings are added. */
 void app_platform_set_keep_awake(bool active, const char *reason) {
     if (active == g_keep_awake_active) return;
     if (!active) {
@@ -498,16 +505,26 @@ void app_platform_set_keep_awake(bool active, const char *reason) {
     }
 
     int pipefd[2] = { -1, -1 };
+    int errfd[2] = { -1, -1 };
     if (pipe(pipefd) != 0) return;
+    if (pipe(errfd) != 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return;
+    }
     (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(errfd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(errfd[1], F_SETFD, FD_CLOEXEC);
 
-    char why_arg[160];
-    snprintf(why_arg, sizeof why_arg, "--why=%s",
+    char clean_reason[144];
+    snprintf(clean_reason, sizeof clean_reason, "%s",
              (reason && reason[0]) ? reason : "Agent running");
-    for (char *p = why_arg; *p; ++p) {
+    for (char *p = clean_reason; *p; ++p) {
         if (*p == '\r' || *p == '\n') *p = ' ';
     }
+    char why_arg[160];
+    snprintf(why_arg, sizeof why_arg, "--why=%s", clean_reason);
 
     long limit = sysconf(_SC_OPEN_MAX);
     int max_fd = limit < STDERR_FILENO + 1 ? 256 : (limit > 4096 ? 4096 : (int)limit);
@@ -516,10 +533,13 @@ void app_platform_set_keep_awake(bool active, const char *reason) {
     if (pid < 0) {
         close(pipefd[0]);
         close(pipefd[1]);
+        close(errfd[0]);
+        close(errfd[1]);
         return;
     }
     if (pid == 0) {
         close(pipefd[1]);
+        close(errfd[0]);
         if (pipefd[0] != STDIN_FILENO) {
             (void)dup2(pipefd[0], STDIN_FILENO);
             close(pipefd[0]);
@@ -533,17 +553,45 @@ void app_platform_set_keep_awake(bool active, const char *reason) {
             if (devnull > STDERR_FILENO) close(devnull);
         }
         for (int fd = STDERR_FILENO + 1; fd < max_fd; ++fd) {
-            close(fd);
+            if (fd != errfd[1]) close(fd);
         }
-        char *argv[] = {
+        char *argv_systemd[] = {
             "systemd-inhibit", "--what=idle:sleep", "--who=" APP_NAME,
             why_arg, "--mode=block", "cat", NULL
         };
-        execvp(argv[0], argv);
+        char *argv_elogind[] = {
+            "elogind-inhibit", "--what=idle:sleep", "--who=" APP_NAME,
+            why_arg, "--mode=block", "cat", NULL
+        };
+        char *argv_gnome[] = {
+            "gnome-session-inhibit", "--inhibit", "idle:suspend",
+            "--reason", clean_reason, "cat", NULL
+        };
+        execvp(argv_systemd[0], argv_systemd);
+        execvp(argv_elogind[0], argv_elogind);
+        execvp(argv_gnome[0], argv_gnome);
+        int e = errno ? errno : ENOENT;
+        (void)write(errfd[1], &e, sizeof e);
+        close(errfd[1]);
         _exit(127);
     }
 
     close(pipefd[0]);
+    close(errfd[1]);
+    int child_err = 0;
+    ssize_t nread = 0;
+    do {
+        nread = read(errfd[0], &child_err, sizeof child_err);
+    } while (nread < 0 && errno == EINTR);
+    close(errfd[0]);
+
+    if (nread > 0) {
+        close(pipefd[1]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return;
+    }
+
     g_inhibit_fd = pipefd[1];
     g_inhibit_pid = pid;
     g_keep_awake_active = true;
@@ -1382,3 +1430,232 @@ bool app_reveal_in_file_manager(const char *path) {
     }
     return cui_app_open_url("/");
 }
+
+bool app_window_wake_event_loop(void *native_window, const char *backend) {
+    (void)native_window;
+    (void)backend;
+    return false;
+}
+
+#ifdef __linux__
+enum {
+    LINUX_FS_WATCH_MAX_DIRS = 2048,
+};
+
+typedef struct {
+    int wd;
+    char rel[512];
+} linux_wd_entry;
+
+struct app_fs_watch {
+    int ifd;
+    int stop_pipe[2];
+    pthread_t thread;
+    app_fs_watch_cb on_change;
+    void *user;
+    char root[PATH_MAX];
+    linux_wd_entry *entries;
+    int count;
+    int cap;
+    atomic_bool stopped;
+};
+
+static const uint32_t k_inotify_mask =
+    IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO |
+    IN_CREATE | IN_DELETE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+
+static bool linux_watch_dir_wanted(const char *rel) {
+    if (!rel || !rel[0]) return true;
+    if (strcmp(rel, ".git") == 0 || strcmp(rel, ".git/refs") == 0 ||
+        strncmp(rel, ".git/refs/", 10) == 0 || strcmp(rel, ".git/worktrees") == 0 ||
+        strncmp(rel, ".git/worktrees/", 15) == 0) {
+        return true;
+    }
+    if (strncmp(rel, ".git/", 5) == 0) return false;
+    return app_fs_watch_path_is_relevant(rel);
+}
+
+static void linux_watch_add_dir(app_fs_watch *w, const char *rel, int depth) {
+    if (!w || depth > 10 || w->count >= LINUX_FS_WATCH_MAX_DIRS) return;
+    if (!linux_watch_dir_wanted(rel)) return;
+
+    char full[PATH_MAX + 520];
+    if (rel && rel[0]) snprintf(full, sizeof full, "%s/%s", w->root, rel);
+    else snprintf(full, sizeof full, "%s", w->root);
+
+    int wd = inotify_add_watch(w->ifd, full, k_inotify_mask);
+    if (wd < 0) return;
+
+    bool found = false;
+    for (int i = 0; i < w->count; ++i) {
+        if (w->entries[i].wd == wd) {
+            snprintf(w->entries[i].rel, sizeof w->entries[i].rel, "%s", rel ? rel : "");
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        if (w->count >= w->cap) {
+            int ncap = w->cap ? w->cap * 2 : 64;
+            if (ncap > LINUX_FS_WATCH_MAX_DIRS) ncap = LINUX_FS_WATCH_MAX_DIRS;
+            linux_wd_entry *grown = realloc(w->entries, (size_t)ncap * sizeof *grown);
+            if (!grown) return;
+            w->entries = grown;
+            w->cap = ncap;
+        }
+        w->entries[w->count].wd = wd;
+        snprintf(w->entries[w->count].rel, sizeof w->entries[w->count].rel, "%s", rel ? rel : "");
+        w->count++;
+    }
+
+    DIR *d = opendir(full);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && w->count < LINUX_FS_WATCH_MAX_DIRS) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char child_rel[512];
+        int rn = (rel && rel[0])
+            ? snprintf(child_rel, sizeof child_rel, "%s/%s", rel, de->d_name)
+            : snprintf(child_rel, sizeof child_rel, "%s", de->d_name);
+        if (rn <= 0 || (size_t)rn >= sizeof child_rel) continue;
+        if (!linux_watch_dir_wanted(child_rel)) continue;
+        char child_full[PATH_MAX + 520];
+        snprintf(child_full, sizeof child_full, "%s/%s", w->root, child_rel);
+        struct stat st;
+        if (lstat(child_full, &st) == 0 && S_ISDIR(st.st_mode)) {
+            linux_watch_add_dir(w, child_rel, depth + 1);
+        }
+    }
+    closedir(d);
+}
+
+static const char *linux_watch_rel_for_wd(const app_fs_watch *w, int wd) {
+    for (int i = 0; i < w->count; ++i) {
+        if (w->entries[i].wd == wd) return w->entries[i].rel;
+    }
+    return NULL;
+}
+
+static void *linux_fs_watch_thread(void *arg) {
+    app_fs_watch *w = (app_fs_watch *)arg;
+    char buf[16384] __attribute__((aligned(__alignof__(struct inotify_event))));
+
+    while (!atomic_load(&w->stopped)) {
+        struct pollfd fds[2] = {
+            { .fd = w->ifd, .events = POLLIN },
+            { .fd = w->stop_pipe[0], .events = POLLIN },
+        };
+        int pr = poll(fds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) break;
+        if (!(fds[0].revents & POLLIN)) continue;
+
+        bool relevant = false;
+        for (;;) {
+            ssize_t len = read(w->ifd, buf, sizeof buf);
+            if (len <= 0) {
+                if (len < 0 && errno == EINTR) continue;
+                break;
+            }
+            const char *ptr = buf;
+            while (ptr < buf + len) {
+                const struct inotify_event *ev = (const struct inotify_event *)ptr;
+                if (ev->mask & IN_Q_OVERFLOW) {
+                    relevant = true;
+                } else {
+                    const char *dir_rel = linux_watch_rel_for_wd(w, ev->wd);
+                    char full_rel[768];
+                    if (dir_rel && dir_rel[0] && ev->len > 0 && ev->name[0]) {
+                        snprintf(full_rel, sizeof full_rel, "%s/%s", dir_rel, ev->name);
+                    } else if (ev->len > 0 && ev->name[0]) {
+                        snprintf(full_rel, sizeof full_rel, "%s", ev->name);
+                    } else {
+                        snprintf(full_rel, sizeof full_rel, "%s", dir_rel ? dir_rel : "");
+                    }
+                    if ((ev->mask & (IN_CREATE | IN_MOVED_TO)) && (ev->mask & IN_ISDIR) &&
+                        full_rel[0]) {
+                        linux_watch_add_dir(w, full_rel, 1);
+                    }
+                    if (app_fs_watch_path_is_relevant(full_rel)) {
+                        relevant = true;
+                    }
+                }
+                ptr += sizeof(struct inotify_event) + ev->len;
+            }
+        }
+        if (relevant && !atomic_load(&w->stopped) && w->on_change) {
+            w->on_change(w->user);
+        }
+    }
+    return NULL;
+}
+
+app_fs_watch *app_fs_watch_start(const char *root_path, app_fs_watch_cb on_change, void *user) {
+    if (!root_path || !root_path[0] || !on_change) return NULL;
+    struct stat st;
+    if (stat(root_path, &st) != 0 || !S_ISDIR(st.st_mode)) return NULL;
+
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd < 0) return NULL;
+    int sp[2] = { -1, -1 };
+    if (pipe(sp) != 0) {
+        close(ifd);
+        return NULL;
+    }
+    (void)fcntl(sp[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(sp[1], F_SETFD, FD_CLOEXEC);
+
+    app_fs_watch *w = calloc(1, sizeof *w);
+    if (!w) {
+        close(ifd);
+        close(sp[0]);
+        close(sp[1]);
+        return NULL;
+    }
+    w->ifd = ifd;
+    w->stop_pipe[0] = sp[0];
+    w->stop_pipe[1] = sp[1];
+    w->on_change = on_change;
+    w->user = user;
+    atomic_init(&w->stopped, false);
+    if (!realpath(root_path, w->root)) {
+        snprintf(w->root, sizeof w->root, "%s", root_path);
+    }
+    size_t rlen = strlen(w->root);
+    while (rlen > 1 && w->root[rlen - 1] == '/') w->root[--rlen] = '\0';
+
+    linux_watch_add_dir(w, "", 0);
+    if (w->count == 0 || pthread_create(&w->thread, NULL, linux_fs_watch_thread, w) != 0) {
+        free(w->entries);
+        close(w->ifd);
+        close(w->stop_pipe[0]);
+        close(w->stop_pipe[1]);
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+void app_fs_watch_stop(app_fs_watch *watch) {
+    if (!watch) return;
+    atomic_store(&watch->stopped, true);
+    char b = 1;
+    ssize_t wr = write(watch->stop_pipe[1], &b, 1);
+    (void)wr;
+    pthread_join(watch->thread, NULL);
+    free(watch->entries);
+    close(watch->ifd);
+    close(watch->stop_pipe[0]);
+    close(watch->stop_pipe[1]);
+    free(watch);
+}
+#else
+app_fs_watch *app_fs_watch_start(const char *root_path, app_fs_watch_cb on_change, void *user) {
+    (void)root_path; (void)on_change; (void)user;
+    return NULL;
+}
+void app_fs_watch_stop(app_fs_watch *watch) { (void)watch; }
+#endif

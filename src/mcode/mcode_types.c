@@ -199,6 +199,16 @@ void mcode_normalize_path(char *out, size_t cap, const char *path) {
     }
 }
 
+const char *mcode_home_dir(void) {
+    const char *home = getenv("HOME");
+    if (home && home[0]) return home;
+#ifdef _WIN32
+    home = getenv("USERPROFILE");
+    if (home && home[0]) return home;
+#endif
+    return NULL;
+}
+
 mcode_turn *mcode_thread_add_turn(mcode_thread *thread, const char *prompt) {
     if (!thread) return NULL;
     if (thread->turn_count >= thread->turn_cap) {

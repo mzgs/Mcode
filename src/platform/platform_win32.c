@@ -4,6 +4,7 @@
 #endif
 
 #include "app_config.h"
+#include "fs_watch_filter.h"
 #include "platform.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -1080,4 +1081,151 @@ bool app_updater_install_release(const char *repo, const char *tag,
 
     if (!ok) win32_remove_tree_w(work_dir, 0);
     return ok;
+}
+
+struct app_fs_watch {
+    HANDLE dir_handle;
+    HANDLE stop_event;
+    HANDLE thread;
+    app_fs_watch_cb on_change;
+    void *user;
+    volatile LONG stopped;
+};
+
+static DWORD WINAPI win32_fs_watch_thread(LPVOID arg) {
+    app_fs_watch *w = (app_fs_watch *)arg;
+    HANDLE io_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!io_ev) return 0;
+
+    DWORD *buf = (DWORD *)malloc(65536);
+    if (!buf) {
+        CloseHandle(io_ev);
+        return 0;
+    }
+
+    const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME |
+                         FILE_NOTIFY_CHANGE_DIR_NAME |
+                         FILE_NOTIFY_CHANGE_LAST_WRITE |
+                         FILE_NOTIFY_CHANGE_SIZE;
+
+    while (!InterlockedCompareExchange(&w->stopped, 0, 0)) {
+        ResetEvent(io_ev);
+        OVERLAPPED ov;
+        ZeroMemory(&ov, sizeof ov);
+        ov.hEvent = io_ev;
+
+        BOOL started = ReadDirectoryChangesW(
+            w->dir_handle, buf, 65536, TRUE, filter, NULL, &ov, NULL);
+        if (!started) break;
+
+        HANDLE waits[2] = { io_ev, w->stop_event };
+        DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        if (wr != WAIT_OBJECT_0) {
+            CancelIoEx(w->dir_handle, &ov);
+            DWORD dummy = 0;
+            (void)GetOverlappedResult(w->dir_handle, &ov, &dummy, TRUE);
+            break;
+        }
+
+        DWORD bytes = 0;
+        if (!GetOverlappedResult(w->dir_handle, &ov, &bytes, FALSE)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_OPERATION_ABORTED) break;
+            if (err == ERROR_NOTIFY_ENUM_DIR && !InterlockedCompareExchange(&w->stopped, 0, 0) && w->on_change) {
+                w->on_change(w->user);
+            }
+            continue;
+        }
+
+        if (InterlockedCompareExchange(&w->stopped, 0, 0)) break;
+
+        bool relevant = (bytes == 0);
+        if (bytes > 0) {
+            const BYTE *ptr = (const BYTE *)buf;
+            for (;;) {
+                const FILE_NOTIFY_INFORMATION *fni = (const FILE_NOTIFY_INFORMATION *)ptr;
+                int wchars = (int)(fni->FileNameLength / sizeof(WCHAR));
+                char rel[1024];
+                int u8 = WideCharToMultiByte(CP_UTF8, 0, fni->FileName, wchars,
+                                             rel, (int)sizeof rel - 1, NULL, NULL);
+                if (u8 > 0) {
+                    rel[u8] = '\0';
+                    if (app_fs_watch_path_is_relevant(rel)) {
+                        relevant = true;
+                        break;
+                    }
+                }
+                if (fni->NextEntryOffset == 0) break;
+                if ((size_t)(ptr - (const BYTE *)buf) + fni->NextEntryOffset >= bytes) break;
+                ptr += fni->NextEntryOffset;
+            }
+        }
+        if (relevant && !InterlockedCompareExchange(&w->stopped, 0, 0) && w->on_change) {
+            w->on_change(w->user);
+        }
+    }
+
+    free(buf);
+    CloseHandle(io_ev);
+    return 0;
+}
+
+app_fs_watch *app_fs_watch_start(const char *root_path, app_fs_watch_cb on_change, void *user) {
+    if (!root_path || !root_path[0] || !on_change) return NULL;
+    wchar_t wroot[4096];
+    if (MultiByteToWideChar(CP_UTF8, 0, root_path, -1, wroot, 4096) <= 0) return NULL;
+
+    HANDLE dir = CreateFileW(
+        wroot, FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    if (dir == INVALID_HANDLE_VALUE) return NULL;
+
+    app_fs_watch *w = (app_fs_watch *)calloc(1, sizeof *w);
+    if (!w) {
+        CloseHandle(dir);
+        return NULL;
+    }
+    w->dir_handle = dir;
+    w->on_change = on_change;
+    w->user = user;
+    w->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!w->stop_event) {
+        CloseHandle(dir);
+        free(w);
+        return NULL;
+    }
+    w->thread = CreateThread(NULL, 0, win32_fs_watch_thread, w, 0, NULL);
+    if (!w->thread) {
+        CloseHandle(w->stop_event);
+        CloseHandle(dir);
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+void app_fs_watch_stop(app_fs_watch *watch) {
+    if (!watch) return;
+    InterlockedExchange(&watch->stopped, 1);
+    if (watch->stop_event) SetEvent(watch->stop_event);
+    if (watch->dir_handle && watch->dir_handle != INVALID_HANDLE_VALUE) {
+        CancelIoEx(watch->dir_handle, NULL);
+    }
+    if (watch->thread) {
+        WaitForSingleObject(watch->thread, INFINITE);
+        CloseHandle(watch->thread);
+    }
+    if (watch->stop_event) CloseHandle(watch->stop_event);
+    if (watch->dir_handle && watch->dir_handle != INVALID_HANDLE_VALUE) {
+        CloseHandle(watch->dir_handle);
+    }
+    free(watch);
+}
+
+bool app_window_wake_event_loop(void *native_window, const char *backend) {
+    if (!native_window || !backend || strcmp(backend, "win32") != 0) return false;
+    PostMessageW((HWND)native_window, WM_NULL, 0, 0);
+    return true;
 }

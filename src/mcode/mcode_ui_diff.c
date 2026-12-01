@@ -3101,10 +3101,31 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                 if (cur && !cur->is_binary) {
                     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 8, .gap = 6) {
                         if (cur->truncated) {
-                            char sz_buf[32], msg[160];
+                            char sz_buf[32], msg[192];
                             mcode_ui_format_file_size(cur->file_size, sz_buf, sizeof sz_buf);
-                            snprintf(msg, sizeof msg, "Showing first 512 KB of %s (read-only).", sz_buf);
-                            cui_alert(ui, msg, .tone = CUI_TONE_INFO);
+                            bool can_load_full = (cur->file_size <= (int64_t)MCODE_FS_FULL_MAX_BYTES);
+                            if (can_load_full) {
+                                snprintf(msg, sizeof msg, "Showing first 4 MB of %s (read-only).", sz_buf);
+                            } else {
+                                snprintf(msg, sizeof msg,
+                                         "Showing first 4 MB of %s (read-only; exceeds 64 MB editor limit).",
+                                         sz_buf);
+                            }
+                            bool do_load_full = false;
+                            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                                cui_box(ui, .width = CUI_FILL) {
+                                    cui_alert(ui, msg, .tone = CUI_TONE_INFO);
+                                }
+                                if (can_load_full &&
+                                    cui_button(ui, "Load Full File",
+                                               .variant = CUI_BUTTON_SECONDARY,
+                                               .size = CUI_SIZE_SM)) {
+                                    do_load_full = true;
+                                }
+                            }
+                            if (do_load_full) {
+                                mcode_ui_load_full_inspector_tab(app, ui, app->active_tab);
+                            }
                         }
                         cui_code_editor_result er = draw_code_editor_pane(
                             app, ui, cur, "mcode-file-editor",
@@ -3112,10 +3133,14 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         if (er.changed && !cur->truncated) cur->dirty = true;
                         if (!cur->truncated && cur->text &&
                             ((size_t)er.length + 16384 >= cur->buf_cap || er.refused) &&
-                            cur->buf_cap < 4 * 1024 * 1024) {
+                            cur->buf_cap < (size_t)MCODE_FS_FULL_MAX_BYTES + 65536) {
                             size_t ncap = cur->buf_cap * 2;
-                            char *grown = realloc(cur->text, ncap);
-                            if (grown) { cur->text = grown; cur->buf_cap = ncap; }
+                            size_t max_cap = (size_t)MCODE_FS_FULL_MAX_BYTES + 65536;
+                            if (ncap > max_cap) ncap = max_cap;
+                            if (ncap > cur->buf_cap) {
+                                char *grown = realloc(cur->text, ncap);
+                                if (grown) { cur->text = grown; cur->buf_cap = ncap; }
+                            }
                         }
                     }
                 } else if (!cur) {

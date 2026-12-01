@@ -309,6 +309,68 @@ void mcode_ui_refresh_workspace_git(mcode_app *app) {
 
     mcode_file_tree_refresh(&app->file_tree, norm_root, is_git, app->git_files, app->git_file_count);
     mcode_ui_sync_open_file_tabs(app, norm_root);
+    app->last_fs_refresh_at = mcode_now_mono();
+}
+
+static void on_workspace_fs_change(void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app) return;
+    mcode_mutex_lock(&app->fs_watch_mu);
+    app->fs_watch_dirty_seq++;
+    app->fs_watch_last_event_mono = mcode_now_mono();
+    void *win = app->fs_watch_native_win;
+    const char *be = app->fs_watch_backend;
+    mcode_mutex_unlock(&app->fs_watch_mu);
+    if (be) {
+        (void)app_window_wake_event_loop(win, be);
+    }
+}
+
+static void sync_workspace_fs_watch(mcode_app *app) {
+    if (!app) return;
+    if (app->chrome && app->chrome->env_screenshot_mode) {
+        if (app->fs_watch) {
+            app_fs_watch_stop(app->fs_watch);
+            app->fs_watch = NULL;
+            app->fs_watch_root[0] = '\0';
+        }
+        return;
+    }
+
+    void *win = app->chrome ? app->chrome->native_window : NULL;
+    const char *be = app->chrome ? app->chrome->window_backend : NULL;
+    mcode_mutex_lock(&app->fs_watch_mu);
+    app->fs_watch_native_win = win;
+    app->fs_watch_backend = be;
+    mcode_mutex_unlock(&app->fs_watch_mu);
+    app->fs_watch_can_wake = (be != NULL && (strcmp(be, "cocoa") == 0 || strcmp(be, "win32") == 0));
+
+    const char *root = NULL;
+    bool is_git = false;
+    resolve_active_project_root(app, &root, &is_git);
+    char norm_root[MCODE_PATH_MAX] = "";
+    if (root && root[0]) mcode_normalize_path(norm_root, sizeof norm_root, root);
+
+    if (strcmp(norm_root, app->fs_watch_root) == 0 &&
+        ((norm_root[0] != '\0') == (app->fs_watch != NULL))) {
+        return;
+    }
+
+    if (app->fs_watch) {
+        app_fs_watch_stop(app->fs_watch);
+        app->fs_watch = NULL;
+    }
+    app->fs_watch_root[0] = '\0';
+    mcode_mutex_lock(&app->fs_watch_mu);
+    app->fs_watch_handled_seq = app->fs_watch_dirty_seq;
+    mcode_mutex_unlock(&app->fs_watch_mu);
+
+    if (norm_root[0]) {
+        app->fs_watch = app_fs_watch_start(norm_root, on_workspace_fs_change, app);
+        if (app->fs_watch) {
+            snprintf(app->fs_watch_root, sizeof app->fs_watch_root, "%s", norm_root);
+        }
+    }
 }
 
 bool mcode_ui_is_git_op_running(const mcode_app *app, const char *workdir) {
@@ -642,14 +704,14 @@ static tab_disk_state check_tab_disk_state(const mcode_inspector_tab *tab) {
     if (sz != tab->disk_size || msec != tab->disk_mtime_sec || mnsec != tab->disk_mtime_nsec) {
         return TAB_DISK_CHANGED;
     }
-    /* Guard against same-tick equal-length writes on coarse-mtime filesystems. */
-    if (tab->has_disk_hash && !tab->is_binary && !tab->truncated && sz <= 512 * 1024) {
+    /* Guard against same-tick equal-length writes on coarse-mtime filesystems (bounded at 1 MB). */
+    if (tab->has_disk_hash && !tab->is_binary && !tab->truncated && sz <= 1024 * 1024) {
         char *probe = NULL;
         size_t pcap = 0;
         bool pbin = false, ptrunc = false;
         int64_t psz = 0;
-        if (mcode_file_read_preview(tab->workdir, tab->rel_path, &probe, &pcap,
-                                    &pbin, &ptrunc, &psz)) {
+        if (mcode_file_read_preview_ex(tab->workdir, tab->rel_path, 1024 * 1024,
+                                       &probe, &pcap, &pbin, &ptrunc, &psz)) {
             uint64_t h = (!pbin && !ptrunc && probe) ? fnv1a_bytes(probe, strlen(probe)) : 0;
             free(probe);
             if (pbin || ptrunc || h != tab->disk_hash) return TAB_DISK_CHANGED;
@@ -658,17 +720,20 @@ static tab_disk_state check_tab_disk_state(const mcode_inspector_tab *tab) {
     return TAB_DISK_UNCHANGED;
 }
 
-static bool load_file_into_tab(mcode_inspector_tab *tab, const char *root_path, const char *rel_path) {
+static bool load_file_into_tab_ex(mcode_inspector_tab *tab, const char *root_path,
+                                  const char *rel_path, size_t max_bytes) {
     char *buf = NULL;
     size_t cap = 0;
     bool is_bin = false;
     bool trunc = false;
     int64_t fsz = 0;
-    if (!mcode_file_read_preview(root_path, rel_path, &buf, &cap, &is_bin, &trunc, &fsz)) {
+    if (!mcode_file_read_preview_ex(root_path, rel_path, max_bytes,
+                                    &buf, &cap, &is_bin, &trunc, &fsz)) {
         return false;
     }
     size_t text_len = (!is_bin && !trunc && buf) ? strlen(buf) : 0;
-    uint64_t content_hash = (!is_bin && !trunc && buf) ? fnv1a_bytes(buf, text_len) : 0;
+    bool do_hash = (!is_bin && !trunc && text_len <= 1024 * 1024);
+    uint64_t content_hash = (do_hash && buf) ? fnv1a_bytes(buf, text_len) : 0;
     /* Allocate generous editing headroom so cui_code_editor can insert text freely. */
     if (!is_bin && !trunc) {
         size_t edit_cap = text_len + 65536;
@@ -685,10 +750,11 @@ static bool load_file_into_tab(mcode_inspector_tab *tab, const char *root_path, 
     tab->dirty = false;
     tab->is_binary = is_bin;
     tab->truncated = trunc;
+    tab->full_loaded = (max_bytes > (size_t)MCODE_FS_DEFAULT_MAX_BYTES && !trunc);
     tab->file_size = fsz;
     tab->has_disk_stat = mcode_file_stat(root_path, rel_path, &tab->disk_size,
                                          &tab->disk_mtime_sec, &tab->disk_mtime_nsec);
-    tab->has_disk_hash = (!is_bin && !trunc);
+    tab->has_disk_hash = do_hash;
     tab->disk_hash = content_hash;
     tab->disk_changed = false;
     tab->disk_deleted = false;
@@ -703,6 +769,12 @@ static bool load_file_into_tab(mcode_inspector_tab *tab, const char *root_path, 
     const char *base = strrchr(rel_path, '/');
     snprintf(tab->title, sizeof tab->title, "%s", base ? base + 1 : rel_path);
     return true;
+}
+
+static bool load_file_into_tab(mcode_inspector_tab *tab, const char *root_path, const char *rel_path) {
+    size_t max_bytes = (tab && tab->full_loaded)
+        ? (size_t)MCODE_FS_FULL_MAX_BYTES : (size_t)MCODE_FS_DEFAULT_MAX_BYTES;
+    return load_file_into_tab_ex(tab, root_path, rel_path, max_bytes);
 }
 
 void mcode_ui_sync_open_file_tabs(mcode_app *app, const char *workdir_filter) {
@@ -871,6 +943,20 @@ void mcode_ui_reload_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) {
         mcode_ui_close_inspector_tab(app, tab_idx);
         if (ui) app_chrome_notify(app->chrome, ui, "File no longer exists.", CUI_TONE_WARNING);
     }
+}
+
+void mcode_ui_load_full_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) {
+    if (!app || tab_idx < 0 || tab_idx >= app->tab_count) return;
+    mcode_inspector_tab *tab = &app->tabs[tab_idx];
+    if (tab->kind != MCODE_TAB_FILE) return;
+    if (!load_file_into_tab_ex(tab, tab->workdir, tab->rel_path, MCODE_FS_FULL_MAX_BYTES)) {
+        if (ui) app_chrome_notify(app->chrome, ui, "Could not load full file.", CUI_TONE_DANGER);
+        return;
+    }
+    if (tab->truncated && ui) {
+        app_chrome_notify(app->chrome, ui, "File exceeds 64 MB editor limit (read-only).", CUI_TONE_WARNING);
+    }
+    if (ui) cui_request_redraw(ui);
 }
 
 static void nav_history_push(mcode_app *app, const char *thread_id) {
@@ -1421,8 +1507,9 @@ bool mcode_ui_start_clone(mcode_app *app, cui_ctx *ui, const char *url,
 
     /* Expand leading ~/ in parent_dir */
     char base[MCODE_PATH_MAX];
-    if (parent_dir[0] == '~' && (parent_dir[1] == '/' || parent_dir[1] == '\0')) {
-        const char *home = getenv("HOME");
+    if (parent_dir[0] == '~' &&
+        (parent_dir[1] == '/' || parent_dir[1] == '\\' || parent_dir[1] == '\0')) {
+        const char *home = mcode_home_dir();
         if (!home || !home[0]) {
             snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
                      "Could not resolve home directory.");
@@ -2000,7 +2087,9 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     app->staged_expanded = true;
     if (chrome) app->last_focus_generation = chrome->focus_generation;
     app->last_focus_refresh_at = mcode_now_mono();
+    app->last_fs_refresh_at = app->last_focus_refresh_at;
     mcode_mutex_init(&app->clone_mu);
+    mcode_mutex_init(&app->fs_watch_mu);
 
     char dir[MCODE_PATH_MAX] = "";
     if (chrome && app_settings_dir(dir, sizeof dir, chrome->cli.settings_path, true)) {
@@ -2022,7 +2111,9 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     app->detected_editor = mcode_editor_detect();
     mcode_cli_updates_init(&app->cli_updates);
     mcode_model_catalog_init(&app->models);
-    mcode_model_catalog_refresh(&app->models, &app->cli_status);
+    if (!(chrome && chrome->env_screenshot_mode)) {
+        mcode_model_catalog_refresh(&app->models, &app->cli_status);
+    }
     mcode_command_catalog_init(&app->commands);
     mcode_usage_tracker_init(&app->usage);
     app->usage_tab = 0;
@@ -2040,6 +2131,11 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
 
 void mcode_app_shutdown(mcode_app *app) {
     if (!app) return;
+    if (app->fs_watch) {
+        app_fs_watch_stop(app->fs_watch);
+        app->fs_watch = NULL;
+        app->fs_watch_root[0] = '\0';
+    }
     app_platform_set_keep_awake(false, NULL);
     if (app->chrome) {
         app_chrome_set_close_guard(app->chrome, NULL, NULL);
@@ -2133,6 +2229,7 @@ void mcode_app_shutdown(mcode_app *app) {
     app->git_files = NULL;
     app->git_file_count = 0;
     mcode_mutex_destroy(&app->clone_mu);
+    mcode_mutex_destroy(&app->fs_watch_mu);
 }
 
 void mcode_ui_cancel_commit_msg_gen(mcode_app *app) {
@@ -2588,7 +2685,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     } else if (running > 0 || clone_active || commit_gen_running || git_op_running ||
                term_visible_running || images_loading) {
         cui_request_wakeup(ui, 0.033f);
-    } else if (title_running > 0 || app->models.loading_agy ||
+    } else if (title_running > 0 || app->models.loading_agy || app->models.loading_claude ||
                mcode_command_catalog_is_loading(&app->commands) ||
                mcode_usage_tracker_is_loading(&app->usage) ||
                mcode_cli_updates_is_busy(&app->cli_updates)) {
@@ -2598,6 +2695,36 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     }
 
     double now = mcode_now_mono();
+
+    /* Live OS filesystem watcher: keep workspace git changes, file tree & open tabs fresh */
+    sync_workspace_fs_watch(app);
+    if (app->fs_watch) {
+        mcode_mutex_lock(&app->fs_watch_mu);
+        uint64_t dirty_seq = app->fs_watch_dirty_seq;
+        double last_ev = app->fs_watch_last_event_mono;
+        mcode_mutex_unlock(&app->fs_watch_mu);
+
+        if (dirty_seq != app->fs_watch_handled_seq) {
+            double since_ev = now - last_ev;
+            double since_ref = now - app->last_fs_refresh_at;
+            if (since_ev >= 0.25 && since_ref >= 0.6) {
+                app->fs_watch_handled_seq = dirty_seq;
+                app->last_fs_refresh_at = now;
+                mcode_ui_refresh_workspace_git(app);
+                mcode_ui_sync_open_file_tabs(app, NULL);
+                cui_request_redraw(ui);
+            } else {
+                double rem_ev = 0.25 - since_ev;
+                double rem_ref = 0.6 - since_ref;
+                double rem = rem_ev > rem_ref ? rem_ev : rem_ref;
+                if (rem < 0.05) rem = 0.05;
+                if (rem > 0.6) rem = 0.6;
+                cui_request_wakeup(ui, (float)rem);
+            }
+        } else if (!app->fs_watch_can_wake) {
+            cui_request_wakeup(ui, 0.75f);
+        }
+    }
 
     /* Refresh active project's Git changes & files when the window regains focus */
     if (app->chrome && app->chrome->focus_generation != app->last_focus_generation) {
@@ -2627,8 +2754,11 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
         mcode_agent_detect_clis(app_chrome_settings(app->chrome), &app->cli_status);
         app->detected_editor = mcode_editor_detect();
         app->cli_checked_at = now;
-        if (app->cli_status.available[APP_AGENT_AGY] &&
-            (!prev_clis.available[APP_AGENT_AGY] || !app->models.loaded_agy)) {
+        if (!(app->chrome && app->chrome->env_screenshot_mode) &&
+            ((app->cli_status.available[APP_AGENT_AGY] &&
+              (!prev_clis.available[APP_AGENT_AGY] || !app->models.loaded_agy)) ||
+             (app->cli_status.available[APP_AGENT_CLAUDE] &&
+              (!prev_clis.available[APP_AGENT_CLAUDE] || !app->models.loaded_claude)))) {
             mcode_model_catalog_refresh(&app->models, &app->cli_status);
             mcode_command_catalog_invalidate(&app->commands, APP_AGENT_COUNT);
         }
@@ -4225,6 +4355,9 @@ void mcode_ui_open_quick_open(mcode_app *app, cui_ctx *ui) {
 
 void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui) {
     if (!require_project_root(app, ui, NULL, NULL)) return;
+    app->project_search_err[0] = '\0';
+    app->project_search_status[0] = '\0';
+    app->project_search_confirm_replace = false;
     app->project_search_want_focus = true;
     app->project_search_open = true;
 }

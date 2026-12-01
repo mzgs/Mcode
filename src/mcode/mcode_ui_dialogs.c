@@ -1504,6 +1504,24 @@ static void draw_quick_open_dialog(mcode_app *app, cui_ctx *ui) {
     }
 }
 
+static void run_project_search_now(mcode_app *app, const char *root, bool is_git) {
+    if (!app || !root || !root[0] || !app->project_search_query[0]) return;
+    mcode_search_opts opts = {
+        .case_sensitive = app->project_search_case,
+        .use_regex = app->project_search_regex,
+        .include_glob = app->project_search_include,
+        .exclude_glob = app->project_search_exclude,
+    };
+    app->project_search_err[0] = '\0';
+    int n = mcode_project_search_text_ex(
+        root, is_git, app->project_search_query, &opts,
+        app->project_search_hits, MCODE_MAX_SEARCH_HITS,
+        app->project_search_err, sizeof app->project_search_err);
+    app->project_search_hit_count = n < 0 ? 0 : n;
+    snprintf(app->project_search_last_query, sizeof app->project_search_last_query,
+             "%s", app->project_search_query);
+}
+
 static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
     mcode_thread *sel = mcode_store_selected_thread(&app->store);
     mcode_project *proj = sel ? mcode_store_find_project(&app->store, sel->project_id) : NULL;
@@ -1514,42 +1532,158 @@ static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
     const char *root = (sel && sel->workdir[0]) ? sel->workdir : (proj ? proj->path : "");
     bool is_git = proj ? proj->is_git_repo : false;
 
-    cui_dialog(ui, "Search in Project", &app->project_search_open, .width = 660) {
+    cui_dialog(ui, "Search in Project", &app->project_search_open, .width = 700) {
         dlg_handle_escape(ui, &app->project_search_open);
+
+        bool q_empty = !app->project_search_query[0];
+        bool run_now = false;
+        bool inputs_changed = false;
+
+        /* Row 1: Search query + Case + Regex + Search button */
         cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
             int fl = cui_search(ui, "ps-query", app->project_search_query, sizeof app->project_search_query,
-                                .placeholder = "Search text across files (Enter to run)...", .width = CUI_FILL);
+                                .placeholder = "Search text or regex (Enter to run)...", .width = CUI_FILL);
             dlg_focus_last(ui, &app->project_search_want_focus);
             bool case_ch = cui_checkbox(ui, "Case", &app->project_search_case);
-            bool q_empty = !app->project_search_query[0];
-            bool run_now = ((fl & CUI_SUBMITTED) != 0) ||
-                           (case_ch && !q_empty) ||
-                           cui_button(ui, "Search",
-                                      .variant = q_empty ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
-                                      .size = CUI_SIZE_SM,
-                                      .icon = CUI_ICON_SEARCH, .disabled = q_empty);
-            if (run_now && root[0] && app->project_search_query[0]) {
-                app->project_search_hit_count = mcode_project_search_text(
-                    root, is_git, app->project_search_query, app->project_search_case,
-                    app->project_search_hits, MCODE_MAX_SEARCH_HITS);
-                snprintf(app->project_search_last_query, sizeof app->project_search_last_query,
-                         "%s", app->project_search_query);
+            bool regex_ch = cui_checkbox(ui, "Regex", &app->project_search_regex);
+            q_empty = !app->project_search_query[0];
+            if ((fl & CUI_CHANGED) != 0 || case_ch || regex_ch) inputs_changed = true;
+            if (((fl & CUI_SUBMITTED) != 0) ||
+                ((case_ch || regex_ch) && !q_empty) ||
+                cui_button(ui, "Search",
+                           .variant = q_empty ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                           .size = CUI_SIZE_SM,
+                           .icon = CUI_ICON_SEARCH, .disabled = q_empty)) {
+                run_now = true;
             }
         }
 
-        if (app->project_search_last_query[0]) {
-            char summary[96];
-            snprintf(summary, sizeof summary, "%d match%s for \"%s\"",
+        /* Row 2: Replace input + Replace All button */
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+            int rfl = cui_input(ui, "ps-replace", app->project_search_replace,
+                                sizeof app->project_search_replace,
+                                .placeholder = app->project_search_regex
+                                    ? "Replace with... ($1, $2, $& supported)"
+                                    : "Replace with...",
+                                .size = CUI_SIZE_SM, .width = CUI_FILL, .clearable = true);
+            if ((rfl & CUI_CHANGED) != 0) inputs_changed = true;
+            bool req_replace = cui_button(ui, "Replace All",
+                                          .variant = CUI_BUTTON_SECONDARY,
+                                          .size = CUI_SIZE_SM,
+                                          .disabled = q_empty || !root[0]);
+            if (req_replace && root[0] && !q_empty) {
+                app->project_search_status[0] = '\0';
+                run_project_search_now(app, root, is_git);
+                app->project_search_confirm_replace =
+                    (app->project_search_err[0] == '\0' && app->project_search_hit_count > 0);
+            }
+        }
+
+        /* Row 3: Include / Exclude glob filters */
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+            int ifl = cui_input(ui, "ps-include", app->project_search_include,
+                                sizeof app->project_search_include,
+                                .placeholder = "Include globs (e.g. *.c, src/**)",
+                                .size = CUI_SIZE_SM, .width = CUI_FILL, .clearable = true);
+            int efl = cui_input(ui, "ps-exclude", app->project_search_exclude,
+                                sizeof app->project_search_exclude,
+                                .placeholder = "Exclude globs (e.g. tests/*, *.md)",
+                                .size = CUI_SIZE_SM, .width = CUI_FILL, .clearable = true);
+            if (((ifl | efl) & CUI_CHANGED) != 0) inputs_changed = true;
+            if (((ifl | efl) & CUI_SUBMITTED) != 0 && !q_empty) run_now = true;
+        }
+
+        if (inputs_changed) {
+            app->project_search_confirm_replace = false;
+            app->project_search_status[0] = '\0';
+        }
+        if (run_now && root[0] && !q_empty) {
+            app->project_search_confirm_replace = false;
+            app->project_search_status[0] = '\0';
+            run_project_search_now(app, root, is_git);
+        }
+
+        /* Inline Replace All confirmation bar */
+        if (app->project_search_confirm_replace && root[0] && !q_empty) {
+            cui_box(ui, .width = CUI_FILL, .pad_x = 10, .pad_y = 8, .radius = 6.0f,
+                    .bg = CUI_COLOR_SURFACE, .border = 1.0f, .border_color = CUI_COLOR_WARNING) {
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_icon(ui, CUI_ICON_TRIANGLE_ALERT, 14.0f, CUI_COLOR_WARNING);
+                    char cmsg[256];
+                    snprintf(cmsg, sizeof cmsg,
+                             "Replace all matches of \"%s\" with \"%s\" across matching files?",
+                             app->project_search_query, app->project_search_replace);
+                    cui_box(ui, .width = CUI_FILL) {
+                        cui_text(ui, cmsg, .size = 12.0f, .color = CUI_COLOR_FOREGROUND);
+                    }
+                    if (cui_button(ui, "Confirm Replace", .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM)) {
+                        mcode_search_opts opts = {
+                            .case_sensitive = app->project_search_case,
+                            .use_regex = app->project_search_regex,
+                            .include_glob = app->project_search_include,
+                            .exclude_glob = app->project_search_exclude,
+                        };
+                        mcode_replace_result rres;
+                        app->project_search_err[0] = '\0';
+                        app->project_search_confirm_replace = false;
+                        if (mcode_project_replace_text(root, is_git,
+                                                       app->project_search_query,
+                                                       app->project_search_replace,
+                                                       &opts, &rres,
+                                                       app->project_search_err,
+                                                       sizeof app->project_search_err)) {
+                            snprintf(app->project_search_status, sizeof app->project_search_status,
+                                     "Replaced %d occurrence%s in %d file%s%s.",
+                                     rres.replacements, rres.replacements == 1 ? "" : "s",
+                                     rres.files_changed, rres.files_changed == 1 ? "" : "s",
+                                     rres.files_skipped > 0 ? " (some large/binary files skipped)" : "");
+                            mcode_ui_sync_open_file_tabs(app, root);
+                            mcode_ui_refresh_workspace_git(app);
+                            run_project_search_now(app, root, is_git);
+                            app_chrome_notify(app->chrome, ui, app->project_search_status,
+                                              rres.files_changed > 0 ? CUI_TONE_SUCCESS : CUI_TONE_INFO);
+                        }
+                    }
+                    if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                        app->project_search_confirm_replace = false;
+                    }
+                }
+            }
+        }
+
+        if (app->project_search_err[0]) {
+            cui_alert(ui, app->project_search_err, .tone = CUI_TONE_DANGER);
+        } else if (app->project_search_status[0]) {
+            cui_alert(ui, app->project_search_status, .tone = CUI_TONE_SUCCESS);
+        }
+
+        if (app->project_search_last_query[0] && !app->project_search_err[0]) {
+            int file_count = 0;
+            for (int i = 0; i < app->project_search_hit_count; ++i) {
+                bool dup = false;
+                for (int j = 0; j < i; ++j) {
+                    if (strcmp(app->project_search_hits[j].rel_path,
+                               app->project_search_hits[i].rel_path) == 0) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) file_count++;
+            }
+            char summary[160];
+            snprintf(summary, sizeof summary, "%d match%s in %d file%s for \"%s\"%s",
                      app->project_search_hit_count, app->project_search_hit_count == 1 ? "" : "es",
-                     app->project_search_last_query);
+                     file_count, file_count == 1 ? "" : "s",
+                     app->project_search_last_query,
+                     app->project_search_regex ? " (regex)" : "");
             cui_muted(ui, summary);
         }
 
-        cui_scroll(ui, .id = "ps-hits", .width = CUI_FILL, .height = CUI_PX(340), .gap = 4) {
-            if (app->project_search_hit_count == 0) {
+        cui_scroll(ui, .id = "ps-hits", .width = CUI_FILL, .height = CUI_PX(300), .gap = 4) {
+            if (app->project_search_hit_count == 0 && !app->project_search_err[0]) {
                 cui_muted(ui, app->project_search_last_query[0]
                     ? "No matches found."
-                    : "Enter text and press Enter to search across project files.");
+                    : "Enter text or regex and press Enter to search across project files.");
             }
             for (int i = 0; i < app->project_search_hit_count; ++i) {
                 const mcode_search_hit *h = &app->project_search_hits[i];
@@ -1560,7 +1694,7 @@ static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
                     .hoverable = true, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
                 });
                 char loc[560];
-                snprintf(loc, sizeof loc, "%s:%d", h->rel_path, h->line);
+                snprintf(loc, sizeof loc, "%s:%d:%d", h->rel_path, h->line, h->col > 0 ? h->col : 1);
                 cui_text(ui, loc, .font = CUI_FONT_MEDIUM, .size = 12.0f,
                          .color = CUI_COLOR_ACCENT, .nowrap = true);
                 cui_text(ui, h->snippet, .font = CUI_FONT_MONO, .size = 11.5f,

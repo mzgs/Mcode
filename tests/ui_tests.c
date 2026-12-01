@@ -3827,7 +3827,16 @@ int main(int argc, char **argv) {
         cui_push_id(h.ui, "mcode-status");
         cui_rect idle_pill_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-attention-pill"));
         cui_pop_id(h.ui);
-        CHECK(idle_pill_r.w == 0.0f && idle_pill_r.h == 0.0f);
+        if (idle_pill_r.w > 0.0f && idle_pill_r.h > 0.0f) {
+            /* CUI retains hoverable card rects up to 300 frames until state GC;
+             * verify an unrendered stale rect from an earlier test does not respond. */
+            click_rect_center(&h, idle_pill_r);
+            step_frames(&h, 2);
+            cui_push_id(h.ui, "mcode-status");
+            bool idle_open = cui_popover_is_open(h.ui, "mcode-attention-pop");
+            cui_pop_id(h.ui);
+            CHECK(!idle_open);
+        }
 
         char attn_cli[MCODE_PATH_MAX];
         char attn_log[MCODE_PATH_MAX];
@@ -5202,6 +5211,221 @@ int main(int argc, char **argv) {
                 mcode_ui_destroy_all_terminals(&h.mcode);
                 step_frames(&h, 2);
             }
+        }
+    }
+
+    /* TEST 36: Fork-pending composer indicator + Claude dynamic model picker refresh/spinner */
+    {
+        mcode_project *p0 = (h.mcode.store.project_count > 0) ? &h.mcode.store.projects[0] : NULL;
+        mcode_thread *ft = p0 ? mcode_store_add_thread(&h.mcode.store, p0, "Claude Native Fork",
+                                                       APP_AGENT_CLAUDE, "sonnet", false,
+                                                       p0->path, "main") : NULL;
+        CHECK(ft != NULL);
+        if (ft) {
+            snprintf(ft->session_id, sizeof ft->session_id, "sess_orig_99");
+            ft->session_fork_pending = true;
+            mcode_turn *t1 = mcode_thread_add_turn(ft, "Summarize repository architecture");
+            if (t1) {
+                mcode_block *b = mcode_turn_add_block(t1, MCODE_BLOCK_TEXT);
+                if (b) mcode_str_set(&b->text, "Core modules: mcode_agent, mcode_store, mcode_ui.");
+            }
+            snprintf(h.mcode.store.selected_thread_id, sizeof h.mcode.store.selected_thread_id, "%s", ft->id);
+            h.mcode.active_tab = -1;
+            h.mcode.store.show_diff_panel = false;
+            h.mcode.store.show_terminal_panel = false;
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "68_fork_pending_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "69_fork_pending_light.png");
+
+            /* Open model picker on Claude thread: refresh icon visible alongside provider rail */
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            cui_rect mbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "model-btn"));
+            CHECK(mbtn_r.w > 20.0f && mbtn_r.h > 20.0f);
+            click_rect_center(&h, mbtn_r);
+            step_frames(&h, 3);
+            CHECK(cui_popover_is_open(h.ui, "model-picker-pop"));
+            save_screenshot(&h, "70_claude_model_picker_dark.png");
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "71_claude_model_picker_light.png");
+
+            /* Spinner state when loading_claude is active renders cleanly */
+            h.mcode.models.loading_claude = true;
+            step_frames(&h, 2);
+            h.mcode.models.loading_claude = false;
+
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 2);
+            CHECK(!cui_popover_is_open(h.ui, "model-picker-pop"));
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+        }
+    }
+
+    /* TEST 37: Project Search (regex + glob filters + Replace All confirm) & large file editing */
+    {
+        mcode_project *p0 = (h.mcode.store.project_count > 0) ? &h.mcode.store.projects[0] : NULL;
+        CHECK(p0 != NULL);
+        if (p0) {
+            char ferr[128] = "";
+            const char *sr_src = "int legacy_val_1 = 10;\nint legacy_val_2 = 20;\n";
+            const char *sr_doc = "docs mention legacy_val_9\n";
+            CHECK(mcode_file_write(p0->path, "src/sr_target.c", sr_src, strlen(sr_src), ferr, sizeof ferr));
+            CHECK(mcode_file_write(p0->path, "docs/sr_skip.md", sr_doc, strlen(sr_doc), ferr, sizeof ferr));
+
+            /* Open src/sr_target.c in an inspector tab so Replace All verifies live open-tab sync */
+            mcode_ui_open_file_preview(&h.mcode, h.ui, p0->path, "src/sr_target.c");
+            step_frames(&h, 3);
+            CHECK(h.mcode.active_tab >= 0 &&
+                  h.mcode.tabs[h.mcode.active_tab].text != NULL &&
+                  strstr(h.mcode.tabs[h.mcode.active_tab].text, "legacy_val_1") != NULL);
+
+            /* Open Project Search via shortcut */
+            press_key(&h, CUI_KEY_G, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+            step_frames(&h, 3);
+            CHECK(h.mcode.project_search_open);
+
+            /* Configure regex + glob include/exclude + replace and run search */
+            h.mcode.project_search_regex = true;
+            h.mcode.project_search_case = true;
+            snprintf(h.mcode.project_search_query, sizeof h.mcode.project_search_query,
+                     "legacy_val_([0-9]+)");
+            snprintf(h.mcode.project_search_replace, sizeof h.mcode.project_search_replace,
+                     "modern_val_$1");
+            snprintf(h.mcode.project_search_include, sizeof h.mcode.project_search_include,
+                     "src/**");
+            snprintf(h.mcode.project_search_exclude, sizeof h.mcode.project_search_exclude,
+                     "*.md");
+            step_frames(&h, 2);
+            cui_id ps_dlg_id = cui_make_id(h.ui, "Search in Project") ^ 0xD1A106u;
+            cui_push_id_int(h.ui, (int)ps_dlg_id);
+            cui_rect search_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Search"));
+            cui_pop_id(h.ui);
+            CHECK(search_btn_r.w > 20.0f && search_btn_r.h > 16.0f);
+            click_rect_center(&h, search_btn_r);
+            step_frames(&h, 3);
+            CHECK(h.mcode.project_search_hit_count == 2);
+            CHECK(h.mcode.project_search_err[0] == '\0');
+            if (h.mcode.project_search_hit_count == 2) {
+                CHECK_STR(h.mcode.project_search_hits[0].rel_path, "src/sr_target.c");
+            }
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "72_project_search_regex_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "73_project_search_regex_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Click Replace All -> opens inline confirmation bar */
+            cui_push_id_int(h.ui, (int)ps_dlg_id);
+            cui_rect repl_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Replace All"));
+            cui_pop_id(h.ui);
+            CHECK(repl_btn_r.w > 30.0f && repl_btn_r.h > 16.0f);
+            click_rect_center(&h, repl_btn_r);
+            step_frames(&h, 3);
+            CHECK(h.mcode.project_search_confirm_replace);
+            save_screenshot(&h, "74_project_search_confirm_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "75_project_search_confirm_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Click Confirm Replace -> applies regex capture replace and reloads clean open tab */
+            cui_push_id_int(h.ui, (int)ps_dlg_id);
+            cui_rect conf_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Confirm Replace"));
+            cui_pop_id(h.ui);
+            CHECK(conf_btn_r.w > 40.0f && conf_btn_r.h > 16.0f);
+            click_rect_center(&h, conf_btn_r);
+            step_frames(&h, 3);
+            CHECK(!h.mcode.project_search_confirm_replace);
+            CHECK(strstr(h.mcode.project_search_status, "Replaced 2 occurrences in 1 file") != NULL);
+            CHECK(h.mcode.project_search_hit_count == 0);
+            check_file_contains(p0->path, "src/sr_target.c", "modern_val_1");
+            check_file_contains(p0->path, "src/sr_target.c", "modern_val_2");
+            check_file_contains(p0->path, "docs/sr_skip.md", "legacy_val_9");
+            CHECK(h.mcode.active_tab >= 0 &&
+                  h.mcode.tabs[h.mcode.active_tab].text != NULL &&
+                  strstr(h.mcode.tabs[h.mcode.active_tab].text, "modern_val_1") != NULL);
+
+            /* Invalid regex surfaces clear error alert without crashing */
+            snprintf(h.mcode.project_search_query, sizeof h.mcode.project_search_query, "[bad");
+            step_frames(&h, 2);
+            cui_push_id_int(h.ui, (int)ps_dlg_id);
+            search_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Search"));
+            cui_pop_id(h.ui);
+            click_rect_center(&h, search_btn_r);
+            step_frames(&h, 2);
+            CHECK(h.mcode.project_search_err[0] != '\0');
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.project_search_open);
+
+            /* Large file > 512 KB (650 KB) opens directly editable without truncation */
+            size_t sz650 = 650u * 1024u;
+            char *big650 = malloc(sz650 + 1);
+            CHECK(big650 != NULL);
+            if (big650) {
+                memset(big650, 'x', sz650);
+                for (size_t k = 79; k < sz650; k += 80) big650[k] = '\n';
+                memcpy(big650 + sz650 - 12, "TAIL_650K!!\n", 12);
+                big650[sz650] = '\0';
+                CHECK(mcode_file_write(p0->path, "src/big_650k.txt", big650, sz650, ferr, sizeof ferr));
+                free(big650);
+
+                mcode_ui_open_file_preview(&h.mcode, h.ui, p0->path, "src/big_650k.txt");
+                step_frames(&h, 3);
+                CHECK(h.mcode.active_tab >= 0);
+                if (h.mcode.active_tab >= 0) {
+                    mcode_inspector_tab *bt = &h.mcode.tabs[h.mcode.active_tab];
+                    CHECK(!bt->truncated && !bt->is_binary);
+                    CHECK(bt->text != NULL && strstr(bt->text + sz650 - 32, "TAIL_650K!!") != NULL);
+                }
+            }
+
+            /* Very large file > 4 MB (4.1 MB) opens read-only with "Load Full File" button */
+            size_t sz41 = (size_t)MCODE_FS_DEFAULT_MAX_BYTES + 100u * 1024u;
+            char *big41 = malloc(sz41 + 1);
+            CHECK(big41 != NULL);
+            if (big41) {
+                memset(big41, 'y', sz41);
+                for (size_t k = 79; k < sz41; k += 80) big41[k] = '\n';
+                memcpy(big41 + sz41 - 12, "TAIL_41MB!!\n", 12);
+                big41[sz41] = '\0';
+                CHECK(mcode_file_write(p0->path, "src/huge_41m.txt", big41, sz41, ferr, sizeof ferr));
+                free(big41);
+
+                mcode_ui_open_file_preview(&h.mcode, h.ui, p0->path, "src/huge_41m.txt");
+                step_frames(&h, 3);
+                CHECK(h.mcode.active_tab >= 0 && h.mcode.tabs[h.mcode.active_tab].truncated);
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 3);
+                save_screenshot(&h, "76_large_file_banner_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "77_large_file_banner_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                cui_rect load_full_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Load Full File"));
+                CHECK(load_full_r.w > 40.0f && load_full_r.h > 16.0f);
+                click_rect_center(&h, load_full_r);
+                step_frames(&h, 3);
+                if (h.mcode.active_tab >= 0) {
+                    mcode_inspector_tab *ht = &h.mcode.tabs[h.mcode.active_tab];
+                    CHECK(!ht->truncated && ht->full_loaded);
+                    CHECK(ht->text != NULL && strstr(ht->text + sz41 - 32, "TAIL_41MB!!") != NULL);
+                }
+            }
+            mcode_ui_close_inspector(&h.mcode);
+            step_frames(&h, 2);
         }
     }
 

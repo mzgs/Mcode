@@ -30,7 +30,7 @@
 #endif
 
 enum {
-    MCODE_STORE_SCHEMA_VERSION = 1,
+    MCODE_STORE_SCHEMA_VERSION = 2,
 };
 
 static bool contains_icase(const char *haystack, const char *needle) {
@@ -808,6 +808,9 @@ static const char *MCODE_STORE_SCHEMA_SQL =
     "  is_worktree INTEGER NOT NULL DEFAULT 0,"
     "  worktree_base TEXT NOT NULL DEFAULT '',"
     "  session_id TEXT NOT NULL DEFAULT '',"
+    "  session_fork_pending INTEGER NOT NULL DEFAULT 0,"
+    "  fork_last_turn_id TEXT NOT NULL DEFAULT '',"
+    "  revert_before_turn_id TEXT NOT NULL DEFAULT '',"
     "  state INTEGER NOT NULL DEFAULT 0,"
     "  created_at INTEGER NOT NULL DEFAULT 0,"
     "  updated_at INTEGER NOT NULL DEFAULT 0,"
@@ -836,6 +839,7 @@ static const char *MCODE_STORE_SCHEMA_SQL =
     "  context_window INTEGER NOT NULL DEFAULT 0,"
     "  cost_usd REAL NOT NULL DEFAULT 0,"
     "  checkpoint_tree TEXT NOT NULL DEFAULT '',"
+    "  provider_turn_id TEXT NOT NULL DEFAULT '',"
     "  plan_title TEXT NOT NULL DEFAULT '',"
     "  plan_steps_json TEXT NOT NULL DEFAULT '[]',"
     "  blocks_json TEXT NOT NULL DEFAULT '[]',"
@@ -1053,7 +1057,23 @@ static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out
         }
         if (!exec_sql(db, "BEGIN IMMEDIATE;") ||
             !exec_sql(db, MCODE_STORE_SCHEMA_SQL) ||
-            !exec_sql(db, "PRAGMA user_version = 1;") ||
+            !exec_sql(db, "PRAGMA user_version = 2;") ||
+            !exec_sql(db, "COMMIT;")) {
+            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            sqlite3_close(db);
+            return NULL;
+        }
+    } else if (ver == 1) {
+        if (readonly) {
+            sqlite3_close(db);
+            return NULL;
+        }
+        if (!exec_sql(db, "BEGIN IMMEDIATE;") ||
+            !exec_sql(db, "ALTER TABLE threads ADD COLUMN session_fork_pending INTEGER NOT NULL DEFAULT 0;") ||
+            !exec_sql(db, "ALTER TABLE threads ADD COLUMN fork_last_turn_id TEXT NOT NULL DEFAULT '';") ||
+            !exec_sql(db, "ALTER TABLE threads ADD COLUMN revert_before_turn_id TEXT NOT NULL DEFAULT '';") ||
+            !exec_sql(db, "ALTER TABLE turns ADD COLUMN provider_turn_id TEXT NOT NULL DEFAULT '';") ||
+            !exec_sql(db, "PRAGMA user_version = 2;") ||
             !exec_sql(db, "COMMIT;")) {
             (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
             sqlite3_close(db);
@@ -1070,7 +1090,8 @@ static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out
     " speed_mode, permission_mode, auto_approve, workdir, branch," \
     " is_worktree, worktree_base, session_id, state, created_at," \
     " updated_at, scroll_y, scroll_at_bottom, queued_messages_json," \
-    " turn_count, last_turn_failed FROM threads"
+    " turn_count, last_turn_failed, session_fork_pending," \
+    " fork_last_turn_id, revert_before_turn_id FROM threads"
 
 static void unpack_thread_header_stmt(sqlite3_stmt *st, mcode_thread *t) {
     memset(t, 0, sizeof *t);
@@ -1114,6 +1135,9 @@ static void unpack_thread_header_stmt(sqlite3_stmt *st, mcode_thread *t) {
     t->stored_turn_count = sqlite3_column_int(st, 21);
     if (t->stored_turn_count < 0) t->stored_turn_count = 0;
     t->last_turn_failed = (sqlite3_column_int(st, 22) != 0);
+    t->session_fork_pending = (sqlite3_column_int(st, 23) != 0);
+    snprintf(t->fork_last_turn_id, sizeof t->fork_last_turn_id, "%s", col_text_or(st, 24, ""));
+    snprintf(t->revert_before_turn_id, sizeof t->revert_before_turn_id, "%s", col_text_or(st, 25, ""));
     t->in_db = true;
     t->turns_loaded = false;
     t->turns_dirty = false;
@@ -1151,7 +1175,7 @@ static bool hydrate_thread_turns_from_db(sqlite3 *db, mcode_thread *thread) {
             "SELECT prompt, prompt_images_json, created_at, duration_sec,"
             " failed, steered, input_tokens, output_tokens, cached_tokens,"
             " context_tokens, context_window, cost_usd, checkpoint_tree,"
-            " plan_title, plan_steps_json, blocks_json"
+            " plan_title, plan_steps_json, blocks_json, provider_turn_id"
             " FROM turns WHERE thread_id = ?1 ORDER BY turn_index ASC;",
             -1, &st, NULL) != SQLITE_OK) {
         app_log_error("SQLite prepare turns for %s failed: %s", thread->id, sqlite3_errmsg(db));
@@ -1198,6 +1222,7 @@ static bool hydrate_thread_turns_from_db(sqlite3 *db, mcode_thread *thread) {
         yyjson_val *barr = parse_json_str_arr(col_text_or(st, 15, "[]"), &bdoc);
         if (barr) load_blocks_from_arr(turn, barr);
         if (bdoc) yyjson_doc_free(bdoc);
+        snprintf(turn->provider_turn_id, sizeof turn->provider_turn_id, "%s", col_text_or(st, 16, ""));
     }
     if (rc != SQLITE_DONE) {
         app_log_error("SQLite read turns for %s failed: %s", thread->id, sqlite3_errmsg(db));
@@ -2135,9 +2160,11 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             "  speed_mode, permission_mode, auto_approve, workdir, branch,"
             "  is_worktree, worktree_base, session_id, state, created_at,"
             "  updated_at, scroll_y, scroll_at_bottom, queued_messages_json,"
-            "  turn_count, last_turn_failed"
+            "  turn_count, last_turn_failed, session_fork_pending,"
+            "  fork_last_turn_id, revert_before_turn_id"
             ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,"
-            "          ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"
+            "          ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,"
+            "          ?24, ?25, ?26)"
             " ON CONFLICT(id) DO UPDATE SET"
             "  position=excluded.position,"
             "  project_id=excluded.project_id,"
@@ -2160,7 +2187,10 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             "  scroll_at_bottom=excluded.scroll_at_bottom,"
             "  queued_messages_json=excluded.queued_messages_json,"
             "  turn_count=excluded.turn_count,"
-            "  last_turn_failed=excluded.last_turn_failed;",
+            "  last_turn_failed=excluded.last_turn_failed,"
+            "  session_fork_pending=excluded.session_fork_pending,"
+            "  fork_last_turn_id=excluded.fork_last_turn_id,"
+            "  revert_before_turn_id=excluded.revert_before_turn_id;",
             -1, &st_thr, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(db, "DELETE FROM turns WHERE thread_id = ?1;",
                            -1, &st_del_turns, NULL) != SQLITE_OK ||
@@ -2170,9 +2200,10 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             "  thread_id, turn_index, prompt, prompt_images_json, created_at,"
             "  duration_sec, failed, steered, input_tokens, output_tokens,"
             "  cached_tokens, context_tokens, context_window, cost_usd,"
-            "  checkpoint_tree, plan_title, plan_steps_json, blocks_json"
+            "  checkpoint_tree, plan_title, plan_steps_json, blocks_json,"
+            "  provider_turn_id"
             ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,"
-            "          ?13, ?14, ?15, ?16, ?17, ?18);",
+            "          ?13, ?14, ?15, ?16, ?17, ?18, ?19);",
             -1, &st_ins_turn, NULL) != SQLITE_OK) {
         app_log_error("SQLite prepare save threads/turns failed: %s", sqlite3_errmsg(db));
         goto cleanup;
@@ -2225,6 +2256,9 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         sqlite3_bind_text(st_thr, 21, queued_json, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(st_thr, 22, save_turn_count);
         sqlite3_bind_int(st_thr, 23, save_last_failed);
+        sqlite3_bind_int(st_thr, 24, t->session_fork_pending ? 1 : 0);
+        sqlite3_bind_text(st_thr, 25, t->fork_last_turn_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_thr, 26, t->revert_before_turn_id, -1, SQLITE_TRANSIENT);
         free(queued_json);
 
         if (sqlite3_step(st_thr) != SQLITE_DONE) {
@@ -2271,6 +2305,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
                 sqlite3_bind_text(st_ins_turn, 16, tr->plan_title, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(st_ins_turn, 17, psteps_json, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(st_ins_turn, 18, blocks_json, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st_ins_turn, 19, tr->provider_turn_id, -1, SQLITE_TRANSIENT);
                 free(pimgs_json);
                 free(psteps_json);
                 free(blocks_json);
@@ -2346,9 +2381,13 @@ mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *sr
     dst->perm_mode = meta.perm_mode;
     dst->is_worktree = meta.is_worktree;
     snprintf(dst->worktree_base, sizeof dst->worktree_base, "%s", meta.worktree_base);
-    dst->session_id[0] = '\0'; /* Fork starts a clean provider session with copied transcript */
+    dst->session_id[0] = '\0';
+    dst->session_fork_pending = false;
+    dst->fork_last_turn_id[0] = '\0';
+    dst->revert_before_turn_id[0] = '\0';
 
     const mcode_thread *re_src = mcode_store_find_thread(store, meta.id);
+    int src_total_turns = re_src ? re_src->turn_count : meta.turn_count;
     if (re_src) {
         for (int ti = 0; ti < copy_turns && ti < re_src->turn_count; ++ti) {
             const mcode_turn *st = &re_src->turns[ti];
@@ -2366,6 +2405,7 @@ mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *sr
             dt->context_window = st->context_window;
             dt->cost_usd = st->cost_usd;
             snprintf(dt->checkpoint_tree, sizeof dt->checkpoint_tree, "%s", st->checkpoint_tree);
+            snprintf(dt->provider_turn_id, sizeof dt->provider_turn_id, "%s", st->provider_turn_id);
             snprintf(dt->plan_title, sizeof dt->plan_title, "%s", st->plan_title);
             if (st->plan_step_count > 0 && st->plan_steps) {
                 dt->plan_steps = calloc((size_t)st->plan_step_count, sizeof *dt->plan_steps);
@@ -2393,6 +2433,30 @@ mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *sr
             }
         }
     }
+
+    /* Use native provider session fork where supported (Claude full-fork via --fork-session,
+     * Codex full or per-turn fork via thread/fork). Other cases clear session_id and replay
+     * bounded prior transcript context on the first turn. */
+    if (meta.session_id[0] && dst->turn_count > 0) {
+        bool full_fork = (dst->turn_count == src_total_turns);
+        if (meta.agent == APP_AGENT_CLAUDE && full_fork && !meta.revert_before_turn_id[0]) {
+            snprintf(dst->session_id, sizeof dst->session_id, "%s", meta.session_id);
+            dst->session_fork_pending = true;
+        } else if (meta.agent == APP_AGENT_CODEX) {
+            if (full_fork && !meta.revert_before_turn_id[0]) {
+                snprintf(dst->session_id, sizeof dst->session_id, "%s", meta.session_id);
+                dst->session_fork_pending = true;
+                snprintf(dst->fork_last_turn_id, sizeof dst->fork_last_turn_id,
+                         "%s", meta.fork_last_turn_id);
+            } else if (dst->turns[dst->turn_count - 1].provider_turn_id[0]) {
+                snprintf(dst->session_id, sizeof dst->session_id, "%s", meta.session_id);
+                dst->session_fork_pending = true;
+                snprintf(dst->fork_last_turn_id, sizeof dst->fork_last_turn_id,
+                         "%s", dst->turns[dst->turn_count - 1].provider_turn_id);
+            }
+        }
+    }
+
     dst->turns_loaded = true;
     dst->turns_dirty = true;
     dst->stored_turn_count = dst->turn_count;
@@ -2403,9 +2467,44 @@ mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *sr
 
 bool mcode_store_truncate_turns(mcode_thread *thread, int keep_turns) {
     if (!thread || keep_turns < 0 || keep_turns > thread->turn_count) return false;
+    if (keep_turns == thread->turn_count) return true;
+    char dropped_turn_id[128] = "";
+    if (keep_turns < thread->turn_count && thread->turns[keep_turns].provider_turn_id[0]) {
+        snprintf(dropped_turn_id, sizeof dropped_turn_id, "%s",
+                 thread->turns[keep_turns].provider_turn_id);
+    }
     for (int i = keep_turns; i < thread->turn_count; ++i) mcode_turn_free(&thread->turns[i]);
     thread->turn_count = keep_turns;
-    thread->session_id[0] = '\0'; /* Reset CLI session since transcript diverged */
+
+    /* Preserve Codex session via native thread/revert (or narrowed pending thread/fork)
+     * when the dropped turn boundary has a recorded provider turn ID. */
+    if (thread->agent == APP_AGENT_CODEX && thread->session_id[0] && keep_turns > 0) {
+        if (thread->session_fork_pending) {
+            if (thread->turns[keep_turns - 1].provider_turn_id[0]) {
+                snprintf(thread->fork_last_turn_id, sizeof thread->fork_last_turn_id,
+                         "%s", thread->turns[keep_turns - 1].provider_turn_id);
+                thread->revert_before_turn_id[0] = '\0';
+            } else {
+                thread->session_id[0] = '\0';
+                thread->session_fork_pending = false;
+                thread->fork_last_turn_id[0] = '\0';
+                thread->revert_before_turn_id[0] = '\0';
+            }
+        } else if (dropped_turn_id[0]) {
+            snprintf(thread->revert_before_turn_id, sizeof thread->revert_before_turn_id,
+                     "%s", dropped_turn_id);
+        } else {
+            thread->session_id[0] = '\0';
+            thread->session_fork_pending = false;
+            thread->fork_last_turn_id[0] = '\0';
+            thread->revert_before_turn_id[0] = '\0';
+        }
+    } else {
+        thread->session_id[0] = '\0'; /* Reset CLI session since transcript diverged */
+        thread->session_fork_pending = false;
+        thread->fork_last_turn_id[0] = '\0';
+        thread->revert_before_turn_id[0] = '\0';
+    }
     thread->turns_loaded = true;
     thread->turns_dirty = true;
     thread->stored_turn_count = keep_turns;
