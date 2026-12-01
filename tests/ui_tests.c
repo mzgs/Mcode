@@ -5131,7 +5131,7 @@ int main(int argc, char **argv) {
                 CHECK(tmenu_f1.w > 0.0f && fabsf(tmenu_f1.y - tmenu_r.y) < 0.5f);
                 CHECK(fabsf(tmenu_f1.h - tmenu_r.h) < 0.5f);
                 CHECK(tmenu_r.w >= 170.0f && tmenu_r.w <= 210.0f && tmenu_r.w < term_r.w * 0.6f);
-                CHECK(tmenu_r.h >= 120.0f && tmenu_r.h <= 220.0f);
+                CHECK(tmenu_r.h >= 150.0f && tmenu_r.h <= 250.0f);
 
                 h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
                 step_frames(&h, 2);
@@ -5169,6 +5169,23 @@ int main(int argc, char **argv) {
                 CHECK(!h.mcode.file_ctx_open);
                 CHECK(strstr(s_fake_clip_set_buf, "hello world") != NULL);
                 CHECK(!cui_vterm_has_selection(vt));
+
+                /* Right-click with selection -> Send to Chat appends fenced terminal output and clears selection */
+                st->composer_draft[0] = '\0';
+                cui_vterm_select_all(vt);
+                step_frames(&h, 2);
+                right_click_point(&h, term_r.x + 80.0f, term_r.y + 40.0f);
+                step_frames(&h, 2);
+                cui_rect tsend_r = cui_get_rect(h.ui, cui_make_id(h.ui, "term-send-chat"));
+                CHECK(tsend_r.w > 80.0f && tsend_r.h >= 18.0f);
+                click_rect_center(&h, tsend_r);
+                step_frames(&h, 3);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK(h.mcode.active_tab == -1);
+                CHECK(!cui_vterm_has_selection(vt));
+                CHECK(strstr(st->composer_draft, "Terminal output:\n```\n$ echo hello\nhello world\n```\n") != NULL);
+                CHECK(cui_wants_keyboard(h.ui));
+                st->composer_draft[0] = '\0';
 
                 /* Right-click -> Find... opens terminal search bar */
                 right_click_point(&h, term_r.x + 80.0f, term_r.y + 40.0f);

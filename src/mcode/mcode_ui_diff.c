@@ -1925,7 +1925,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
             item_count += 1;
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_TERM) {
-        item_count = 6;
+        item_count = 7;
         sep_count = 1;
     }
 
@@ -2313,6 +2313,29 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                             cui_vterm_clear_selection(term_ctx);
                         }
                         app->term_want_focus = true;
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "term-send-chat", CUI_ICON_MESSAGE_SQUARE,
+                                               "Send to Chat", !has_sel)) {
+                        char *sel = cui_vterm_copy_selection(term_ctx);
+                        if (sel && !mcode_ui_str_is_blank(sel)) {
+                            const char *start = sel;
+                            for (;;) {
+                                const char *p = start;
+                                while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+                                if (*p == '\n') { start = p + 1; continue; }
+                                break;
+                            }
+                            if (mcode_ui_send_snippet_to_chat(app, ui, "Terminal output:", "",
+                                                              start, strlen(start),
+                                                              "Sent terminal output to chat.")) {
+                                cui_vterm_clear_selection(term_ctx);
+                            }
+                        } else if (app->chrome) {
+                            app_chrome_notify(app->chrome, ui,
+                                              "Select text in the terminal first.", CUI_TONE_INFO);
+                        }
+                        free(sel);
                         close_now = true;
                     }
                     if (draw_context_menu_item(ui, "term-paste", CUI_ICON_CLIPBOARD,
