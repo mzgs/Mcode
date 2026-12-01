@@ -64,6 +64,27 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
     cui_muted(ui, "Ctrl+Enter or Alt+Enter triggers the alternate action while an agent is running.");
 #endif
 
+    static const struct {
+        app_agent_kind kind;
+        const char *label;
+    } status_bar_providers[APP_AGENT_COUNT] = {
+        { APP_AGENT_CLAUDE, "Claude###sb-prov-claude" },
+        { APP_AGENT_CODEX,  "Codex###sb-prov-codex" },
+        { APP_AGENT_AGY,    "Antigravity###sb-prov-agy" },
+    };
+    setting_row_begin(ui, "Status bar", compact, true);
+    cui_row(ui, .width = CUI_FILL, .gap = 16, .wrap = true, .align = CUI_ALIGN_CENTER) {
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+            if (cui_checkbox(ui, status_bar_providers[i].label,
+                             &chrome->settings.mcode.status_bar_providers[status_bar_providers[i].kind])) {
+                cui_request_redraw(ui);
+                changed = true;
+            }
+        }
+    }
+    cui_box_end(ui);
+    cui_muted(ui, "Choose which providers appear in the bottom status bar.");
+
     cui_separator(ui);
     cui_text(ui, "Agent CLI Binaries", .font = CUI_FONT_MEDIUM);
 

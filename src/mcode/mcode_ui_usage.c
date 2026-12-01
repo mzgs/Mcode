@@ -898,7 +898,7 @@ static void draw_bar_provider_segment(mcode_app *app, cui_ctx *ui, app_agent_kin
                                                             : fg;
 
     cui_push_id_int(ui, (int)agent);
-    cui_row(ui, .gap = 5, .align = CUI_ALIGN_CENTER) {
+    cui_row(ui, .id = "sb-prov", .gap = 5, .align = CUI_ALIGN_CENTER) {
         mcode_ui_draw_provider_icon(app, ui, agent, 12.0f, icon_col);
 
         if (has_prim || has_sec) {
@@ -932,22 +932,6 @@ static void draw_bar_provider_segment(mcode_app *app, cui_ctx *ui, app_agent_kin
             /* No active rate-limit window yet (e.g. not signed in); never fall back to token counts in the bar. */
             cui_text(ui, "—", .size = text_sz, .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
         }
-
-        if (agent == APP_AGENT_CODEX) {
-            if (mcode_usage_tracker_is_resetting_codex(&app->usage)) {
-                cui_spinner(ui, 10.0f);
-            } else if (q->reset_credits_available > 0 && vw >= 960.0f) {
-                char rcnt[24];
-                snprintf(rcnt, sizeof rcnt, "%lld", (long long)q->reset_credits_available);
-                cui_color rcol = (peak >= 70) ? cui_color_of(ui, CUI_COLOR_ACCENT)
-                                              : cui_color_of(ui, CUI_COLOR_TEXT_MUTED);
-                cui_row(ui, .gap = 2, .align = CUI_ALIGN_CENTER) {
-                    cui_icon(ui, CUI_ICON_ROTATE_CCW, 10.5f, rcol);
-                    cui_text(ui, rcnt, .size = text_sz, .color = rcol,
-                             .tabular = true, .nowrap = true);
-                }
-            }
-        }
     }
     cui_pop_id(ui);
 }
@@ -955,6 +939,7 @@ static void draw_bar_provider_segment(mcode_app *app, cui_ctx *ui, app_agent_kin
 void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     if (!app || !ui) return;
 
+    const app_settings *settings = app->chrome ? app_chrome_settings(app->chrome) : NULL;
     cui_vec2 vp = cui_viewport_size(ui);
     float vw = vp.x > 0.0f ? vp.x : 1280.0f;
 
@@ -997,6 +982,7 @@ void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *threa
     for (int oi = 0; oi < APP_AGENT_COUNT; ++oi) {
         app_agent_kind ag = k_order[oi];
         if (!app->cli_status.available[ag]) continue;
+        if (settings && !settings->mcode.status_bar_providers[ag]) continue;
         if (segments > 0) {
             cui_box(ui, .width = CUI_PX(1), .height = CUI_PX(11),
                     .bg = CUI_COLOR_BORDER) {}
@@ -1031,6 +1017,7 @@ void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *threa
     /* Show any missing CLIs cleanly next to the usage strip so they still open Settings */
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         if (app->cli_status.available[i]) continue;
+        if (settings && !settings->mcode.status_bar_providers[i]) continue;
         char lbl[48];
         snprintf(lbl, sizeof lbl, "%s###cli-%d", mcode_agent_short_label((app_agent_kind)i), i);
         if (cui_status_bar_item(ui, lbl, .icon = CUI_ICON_CIRCLE_X, .tone = CUI_TONE_NEUTRAL,

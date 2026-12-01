@@ -4622,6 +4622,206 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Interactive test: Settings -> General "Status bar" provider checkboxes & bottom status bar */
+    {
+        mcode_cli_status prev_clis = h.mcode.cli_status;
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+            h.mcode.cli_status.available[i] = true;
+            CHECK(h.chrome.settings.mcode.status_bar_providers[i]);
+        }
+        h.chrome.settings_open = false;
+        step_frames(&h, 3);
+
+        /* 1. All 3 providers visible in status bar by default */
+        cui_push_id(h.ui, "mcode-status");
+        cui_rect sb_all3 = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-usage-track"));
+        cui_push_id_int(h.ui, (int)APP_AGENT_CLAUDE);
+        cui_rect seg_claude = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-prov"));
+        cui_pop_id(h.ui);
+        cui_push_id_int(h.ui, (int)APP_AGENT_CODEX);
+        cui_rect seg_codex = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-prov"));
+        cui_pop_id(h.ui);
+        cui_push_id_int(h.ui, (int)APP_AGENT_AGY);
+        cui_rect seg_agy = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-prov"));
+        cui_pop_id(h.ui);
+        cui_pop_id(h.ui);
+        CHECK(sb_all3.w > 60.0f && sb_all3.h >= 20.0f);
+        CHECK(seg_claude.w > 12.0f && seg_codex.w > 12.0f && seg_agy.w > 12.0f);
+        CHECK(seg_claude.x + seg_claude.w < seg_codex.x);
+        CHECK(seg_codex.x + seg_codex.w < seg_agy.x);
+
+        /* Codex reset credits do not render in the bottom bar (shown in popover on click) */
+        {
+            int64_t prev_resets = h.mcode.usage.quotas[APP_AGENT_CODEX].reset_credits_available;
+            h.mcode.usage.quotas[APP_AGENT_CODEX].reset_credits_available = 0;
+            step_frames(&h, 2);
+            cui_push_id(h.ui, "mcode-status");
+            cui_push_id_int(h.ui, (int)APP_AGENT_CODEX);
+            cui_rect codex_no_resets = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-prov"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+
+            h.mcode.usage.quotas[APP_AGENT_CODEX].reset_credits_available = 5;
+            step_frames(&h, 2);
+            cui_push_id(h.ui, "mcode-status");
+            cui_push_id_int(h.ui, (int)APP_AGENT_CODEX);
+            cui_rect codex_with_resets = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-prov"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(fabsf(codex_with_resets.w - codex_no_resets.w) < 0.5f);
+
+            h.mcode.usage.quotas[APP_AGENT_CODEX].reset_credits_available = prev_resets;
+            step_frames(&h, 2);
+        }
+
+        /* 2. Open Settings -> General and inspect the 3 provider checkboxes */
+        h.chrome.settings_open = true;
+        h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+        step_frames(&h, 3);
+        cui_id dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+        cui_push_id_int(h.ui, (int)dlg_id);
+        cui_rect page_r = cui_get_rect(h.ui, cui_make_id(h.ui, "settings-page"));
+        cui_pop_id(h.ui);
+        if (page_r.w > 200.0f && page_r.h > 200.0f) {
+            cui_input_mouse_move(h.ui, page_r.x + page_r.w * 0.5f, page_r.y + page_r.h * 0.5f);
+            for (int si = 0; si < 20; ++si) {
+                cui_input_scroll(h.ui, 0.0f, 12.0f);
+                step_frame(&h);
+            }
+            step_frames(&h, 2);
+        }
+
+        cui_push_id_int(h.ui, (int)dlg_id);
+        cui_rect cb_claude = cui_get_rect(
+            h.ui, cui_make_id(h.ui, "Claude###sb-prov-claude") ^ 0xC0EC0001u);
+        cui_rect cb_codex = cui_get_rect(
+            h.ui, cui_make_id(h.ui, "Codex###sb-prov-codex") ^ 0xC0EC0001u);
+        cui_rect cb_agy = cui_get_rect(
+            h.ui, cui_make_id(h.ui, "Antigravity###sb-prov-agy") ^ 0xC0EC0001u);
+        cui_pop_id(h.ui);
+        CHECK(cb_claude.w > 40.0f && cb_claude.h >= 18.0f);
+        CHECK(cb_codex.w > 40.0f && cb_codex.h >= 18.0f);
+        CHECK(cb_agy.w > 60.0f && cb_agy.h >= 18.0f);
+        /* Non-overlapping single row */
+        CHECK(cb_claude.x + cb_claude.w <= cb_codex.x);
+        CHECK(cb_codex.x + cb_codex.w <= cb_agy.x);
+        CHECK(fabsf(cb_claude.y - cb_codex.y) <= 2.0f && fabsf(cb_codex.y - cb_agy.y) <= 2.0f);
+
+        if (cb_claude.w > 40.0f && cb_codex.w > 40.0f && cb_agy.w > 60.0f) {
+            /* 3. Click Codex checkbox -> unchecks, persists, and narrows status bar */
+            click_rect_center(&h, cb_codex);
+            step_frames(&h, 3);
+            CHECK(h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CLAUDE]);
+            CHECK(!h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CODEX]);
+            CHECK(h.chrome.settings.mcode.status_bar_providers[APP_AGENT_AGY]);
+
+            app_settings saved_sb;
+            memset(&saved_sb, 0, sizeof saved_sb);
+            CHECK(app_settings_load(&saved_sb, settings_path));
+            CHECK(saved_sb.mcode.status_bar_providers[APP_AGENT_CLAUDE]);
+            CHECK(!saved_sb.mcode.status_bar_providers[APP_AGENT_CODEX]);
+            CHECK(saved_sb.mcode.status_bar_providers[APP_AGENT_AGY]);
+
+            cui_push_id(h.ui, "mcode-status");
+            cui_rect sb_2 = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-usage-track"));
+            cui_pop_id(h.ui);
+            CHECK(sb_2.w > 20.0f && sb_2.w < sb_all3.w - 10.0f);
+
+            /* 4. Space on focused Codex checkbox toggles it back ON, then Space toggles it OFF */
+            press_key(&h, CUI_KEY_SPACE, 0);
+            step_frames(&h, 3);
+            CHECK(h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CODEX]);
+            press_key(&h, CUI_KEY_SPACE, 0);
+            step_frames(&h, 3);
+            CHECK(!h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CODEX]);
+
+            /* 5. Also uncheck Antigravity -> only Claude remains; capture Settings dark/light */
+            click_rect_center(&h, cb_agy);
+            step_frames(&h, 3);
+            CHECK(h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CLAUDE]);
+            CHECK(!h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CODEX]);
+            CHECK(!h.chrome.settings.mcode.status_bar_providers[APP_AGENT_AGY]);
+
+            cui_input_mouse_move(h.ui, 40.0f, 40.0f);
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "60_settings_status_bar_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "61_settings_status_bar_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Close Settings and inspect filtered status bar (Claude only) in dark/light */
+            h.chrome.settings_open = false;
+            step_frames(&h, 3);
+            cui_push_id(h.ui, "mcode-status");
+            cui_rect sb_1 = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-usage-track"));
+            cui_pop_id(h.ui);
+            CHECK(sb_1.w > 18.0f && sb_1.w < sb_2.w - 10.0f);
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "62_status_bar_filtered_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "63_status_bar_filtered_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* 6. Uncheck all 3 -> falls back to compact "Usage" trigger that still opens popover */
+            h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CLAUDE] = false;
+            step_frames(&h, 3);
+            cui_push_id(h.ui, "mcode-status");
+            cui_rect sb_0 = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-usage-track"));
+            cui_pop_id(h.ui);
+            CHECK(sb_0.w > 40.0f && sb_0.w < sb_all3.w);
+            click_rect_center(&h, sb_0);
+            step_frames(&h, 3);
+            cui_push_id(h.ui, "mcode-status");
+            bool pop_open_0 = cui_popover_is_open(h.ui, "mcode-usage-pop");
+            cui_pop_id(h.ui);
+            CHECK(pop_open_0);
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 3);
+
+            /* 7. Missing CLI badges are also hidden when that provider is unchecked */
+            h.mcode.cli_status.available[APP_AGENT_CLAUDE] = true;
+            h.mcode.cli_status.available[APP_AGENT_CODEX] = false;
+            h.mcode.cli_status.available[APP_AGENT_AGY] = false;
+            h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CLAUDE] = true;
+            h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CODEX] = true;
+            h.chrome.settings.mcode.status_bar_providers[APP_AGENT_AGY] = false;
+            step_frames(&h, 3);
+            cui_push_id(h.ui, "mcode-status");
+            cui_rect miss_codex_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Codex###cli-1"));
+            cui_pop_id(h.ui);
+            CHECK(miss_codex_r.w > 30.0f && miss_codex_r.h >= 18.0f);
+            /* Uncheck Codex -> clicking where missing Codex badge was does NOT open Settings */
+            h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CODEX] = false;
+            step_frames(&h, 3);
+            click_rect_center(&h, miss_codex_r);
+            step_frames(&h, 3);
+            CHECK(!h.chrome.settings_open);
+            /* Re-check Codex -> clicking missing Codex badge opens Settings */
+            h.chrome.settings.mcode.status_bar_providers[APP_AGENT_CODEX] = true;
+            step_frames(&h, 3);
+            click_rect_center(&h, miss_codex_r);
+            step_frames(&h, 3);
+            CHECK(h.chrome.settings_open);
+            h.chrome.settings_open = false;
+            step_frames(&h, 2);
+        }
+
+        /* Restore defaults */
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+            h.chrome.settings.mcode.status_bar_providers[i] = true;
+        }
+        (void)app_settings_save(&h.chrome.settings, settings_path);
+        h.mcode.cli_status = prev_clis;
+        step_frames(&h, 2);
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

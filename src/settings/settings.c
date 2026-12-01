@@ -618,6 +618,16 @@ bool app_settings_load(app_settings *settings, const char *override) {
             loaded.mcode.project_collapse_caret_only = yyjson_get_bool(pcc);
             applied = true;
         }
+        yyjson_val *sbp = yyjson_obj_get(mcode, "status_bar_providers");
+        if (yyjson_is_obj(sbp)) {
+            for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+                yyjson_val *pv = yyjson_obj_get(sbp, agent_names[i]);
+                if (yyjson_is_bool(pv)) {
+                    loaded.mcode.status_bar_providers[i] = yyjson_get_bool(pv);
+                    applied = true;
+                }
+            }
+        }
         size_t len = 0;
         const char *text = json_cstr(yyjson_obj_get(mcode, "claude_bin"), &len);
         if (text && len < sizeof loaded.mcode.claude_bin) {
@@ -827,7 +837,13 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         ? external_editor_names[settings->mcode.external_editor]
         : external_editor_names[APP_EDITOR_AUTO];
     yyjson_mut_val *mcode = root ? yyjson_mut_obj(doc) : NULL;
-    bool ok = root && mcode &&
+    yyjson_mut_val *sbp = mcode ? yyjson_mut_obj(doc) : NULL;
+    bool ok = root && mcode && sbp;
+    for (int i = 0; ok && i < APP_AGENT_COUNT; ++i) {
+        ok = yyjson_mut_obj_add_bool(doc, sbp, agent_names[i],
+                                     settings->mcode.status_bar_providers[i]);
+    }
+    ok = ok &&
         yyjson_mut_obj_add_str(doc, mcode, "default_agent", agent_name) &&
         yyjson_mut_obj_add_str(doc, mcode, "busy_submit_mode", busy_mode_name) &&
         yyjson_mut_obj_add_str(doc, mcode, "default_permission_mode", perm_mode_names[perm_mode]) &&
@@ -836,6 +852,7 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         yyjson_mut_obj_add_bool(doc, mcode, "notify_sound", settings->mcode.notify_sound) &&
         yyjson_mut_obj_add_bool(doc, mcode, "keep_awake_while_running", settings->mcode.keep_awake_while_running) &&
         yyjson_mut_obj_add_bool(doc, mcode, "project_collapse_caret_only", settings->mcode.project_collapse_caret_only) &&
+        yyjson_mut_obj_add_val(doc, mcode, "status_bar_providers", sbp) &&
         yyjson_mut_obj_add_str(doc, mcode, "claude_bin", settings->mcode.claude_bin) &&
         yyjson_mut_obj_add_str(doc, mcode, "codex_bin", settings->mcode.codex_bin) &&
         yyjson_mut_obj_add_str(doc, mcode, "agy_bin", settings->mcode.agy_bin) &&

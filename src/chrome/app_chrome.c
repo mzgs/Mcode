@@ -28,6 +28,11 @@ static const app_settings k_default_settings = {
         .notify_sound = true,
         .keep_awake_while_running = false,
         .project_collapse_caret_only = false,
+        .status_bar_providers = {
+            [APP_AGENT_CLAUDE] = true,
+            [APP_AGENT_CODEX] = true,
+            [APP_AGENT_AGY] = true,
+        },
         .claude_bin = "claude",
         .codex_bin = "codex",
         .agy_bin = "agy",

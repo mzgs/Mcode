@@ -59,6 +59,9 @@ int main(void) {
     s.mcode.notify_sound = false;
     s.mcode.keep_awake_while_running = true;
     s.mcode.project_collapse_caret_only = true;
+    s.mcode.status_bar_providers[APP_AGENT_CLAUDE] = true;
+    s.mcode.status_bar_providers[APP_AGENT_CODEX] = false;
+    s.mcode.status_bar_providers[APP_AGENT_AGY] = true;
     snprintf(s.mcode.claude_bin, sizeof s.mcode.claude_bin, "/usr/local/bin/claude");
     snprintf(s.mcode.default_claude_model, sizeof s.mcode.default_claude_model, "claude-opus-4-6");
     snprintf(s.mcode.default_codex_model, sizeof s.mcode.default_codex_model, "gpt-5.4");
@@ -102,6 +105,9 @@ int main(void) {
     CHECK(!loaded.mcode.notify_sound);
     CHECK(loaded.mcode.keep_awake_while_running);
     CHECK(loaded.mcode.project_collapse_caret_only);
+    CHECK(loaded.mcode.status_bar_providers[APP_AGENT_CLAUDE]);
+    CHECK(!loaded.mcode.status_bar_providers[APP_AGENT_CODEX]);
+    CHECK(loaded.mcode.status_bar_providers[APP_AGENT_AGY]);
     CHECK_STR(loaded.mcode.claude_bin, "/usr/local/bin/claude");
     CHECK_STR(loaded.mcode.default_claude_model, "claude-opus-4-6");
     CHECK_STR(loaded.mcode.default_codex_model, "gpt-5.4");
@@ -260,6 +266,33 @@ int main(void) {
         }
         CHECK(app_settings_load(&alias_ed, path));
         CHECK(alias_ed.mcode.external_editor == APP_EDITOR_NEOVIM);
+    }
+
+    /* Status bar providers: partial JSON preserves defaults, invalid values ignored, all-false round-trips */
+    {
+        FILE *f = fopen(path, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fputs("{\"mcode\":{\"status_bar_providers\":{\"claude\":\"yes\",\"agy\":false}}}\n", f);
+            fclose(f);
+        }
+        app_settings partial_sb;
+        memset(&partial_sb, 0, sizeof partial_sb);
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) partial_sb.mcode.status_bar_providers[i] = true;
+        CHECK(app_settings_load(&partial_sb, path));
+        CHECK(partial_sb.mcode.status_bar_providers[APP_AGENT_CLAUDE]);
+        CHECK(partial_sb.mcode.status_bar_providers[APP_AGENT_CODEX]);
+        CHECK(!partial_sb.mcode.status_bar_providers[APP_AGENT_AGY]);
+
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) partial_sb.mcode.status_bar_providers[i] = false;
+        CHECK(app_settings_save(&partial_sb, path));
+        app_settings none_sb;
+        memset(&none_sb, 0, sizeof none_sb);
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) none_sb.mcode.status_bar_providers[i] = true;
+        CHECK(app_settings_load(&none_sb, path));
+        CHECK(!none_sb.mcode.status_bar_providers[APP_AGENT_CLAUDE]);
+        CHECK(!none_sb.mcode.status_bar_providers[APP_AGENT_CODEX]);
+        CHECK(!none_sb.mcode.status_bar_providers[APP_AGENT_AGY]);
     }
 
     (void)remove(path);
