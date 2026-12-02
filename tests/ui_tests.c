@@ -6355,9 +6355,13 @@ int main(int argc, char **argv) {
             /* Right-click an already-selected row preserves all 4 items in context menu */
             r2 = file_tree_row_rect(&h, "aa_ms2.txt");
             right_click_point(&h, r2.x + r2.w * 0.4f, r2.y + r2.h * 0.5f);
+            cui_rect ms_menu_f1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
             step_frames(&h, 2);
+            cui_rect ms_menu_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
             CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TREE);
             CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 4);
+            CHECK(ms_menu_f1.h > 0.0f && fabsf(ms_menu_f1.h - ms_menu_r.h) < 0.5f &&
+                  fabsf(ms_menu_f1.y - ms_menu_r.y) < 0.5f);
             save_screenshot(&h, "35_file_tree_multiselect_ctx_dark.png");
 
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
@@ -6365,6 +6369,38 @@ int main(int argc, char **argv) {
             save_screenshot(&h, "35_file_tree_multiselect_ctx_light.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
             step_frames(&h, 2);
+
+            /* 3b. Multi-select Copy Paths & Copy Relative Paths copy all 4 in visible order */
+            {
+                char exp_full[MCODE_PATH_MAX * 4 + 128];
+                snprintf(exp_full, sizeof exp_full, "%s/aa_ms1.txt\n%s/aa_ms2.txt\n%s/aa_ms3.txt\n%s/aa_ms4.txt",
+                         repo_dir, repo_dir, repo_dir, repo_dir);
+                cui_rect cp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-path"));
+                CHECK(cp_r.w > 80.0f && cp_r.h >= 18.0f);
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, cp_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK_STR(s_fake_clip_set_buf, exp_full);
+
+                r2 = file_tree_row_rect(&h, "aa_ms2.txt");
+                right_click_point(&h, r2.x + r2.w * 0.4f, r2.y + r2.h * 0.5f);
+                step_frames(&h, 2);
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TREE);
+                cui_rect cpr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-rel"));
+                CHECK(cpr_r.w > 80.0f && cpr_r.h >= 18.0f);
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, cpr_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK_STR(s_fake_clip_set_buf, "aa_ms1.txt\naa_ms2.txt\naa_ms3.txt\naa_ms4.txt");
+
+                /* Re-open multi-select context menu for the Delete 4 Items check below */
+                r2 = file_tree_row_rect(&h, "aa_ms2.txt");
+                right_click_point(&h, r2.x + r2.w * 0.4f, r2.y + r2.h * 0.5f);
+                step_frames(&h, 2);
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TREE);
+            }
 
             /* 4. Click "Delete 4 Items" -> deletes all 4 immediately with NO confirmation modal */
             cui_rect del_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-delete"));
@@ -6429,6 +6465,255 @@ int main(int argc, char **argv) {
 
         h.mcode.store.changes_expanded = true;
         step_frames(&h, 2);
+    }
+
+    /* TEST 36: Copy Path options in Files tree, Files header, Changes, Editor, and Project context menus */
+    {
+        uint64_t copy_notify_seq = h.chrome.last_notify_seq;
+        h.mcode.store.show_sidebar = true;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.changes_expanded = true;
+        h.mcode.store.files_expanded = true;
+        mcode_ui_close_inspector(&h.mcode);
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 3);
+
+        /* 36a. Single folder in Files tree: Copy Path & Copy Relative Path + frame-1 height stability */
+        cui_rect src_r = file_tree_row_rect(&h, "src");
+        CHECK(src_r.w > 40.0f && src_r.h >= 16.0f);
+        if (src_r.w > 40.0f) {
+            right_click_point(&h, src_r.x + src_r.w * 0.4f, src_r.y + src_r.h * 0.5f);
+            cui_rect mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            step_frames(&h, 2);
+            cui_rect mr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TREE &&
+                  h.mcode.file_ctx_is_dir);
+            CHECK(mf1.h > 0.0f && fabsf(mf1.h - mr.h) < 0.5f && fabsf(mf1.y - mr.y) < 0.5f);
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            save_screenshot(&h, "36_file_tree_ctx_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "36_file_tree_ctx_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            char exp_src[MCODE_PATH_MAX + 32];
+            snprintf(exp_src, sizeof exp_src, "%s/src", repo_dir);
+            cui_rect cp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-path"));
+            CHECK(cp_r.w > 80.0f && cp_r.h >= 18.0f);
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, cp_r);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK_STR(s_fake_clip_set_buf, exp_src);
+
+            src_r = file_tree_row_rect(&h, "src");
+            right_click_point(&h, src_r.x + src_r.w * 0.4f, src_r.y + src_r.h * 0.5f);
+            step_frames(&h, 2);
+            cui_rect cpr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-rel"));
+            CHECK(cpr_r.w > 80.0f && cpr_r.h >= 18.0f);
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, cpr_r);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK_STR(s_fake_clip_set_buf, "src");
+        }
+
+        /* 36b. Single file in Files tree: Copy Path & Copy Relative Path + frame-1 height stability */
+        cui_rect main_r = file_tree_row_rect(&h, "main.c");
+        CHECK(main_r.w > 40.0f && main_r.h >= 16.0f);
+        if (main_r.w > 40.0f) {
+            right_click_point(&h, main_r.x + main_r.w * 0.4f, main_r.y + main_r.h * 0.5f);
+            cui_rect mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            step_frames(&h, 2);
+            cui_rect mr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TREE &&
+                  !h.mcode.file_ctx_is_dir);
+            CHECK(mf1.h > 0.0f && fabsf(mf1.h - mr.h) < 0.5f && fabsf(mf1.y - mr.y) < 0.5f);
+
+            char exp_main[MCODE_PATH_MAX + 32];
+            snprintf(exp_main, sizeof exp_main, "%s/main.c", repo_dir);
+            cui_rect cp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-path"));
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, cp_r);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK_STR(s_fake_clip_set_buf, exp_main);
+
+            main_r = file_tree_row_rect(&h, "main.c");
+            right_click_point(&h, main_r.x + main_r.w * 0.4f, main_r.y + main_r.h * 0.5f);
+            step_frames(&h, 2);
+            cui_rect cpr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-rel"));
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, cpr_r);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK_STR(s_fake_clip_set_buf, "main.c");
+        }
+
+        /* 36c. Files panel project header: Copy Path + frame-1 height stability */
+        cui_rect hdr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-proj-hdr"));
+        CHECK(hdr_r.w > 40.0f && hdr_r.h >= 16.0f);
+        if (hdr_r.w > 40.0f) {
+            right_click_point(&h, hdr_r.x + hdr_r.w * 0.4f, hdr_r.y + hdr_r.h * 0.5f);
+            cui_rect mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            step_frames(&h, 2);
+            cui_rect mr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_FILES_HDR);
+            CHECK(mf1.h > 0.0f && fabsf(mf1.h - mr.h) < 0.5f && fabsf(mf1.y - mr.y) < 0.5f);
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            save_screenshot(&h, "36_files_hdr_ctx_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "36_files_hdr_ctx_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            cui_rect cp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-hdr-copy-path"));
+            CHECK(cp_r.w > 80.0f && cp_r.h >= 18.0f);
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, cp_r);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK_STR(s_fake_clip_set_buf, repo_dir);
+        }
+
+        /* 36d. Source Control Changes file: Copy Path & Copy Relative Path */
+        if (h.mcode.git_file_count > 0) {
+            char chg_rel[512];
+            snprintf(chg_rel, sizeof chg_rel, "%s", h.mcode.git_files[0].path);
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, 0);
+            cui_rect chg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(chg_r.w > 40.0f && chg_r.h >= 16.0f);
+            if (chg_r.w > 40.0f) {
+                right_click_point(&h, chg_r.x + chg_r.w * 0.4f, chg_r.y + chg_r.h * 0.5f);
+                cui_rect mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                step_frames(&h, 2);
+                cui_rect mr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_CHANGE);
+                CHECK(mf1.h > 0.0f && fabsf(mf1.h - mr.h) < 0.5f && fabsf(mf1.y - mr.y) < 0.5f);
+
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+                save_screenshot(&h, "36_change_ctx_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 2);
+                save_screenshot(&h, "36_change_ctx_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                char exp_chg[MCODE_PATH_MAX + 512];
+                snprintf(exp_chg, sizeof exp_chg, "%s/%s", repo_dir, chg_rel);
+                cui_rect cp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chg-copy-path"));
+                CHECK(cp_r.w > 80.0f && cp_r.h >= 18.0f);
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, cp_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK_STR(s_fake_clip_set_buf, exp_chg);
+
+                right_click_point(&h, chg_r.x + chg_r.w * 0.4f, chg_r.y + chg_r.h * 0.5f);
+                step_frames(&h, 2);
+                cui_rect cpr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chg-copy-rel"));
+                CHECK(cpr_r.w > 80.0f && cpr_r.h >= 18.0f);
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, cpr_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK_STR(s_fake_clip_set_buf, chg_rel);
+            }
+        }
+
+        /* 36e. File Editor context menu: Copy Path & Copy Relative Path */
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "main.c");
+        step_frames(&h, 2);
+        if (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count) {
+            mcode_inspector_tab *ftab = &h.mcode.tabs[h.mcode.active_tab];
+            cui_push_id_int(h.ui, ftab->id ? ftab->id : 1);
+            cui_push_id_int(h.ui, ftab->reload_gen);
+            cui_rect ed_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-editor"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(ed_r.w > 120.0f && ed_r.h > 80.0f);
+            if (ed_r.w > 120.0f) {
+                right_click_point(&h, ed_r.x + 80.0f, ed_r.y + 60.0f);
+                cui_rect mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                step_frames(&h, 2);
+                cui_rect mr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_EDITOR);
+                CHECK(mf1.h > 0.0f && fabsf(mf1.h - mr.h) < 0.5f && fabsf(mf1.y - mr.y) < 0.5f);
+
+                char exp_main[MCODE_PATH_MAX + 32];
+                snprintf(exp_main, sizeof exp_main, "%s/main.c", repo_dir);
+                cui_rect cp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ed-copy-path"));
+                CHECK(cp_r.w > 80.0f && cp_r.h >= 18.0f);
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, cp_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK_STR(s_fake_clip_set_buf, exp_main);
+
+                right_click_point(&h, ed_r.x + 80.0f, ed_r.y + 60.0f);
+                step_frames(&h, 2);
+                cui_rect cpr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ed-copy-rel"));
+                CHECK(cpr_r.w > 80.0f && cpr_r.h >= 18.0f);
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, cpr_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK_STR(s_fake_clip_set_buf, "main.c");
+            }
+        }
+        mcode_ui_close_inspector(&h.mcode);
+        step_frames(&h, 2);
+
+        /* 36f. Left Sidebar Project context menu (pmenu): Copy Path */
+        if (h.mcode.store.project_count > 0) {
+            const mcode_project *proj = &h.mcode.store.projects[0];
+            char proj_id[MCODE_ID_MAX];
+            char proj_path[MCODE_PATH_MAX];
+            snprintf(proj_id, sizeof proj_id, "%s", proj->id);
+            snprintf(proj_path, sizeof proj_path, "%s", proj->path);
+
+            cui_push_id(h.ui, proj_id);
+            cui_rect phdr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            CHECK(phdr_r.w > 60.0f && phdr_r.h >= 20.0f);
+            if (phdr_r.w > 60.0f) {
+                right_click_point(&h, phdr_r.x + phdr_r.w * 0.4f, phdr_r.y + phdr_r.h * 0.5f);
+                step_frames(&h, 12);
+
+                cui_push_id(h.ui, proj_id);
+                cui_id pmenu_pid = cui_make_id(h.ui, "pmenu") ^ 0xC7Cu;
+                cui_push_id_int(h.ui, (int)pmenu_pid);
+                cui_rect pcopy_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Copy Path"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(pcopy_r.w > 80.0f && pcopy_r.h >= 20.0f);
+
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 4);
+                save_screenshot(&h, "36_project_ctx_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 4);
+                save_screenshot(&h, "36_project_ctx_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 4);
+
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, pcopy_r);
+                step_frames(&h, 12);
+                CHECK_STR(s_fake_clip_set_buf, proj_path);
+            }
+        }
+        CHECK(h.chrome.last_notify_seq == copy_notify_seq);
     }
 
     mcode_app_shutdown(&h.mcode);

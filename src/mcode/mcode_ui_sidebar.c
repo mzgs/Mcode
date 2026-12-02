@@ -494,6 +494,12 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                         }
                     }
                 }
+                if (cui_menu_item(ui, "Copy Path", .icon = CUI_ICON_COPY)) {
+                    mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
+                    if (cur && cur->path[0]) {
+                        cui_clipboard_set(ui, cur->path);
+                    }
+                }
                 if (cui_menu_item(ui, "Quick Actions...", .icon = CUI_ICON_SQUARE_TERMINAL)) {
                     mcode_ui_open_project_actions_for(app, ui, proj_id);
                 }

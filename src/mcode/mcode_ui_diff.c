@@ -346,6 +346,7 @@ static void open_file_context_menu(mcode_app *app, cui_ctx *ui, mcode_file_ctx_k
     app->file_ctx_open = true;
     app->file_ctx_opened_this_frame = true;
     app->file_ctx_swallow_left = false;
+    app->file_ctx_avoid_toast = app_chrome_has_active_toast(app->chrome, ui);
     app->file_ctx_kind = kind;
     app->file_ctx_x = mp.x;
     app->file_ctx_y = mp.y;
@@ -1997,6 +1998,54 @@ void mcode_ui_open_terminal_context_menu(mcode_app *app, cui_ctx *ui,
              project_id ? project_id : "");
 }
 
+static void join_ctx_path(char *out, size_t cap, const char *workdir, const char *rel_path) {
+    if (!out || cap == 0) return;
+    if (!workdir || !workdir[0]) {
+        snprintf(out, cap, "%s", rel_path ? rel_path : "");
+        return;
+    }
+    if (!rel_path || !rel_path[0]) {
+        snprintf(out, cap, "%s", workdir);
+        return;
+    }
+    size_t wlen = strlen(workdir);
+    bool has_sep = (workdir[wlen - 1] == '/' || workdir[wlen - 1] == '\\');
+    snprintf(out, cap, has_sep ? "%s%s" : "%s/%s", workdir, rel_path);
+}
+
+static void append_selected_tree_paths_rec(const mcode_file_tree *tree, int first_idx, int depth,
+                                           const char *workdir, bool relative, mcode_str *out) {
+    if (!tree || !out || depth > 48) return;
+    for (int idx = first_idx; idx >= 0 && idx < tree->count; idx = tree->nodes[idx].next_sibling) {
+        const mcode_fs_node *n = &tree->nodes[idx];
+        if (n->selected && n->rel_path[0]) {
+            if (out->len > 0) mcode_str_append(out, "\n", 1);
+            if (relative) {
+                mcode_str_append_cstr(out, n->rel_path);
+            } else {
+                char full[MCODE_PATH_MAX + 512];
+                join_ctx_path(full, sizeof full, workdir, n->rel_path);
+                mcode_str_append_cstr(out, full);
+            }
+        }
+        if (n->is_dir && n->expanded && n->first_child >= 0) {
+            append_selected_tree_paths_rec(tree, n->first_child, depth + 1, workdir, relative, out);
+        }
+    }
+}
+
+static void copy_selected_tree_paths(mcode_app *app, cui_ctx *ui,
+                                     const char *workdir, bool relative) {
+    mcode_str sb;
+    mcode_str_init(&sb);
+    append_selected_tree_paths_rec(&app->file_tree, app->file_tree.first_root, 0,
+                                   workdir, relative, &sb);
+    if (sb.len > 0) {
+        cui_clipboard_set(ui, mcode_str_cstr(&sb));
+    }
+    mcode_str_free(&sb);
+}
+
 void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     if (!app || !ui) return;
     if (!app->file_ctx_open) {
@@ -2087,25 +2136,27 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     int sep_count = 0;
     if (app->file_ctx_kind == MCODE_FILE_CTX_TREE) {
         if (tree_multi) {
-            item_count = (tree_sel_files > 0 ? 1 : 0) + 1 + 1;
-            sep_count = 1;
+            item_count = (tree_sel_files > 0 ? 1 : 0) + 1 + 2 + 1;
+            sep_count = 2;
         } else {
-            item_count = (app->file_ctx_is_dir ? 3 : (tree_diff_idx >= 0 ? 2 : 1)) + 1;
+            item_count = (app->file_ctx_is_dir ? (has_workdir ? 3 : 1)
+                                               : (tree_diff_idx >= 0 ? 2 : 1)) + 1;
             if (has_workdir) {
-                item_count += 5;
-                sep_count = 2;
+                item_count += 5 + (has_rel ? 2 : 0);
+                sep_count = 2 + (has_rel ? 1 : 0);
             }
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHANGE) {
         item_count = 1 + (!app->file_ctx_is_deleted && has_workdir ? 1 : 0) + 1;
         if (has_workdir) {
-            sep_count = 1;
+            sep_count = 1 + (has_rel ? 1 : 0);
             item_count += 1 + (!app->file_ctx_is_staged ? 1 : 0) +
                           (app->file_ctx_is_conflicted ? 2 : 0) +
-                          (!app->file_ctx_is_deleted ? 3 : 0);
+                          (!app->file_ctx_is_deleted ? 3 : 0) +
+                          (has_rel ? 2 : 0);
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_FILES_HDR) {
-        item_count = 2 + (has_workdir ? 4 : 0);
+        item_count = 2 + (has_workdir ? 5 : 0);
         sep_count = has_workdir ? 1 : 0;
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT) {
         if (!app->file_ctx_is_dir) {
@@ -2120,7 +2171,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
         item_count = 1 + (editor_ctx_has_sel ? 1 : 0);
         if (editor_ctx_tab->kind == MCODE_TAB_FILE && has_workdir) {
             sep_count = 1;
-            item_count += 2;
+            item_count += 1 + (has_rel ? 2 : 0);
         } else if (editor_ctx_tab->kind == MCODE_TAB_COMMIT && editor_ctx_tab->commit_hash[0]) {
             sep_count = 1;
             item_count += 1;
@@ -2148,10 +2199,21 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     float y = app->file_ctx_y - origin_y + 2.0f;
     if (avail_w > 0.0f && x + w > avail_w - 8.0f) x = avail_w - 8.0f - w;
     if (x < 8.0f) x = 8.0f;
-    if (avail_h > 0.0f && y + est_h > avail_h - 8.0f) {
+    /* Keep right-edge menus clear of active bottom-right toasts (which render above popups). */
+    float bottom_limit = avail_h - 8.0f;
+    bool in_toast_x = app->file_ctx_avoid_toast && avail_w > 0.0f &&
+                      (x + w > avail_w - 384.0f);
+    if (in_toast_x && avail_h > 140.0f && avail_h - 120.0f < bottom_limit) {
+        bottom_limit = avail_h - 120.0f;
+    }
+    if (avail_h > 0.0f && y + est_h > bottom_limit) {
         y = (app->file_ctx_y - origin_y) - est_h - 2.0f;
     }
     if (y < 8.0f) y = 8.0f;
+    if (in_toast_x && avail_h > 0.0f && y + est_h > bottom_limit &&
+        avail_w - 384.0f - w >= 8.0f) {
+        x = avail_w - 384.0f - w;
+    }
 
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_color bdr = dark ? cui_color_of(ui, CUI_COLOR_BORDER)
@@ -2211,6 +2273,17 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 }
                                 close_now = true;
                             }
+                        }
+                        draw_context_menu_sep(ui);
+                        if (draw_context_menu_item(ui, "fs-copy-path", CUI_ICON_COPY,
+                                                   "Copy Paths", false)) {
+                            copy_selected_tree_paths(app, ui, workdir, false);
+                            close_now = true;
+                        }
+                        if (draw_context_menu_item(ui, "fs-copy-rel", CUI_ICON_COPY,
+                                                   "Copy Relative Paths", false)) {
+                            copy_selected_tree_paths(app, ui, workdir, true);
+                            close_now = true;
                         }
                         draw_context_menu_sep(ui);
                         {
@@ -2309,6 +2382,21 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
                                 cui_app_open_url(full);
                                 close_now = true;
+                            }
+                            if (has_rel) {
+                                draw_context_menu_sep(ui);
+                                if (draw_context_menu_item(ui, "fs-copy-path", CUI_ICON_COPY,
+                                                           "Copy Path", false)) {
+                                    char full[MCODE_PATH_MAX + 512];
+                                    join_ctx_path(full, sizeof full, workdir, rel_path);
+                                    cui_clipboard_set(ui, full);
+                                    close_now = true;
+                                }
+                                if (draw_context_menu_item(ui, "fs-copy-rel", CUI_ICON_COPY,
+                                                           "Copy Relative Path", false)) {
+                                    cui_clipboard_set(ui, rel_path);
+                                    close_now = true;
+                                }
                             }
                         }
                     }
@@ -2415,6 +2503,21 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 close_now = true;
                             }
                         }
+                        if (has_rel) {
+                            draw_context_menu_sep(ui);
+                            if (draw_context_menu_item(ui, "chg-copy-path", CUI_ICON_COPY,
+                                                       "Copy Path", false)) {
+                                char full[MCODE_PATH_MAX + 512];
+                                join_ctx_path(full, sizeof full, workdir, rel_path);
+                                cui_clipboard_set(ui, full);
+                                close_now = true;
+                            }
+                            if (draw_context_menu_item(ui, "chg-copy-rel", CUI_ICON_COPY,
+                                                       "Copy Relative Path", false)) {
+                                cui_clipboard_set(ui, rel_path);
+                                close_now = true;
+                            }
+                        }
                     }
                 } else if (app->file_ctx_kind == MCODE_FILE_CTX_FILES_HDR) {
                     if (has_workdir) {
@@ -2436,6 +2539,11 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         if (draw_context_menu_item(ui, "exp-hdr-editor", CUI_ICON_CODE,
                                                    ed_lbl, false)) {
                             mcode_ui_open_in_editor(app, ui, workdir, workdir, 0, true);
+                            close_now = true;
+                        }
+                        if (draw_context_menu_item(ui, "exp-hdr-copy-path", CUI_ICON_COPY,
+                                                   "Copy Path", false)) {
+                            cui_clipboard_set(ui, workdir);
                             close_now = true;
                         }
                         draw_context_menu_sep(ui);
@@ -2507,14 +2615,12 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                     if (draw_context_menu_item(ui, "chat-copy-path", CUI_ICON_COPY,
                                                "Copy Path", false)) {
                         cui_clipboard_set(ui, full_path);
-                        app_chrome_notify(app->chrome, ui, "Copied path.", CUI_TONE_INFO);
                         close_now = true;
                     }
                     if (has_rel &&
                         draw_context_menu_item(ui, "chat-copy-rel", CUI_ICON_COPY,
                                                "Copy Relative Path", false)) {
                         cui_clipboard_set(ui, rel_path);
-                        app_chrome_notify(app->chrome, ui, "Copied relative path.", CUI_TONE_INFO);
                         close_now = true;
                     }
                 } else if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR && editor_ctx_tab) {
@@ -2544,14 +2650,22 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         if (draw_context_menu_item(ui, "ed-open-ext", CUI_ICON_CODE,
                                                    ed_lbl, false)) {
                             char full[MCODE_PATH_MAX + 512];
-                            snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                            join_ctx_path(full, sizeof full, workdir, rel_path);
                             mcode_ui_open_in_editor(app, ui, full, workdir, ed_line, false);
                             close_now = true;
                         }
-                        if (draw_context_menu_item(ui, "ed-copy-rel", CUI_ICON_COPY,
+                        if (has_rel &&
+                            draw_context_menu_item(ui, "ed-copy-path", CUI_ICON_COPY,
+                                                   "Copy Path", false)) {
+                            char full[MCODE_PATH_MAX + 512];
+                            join_ctx_path(full, sizeof full, workdir, rel_path);
+                            cui_clipboard_set(ui, full);
+                            close_now = true;
+                        }
+                        if (has_rel &&
+                            draw_context_menu_item(ui, "ed-copy-rel", CUI_ICON_COPY,
                                                    "Copy Relative Path", false)) {
                             cui_clipboard_set(ui, rel_path);
-                            app_chrome_notify(app->chrome, ui, "Copied relative path.", CUI_TONE_INFO);
                             close_now = true;
                         }
                     } else if (ed_kind == MCODE_TAB_COMMIT && ed_commit_hash[0]) {

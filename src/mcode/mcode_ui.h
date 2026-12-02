@@ -419,6 +419,7 @@ typedef struct {
     bool file_ctx_open;
     bool file_ctx_opened_this_frame;
     bool file_ctx_swallow_left;
+    bool file_ctx_avoid_toast;
     mcode_file_ctx_kind file_ctx_kind;
     float file_ctx_x;
     float file_ctx_y;
