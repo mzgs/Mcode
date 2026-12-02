@@ -4502,8 +4502,8 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         /* Clipboard file/image paste: intercept Primary+V if OS clipboard has copied file(s)
          * (e.g. Finder/Explorer Cmd+C on Desktop/image.jpg) or raw image data. */
         if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_V)) {
-            char clip_files[16][4096];
-            int nfiles = read_composer_clipboard_files(clip_files, 16);
+            char (*clip_files)[4096] = malloc(16 * sizeof *clip_files);
+            int nfiles = clip_files ? read_composer_clipboard_files(clip_files, 16) : 0;
             if (nfiles > 0) {
                 cui_key_consume(ui, CUI_KEY_V);
                 int attached = 0;
@@ -4542,6 +4542,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                     has_images = (thread->composer_images.count > 0);
                 }
             }
+            free(clip_files);
         }
         int mods = cui_key_mods(ui);
         bool can_submit_now = !draft_blank || has_images;

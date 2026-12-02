@@ -460,7 +460,11 @@ int main(int argc, char **argv) {
 
     setup_test_repo(repo_dir);
 
-    ui_harness h = { .width = 1280, .height = 800, .screenshot_dir = screenshot_dir };
+    /* Keep ui_harness (~647 KB) in static storage like main.c's app_state to stay well under Windows' 1 MB stack. */
+    static ui_harness h;
+    h.width = 1280;
+    h.height = 800;
+    h.screenshot_dir = screenshot_dir;
     h.pixels = calloc((size_t)h.width * (size_t)h.height, 4);
     CHECK(h.pixels != NULL);
 
