@@ -5677,6 +5677,258 @@ int main(int argc, char **argv) {
             h.mcode.fs_modal_open = false;
             mcode_ui_close_inspector(&h.mcode);
             step_frames(&h, 2);
+
+            /* 9. Finished turn collapses thinking/tools/commentary into "Worked for ..." */
+            mcode_thread *wt = mcode_store_add_thread(&h.mcode.store, p0, "Collapsed Work Summary",
+                                                      APP_AGENT_CLAUDE, "", false, p0->path, "main");
+            CHECK(wt != NULL);
+            if (wt) {
+                wt->is_draft = false;
+                mcode_turn *tr = mcode_thread_add_turn(wt, "Check build, lint, typecheck, and tests");
+                CHECK(tr != NULL);
+                if (tr) {
+                    tr->running = true;
+                    tr->duration_sec = 266.0f;
+
+                    mcode_block *r0 = mcode_turn_add_block(tr, MCODE_BLOCK_REASONING);
+                    if (r0) { r0->thinking = false; r0->duration_sec = 94.0f; mcode_str_set(&r0->text, "Checking lint, typecheck, and test scripts in package.json."); }
+
+                    mcode_block *t1 = mcode_turn_add_block(tr, MCODE_BLOCK_TOOL);
+                    if (t1) {
+                        snprintf(t1->tool_name, sizeof t1->tool_name, "Read");
+                        snprintf(t1->tool_detail, sizeof t1->tool_detail, "package.json");
+                        mcode_str_set(&t1->output, "{\"scripts\":{\"lint\":\"ray lint\"}}");
+                        t1->status = CUI_TASK_DONE;
+                        t1->duration_sec = 2.0f;
+                    }
+                    mcode_block *t2 = mcode_turn_add_block(tr, MCODE_BLOCK_TOOL);
+                    if (t2) {
+                        snprintf(t2->tool_name, sizeof t2->tool_name, "Bash");
+                        snprintf(t2->tool_detail, sizeof t2->tool_detail, "npm run lint");
+                        mcode_str_set(&t2->input, "npm run lint");
+                        mcode_str_set(&t2->output, "whatsapp-api.tsx: missing semicolon");
+                        t2->status = CUI_TASK_DONE;
+                        t2->duration_sec = 8.0f;
+                    }
+
+                    mcode_block *r3 = mcode_turn_add_block(tr, MCODE_BLOCK_REASONING);
+                    if (r3) { r3->thinking = false; r3->duration_sec = 58.0f; mcode_str_set(&r3->text, "Running tsc --noEmit to collect all type errors."); }
+
+                    mcode_block *c4 = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+                    if (c4) mcode_str_set(&c4->text, "Checking TypeScript compiler diagnostics next.");
+
+                    mcode_block *t5 = mcode_turn_add_block(tr, MCODE_BLOCK_TOOL);
+                    if (t5) {
+                        snprintf(t5->tool_name, sizeof t5->tool_name, "Read");
+                        snprintf(t5->tool_detail, sizeof t5->tool_detail, "src/whatsapp-api.tsx");
+                        t5->status = CUI_TASK_DONE;
+                        t5->duration_sec = 1.0f;
+                    }
+                    mcode_block *t6 = mcode_turn_add_block(tr, MCODE_BLOCK_TOOL);
+                    if (t6) {
+                        snprintf(t6->tool_name, sizeof t6->tool_name, "Bash");
+                        snprintf(t6->tool_detail, sizeof t6->tool_detail, "npx tsc --noEmit");
+                        mcode_str_set(&t6->input, "npx tsc --noEmit");
+                        mcode_str_set(&t6->output, "Found 12 errors in 9 files.");
+                        t6->status = CUI_TASK_DONE;
+                        t6->duration_sec = 6.0f;
+                    }
+
+                    mcode_block *r7 = mcode_turn_add_block(tr, MCODE_BLOCK_REASONING);
+                    if (r7) { r7->thinking = false; r7->duration_sec = 51.0f; mcode_str_set(&r7->text, "Organizing the final report clearly."); }
+
+                    mcode_block *f8 = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+                    if (f8) {
+                        mcode_str_set(&f8->text,
+                            "Here is what I found checking the repo (build, lint, typecheck, and tests):\n\n"
+                            "### Failing checks\n\n"
+                            "1. `npm run lint` fails with a Prettier error in `whatsapp-api.tsx`.\n"
+                            "2. `npx tsc --noEmit` fails with 12 errors across 9 files.");
+                    }
+
+                    mcode_ui_select_thread(&h.mcode, wt->id);
+                    h.mcode.active_tab = -1;
+                    h.mcode.store.show_diff_panel = false;
+                    h.mcode.store.show_terminal_panel = false;
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 6);
+
+                    /* While running: individual work rows are visible and no collapsed summary exists */
+                    cui_rect run_work_r, run_r0_r, run_t1_r, run_c4_r, run_f8_r;
+                    cui_push_id(h.ui, "thread-transcript");
+                    cui_push_id(h.ui, wt->id);
+                    cui_push_id_int(h.ui, 0);
+                    run_work_r = cui_get_rect(h.ui, cui_make_id(h.ui, "work-0-0"));
+                    run_r0_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0"));
+                    run_t1_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tgrp-0-1"));
+                    run_c4_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-4"));
+                    run_f8_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-8"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(run_work_r.w <= 0.1f && run_work_r.h <= 0.1f);
+                    CHECK(run_r0_r.w > 40.0f && run_r0_r.h > 14.0f);
+                    CHECK(run_t1_r.w > 40.0f && run_t1_r.h > 14.0f);
+                    CHECK(run_c4_r.w > 40.0f && run_c4_r.h > 12.0f);
+                    CHECK(run_f8_r.w > 80.0f && run_f8_r.h > 40.0f);
+
+                    /* Once finished: collapses all thinking/tools/commentary into "Worked for 4m 26s" */
+                    tr->running = false;
+                    step_frames(&h, 6);
+
+                    cui_rect col_work_r, col_inner_r0, col_inner_t1, col_f8_r;
+                    cui_push_id(h.ui, "thread-transcript");
+                    cui_push_id(h.ui, wt->id);
+                    cui_push_id_int(h.ui, 0);
+                    col_work_r = cui_get_rect(h.ui, cui_make_id(h.ui, "work-0-0"));
+                    col_f8_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-8"));
+                    cui_push_id(h.ui, "work-0-0");
+                    col_inner_r0 = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0"));
+                    col_inner_t1 = cui_get_rect(h.ui, cui_make_id(h.ui, "tgrp-0-1"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(col_work_r.w > 60.0f && col_work_r.h > 14.0f);
+                    CHECK(col_inner_r0.h <= 0.1f && col_inner_t1.h <= 0.1f);
+                    CHECK(col_f8_r.w > 80.0f && col_f8_r.h > 40.0f);
+                    CHECK(col_f8_r.y > col_work_r.y && col_f8_r.y < col_work_r.y + 60.0f);
+                    CHECK(col_f8_r.y < run_f8_r.y - 80.0f);
+
+                    save_screenshot(&h, "80_turn_work_collapsed_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "81_turn_work_collapsed_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 4);
+
+                    /* Click "Worked for 4m 26s" to expand and reveal nested thinking/tools/commentary */
+                    click_rect_center(&h, col_work_r);
+                    step_frames(&h, 24);
+
+                    cui_rect exp_inner_r0, exp_inner_t1, exp_inner_c4, exp_inner_r7, exp_f8_r;
+                    cui_push_id(h.ui, "thread-transcript");
+                    cui_push_id(h.ui, wt->id);
+                    cui_push_id_int(h.ui, 0);
+                    exp_f8_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-8"));
+                    cui_push_id(h.ui, "work-0-0");
+                    exp_inner_r0 = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0"));
+                    exp_inner_t1 = cui_get_rect(h.ui, cui_make_id(h.ui, "tgrp-0-1"));
+                    exp_inner_c4 = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-4"));
+                    exp_inner_r7 = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-7"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(exp_inner_r0.w > 40.0f && exp_inner_r0.h > 14.0f);
+                    CHECK(exp_inner_t1.w > 40.0f && exp_inner_t1.h > 14.0f);
+                    CHECK(exp_inner_c4.w > 40.0f && exp_inner_c4.h > 12.0f);
+                    CHECK(exp_inner_r7.w > 40.0f && exp_inner_r7.h > 14.0f);
+                    CHECK(exp_f8_r.y > col_f8_r.y + 100.0f);
+
+                    save_screenshot(&h, "82_turn_work_expanded_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "83_turn_work_expanded_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 4);
+
+                    /* Nested click on inner Thought row expands inside the open work section */
+                    click_rect_center(&h, exp_inner_r0);
+                    step_frames(&h, 24);
+                    cui_rect exp2_f8_r;
+                    cui_push_id(h.ui, "thread-transcript");
+                    cui_push_id(h.ui, wt->id);
+                    cui_push_id_int(h.ui, 0);
+                    exp2_f8_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-8"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(exp2_f8_r.y > exp_f8_r.y + 10.0f);
+
+                    /* Click "Worked for 4m 26s" again -> folds everything back cleanly */
+                    click_rect_center(&h, col_work_r);
+                    step_frames(&h, 24);
+                    cui_rect re_col_f8_r;
+                    cui_push_id(h.ui, "thread-transcript");
+                    cui_push_id(h.ui, wt->id);
+                    cui_push_id_int(h.ui, 0);
+                    re_col_f8_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-8"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(re_col_f8_r.y < col_work_r.y + 60.0f);
+                }
+
+                /* Edge cases: single thought (no double wrap), trailing tool after text, steer split */
+                mcode_turn *t_single = mcode_thread_add_turn(wt, "Quick question");
+                if (t_single) {
+                    t_single->running = false;
+                    t_single->duration_sec = 12.0f;
+                    mcode_block *sr = mcode_turn_add_block(t_single, MCODE_BLOCK_REASONING);
+                    if (sr) { sr->duration_sec = 12.0f; mcode_str_set(&sr->text, "Single thought"); }
+                    mcode_block *st = mcode_turn_add_block(t_single, MCODE_BLOCK_TEXT);
+                    if (st) mcode_str_set(&st->text, "Direct answer.");
+                }
+                mcode_turn *t_trail = mcode_thread_add_turn(wt, "Explain and clean up");
+                if (t_trail) {
+                    t_trail->running = false;
+                    t_trail->duration_sec = 9.0f;
+                    mcode_block *b0 = mcode_turn_add_block(t_trail, MCODE_BLOCK_REASONING);
+                    if (b0) { b0->duration_sec = 4.0f; mcode_str_set(&b0->text, "Thinking"); }
+                    mcode_block *b1 = mcode_turn_add_block(t_trail, MCODE_BLOCK_TOOL);
+                    if (b1) { snprintf(b1->tool_name, sizeof b1->tool_name, "Read"); b1->status = CUI_TASK_DONE; b1->duration_sec = 2.0f; }
+                    mcode_block *b2 = mcode_turn_add_block(t_trail, MCODE_BLOCK_TEXT);
+                    if (b2) mcode_str_set(&b2->text, "Visible answer before trailing cleanup tool.");
+                    mcode_block *b3 = mcode_turn_add_block(t_trail, MCODE_BLOCK_TOOL);
+                    if (b3) { snprintf(b3->tool_name, sizeof b3->tool_name, "Bash"); b3->status = CUI_TASK_DONE; b3->duration_sec = 3.0f; }
+                }
+                mcode_turn *t_steer = mcode_thread_add_turn(wt, "Do A");
+                if (t_steer) {
+                    t_steer->running = false;
+                    t_steer->duration_sec = 25.0f;
+                    mcode_block *s0 = mcode_turn_add_block(t_steer, MCODE_BLOCK_REASONING);
+                    if (s0) { s0->duration_sec = 5.0f; mcode_str_set(&s0->text, "Plan A"); }
+                    mcode_block *s1 = mcode_turn_add_block(t_steer, MCODE_BLOCK_TOOL);
+                    if (s1) { snprintf(s1->tool_name, sizeof s1->tool_name, "Read"); s1->status = CUI_TASK_DONE; s1->duration_sec = 3.0f; }
+                    mcode_block *s2 = mcode_turn_add_block(t_steer, MCODE_BLOCK_TEXT);
+                    if (s2) mcode_str_set(&s2->text, "Finished A.");
+                    mcode_block *s3 = mcode_turn_add_block(t_steer, MCODE_BLOCK_STEER);
+                    if (s3) mcode_str_set(&s3->text, "Also do B");
+                    mcode_block *s4 = mcode_turn_add_block(t_steer, MCODE_BLOCK_REASONING);
+                    if (s4) { s4->duration_sec = 6.0f; mcode_str_set(&s4->text, "Plan B"); }
+                    mcode_block *s5 = mcode_turn_add_block(t_steer, MCODE_BLOCK_TOOL);
+                    if (s5) { snprintf(s5->tool_name, sizeof s5->tool_name, "Bash"); s5->status = CUI_TASK_DONE; s5->duration_sec = 4.0f; }
+                    mcode_block *s6 = mcode_turn_add_block(t_steer, MCODE_BLOCK_TEXT);
+                    if (s6) mcode_str_set(&s6->text, "Finished B too.");
+                }
+                step_frames(&h, 6);
+
+                cui_rect s1_work, s1_r0, t2_work, t2_txt, t3_work_a, t3_txt_a, t3_work_b, t3_txt_b;
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, wt->id);
+                cui_push_id_int(h.ui, 1);
+                s1_work = cui_get_rect(h.ui, cui_make_id(h.ui, "work-1-0"));
+                s1_r0 = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-1-0"));
+                cui_pop_id(h.ui);
+                cui_push_id_int(h.ui, 2);
+                t2_work = cui_get_rect(h.ui, cui_make_id(h.ui, "work-2-0"));
+                t2_txt = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-2-2"));
+                cui_pop_id(h.ui);
+                cui_push_id_int(h.ui, 3);
+                t3_work_a = cui_get_rect(h.ui, cui_make_id(h.ui, "work-3-0"));
+                t3_txt_a = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-3-2"));
+                t3_work_b = cui_get_rect(h.ui, cui_make_id(h.ui, "work-3-4"));
+                t3_txt_b = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-3-6"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+
+                CHECK(s1_work.w <= 0.1f && s1_r0.w > 40.0f && s1_r0.h > 14.0f);
+                CHECK(t2_work.w > 60.0f && t2_txt.w > 80.0f && t2_txt.h > 12.0f);
+                CHECK(t3_work_a.w > 40.0f && t3_txt_a.w > 40.0f &&
+                      t3_work_b.w > 40.0f && t3_txt_b.w > 40.0f);
+            }
         }
     }
 

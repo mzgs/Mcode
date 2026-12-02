@@ -1504,6 +1504,192 @@ static bool turn_matches_chat_find(const mcode_turn *turn, const char *query) {
     return false;
 }
 
+static bool is_work_collapsible_block(const mcode_block *b, int bi, int final_text_idx) {
+    if (!b) return false;
+    if (b->kind == MCODE_BLOCK_REASONING || b->kind == MCODE_BLOCK_TOOL) return true;
+    if (b->kind == MCODE_BLOCK_TEXT && bi < final_text_idx) return true;
+    if (b->kind == MCODE_BLOCK_NOTICE &&
+        b->notice_tone != CUI_TONE_WARNING && b->notice_tone != CUI_TONE_INFO) {
+        return true;
+    }
+    return false;
+}
+
+static void draw_turn_plan_steps(cui_ctx *ui, const mcode_turn *turn, int turn_idx) {
+    if (!turn || turn->plan_step_count <= 0 || !turn->plan_steps) return;
+    cui_plan_step steps[MCODE_MAX_PLAN_STEPS];
+    int nsteps = turn->plan_step_count < MCODE_MAX_PLAN_STEPS
+        ? turn->plan_step_count : MCODE_MAX_PLAN_STEPS;
+    for (int pi = 0; pi < nsteps; ++pi) {
+        steps[pi].title = turn->plan_steps[pi].title;
+        steps[pi].detail = turn->plan_steps[pi].detail[0] ? turn->plan_steps[pi].detail : NULL;
+        steps[pi].status = turn->plan_steps[pi].status;
+    }
+    char pid[48];
+    snprintf(pid, sizeof pid, "turn-plan-%d", turn_idx);
+    (void)cui_agent_plan(ui, pid, steps, nsteps,
+                         .title = turn->plan_title[0] ? turn->plan_title : "Plan");
+}
+
+/* Draws block bi (or a consecutive MCODE_BLOCK_TOOL group up to limit) and
+ * returns the index of the last consumed block. */
+static int draw_turn_block_at(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                              const mcode_turn *turn, int turn_idx, int bi, int limit,
+                              float fallback_md_w) {
+    const mcode_block *b = &turn->blocks[bi];
+    char bid[48];
+    snprintf(bid, sizeof bid, "blk-%d-%d", turn_idx, bi);
+
+    if (b->kind == MCODE_BLOCK_REASONING) {
+        bool thinking = turn->running && b->thinking;
+        float secs = (thinking && b->started_mono > 0.0)
+            ? (float)(mcode_now_mono() - b->started_mono)
+            : b->duration_sec;
+        cui_reasoning(ui, bid, .thinking = thinking, .seconds = secs) {
+            cui_text(ui, mcode_str_cstr(&b->text), .size = 13,
+                     .color = CUI_COLOR_TEXT_SECONDARY, .selectable = true);
+        }
+    } else if (b->kind == MCODE_BLOCK_TOOL) {
+        int end = bi + 1;
+        while (end < limit && turn->blocks[end].kind == MCODE_BLOCK_TOOL) {
+            ++end;
+        }
+        int count = end - bi;
+        if (count == 1) {
+            draw_tool_row(ui, b, thread->workdir, bid);
+        } else {
+            char grp_id[48];
+            snprintf(grp_id, sizeof grp_id, "tgrp-%d-%d", turn_idx, bi);
+            char grp_title[160];
+            bool any_running = false;
+            int failed_count = 0;
+            format_tool_group_title(turn->blocks, bi, count, thread->workdir,
+                                    grp_title, sizeof grp_title, &any_running, &failed_count);
+            if (!turn->running) any_running = false;
+            cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_START, .clip = true) {
+                if (!any_running && failed_count > 0) {
+                    cui_box(ui, .pad_top = 6) {
+                        cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 13, CUI_COLOR_DANGER);
+                    }
+                }
+                cui_reasoning(ui, grp_id, .thinking = any_running, .title = grp_title) {
+                    for (int ti = bi; ti < end; ++ti) {
+                        char row_id[48];
+                        snprintf(row_id, sizeof row_id, "blk-%d-%d", turn_idx, ti);
+                        draw_tool_row(ui, &turn->blocks[ti], thread->workdir, row_id);
+                    }
+                }
+            }
+        }
+        return end - 1;
+    } else if (b->kind == MCODE_BLOCK_TEXT) {
+        const char *txt = mcode_str_cstr(&b->text);
+        if (txt[0]) {
+            bool streaming = turn->running && (bi == turn->block_count - 1);
+            draw_assistant_markdown_block(app, ui, thread, bid, txt, b->text.len,
+                                          fallback_md_w, streaming);
+        }
+    } else if (b->kind == MCODE_BLOCK_IMAGE) {
+        char resolved[MCODE_PATH_MAX] = "";
+        const char *workdir = (thread && thread->workdir[0]) ? thread->workdir : NULL;
+        const char *img_path = b->image_path;
+        bool loading = false;
+        if (mcode_image_is_http_url(img_path)) {
+            if (mcode_ui_resolve_remote_image(app, img_path, resolved, sizeof resolved, &loading)) {
+                img_path = resolved;
+            } else if (loading) {
+                cui_request_wakeup(ui, 0.05f);
+            }
+        } else if (img_path[0] &&
+                   mcode_ui_resolve_local_path(img_path, workdir, false, resolved, sizeof resolved)) {
+            img_path = resolved;
+        }
+        float col_w = (fallback_md_w > 0.0f) ? fallback_md_w : 640.0f;
+        float img_max_w = col_w - 16.0f;
+        if (img_max_w > 540.0f) img_max_w = 540.0f;
+        if (img_max_w < 160.0f) img_max_w = 160.0f;
+        const char *caption = mcode_str_cstr(&b->text);
+        if (loading) {
+            mcode_ui_draw_image_loading_card(ui, caption, img_max_w);
+        } else if (!mcode_ui_draw_image_preview_card(app, ui, bid, img_path, caption,
+                                                     img_max_w, 380.0f, false)) {
+            cui_row(ui, .gap = 8, .pad_x = 12, .pad_y = 8, .radius = 8,
+                    .border = 1.0f, .border_color = CUI_COLOR_BORDER,
+                    .bg = CUI_COLOR_SURFACE_MUTED, .align = CUI_ALIGN_CENTER) {
+                cui_icon(ui, CUI_ICON_IMAGE, 14, CUI_COLOR_TEXT_MUTED);
+                cui_text(ui, b->image_path[0] ? b->image_path : "Image unavailable",
+                         .size = 12.5f, .color = CUI_COLOR_TEXT_MUTED);
+            }
+        }
+    } else if (b->kind == MCODE_BLOCK_PLAN) {
+        const char *ptxt = mcode_str_cstr(&b->text);
+        if (ptxt[0]) {
+            bool streaming = turn->running && (bi == turn->block_count - 1);
+            bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+            cui_color info_c = cui_color_of(ui, app_theme_has_accent(ui) ? CUI_COLOR_ACCENT : CUI_COLOR_INFO);
+            cui_column(ui, .width = CUI_FILL, .pad = 14, .gap = 10, .radius = 10,
+                       .border = 1.0f,
+                       .border_color = cui_alpha(info_c, dark ? 0.42f : 0.35f),
+                       .bg = cui_alpha(info_c, dark ? 0.07f : 0.045f)) {
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_icon(ui, CUI_ICON_COMPASS, 15, info_c);
+                    cui_text(ui, "Proposed Plan", .font = CUI_FONT_MEDIUM, .size = 13.0f,
+                             .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+                    cui_spacer(ui);
+                    cui_push_id(ui, bid);
+                    cui_copy_button(ui, "copy-plan", ptxt);
+                    cui_pop_id(ui);
+                }
+                cui_separator(ui);
+                float inner_w = (fallback_md_w > 32.0f) ? (fallback_md_w - 30.0f) : 0.0f;
+                draw_assistant_markdown_block(app, ui, thread, bid, ptxt, b->text.len,
+                                              inner_w, streaming);
+            }
+        }
+    } else if (b->kind == MCODE_BLOCK_NOTICE) {
+        const char *ntxt = mcode_str_cstr(&b->text);
+        if (ntxt[0]) {
+            bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+            if (b->notice_tone == CUI_TONE_WARNING || b->notice_tone == CUI_TONE_INFO) {
+                cui_color tc = cui_color_of(ui, b->notice_tone == CUI_TONE_WARNING
+                                                ? CUI_COLOR_WARNING : CUI_COLOR_INFO);
+                const char *ic = (b->notice_tone == CUI_TONE_WARNING)
+                    ? CUI_ICON_TRIANGLE_ALERT : CUI_ICON_INFO;
+                cui_row(ui, .width = CUI_FILL, .pad_x = 11, .pad_y = 7, .gap = 8,
+                        .radius = 8, .border = 1.0f,
+                        .border_color = cui_alpha(tc, dark ? 0.40f : 0.32f),
+                        .bg = cui_alpha(tc, dark ? 0.08f : 0.055f),
+                        .align = CUI_ALIGN_CENTER) {
+                    cui_icon(ui, ic, 14, tc);
+                    cui_text(ui, ntxt, .size = 12.5f, .color = CUI_COLOR_FOREGROUND,
+                             .width = CUI_FILL, .selectable = true);
+                }
+            } else {
+                cui_row(ui, .width = CUI_FILL, .gap = 10, .pad_y = 2,
+                        .align = CUI_ALIGN_CENTER) {
+                    cui_box(ui, .width = CUI_FILL, .height = CUI_PX(1),
+                            .bg = CUI_COLOR_BORDER_SUBTLE) {}
+                    cui_text(ui, ntxt, .font = CUI_FONT_MEDIUM, .size = 11.5f,
+                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                    cui_box(ui, .width = CUI_FILL, .height = CUI_PX(1),
+                            .bg = CUI_COLOR_BORDER_SUBTLE) {}
+                }
+            }
+        }
+    } else if (b->kind == MCODE_BLOCK_ERROR) {
+        cui_alert(ui, "Agent error", .description = mcode_str_cstr(&b->text),
+                  .tone = CUI_TONE_DANGER);
+    } else if (b->kind == MCODE_BLOCK_STEER) {
+        const char *stxt = mcode_str_cstr(&b->text);
+        if (stxt[0] || b->images.count > 0) {
+            cui_push_id(ui, bid);
+            draw_user_message(app, ui, thread->id, thread->workdir, stxt, &b->images, true);
+            cui_pop_id(ui);
+        }
+    }
+    return bi;
+}
+
 static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int turn_idx,
                       float fallback_md_w, bool find_highlight, bool find_active) {
     mcode_turn *turn = &thread->turns[turn_idx];
@@ -1528,173 +1714,148 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
         draw_user_message(app, ui, thread->id, thread->workdir,
                           mcode_str_cstr(&turn->prompt), &turn->prompt_images, turn->steered);
 
-        /* Assistant stream blocks */
+        /* Compute copy target independently of whether work blocks are collapsed. */
         const char *last_text = NULL;
+        bool has_steer = false;
         for (int bi = 0; bi < turn->block_count; ++bi) {
-            mcode_block *b = &turn->blocks[bi];
-            char bid[48];
-            snprintf(bid, sizeof bid, "blk-%d-%d", turn_idx, bi);
-
-            if (b->kind == MCODE_BLOCK_REASONING) {
-                float secs = b->thinking ? (float)(mcode_now_mono() - b->started_mono) : b->duration_sec;
-                cui_reasoning(ui, bid, .thinking = b->thinking, .seconds = secs) {
-                    cui_text(ui, mcode_str_cstr(&b->text), .size = 13,
-                             .color = CUI_COLOR_TEXT_SECONDARY, .selectable = true);
-                }
-            } else if (b->kind == MCODE_BLOCK_TOOL) {
-                int end = bi + 1;
-                while (end < turn->block_count && turn->blocks[end].kind == MCODE_BLOCK_TOOL) {
-                    ++end;
-                }
-                int count = end - bi;
-                if (count == 1) {
-                    draw_tool_row(ui, b, thread->workdir, bid);
-                } else {
-                    char grp_id[48];
-                    snprintf(grp_id, sizeof grp_id, "tgrp-%d-%d", turn_idx, bi);
-                    char grp_title[160];
-                    bool any_running = false;
-                    int failed_count = 0;
-                    format_tool_group_title(turn->blocks, bi, count, thread->workdir,
-                                            grp_title, sizeof grp_title, &any_running, &failed_count);
-                    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_START, .clip = true) {
-                        if (!any_running && failed_count > 0) {
-                            cui_box(ui, .pad_top = 6) {
-                                cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 13, CUI_COLOR_DANGER);
-                            }
-                        }
-                        cui_reasoning(ui, grp_id, .thinking = any_running, .title = grp_title) {
-                            for (int ti = bi; ti < end; ++ti) {
-                                char row_id[48];
-                                snprintf(row_id, sizeof row_id, "blk-%d-%d", turn_idx, ti);
-                                draw_tool_row(ui, &turn->blocks[ti], thread->workdir, row_id);
-                            }
-                        }
-                    }
-                }
-                bi = end - 1;
-            } else if (b->kind == MCODE_BLOCK_TEXT) {
-                const char *txt = mcode_str_cstr(&b->text);
-                if (txt[0]) {
-                    last_text = txt;
-                    bool streaming = turn->running && (bi == turn->block_count - 1);
-                    draw_assistant_markdown_block(app, ui, thread, bid, txt, b->text.len,
-                                                  fallback_md_w, streaming);
-                }
-            } else if (b->kind == MCODE_BLOCK_IMAGE) {
-                char resolved[MCODE_PATH_MAX] = "";
-                const char *workdir = (thread && thread->workdir[0]) ? thread->workdir : NULL;
-                const char *img_path = b->image_path;
-                bool loading = false;
-                if (mcode_image_is_http_url(img_path)) {
-                    if (mcode_ui_resolve_remote_image(app, img_path, resolved, sizeof resolved, &loading)) {
-                        img_path = resolved;
-                    } else if (loading) {
-                        cui_request_wakeup(ui, 0.05f);
-                    }
-                } else if (img_path[0] &&
-                           mcode_ui_resolve_local_path(img_path, workdir, false, resolved, sizeof resolved)) {
-                    img_path = resolved;
-                }
-                float col_w = (fallback_md_w > 0.0f) ? fallback_md_w : 640.0f;
-                float img_max_w = col_w - 16.0f;
-                if (img_max_w > 540.0f) img_max_w = 540.0f;
-                if (img_max_w < 160.0f) img_max_w = 160.0f;
-                const char *caption = mcode_str_cstr(&b->text);
-                if (loading) {
-                    mcode_ui_draw_image_loading_card(ui, caption, img_max_w);
-                } else if (!mcode_ui_draw_image_preview_card(app, ui, bid, img_path, caption,
-                                                             img_max_w, 380.0f, false)) {
-                    cui_row(ui, .gap = 8, .pad_x = 12, .pad_y = 8, .radius = 8,
-                            .border = 1.0f, .border_color = CUI_COLOR_BORDER,
-                            .bg = CUI_COLOR_SURFACE_MUTED, .align = CUI_ALIGN_CENTER) {
-                        cui_icon(ui, CUI_ICON_IMAGE, 14, CUI_COLOR_TEXT_MUTED);
-                        cui_text(ui, b->image_path[0] ? b->image_path : "Image unavailable",
-                                 .size = 12.5f, .color = CUI_COLOR_TEXT_MUTED);
-                    }
-                }
-            } else if (b->kind == MCODE_BLOCK_PLAN) {
-                const char *ptxt = mcode_str_cstr(&b->text);
-                if (ptxt[0]) {
-                    last_text = ptxt;
-                    bool streaming = turn->running && (bi == turn->block_count - 1);
-                    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
-                    cui_color info_c = cui_color_of(ui, app_theme_has_accent(ui) ? CUI_COLOR_ACCENT : CUI_COLOR_INFO);
-                    cui_column(ui, .width = CUI_FILL, .pad = 14, .gap = 10, .radius = 10,
-                               .border = 1.0f,
-                               .border_color = cui_alpha(info_c, dark ? 0.42f : 0.35f),
-                               .bg = cui_alpha(info_c, dark ? 0.07f : 0.045f)) {
-                        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-                            cui_icon(ui, CUI_ICON_COMPASS, 15, info_c);
-                            cui_text(ui, "Proposed Plan", .font = CUI_FONT_MEDIUM, .size = 13.0f,
-                                     .color = CUI_COLOR_FOREGROUND, .nowrap = true);
-                            cui_spacer(ui);
-                            cui_push_id(ui, bid);
-                            cui_copy_button(ui, "copy-plan", ptxt);
-                            cui_pop_id(ui);
-                        }
-                        cui_separator(ui);
-                        float inner_w = (fallback_md_w > 32.0f) ? (fallback_md_w - 30.0f) : 0.0f;
-                        draw_assistant_markdown_block(app, ui, thread, bid, ptxt, b->text.len,
-                                                      inner_w, streaming);
-                    }
-                }
-            } else if (b->kind == MCODE_BLOCK_NOTICE) {
-                const char *ntxt = mcode_str_cstr(&b->text);
-                if (ntxt[0]) {
-                    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
-                    if (b->notice_tone == CUI_TONE_WARNING || b->notice_tone == CUI_TONE_INFO) {
-                        cui_color tc = cui_color_of(ui, b->notice_tone == CUI_TONE_WARNING
-                                                        ? CUI_COLOR_WARNING : CUI_COLOR_INFO);
-                        const char *ic = (b->notice_tone == CUI_TONE_WARNING)
-                            ? CUI_ICON_TRIANGLE_ALERT : CUI_ICON_INFO;
-                        cui_row(ui, .width = CUI_FILL, .pad_x = 11, .pad_y = 7, .gap = 8,
-                                .radius = 8, .border = 1.0f,
-                                .border_color = cui_alpha(tc, dark ? 0.40f : 0.32f),
-                                .bg = cui_alpha(tc, dark ? 0.08f : 0.055f),
-                                .align = CUI_ALIGN_CENTER) {
-                            cui_icon(ui, ic, 14, tc);
-                            cui_text(ui, ntxt, .size = 12.5f, .color = CUI_COLOR_FOREGROUND,
-                                     .width = CUI_FILL, .selectable = true);
-                        }
-                    } else {
-                        cui_row(ui, .width = CUI_FILL, .gap = 10, .pad_y = 2,
-                                .align = CUI_ALIGN_CENTER) {
-                            cui_box(ui, .width = CUI_FILL, .height = CUI_PX(1),
-                                    .bg = CUI_COLOR_BORDER_SUBTLE) {}
-                            cui_text(ui, ntxt, .font = CUI_FONT_MEDIUM, .size = 11.5f,
-                                     .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
-                            cui_box(ui, .width = CUI_FILL, .height = CUI_PX(1),
-                                    .bg = CUI_COLOR_BORDER_SUBTLE) {}
-                        }
-                    }
-                }
-            } else if (b->kind == MCODE_BLOCK_ERROR) {
-                cui_alert(ui, "Agent error", .description = mcode_str_cstr(&b->text),
-                          .tone = CUI_TONE_DANGER);
-            } else if (b->kind == MCODE_BLOCK_STEER) {
-                const char *stxt = mcode_str_cstr(&b->text);
-                if (stxt[0] || b->images.count > 0) {
-                    cui_push_id(ui, bid);
-                    draw_user_message(app, ui, thread->id, thread->workdir, stxt, &b->images, true);
-                    cui_pop_id(ui);
-                }
+            mcode_block_kind k = turn->blocks[bi].kind;
+            if (k == MCODE_BLOCK_TEXT || k == MCODE_BLOCK_PLAN) {
+                const char *t = mcode_str_cstr(&turn->blocks[bi].text);
+                if (t[0]) last_text = t;
+            } else if (k == MCODE_BLOCK_STEER) {
+                has_steer = true;
             }
         }
 
-        if (turn->plan_step_count > 0 && turn->plan_steps) {
-            cui_plan_step steps[MCODE_MAX_PLAN_STEPS];
-            int nsteps = turn->plan_step_count < MCODE_MAX_PLAN_STEPS
-                ? turn->plan_step_count : MCODE_MAX_PLAN_STEPS;
-            for (int pi = 0; pi < nsteps; ++pi) {
-                steps[pi].title = turn->plan_steps[pi].title;
-                steps[pi].detail = turn->plan_steps[pi].detail[0] ? turn->plan_steps[pi].detail : NULL;
-                steps[pi].status = turn->plan_steps[pi].status;
+        /* Assistant stream blocks */
+        bool has_plan_steps = (turn->plan_step_count > 0 && turn->plan_steps != NULL);
+        if (turn->running) {
+            for (int bi = 0; bi < turn->block_count; ++bi) {
+                bi = draw_turn_block_at(app, ui, thread, turn, turn_idx, bi,
+                                        turn->block_count, fallback_md_w);
             }
-            char pid[48];
-            snprintf(pid, sizeof pid, "turn-plan-%d", turn_idx);
-            (void)cui_agent_plan(ui, pid, steps, nsteps,
-                                 .title = turn->plan_title[0] ? turn->plan_title : "Plan");
+            if (has_plan_steps) {
+                draw_turn_plan_steps(ui, turn, turn_idx);
+            }
+        } else {
+            bool plan_drawn = false;
+            int seg_start = 0;
+            while (seg_start < turn->block_count) {
+                if (turn->blocks[seg_start].kind == MCODE_BLOCK_STEER) {
+                    draw_turn_block_at(app, ui, thread, turn, turn_idx, seg_start,
+                                       turn->block_count, fallback_md_w);
+                    ++seg_start;
+                    continue;
+                }
+                int seg_end = seg_start;
+                while (seg_end < turn->block_count &&
+                       turn->blocks[seg_end].kind != MCODE_BLOCK_STEER) {
+                    ++seg_end;
+                }
+                bool seg_plan = (seg_end == turn->block_count) && has_plan_steps;
+
+                int last_work = -1;
+                int final_text_idx = -1;
+                for (int bi = seg_start; bi < seg_end; ++bi) {
+                    const mcode_block *b = &turn->blocks[bi];
+                    if (b->kind == MCODE_BLOCK_REASONING || b->kind == MCODE_BLOCK_TOOL) {
+                        last_work = bi;
+                    } else if ((b->kind == MCODE_BLOCK_TEXT || b->kind == MCODE_BLOCK_PLAN) &&
+                               mcode_str_cstr(&b->text)[0]) {
+                        final_text_idx = bi;
+                    }
+                }
+
+                int work_rows = 0;
+                float sum_block_secs = 0.0f;
+                if (last_work >= seg_start) {
+                    for (int bi = seg_start; bi <= last_work; ++bi) {
+                        const mcode_block *b = &turn->blocks[bi];
+                        if (!is_work_collapsible_block(b, bi, final_text_idx)) continue;
+                        if (b->kind == MCODE_BLOCK_TOOL) {
+                            ++work_rows;
+                            int tend = bi;
+                            while (tend <= last_work && turn->blocks[tend].kind == MCODE_BLOCK_TOOL) {
+                                if (turn->blocks[tend].duration_sec > 0.0f) {
+                                    sum_block_secs += turn->blocks[tend].duration_sec;
+                                }
+                                ++tend;
+                            }
+                            bi = tend - 1;
+                        } else if (b->kind == MCODE_BLOCK_REASONING) {
+                            ++work_rows;
+                            if (b->duration_sec > 0.0f) sum_block_secs += b->duration_sec;
+                        } else if ((b->kind == MCODE_BLOCK_TEXT || b->kind == MCODE_BLOCK_NOTICE) &&
+                                   mcode_str_cstr(&b->text)[0]) {
+                            ++work_rows;
+                        }
+                    }
+                }
+                if (seg_plan) ++work_rows;
+
+                bool collapse_work = (work_rows > 1) || (seg_plan && final_text_idx >= 0);
+                if (!collapse_work) {
+                    for (int bi = seg_start; bi < seg_end; ++bi) {
+                        bi = draw_turn_block_at(app, ui, thread, turn, turn_idx, bi,
+                                                seg_end, fallback_md_w);
+                    }
+                    if (seg_plan) {
+                        draw_turn_plan_steps(ui, turn, turn_idx);
+                        plan_drawn = true;
+                    }
+                } else {
+                    float work_secs = (!has_steer && turn->duration_sec > 0.05f)
+                        ? turn->duration_sec
+                        : sum_block_secs;
+                    char work_title[64];
+                    if (work_secs > 0.05f) {
+                        char dur[32];
+                        format_work_duration(work_secs, false, dur, sizeof dur);
+                        snprintf(work_title, sizeof work_title, "Worked for %s", dur);
+                    } else {
+                        snprintf(work_title, sizeof work_title, "Worked");
+                    }
+                    char work_id[48];
+                    snprintf(work_id, sizeof work_id, "work-%d-%d", turn_idx, seg_start);
+                    float inner_md_w = (fallback_md_w > 24.0f) ? (fallback_md_w - 20.0f) : fallback_md_w;
+                    if (seg_plan) plan_drawn = true;
+
+                    cui_reasoning(ui, work_id, .thinking = false, .title = work_title) {
+                        if (last_work >= seg_start) {
+                            for (int bi = seg_start; bi <= last_work; ++bi) {
+                                if (!is_work_collapsible_block(&turn->blocks[bi], bi, final_text_idx)) {
+                                    continue;
+                                }
+                                bi = draw_turn_block_at(app, ui, thread, turn, turn_idx, bi,
+                                                        last_work + 1, inner_md_w);
+                            }
+                        }
+                        if (seg_plan) {
+                            draw_turn_plan_steps(ui, turn, turn_idx);
+                        }
+                    }
+
+                    /* Keep deliverables (images, plans, errors, warnings, final text) visible outside. */
+                    if (last_work >= seg_start) {
+                        for (int bi = seg_start; bi <= last_work; ++bi) {
+                            if (is_work_collapsible_block(&turn->blocks[bi], bi, final_text_idx)) {
+                                continue;
+                            }
+                            bi = draw_turn_block_at(app, ui, thread, turn, turn_idx, bi,
+                                                    last_work + 1, fallback_md_w);
+                        }
+                    }
+                    int after_work = (last_work >= seg_start) ? (last_work + 1) : seg_start;
+                    for (int bi = after_work; bi < seg_end; ++bi) {
+                        bi = draw_turn_block_at(app, ui, thread, turn, turn_idx, bi,
+                                                seg_end, fallback_md_w);
+                    }
+                }
+                seg_start = seg_end;
+            }
+            if (has_plan_steps && !plan_drawn) {
+                draw_turn_plan_steps(ui, turn, turn_idx);
+            }
         }
 
         if (is_last_turn && turn->running && thread->pending_question.active &&
