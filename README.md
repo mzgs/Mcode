@@ -1,75 +1,168 @@
+<div align="center">
+
+<img src="resources/app.png" alt="Mcode icon" width="92" height="92">
+
 # Mcode
 
-A fast, native C99 desktop control plane for AI coding agents — built on [Better-C-UI](https://github.com/mzgs/Better-C-UI).
+**One fast, native desktop workspace for Claude Code, OpenAI Codex, and Antigravity CLI.**
 
-Mcode orchestrates **Claude Code**, **OpenAI Codex**, and **Antigravity CLI** side-by-side across multiple repositories with live streaming transcripts, tool approval/question controls, Git worktrees & source control, an editable multi-tab file/diff inspector, and a multi-tab integrated terminal.
+Run multiple AI coding agents side by side across all your repositories — with live approvals, visual diffs, built-in Git tools, an editable code viewer, and a multi-tab terminal.
+
+<p>
+  <a href="https://github.com/mzgs/Mcode/releases/latest">Download Latest Release</a>
+  &nbsp;·&nbsp;
+  <a href="#install">Install</a>
+  &nbsp;·&nbsp;
+  <a href="#features">Features</a>
+  &nbsp;·&nbsp;
+  <a href="#keyboard-shortcuts">Shortcuts</a>
+</p>
+
+<p>
+  <strong>macOS · Windows · Linux</strong> &nbsp;·&nbsp; <a href="LICENSE">MIT License</a>
+</p>
+
+</div>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/workspace-hero.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/light-workspace.png">
+    <img src="docs/screenshots/workspace-hero.png" alt="Mcode workspace with multi-agent sidebar, streaming chat transcript, implementation checklist, live Git changes, and provider quota bar" width="100%">
+  </picture>
+</p>
+
+---
+
+## Install
+
+### macOS & Linux
+
+Install or update the latest release in one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mzgs/Mcode/main/install.sh | sh
+```
+
+- **macOS**: installs `Mcode.app` into `/Applications` (or `~/Applications`).
+- **Linux**: installs `mcode` into `~/.local/bin` along with a desktop entry and app icon.
+
+### Windows & Manual Downloads
+
+Download the latest archive for **macOS**, **Windows**, or **Linux** directly from the [GitHub Releases](https://github.com/mzgs/Mcode/releases/latest) page.
+
+### Supported AI Coding CLIs
+
+Mcode works with the AI coding agents you already have installed and signed into:
+
+- **Claude Code** (`claude`)
+- **OpenAI Codex** (`codex`)
+- **Antigravity CLI** (`agy`)
+
+Install at least one CLI and launch Mcode — it automatically detects available agents, or you can point to custom paths anytime in **Settings**.
+
+---
 
 ## Features
 
-- **Multi-Agent Orchestration**: First-class streaming adapters for Claude Code (`stream-json` control protocol), Codex (`app-server` JSON-RPC), and Antigravity CLI (`acp` stdio JSON-RPC), including live steering, message queuing, permission modes, interactive tool approvals, and user questions.
-- **Git & Parallel Workspaces**:
-  - Isolated **Git worktrees** per thread so parallel agents never step on each other's working tree.
-  - Branch switcher/creator/deleter, stash management (push/pop/apply/drop), commit history & diff viewer, per-file staging/discarding, merge conflict detection & one-click `Ours`/`Theirs` resolution.
-  - AI-generated commit messages, async push/pull/sync/fetch, PR creation (`gh` CLI or browser compare URL), and side-by-side **visual Before/After image diffs**.
-- **Multi-Tab Editable Inspector & Search**:
-  - Open multiple file, diff, and commit tabs alongside Chat (`Cmd/Ctrl+S` save, `Cmd/Ctrl+W` close), or hand off any project, file, or chat line link to a configurable external editor (**VS Code**, **Cursor**, **Zed**, **Neovim**, or custom command) with `Cmd/Ctrl+Shift+E`.
-  - Project file explorer with New File, New Folder, Rename, Delete, and `.gitignore`-aware status badges.
-  - Fuzzy **Quick Open** (`Cmd/Ctrl+P`), **Project-wide Text Search** (`Cmd/Ctrl+Shift+G`), **Find in Chat** (`Cmd/Ctrl+F`), and full-text sidebar thread search.
-- **Chat & Terminal Ergonomics**:
-  - Clipboard image paste (`Cmd/Ctrl+V`), drag-and-drop file/image attachments, `@` file mention autocomplete, and live provider-native `/` slash command autocomplete retrieved directly from Claude Code, Antigravity CLI, and Codex.
-  - Thread forking, turn editing/rewinding with automatic non-destructive Git tree checkpoints, and Markdown transcript export.
-  - Multi-tab integrated terminal (`cui::vterm`) with project quick actions and scrollback search.
-  - Global & per-project custom instructions, environment variables, MCP config paths, provider usage & rate-limit tracking, CLI auto-update checks, and background OS notifications with optional alert sounds.
-- **Native & Lightweight**: Pure C99 desktop app for macOS, Windows, and Linux with SQLite (WAL + FTS5) paginated/lazy workspace & thread persistence, JSON settings, LRU texture caching with automatic disk cache eviction, and 12 built-in themes.
+### Run Multiple Agents in Parallel
 
-## Requirements
+Keep Claude Code, Codex, and Antigravity CLI working simultaneously across multiple projects without losing track of what needs your attention.
 
-- C99 compiler (Clang, GCC, or MSVC) and CMake 3.14+
-- Git (for repository features and FetchContent dependencies)
-- **Linux**: `libx11-dev` (and `libgdk-pixbuf-2.0-0` for image decoding; optional `xclip` or `wl-paste` for clipboard images, `libnotify-bin` for desktop notifications)
-- At least one supported AI coding CLI installed (`claude`, `codex`, or `agy`) — paths can also be customized in Settings.
+<p align="center">
+  <img src="docs/screenshots/parallel-agents.png" alt="Parallel agents running across isolated branches with interactive multi-choice questions and live waiting indicators" width="100%">
+</p>
 
-## Build & Run
+- **Isolated Git worktrees per thread** so parallel agents never overwrite each other's changes.
+- **Interactive approvals & questions** right inside the chat — review shell commands, pick from multi-choice options, or type custom guidance.
+- **Live steering & message queuing** to redirect a running agent mid-task or line up follow-up prompts.
+- **Instant attention switching**: jump straight to the next agent waiting for input (`Cmd/Ctrl+Shift+J`) and get optional desktop notifications with sound when tasks finish.
+
+---
+
+### Review Diffs, Edit Code & Ship with Git
+
+Inspect every change an agent makes, edit files directly, and commit or open pull requests without leaving Mcode.
+
+<p align="center">
+  <img src="docs/screenshots/code-diff-review.png" alt="Side-by-side syntax-highlighted code diff with multi-tab editor and Git changes panel in Tokyo Night theme" width="100%">
+</p>
+
+- **Split & inline code diffs** with syntax highlighting, plus side-by-side **Before / After visual image diffs**.
+- **Multi-tab file viewer & editor** alongside chat (`Cmd/Ctrl+S` to save, `Cmd/Ctrl+W` to close), with a live project file explorer supporting create, rename, and delete.
+- **Full Git workflow**: per-file staging & discarding, one-click AI-written commit messages, branch switching, stashes, commit history, merge conflict resolution (`Use Ours` / `Use Theirs`), push/pull/sync, and pull request creation.
+- **Seamless external editor handoff**: open any project, file, or chat line link in **VS Code**, **Cursor**, **Zed**, **Neovim**, or a custom editor (`Cmd/Ctrl+Shift+E`), or send selected code right back to chat (`Cmd/Ctrl+L`).
+
+---
+
+### Built-in Terminal & Everyday Flow
+
+Everything you need around the conversation is one keystroke away.
+
+<p align="center">
+  <img src="docs/screenshots/terminal-workspace.png" alt="Integrated multi-tab terminal showing test results alongside project quick actions in Catppuccin Mocha theme" width="100%">
+</p>
+
+- **Multi-tab integrated terminal** with scrollback search (`Cmd/Ctrl+F`) and reusable per-project **Quick Actions** (like `Test`, `Build`, or `Dev`).
+- **Rich composer**: paste screenshots from your clipboard (`Cmd/Ctrl+V`), drag and drop files or images, type `@` to mention files, and use `/` for live provider-native slash commands.
+- **Safe experimentation**: fork any thread to try another direction, rewind a turn to restore files from automatic checkpoints, or export a conversation to Markdown.
+- **Fast navigation & visibility**: fuzzy **Quick Open** (`Cmd/Ctrl+P`), **Search & Replace** across your project (`Cmd/Ctrl+Shift+G`), full-text thread filtering, live **usage & rate-limit tracking** in the status bar, and automatic CLI update checks.
+
+---
+
+### 12 Built-in Themes & Full Customization
+
+Make Mcode feel at home in both light and dark setups.
+
+<p align="center">
+  <img src="docs/screenshots/themes-appearance.png" alt="Appearance settings showing all 12 built-in light and dark themes, accent color picker, and text scale slider" width="100%">
+</p>
+
+- **12 handcrafted themes**: *System*, *Dark Default*, *Light*, *Tokyo Night*, *Catppuccin Mocha*, *Catppuccin Latte*, *Dracula*, *Nord*, *Gruvbox Dark*, *One Dark*, *Solarized Dark*, and *Solarized Light*.
+- **Personalize your workspace**: choose accent colors, adjust text scale, toggle status bar providers, and rebind any keyboard shortcut in **Settings → Keybindings**.
+- **Project-level defaults**: configure global or per-project custom instructions, environment variables, and MCP config paths.
+
+---
+
+## Keyboard Shortcuts
+
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Command Palette | `Cmd+K` | `Ctrl+K` |
+| Quick Open File | `Cmd+P` | `Ctrl+P` |
+| New Thread | `Cmd+N` | `Ctrl+N` |
+| Jump to Next Waiting Agent | `Cmd+Shift+J` | `Ctrl+Shift+J` |
+| Open in External Editor | `Cmd+Shift+E` | `Ctrl+Shift+E` |
+| Send File / Selection to Chat | `Cmd+L` | `Ctrl+L` |
+| Search in Project | `Cmd+Shift+G` | `Ctrl+Shift+G` |
+| Find in Chat / Terminal | `Cmd+F` | `Ctrl+F` |
+| Add or Create Project | `Cmd+Shift+O` | `Ctrl+Shift+O` |
+| Git Branches, Stash & History | `Cmd+Shift+B` | `Ctrl+Shift+B` |
+| Commit Changes | `Cmd+Shift+C` | `Ctrl+Shift+C` |
+| Push & Create PR | `Cmd+Shift+P` | `Ctrl+Shift+P` |
+| Toggle Sidebar / Changes / Terminal | `Cmd+B` / `Cmd+D` / `Cmd+J` | `Ctrl+B` / `Ctrl+D` / `Ctrl+J` |
+| Save / Close Active Tab | `Cmd+S` / `Cmd+W` | `Ctrl+S` / `Ctrl+W` |
+| Settings | `Cmd+,` | `Ctrl+,` |
+
+Every shortcut can be customized in **Settings → Keybindings**.
+
+---
+
+<details>
+<summary><strong>Build from Source</strong></summary>
+
+Requires a C99 compiler (Clang, GCC, or MSVC), CMake 3.14+, and Git (plus `libx11-dev` on Linux).
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
 ```
 
-Run Mcode:
 - **macOS**: `./run.sh` (or `open build/Mcode.app`)
 - **Linux**: `./build/mcode`
 - **Windows**: `build\Release\mcode.exe`
 
-## Tests
-
-```sh
-ctest --test-dir build -C Release --output-on-failure
-```
-
-CTest runs unit tests (`mcode_tests`, `settings_tests`, `updater_tests`, `log_tests`) plus graphical smoke tests (`window_smoke`, and `run_script_smoke` on macOS). On headless Linux, run under `xvfb-run -a` with `CUI_RENDERER=software`.
-
-## Key Shortcuts
-
-| Action | macOS | Windows / Linux |
-| --- | --- | --- |
-| Command Palette | `Cmd+K` | `Ctrl+K` |
-| Quick Open File | `Cmd+P` | `Ctrl+P` |
-| Open in External Editor | `Cmd+Shift+E` | `Ctrl+Shift+E` |
-| Search in Project | `Cmd+Shift+G` | `Ctrl+Shift+G` |
-| Find in Chat / Terminal | `Cmd+F` | `Ctrl+F` |
-| New Thread | `Cmd+N` | `Ctrl+N` |
-| Jump to Next Waiting Agent | `Cmd+Shift+J` | `Ctrl+Shift+J` |
-| Add / Create / Clone Project | `Cmd+Shift+O` | `Ctrl+Shift+O` |
-| Create New Project | `Cmd+Shift+N` | `Ctrl+Shift+N` |
-| Git Branches, Stash & History | `Cmd+Shift+B` | `Ctrl+Shift+B` |
-| Commit Changes | `Cmd+Shift+C` | `Ctrl+Shift+C` |
-| Push & Create PR | `Cmd+Shift+P` | `Ctrl+Shift+P` |
-| Toggle Sidebar / Changes / Terminal | `Cmd+B` / `Cmd+D` / `Cmd+J` | `Ctrl+B` / `Ctrl+D` / `Ctrl+J` |
-| Save / Close Active File Tab | `Cmd+S` / `Cmd+W` | `Ctrl+S` / `Ctrl+W` |
-| Settings | `Cmd+,` | `Ctrl+,` |
-
-All keybindings can be customized in **Settings → Keybindings**.
+</details>
 
 ## License
 
