@@ -1176,11 +1176,60 @@ static NSString *macos_codesign_designated_req(NSString *bundlePath) {
     [task waitUntilExit];
     if (task.terminationStatus != 0 || !data.length) return nil;
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    NSRange r = [text rangeOfString:@"designated => "];
-    if (r.location == NSNotFound) return nil;
-    NSString *req = [[text substringFromIndex:NSMaxRange(r)]
-        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    return req.length ? req : nil;
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (![trimmed hasPrefix:@"designated => "]) continue;
+        NSString *req = [[trimmed substringFromIndex:14]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        return req.length ? req : nil;
+    }
+    return nil;
+}
+
+bool macos_updater_verify_bundle_signature(const char *installed_bundle,
+                                           const char *staged_bundle,
+                                           bool *out_has_cert_identity,
+                                           app_updater_abort_fn should_abort,
+                                           void *abort_user,
+                                           char *err, size_t err_cap) {
+    if (out_has_cert_identity) *out_has_cert_identity = false;
+    if (!installed_bundle || !installed_bundle[0] || !staged_bundle || !staged_bundle[0]) {
+        macos_set_err(err, err_cap, "Downloaded app bundle failed code signature verification.");
+        return false;
+    }
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *bundlePath = [fm stringWithFileSystemRepresentation:installed_bundle
+                                                               length:strlen(installed_bundle)];
+        NSString *stagedPath = [fm stringWithFileSystemRepresentation:staged_bundle
+                                                               length:strlen(staged_bundle)];
+        if (!bundlePath.length || !stagedPath.length) {
+            macos_set_err(err, err_cap, "Downloaded app bundle failed code signature verification.");
+            return false;
+        }
+        bool curSigned = macos_run_tool(@"/usr/bin/codesign",
+                                        @[ @"--verify", @"--deep", @"--strict", bundlePath ],
+                                        should_abort, abort_user, NULL, NULL, 0);
+        if (should_abort && should_abort(abort_user)) {
+            macos_set_err(err, err_cap, "Update cancelled.");
+            return false;
+        }
+        if (!curSigned) return true;
+
+        NSString *desigReq = macos_codesign_designated_req(bundlePath);
+        BOOL hasCertIdentity = desigReq != nil &&
+            ([desigReq rangeOfString:@"certificate"].location != NSNotFound ||
+             [desigReq rangeOfString:@"anchor"].location != NSNotFound);
+        if (out_has_cert_identity) *out_has_cert_identity = (bool)hasCertIdentity;
+        /* codesign -R treats a bare argument as a file path; '=' marks an inline requirement. */
+        NSArray<NSString *> *verifyArgs = hasCertIdentity
+            ? @[ @"--verify", @"--deep", @"--strict", @"-R",
+                 [@"=" stringByAppendingString:desigReq], stagedPath ]
+            : @[ @"--verify", @"--deep", @"--strict", stagedPath ];
+        return macos_run_tool(@"/usr/bin/codesign", verifyArgs, should_abort, abort_user,
+                              "Downloaded app bundle failed code signature verification.",
+                              err, err_cap);
+    }
 }
 
 static bool macos_verify_sha256_sums(NSString *sumsPath, NSString *assetName, NSString *filePath,
@@ -1328,21 +1377,12 @@ bool app_updater_install_release(const char *repo, const char *tag,
                 break;
             }
             /* Verify staged bundle matches the installed bundle's signing identity before stripping quarantine. */
-            bool curSigned = macos_run_tool(@"/usr/bin/codesign",
-                                            @[ @"--verify", @"--deep", @"--strict", bundlePath ],
-                                            should_abort, abort_user, NULL, NULL, 0);
-            NSString *desigReq = curSigned ? macos_codesign_designated_req(bundlePath) : nil;
-            BOOL hasCertIdentity = desigReq != nil &&
-                ([desigReq rangeOfString:@"certificate"].location != NSNotFound ||
-                 [desigReq rangeOfString:@"anchor"].location != NSNotFound);
-            if (curSigned) {
-                NSArray<NSString *> *verifyArgs = hasCertIdentity
-                    ? @[ @"--verify", @"--deep", @"--strict", @"-R", desigReq, stagedPath ]
-                    : @[ @"--verify", @"--deep", @"--strict", stagedPath ];
-                if (!macos_run_tool(@"/usr/bin/codesign", verifyArgs, should_abort, abort_user,
-                                    "Downloaded app bundle failed code signature verification.", err, err_cap)) {
-                    break;
-                }
+            bool hasCertIdentity = false;
+            if (!macos_updater_verify_bundle_signature(bundlePath.fileSystemRepresentation,
+                                                       stagedPath.fileSystemRepresentation,
+                                                       &hasCertIdentity,
+                                                       should_abort, abort_user, err, err_cap)) {
+                break;
             }
             if (hasCertIdentity) {
                 (void)macos_run_tool(@"/usr/bin/xattr", @[ @"-dr", @"com.apple.quarantine", stagedPath ],

@@ -1,7 +1,11 @@
+#include "platform.h"
 #include "updater.h"
 
 #include <stdio.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <unistd.h>
+#endif
 
 static int g_failures = 0;
 
@@ -43,6 +47,28 @@ int main(void) {
     CHECK(app_updater_check_due(0, 100000));
     CHECK(!app_updater_check_due(100000, 100000 + 3600));
     CHECK(app_updater_check_due(100000, 100000 + APP_UPDATE_CHECK_INTERVAL_SEC + 1));
+
+#ifdef __APPLE__
+    {
+        const char *app_a = "/System/Applications/Calculator.app";
+        const char *app_b = "/System/Applications/TextEdit.app";
+        if (access(app_a, F_OK) == 0 && access(app_b, F_OK) == 0) {
+            bool has_cert = false;
+            char err[256] = "";
+            CHECK(macos_updater_verify_bundle_signature(app_a, app_a, &has_cert,
+                                                        NULL, NULL, err, sizeof err));
+            CHECK(has_cert);
+            CHECK(err[0] == '\0');
+
+            has_cert = false;
+            err[0] = '\0';
+            CHECK(!macos_updater_verify_bundle_signature(app_a, app_b, &has_cert,
+                                                         NULL, NULL, err, sizeof err));
+            CHECK(has_cert);
+            CHECK(strstr(err, "code signature verification") != NULL);
+        }
+    }
+#endif
 
     if (g_failures > 0) {
         fprintf(stderr, "updater_tests: %d failure(s)\n", g_failures);

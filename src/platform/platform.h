@@ -118,4 +118,14 @@ bool app_updater_install_release(const char *repo, const char *tag,
                                  app_updater_abort_fn should_abort, void *abort_user,
                                  char *err, size_t err_cap);
 
+#ifdef __APPLE__
+/* Verify staged_bundle's code signature against installed_bundle's signing identity. */
+bool macos_updater_verify_bundle_signature(const char *installed_bundle,
+                                           const char *staged_bundle,
+                                           bool *out_has_cert_identity,
+                                           app_updater_abort_fn should_abort,
+                                           void *abort_user,
+                                           char *err, size_t err_cap);
+#endif
+
 #endif
