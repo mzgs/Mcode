@@ -764,10 +764,14 @@ static bool load_file_into_tab_ex(mcode_inspector_tab *tab, const char *root_pat
     tab->editor_line = 0;
     tab->img_path[0] = '\0';
     memset(&tab->img_view, 0, sizeof tab->img_view);
-    snprintf(tab->workdir, sizeof tab->workdir, "%s", root_path);
-    snprintf(tab->rel_path, sizeof tab->rel_path, "%s", rel_path);
-    const char *base = strrchr(rel_path, '/');
-    snprintf(tab->title, sizeof tab->title, "%s", base ? base + 1 : rel_path);
+    if (tab->workdir != root_path) {
+        snprintf(tab->workdir, sizeof tab->workdir, "%s", root_path);
+    }
+    if (tab->rel_path != rel_path) {
+        snprintf(tab->rel_path, sizeof tab->rel_path, "%s", rel_path);
+    }
+    const char *base = strrchr(tab->rel_path, '/');
+    snprintf(tab->title, sizeof tab->title, "%s", base ? base + 1 : tab->rel_path);
     return true;
 }
 
@@ -892,14 +896,17 @@ bool mcode_ui_save_inspector_tab_ex(mcode_app *app, cui_ctx *ui, int tab_idx, bo
     if (tab->kind != MCODE_TAB_FILE || tab->is_binary || tab->truncated || !tab->text) return false;
     if (!force) {
         tab_disk_state st = check_tab_disk_state(tab);
-        if (st == TAB_DISK_CHANGED) {
+        if (st == TAB_DISK_CHANGED || st == TAB_DISK_DELETED) {
             tab->disk_changed = true;
-            tab->disk_deleted = false;
+            tab->disk_deleted = (st == TAB_DISK_DELETED);
             app->active_tab = tab_idx;
             if (ui) {
-                app_chrome_notify(app->chrome, ui,
-                                  "File changed on disk — reload or click Overwrite to save.",
-                                  CUI_TONE_WARNING);
+                app_chrome_notify(
+                    app->chrome, ui,
+                    st == TAB_DISK_DELETED
+                        ? "File was deleted on disk — click Save to Recreate or Close Tab."
+                        : "File changed on disk — reload or click Overwrite to save.",
+                    CUI_TONE_WARNING);
                 cui_request_redraw(ui);
             }
             return false;
@@ -1226,10 +1233,40 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
         return;
     }
 
-    cui_vterm_session *term = mcode_ui_active_terminal(app);
-    if (!term) return;
     mcode_term_tab *tab = (app->active_term >= 0 && app->active_term < app->term_count)
         ? &app->terms[app->active_term] : NULL;
+    cui_vterm_session *term = tab ? tab->session : NULL;
+    /* Never write shell commands into a dead PTY or a custom-command tab (e.g. Neovim). */
+    if (!tab || !term || tab->is_custom_cmd || cui_vterm_has_exited(term)) {
+        int live_shell = -1;
+        for (int i = 0; i < app->term_count; ++i) {
+            if (!app->terms[i].is_custom_cmd && app->terms[i].session &&
+                !cui_vterm_has_exited(app->terms[i].session)) {
+                live_shell = i;
+                break;
+            }
+        }
+        if (live_shell >= 0) {
+            app->active_term = live_shell;
+        } else if (tab && !tab->is_custom_cmd && term && cui_vterm_has_exited(term)) {
+            cui_vterm_desc desc = { .cwd = (cwd && cwd[0]) ? cwd : NULL, .scrollback_lines = 5000 };
+            cui_vterm_restart(term, &desc);
+            snprintf(tab->cwd, sizeof tab->cwd, "%s", (cwd && cwd[0]) ? cwd : "");
+        } else {
+            mcode_thread *sel = mcode_store_selected_thread(&app->store);
+            const char *pid = sel ? sel->project_id : app->store.selected_project_id;
+            if (!mcode_ui_add_terminal_tab(app, cwd, pid)) {
+                if (ui) app_chrome_notify(app->chrome, ui,
+                                          "Close an existing terminal tab to run this command.",
+                                          CUI_TONE_WARNING);
+                return;
+            }
+        }
+        tab = (app->active_term >= 0 && app->active_term < app->term_count)
+            ? &app->terms[app->active_term] : NULL;
+        term = tab ? tab->session : NULL;
+    }
+    if (!term) return;
 
     mcode_str line;
     mcode_str_init(&line);
@@ -1485,45 +1522,69 @@ static void on_clone_exit(int exit_code, bool killed, void *user) {
     mcode_mutex_unlock(&app->clone_mu);
 }
 
+static void trim_copy_arg(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    while (*src && isspace((unsigned char)*src)) ++src;
+    size_t len = strlen(src);
+    while (len > 0 && isspace((unsigned char)src[len - 1])) --len;
+    if (len >= cap) len = cap - 1;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 bool mcode_ui_start_clone(mcode_app *app, cui_ctx *ui, const char *url,
                           const char *parent_dir, const char *folder_name) {
     (void)ui;
     if (!app || app->clone_proc) return false;
     app->project_dialog_err[0] = '\0';
 
-    if (!url || !url[0]) {
+    char clean_url[1024];
+    char clean_parent[MCODE_PATH_MAX];
+    char clean_folder[256];
+    trim_copy_arg(url, clean_url, sizeof clean_url);
+    trim_copy_arg(parent_dir, clean_parent, sizeof clean_parent);
+    trim_copy_arg(folder_name, clean_folder, sizeof clean_folder);
+
+    if (!clean_url[0]) {
         snprintf(app->project_dialog_err, sizeof app->project_dialog_err, "Enter a Git repository URL.");
         return false;
     }
-    if (!parent_dir || !parent_dir[0]) {
+    if (clean_url[0] == '-') {
+        snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                 "Invalid repository URL (cannot start with '-').");
+        return false;
+    }
+    if (!clean_parent[0]) {
         snprintf(app->project_dialog_err, sizeof app->project_dialog_err, "Choose a destination folder.");
         return false;
     }
-    if (!folder_name || !folder_name[0] || strcmp(folder_name, ".") == 0 ||
-        strcmp(folder_name, "..") == 0 || strchr(folder_name, '/') || strchr(folder_name, '\\')) {
+    if (!clean_folder[0] || strcmp(clean_folder, ".") == 0 ||
+        strcmp(clean_folder, "..") == 0 || strchr(clean_folder, '/') || strchr(clean_folder, '\\')) {
         snprintf(app->project_dialog_err, sizeof app->project_dialog_err, "Enter a valid folder name.");
         return false;
     }
 
     /* Expand leading ~/ in parent_dir */
     char base[MCODE_PATH_MAX];
-    if (parent_dir[0] == '~' &&
-        (parent_dir[1] == '/' || parent_dir[1] == '\\' || parent_dir[1] == '\0')) {
+    if (clean_parent[0] == '~' &&
+        (clean_parent[1] == '/' || clean_parent[1] == '\\' || clean_parent[1] == '\0')) {
         const char *home = mcode_home_dir();
         if (!home || !home[0]) {
             snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
                      "Could not resolve home directory.");
             return false;
         }
-        snprintf(base, sizeof base, "%s%s", home, parent_dir + 1);
+        snprintf(base, sizeof base, "%s%s", home, clean_parent + 1);
     } else {
-        snprintf(base, sizeof base, "%s", parent_dir);
+        snprintf(base, sizeof base, "%s", clean_parent);
     }
     size_t blen = strlen(base);
     while (blen > 1 && (base[blen - 1] == '/' || base[blen - 1] == '\\')) base[--blen] = '\0';
 
     char dest[MCODE_PATH_MAX];
-    int n = snprintf(dest, sizeof dest, "%s/%s", base, folder_name);
+    int n = snprintf(dest, sizeof dest, "%s/%s", base, clean_folder);
     if (n <= 0 || (size_t)n >= sizeof dest) {
         snprintf(app->project_dialog_err, sizeof app->project_dialog_err, "Destination path is too long.");
         return false;
@@ -1532,20 +1593,20 @@ bool mcode_ui_start_clone(mcode_app *app, cui_ctx *ui, const char *url,
     struct stat st;
     if (stat(dest, &st) == 0) {
         snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
-                 "Folder already exists: %s (use Open Folder instead).", folder_name);
+                 "Folder already exists: %s (use Open Folder instead).", clean_folder);
         return false;
     }
 
     mcode_mutex_lock(&app->clone_mu);
     snprintf(app->clone_dest, sizeof app->clone_dest, "%s", dest);
-    snprintf(app->clone_status, sizeof app->clone_status, "Cloning %s...", folder_name);
+    snprintf(app->clone_status, sizeof app->clone_status, "Cloning %s...", clean_folder);
     app->clone_last_error[0] = '\0';
     app->clone_finished = false;
     app->clone_killed = false;
     app->clone_exit_code = 0;
     mcode_mutex_unlock(&app->clone_mu);
 
-    const char *argv[] = { "git", "clone", "--progress", url, dest, NULL };
+    const char *argv[] = { "git", "clone", "--progress", "--", clean_url, dest, NULL };
     app->clone_proc = mcode_proc_spawn(&(mcode_proc_desc){
         .argv = argv,
         .cwd = NULL,
@@ -1846,9 +1907,9 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     return true;
 }
 
-void mcode_ui_send_prompt_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+bool mcode_ui_send_prompt_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                              const char *prompt, const char *const *images, int image_count) {
-    (void)start_thread_turn(app, ui, thread, prompt, images, image_count, false);
+    return start_thread_turn(app, ui, thread, prompt, images, image_count, false);
 }
 
 void mcode_ui_queue_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
@@ -1942,9 +2003,10 @@ void mcode_ui_steer_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *threa
     if (thread->active_run) {
         mcode_ui_steer_message_ex(app, ui, thread, copy,
                                   (const char *const *)imgs.items, imgs.count);
-    } else {
-        mcode_ui_send_prompt_ex(app, ui, thread, copy,
-                                (const char *const *)imgs.items, imgs.count);
+    } else if (!mcode_ui_send_prompt_ex(app, ui, thread, copy,
+                                        (const char *const *)imgs.items, imgs.count)) {
+        mcode_thread_queue_push_front_ex(thread, copy, (const char *const *)imgs.items, imgs.count);
+        mcode_ui_mark_dirty(app);
     }
     mcode_image_list_free(&imgs);
     free(copy);
@@ -2454,8 +2516,14 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                     t->has_unread = true;
                 }
                 char msg[220];
-                snprintf(msg, sizeof msg, "Finished: %s", t->title);
-                app_chrome_notify(app->chrome, ui, msg, CUI_TONE_SUCCESS);
+                const char *prefix = was_stopped ? "Stopped"
+                                   : last_failed ? "Failed"
+                                                 : "Finished";
+                cui_tone tone = was_stopped ? CUI_TONE_INFO
+                              : last_failed ? CUI_TONE_DANGER
+                                            : CUI_TONE_SUCCESS;
+                snprintf(msg, sizeof msg, "%s: %s", prefix, t->title);
+                app_chrome_notify(app->chrome, ui, msg, tone);
                 if (bg_notify && !was_stopped) {
                     app_notify_os(last_failed ? "Mcode — Turn Failed" : "Mcode — Turn Finished",
                                   t->title, nset->mcode.notify_sound);
@@ -2629,7 +2697,18 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
 
     if (app->cli_updates_manual_check_pending && !mcode_cli_updates_is_busy(&app->cli_updates)) {
         app->cli_updates_manual_check_pending = false;
-        int avail = mcode_cli_updates_available_count(&app->cli_updates);
+        mcode_cli_updates_snapshot csnap;
+        mcode_cli_updates_snapshot_get(&app->cli_updates, &csnap);
+        int avail = 0;
+        int checked_ok = 0;
+        int checked_err = 0;
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+            if (!app->cli_status.available[i]) continue;
+            if (csnap.items[i].installed && csnap.items[i].update_available) avail++;
+            if (csnap.items[i].state == MCODE_CLI_UPD_ERROR) checked_err++;
+            else if (csnap.items[i].state == MCODE_CLI_UPD_UP_TO_DATE ||
+                     csnap.items[i].state == MCODE_CLI_UPD_AVAILABLE) checked_ok++;
+        }
         if (ui) {
             if (avail > 0) {
                 char msg[96];
@@ -2637,6 +2716,14 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                          avail, avail == 1 ? "" : "s");
                 app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
                 app->cli_updates_open_requested = true;
+            } else if (checked_err > 0 && checked_ok == 0) {
+                app_chrome_notify(app->chrome, ui,
+                                  "Could not check provider CLI updates.",
+                                  CUI_TONE_WARNING);
+            } else if (checked_err > 0) {
+                app_chrome_notify(app->chrome, ui,
+                                  "Some provider CLI update checks failed; others are up to date.",
+                                  CUI_TONE_WARNING);
             } else {
                 app_chrome_notify(app->chrome, ui,
                                   "All installed provider CLIs are up to date.",
@@ -3782,14 +3869,12 @@ static void draw_topbar_main_segment(mcode_app *app, cui_ctx *ui, mcode_thread *
                     mcode_ui_draw_project_badge(ui, proj->name, 18.0f);
                     cui_text(ui, proj->name, .font = CUI_FONT_BODY, .size = 13.0f,
                              .color = CUI_COLOR_TEXT_SECONDARY, .nowrap = true);
-                    char tip[MCODE_PATH_MAX + 64];
-                    mcode_git_shorten_home_path(proj->path, tip, sizeof tip);
-                    cui_tooltip(ui, tip);
                     cui_text(ui, "/", .font = CUI_FONT_BODY, .size = 13.0f,
                              .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
                 }
 
                 cui_box(ui, .max_width = 420, .clip = true) {
+                    cui_push_id(ui, thread->id);
                     if (cui_inline_edit(ui, "thread-title", thread->title, sizeof thread->title,
                                         .font = CUI_FONT_MEDIUM, .size = 13.0f,
                                         .placeholder = "Untitled thread") & CUI_CHANGED) {
@@ -3802,13 +3887,13 @@ static void draw_topbar_main_segment(mcode_app *app, cui_ctx *ui, mcode_thread *
                             mcode_ui_mark_dirty(app);
                         }
                     }
+                    cui_pop_id(ui);
                 }
 
                 if (thread->is_worktree && thread->branch[0]) {
                     cui_badge(ui, thread->branch,
                               .tone = app_theme_has_accent(ui) ? CUI_TONE_ACCENT : CUI_TONE_INFO,
                               .icon = CUI_ICON_GIT_BRANCH, .size = CUI_SIZE_SM);
-                    cui_tooltip(ui, thread->workdir);
                 }
                 if (!thread->active_run && thread->state == MCODE_THREAD_SETTLED) {
                     cui_badge(ui, "Settled", .tone = CUI_TONE_SUCCESS, .icon = CUI_ICON_CHECK,
@@ -4354,7 +4439,13 @@ void mcode_ui_open_quick_open(mcode_app *app, cui_ctx *ui) {
 }
 
 void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui) {
-    if (!require_project_root(app, ui, NULL, NULL)) return;
+    const char *root = NULL;
+    if (!require_project_root(app, ui, &root, NULL)) return;
+    if (root && strcmp(app->project_search_root, root) != 0) {
+        snprintf(app->project_search_root, sizeof app->project_search_root, "%s", root);
+        app->project_search_hit_count = 0;
+        app->project_search_last_query[0] = '\0';
+    }
     app->project_search_err[0] = '\0';
     app->project_search_status[0] = '\0';
     app->project_search_confirm_replace = false;

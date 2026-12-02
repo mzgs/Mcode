@@ -272,6 +272,7 @@ bool mcode_store_remove_project(mcode_store *store, const char *id) {
         if (strcmp(store->projects[i].id, id) == 0) { idx = i; break; }
     }
     if (idx < 0) return false;
+    bool was_selected = (strcmp(store->selected_project_id, id) == 0);
     id_list_add(&store->deleted_project_ids, &store->deleted_project_count,
                 &store->deleted_project_cap, id);
     if (idx + 1 < store->project_count) {
@@ -279,7 +280,7 @@ bool mcode_store_remove_project(mcode_store *store, const char *id) {
                 (size_t)(store->project_count - idx - 1) * sizeof store->projects[0]);
     }
     store->project_count--;
-    if (strcmp(store->selected_project_id, id) == 0) store->selected_project_id[0] = '\0';
+    if (was_selected) store->selected_project_id[0] = '\0';
     store->revision++;
     return true;
 }
@@ -344,6 +345,7 @@ bool mcode_store_remove_thread(mcode_store *store, const char *id) {
         if (strcmp(store->threads[i].id, id) == 0) { idx = i; break; }
     }
     if (idx < 0) return false;
+    bool was_selected = (strcmp(store->selected_thread_id, id) == 0);
     mcode_thread *victim = &store->threads[idx];
     if (victim->in_db) {
         id_list_add(&store->deleted_thread_ids, &store->deleted_thread_count,
@@ -361,7 +363,7 @@ bool mcode_store_remove_thread(mcode_store *store, const char *id) {
                 (size_t)(store->thread_count - idx - 1) * sizeof store->threads[0]);
     }
     store->thread_count--;
-    if (strcmp(store->selected_thread_id, id) == 0) {
+    if (was_selected) {
         if (store->thread_count > 0) {
             int next = idx < store->thread_count ? idx : store->thread_count - 1;
             snprintf(store->selected_thread_id, sizeof store->selected_thread_id, "%s",
@@ -1024,6 +1026,10 @@ static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out
         if (db) sqlite3_close(db);
         return NULL;
     }
+    /* SQLite may silently fall back to read-only even when SQLITE_OPEN_READWRITE succeeds. */
+    if (!readonly && sqlite3_db_readonly(db, "main") == 1) {
+        readonly = true;
+    }
 
     sqlite3_busy_timeout(db, 5000);
     if (!exec_sql(db, "PRAGMA foreign_keys = ON;")) {
@@ -1229,7 +1235,16 @@ static bool hydrate_thread_turns_from_db(sqlite3 *db, mcode_thread *thread) {
         ok = false;
     }
     sqlite3_finalize(st);
-    if (!ok) return false;
+    if (!ok) {
+        for (int i = 0; i < thread->turn_count; ++i) mcode_turn_free(&thread->turns[i]);
+        free(thread->turns);
+        thread->turns = NULL;
+        thread->turn_count = 0;
+        thread->turn_cap = 0;
+        thread->turns_loaded = false;
+        thread->turns_dirty = false;
+        return false;
+    }
 
     thread->turns_loaded = true;
     thread->turns_dirty = false;
@@ -1947,11 +1962,19 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
         }
     }
 
-    /* Hydrate turns eagerly ONLY for the selected thread so startup is O(1) */
-    mcode_thread *sel = mcode_store_find_thread(&tmp, tmp.selected_thread_id);
-    if (sel) {
-        if (!hydrate_thread_turns_from_db(db, sel)) goto cleanup;
-        sel->last_turn_access_seq = ++tmp.turn_access_seq;
+    /* Hydrate turns eagerly ONLY for the selected thread so startup is O(1);
+     * if opened read-only, hydrate all loaded threads before closing the DB handle. */
+    if (readonly) {
+        for (int i = 0; i < tmp.thread_count; ++i) {
+            if (!hydrate_thread_turns_from_db(db, &tmp.threads[i])) goto cleanup;
+            tmp.threads[i].last_turn_access_seq = ++tmp.turn_access_seq;
+        }
+    } else {
+        mcode_thread *sel = mcode_store_find_thread(&tmp, tmp.selected_thread_id);
+        if (sel) {
+            if (!hydrate_thread_turns_from_db(db, sel)) goto cleanup;
+            sel->last_turn_access_seq = ++tmp.turn_access_seq;
+        }
     }
 
     if (!exec_sql(db, "COMMIT;")) goto cleanup;
@@ -2005,6 +2028,19 @@ bool mcode_store_save(mcode_store *store, const char *path) {
     if (store->db && strcmp(store->db_path, path) == 0) {
         db = store->db;
     } else {
+        if (store->db) {
+            /* Switching to a different DB file: hydrate any unloaded threads from the old DB
+             * first so their turns are not lost in the new DB. */
+            for (int i = 0; i < store->thread_count; ++i) {
+                mcode_thread *t = &store->threads[i];
+                if (t->in_db && !t->turns_loaded) {
+                    if (!hydrate_thread_turns_from_db(store->db, t)) return false;
+                }
+            }
+        }
+        for (int i = 0; i < store->thread_count; ++i) {
+            if (store->threads[i].turns_loaded) store->threads[i].turns_dirty = true;
+        }
         bool readonly = false;
         db = open_store_db(path, true, &readonly);
         if (!db || readonly) {

@@ -1,5 +1,5 @@
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
 #endif
 
 #include "mcode_files.h"
@@ -14,6 +14,8 @@
 
 #ifndef _WIN32
 #include <dirent.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #else
@@ -252,17 +254,17 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool 
 #ifdef DT_DIR
             if (de->d_type == DT_DIR) {
                 is_dir = true;
-            } else if (de->d_type == DT_UNKNOWN || de->d_type == DT_LNK) {
+            } else if (de->d_type == DT_UNKNOWN) {
                 char full[MCODE_PATH_MAX + 768];
                 snprintf(full, sizeof full, "%s/%s", dir_path, de->d_name);
                 struct stat st;
-                if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
+                if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
             }
 #else
             char full[MCODE_PATH_MAX + 768];
             snprintf(full, sizeof full, "%s/%s", dir_path, de->d_name);
             struct stat st;
-            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
+            if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
 #endif
             if (ent_count >= ent_cap) {
                 int ncap = ent_cap * 2;
@@ -295,7 +297,9 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool 
                 ent_cap = ncap;
             }
             snprintf(entries[ent_count].name, sizeof entries[ent_count].name, "%s", fd.cFileName);
-            entries[ent_count].is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            entries[ent_count].is_dir =
+                (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
             ent_count++;
         } while (FindNextFileA(h, &fd));
         FindClose(h);
@@ -457,9 +461,68 @@ bool mcode_rel_path_is_safe(const char *rel) {
     return true;
 }
 
-static bool fs_resolve_safe(const char *root_path, const char *rel_path,
-                            char *full, size_t full_cap,
-                            const char *bad_msg, char *err, size_t err_cap) {
+static bool fs_canonical_existing(const char *path, char *out, size_t cap) {
+    if (!path || !path[0] || !out || cap == 0) return false;
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char tmp[MCODE_PATH_MAX + 512];
+    DWORD n = GetFinalPathNameByHandleA(h, tmp, (DWORD)sizeof tmp, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (n == 0 || n >= sizeof tmp) return false;
+    const char *src = tmp;
+    if (strncmp(src, "\\\\?\\UNC\\", 8) == 0) {
+        if (snprintf(out, cap, "//%s", src + 8) >= (int)cap) return false;
+    } else {
+        if (strncmp(src, "\\\\?\\", 4) == 0) src += 4;
+        if (snprintf(out, cap, "%s", src) >= (int)cap) return false;
+    }
+    for (char *p = out; *p; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+    size_t len = strlen(out);
+    while (len > 1 && out[len - 1] == '/' && !(len == 3 && out[1] == ':')) {
+        out[--len] = '\0';
+    }
+    return true;
+#else
+    char tmp[PATH_MAX];
+    if (!realpath(path, tmp)) return false;
+    int n = snprintf(out, cap, "%s", tmp);
+    if (n <= 0 || (size_t)n >= cap) return false;
+    size_t len = (size_t)n;
+    while (len > 1 && out[len - 1] == '/') out[--len] = '\0';
+    return true;
+#endif
+}
+
+static bool fs_path_is_within(const char *canon_root, const char *canon_target) {
+    size_t rlen = strlen(canon_root);
+    if (rlen == 0) return false;
+#ifdef _WIN32
+    if (_strnicmp(canon_target, canon_root, rlen) != 0) return false;
+#else
+    if (strncmp(canon_target, canon_root, rlen) != 0) return false;
+#endif
+    return canon_target[rlen] == '\0' || canon_target[rlen] == '/' ||
+           (rlen == 1 && canon_root[0] == '/');
+}
+
+static bool fs_is_symlink_or_reparse(const char *path) {
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+#endif
+}
+
+static bool fs_resolve_safe_ex(const char *root_path, const char *rel_path,
+                               bool allow_leaf_symlink,
+                               char *full, size_t full_cap,
+                               const char *bad_msg, char *err, size_t err_cap) {
     if (!root_path || !root_path[0] || !mcode_rel_path_is_safe(rel_path)) {
         if (err && err_cap) snprintf(err, err_cap, "%s", bad_msg);
         return false;
@@ -469,7 +532,59 @@ static bool fs_resolve_safe(const char *root_path, const char *rel_path,
         if (err && err_cap) snprintf(err, err_cap, "Path is too long.");
         return false;
     }
+
+    char canon_root[MCODE_PATH_MAX + 512];
+    if (!fs_canonical_existing(root_path, canon_root, sizeof canon_root)) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", bad_msg);
+        return false;
+    }
+
+    /* Check the nearest existing ancestor directory above the leaf to block intermediate symlinks. */
+    char probe[MCODE_PATH_MAX + 512];
+    snprintf(probe, sizeof probe, "%s", full);
+    size_t root_prefix_len = strlen(root_path);
+    while (root_prefix_len > 1 &&
+           (root_path[root_prefix_len - 1] == '/' || root_path[root_prefix_len - 1] == '\\')) {
+        --root_prefix_len;
+    }
+    for (;;) {
+        char *slash = strrchr(probe, '/');
+#ifdef _WIN32
+        char *bslash = strrchr(probe, '\\');
+        if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+        if (!slash || (size_t)(slash - probe) <= root_prefix_len) break;
+        *slash = '\0';
+        char canon_anc[MCODE_PATH_MAX + 512];
+        if (fs_canonical_existing(probe, canon_anc, sizeof canon_anc)) {
+            if (!fs_path_is_within(canon_root, canon_anc)) {
+                if (err && err_cap) snprintf(err, err_cap, "Path escapes repository root.");
+                return false;
+            }
+            break;
+        }
+        /* Reject dangling symlink acting as an intermediate directory. */
+        if (fs_is_symlink_or_reparse(probe)) {
+            if (err && err_cap) snprintf(err, err_cap, "Path escapes repository root.");
+            return false;
+        }
+    }
+
+    if (!allow_leaf_symlink && fs_is_symlink_or_reparse(full)) {
+        char canon_leaf[MCODE_PATH_MAX + 512];
+        if (!fs_canonical_existing(full, canon_leaf, sizeof canon_leaf) ||
+            !fs_path_is_within(canon_root, canon_leaf)) {
+            if (err && err_cap) snprintf(err, err_cap, "Symlink points outside repository root.");
+            return false;
+        }
+    }
     return true;
+}
+
+static bool fs_resolve_safe(const char *root_path, const char *rel_path,
+                            char *full, size_t full_cap,
+                            const char *bad_msg, char *err, size_t err_cap) {
+    return fs_resolve_safe_ex(root_path, rel_path, false, full, full_cap, bad_msg, err, err_cap);
 }
 
 bool mcode_file_stat(const char *root_path, const char *rel_path,
@@ -645,7 +760,7 @@ bool mcode_file_write(const char *root_path, const char *rel_path,
     }
 #else
     struct stat orig_st;
-    bool had_orig = (stat(full, &orig_st) == 0);
+    bool had_orig = (lstat(full, &orig_st) == 0 && !S_ISLNK(orig_st.st_mode));
     int tn = snprintf(tmp, sizeof tmp, "%s.mcode.XXXXXX", full);
     if (tn <= 0 || (size_t)tn >= sizeof tmp) {
         if (err && err_cap) snprintf(err, err_cap, "Temporary path is too long.");
@@ -660,9 +775,7 @@ bool mcode_file_write(const char *root_path, const char *rel_path,
     if (had_orig) {
         (void)fchmod(fd, orig_st.st_mode & 0777);
     } else {
-        mode_t um = umask(0);
-        umask(um);
-        (void)fchmod(fd, (mode_t)(0666 & ~um));
+        (void)fchmod(fd, 0644);
     }
     FILE *f = fdopen(fd, "wb");
     if (!f) {
@@ -709,21 +822,41 @@ bool mcode_file_create(const char *root_path, const char *rel_path,
                          "Enter a valid relative file path.", err, err_cap)) {
         return false;
     }
-    struct stat st;
-    if (stat(full, &st) == 0) {
-        if (err && err_cap) snprintf(err, err_cap, "Path already exists: %s", rel_path);
-        return false;
-    }
     if (!fs_ensure_parent(full)) {
         if (err && err_cap) snprintf(err, err_cap, "Could not create parent folder.");
         return false;
     }
-    FILE *f = fopen(full, "wb");
-    if (!f) {
-        if (err && err_cap) snprintf(err, err_cap, "Could not create file: %s", strerror(errno));
+#ifdef _WIN32
+    if (GetFileAttributesA(full) != INVALID_FILE_ATTRIBUTES) {
+        if (err && err_cap) snprintf(err, err_cap, "Path already exists: %s", rel_path);
         return false;
     }
-    fclose(f);
+    HANDLE h = CreateFileA(full, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err && err_cap) snprintf(err, err_cap, "Could not create file: %s", rel_path);
+        return false;
+    }
+    CloseHandle(h);
+#else
+    struct stat st;
+    if (lstat(full, &st) == 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Path already exists: %s", rel_path);
+        return false;
+    }
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(full, flags, 0644);
+    if (fd < 0) {
+        if (err && err_cap) {
+            if (errno == EEXIST) snprintf(err, err_cap, "Path already exists: %s", rel_path);
+            else snprintf(err, err_cap, "Could not create file: %s", strerror(errno));
+        }
+        return false;
+    }
+    close(fd);
+#endif
     return true;
 }
 
@@ -735,8 +868,12 @@ bool mcode_dir_create(const char *root_path, const char *rel_path,
                          "Enter a valid folder name.", err, err_cap)) {
         return false;
     }
+#ifdef _WIN32
+    if (GetFileAttributesA(full) != INVALID_FILE_ATTRIBUTES) {
+#else
     struct stat st;
-    if (stat(full, &st) == 0) {
+    if (lstat(full, &st) == 0) {
+#endif
         if (err && err_cap) snprintf(err, err_cap, "Folder already exists: %s", rel_path);
         return false;
     }
@@ -751,15 +888,30 @@ bool mcode_file_rename(const char *root_path, const char *old_rel,
                        const char *new_rel, char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
     char old_full[MCODE_PATH_MAX + 512], new_full[MCODE_PATH_MAX + 512];
-    if (!fs_resolve_safe(root_path, old_rel, old_full, sizeof old_full, "Invalid path.", err, err_cap) ||
-        !fs_resolve_safe(root_path, new_rel, new_full, sizeof new_full, "Invalid path.", err, err_cap)) {
+    if (!fs_resolve_safe_ex(root_path, old_rel, true, old_full, sizeof old_full,
+                            "Invalid path.", err, err_cap) ||
+        !fs_resolve_safe(root_path, new_rel, new_full, sizeof new_full,
+                         "Invalid path.", err, err_cap)) {
         return false;
     }
-    struct stat st;
-    if (stat(new_full, &st) == 0) {
+#ifdef _WIN32
+    bool same_case_only = (_stricmp(old_rel, new_rel) == 0 && strcmp(old_rel, new_rel) != 0);
+    if (!same_case_only && GetFileAttributesA(new_full) != INVALID_FILE_ATTRIBUTES) {
         if (err && err_cap) snprintf(err, err_cap, "Destination already exists: %s", new_rel);
         return false;
     }
+#else
+    struct stat st, old_st;
+    bool have_old = (lstat(old_full, &old_st) == 0);
+    if (lstat(new_full, &st) == 0) {
+        bool same_node = (have_old && old_st.st_dev == st.st_dev && old_st.st_ino == st.st_ino &&
+                          strcmp(old_rel, new_rel) != 0);
+        if (!same_node) {
+            if (err && err_cap) snprintf(err, err_cap, "Destination already exists: %s", new_rel);
+            return false;
+        }
+    }
+#endif
     if (!fs_ensure_parent(new_full)) {
         if (err && err_cap) snprintf(err, err_cap, "Could not create destination parent folder.");
         return false;
@@ -821,7 +973,7 @@ bool mcode_file_delete(const char *root_path, const char *rel_path,
                        char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
     char full[MCODE_PATH_MAX + 512];
-    if (!fs_resolve_safe(root_path, rel_path, full, sizeof full, "Invalid path.", err, err_cap)) {
+    if (!fs_resolve_safe_ex(root_path, rel_path, true, full, sizeof full, "Invalid path.", err, err_cap)) {
         return false;
     }
     if (!remove_recursive(full, 0)) {
@@ -876,7 +1028,8 @@ static void walk_project_files_rec(const char *root, const char *rel_prefix, int
         if (*count >= max_files) break;
         const char *ename = fd.cFileName;
         if (strcmp(ename, ".") == 0 || strcmp(ename, "..") == 0) continue;
-        bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                      (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
 #else
     DIR *d = opendir(dir_path);
     if (!d) return;
@@ -891,13 +1044,13 @@ static void walk_project_files_rec(const char *root, const char *rel_prefix, int
             char full[MCODE_PATH_MAX + 768];
             snprintf(full, sizeof full, "%s/%s", dir_path, ename);
             struct stat st;
-            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
+            if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
         }
 #else
         char full[MCODE_PATH_MAX + 768];
         snprintf(full, sizeof full, "%s/%s", dir_path, ename);
         struct stat st;
-        if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
+        if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
 #endif
 #endif
         char rel[512];

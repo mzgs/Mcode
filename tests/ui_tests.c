@@ -894,7 +894,9 @@ int main(int argc, char **argv) {
             /* Image-only composer renders the active overlaid Send button (cmp-img-send)
              * aligned directly over cui_chat_composer's disabled send slot. */
             cui_rect send_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-img-send"));
+            cui_push_id(h.ui, ct->id);
             cui_id comp_id = cui_make_id(h.ui, "thread-composer");
+            cui_pop_id(h.ui);
             cui_rect orig_send_r = cui_get_rect(h.ui, comp_id ^ 0x5E7Du);
             CHECK(send_r.w >= 30.0f && send_r.h >= 30.0f);
             CHECK(orig_send_r.w >= 30.0f &&
@@ -1624,7 +1626,9 @@ int main(int argc, char **argv) {
             /* Busy composer must NOT show Queue or Steer buttons, while keeping Stop button */
             cui_rect qbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-queue-btn"));
             cui_rect sbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-steer-btn"));
+            cui_push_id(h.ui, bt->id);
             cui_id comp_id = cui_make_id(h.ui, "thread-composer");
+            cui_pop_id(h.ui);
             cui_rect stop_r = cui_get_rect(h.ui, comp_id ^ 0x5E7Du);
             CHECK(qbtn_r.w == 0.0f && qbtn_r.h == 0.0f);
             CHECK(sbtn_r.w == 0.0f && sbtn_r.h == 0.0f);
@@ -5424,6 +5428,222 @@ int main(int argc, char **argv) {
                     CHECK(ht->text != NULL && strstr(ht->text + sz41 - 32, "TAIL_41MB!!") != NULL);
                 }
             }
+            mcode_ui_close_inspector(&h.mcode);
+            step_frames(&h, 2);
+        }
+    }
+
+    /* ====================================================================== */
+    /* Audit regression suite: UAF, isolation, terminal focus, FS, find, etc. */
+    /* ====================================================================== */
+    {
+        mcode_project *p0 = h.mcode.store.project_count > 0 ? &h.mcode.store.projects[0] : NULL;
+        CHECK(p0 != NULL);
+        if (p0) {
+            char ferr[128] = "";
+
+            /* 1. Send-to-Chat selection with NO active thread selected (UAF regression) */
+            CHECK(mcode_file_write(p0->path, "src/uaf_sel.c", "int alpha = 1;\nint beta = 2;\n",
+                                   29, ferr, sizeof ferr));
+            mcode_ui_open_file_preview(&h.mcode, h.ui, p0->path, "src/uaf_sel.c");
+            step_frames(&h, 3);
+            CHECK(h.mcode.active_tab >= 0);
+            if (h.mcode.active_tab >= 0) {
+                mcode_inspector_tab *ut = &h.mcode.tabs[h.mcode.active_tab];
+                cui_push_id_int(h.ui, ut->id ? ut->id : 1);
+                cui_push_id_int(h.ui, ut->reload_gen);
+                cui_code_editor_select(h.ui, "mcode-file-editor", 0, 14);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                step_frames(&h, 3);
+                h.mcode.store.selected_thread_id[0] = '\0';
+                /* Primary+L triggers send_inspector_tab_to_chat -> creates draft thread,
+                 * closing clean tabs while still reading the copied selection! */
+                press_key(&h, CUI_KEY_L, CUI_MOD_PRIMARY);
+                step_frames(&h, 3);
+                mcode_thread *nt = mcode_store_selected_thread(&h.mcode.store);
+                CHECK(nt != NULL);
+                if (nt) {
+                    CHECK(strstr(nt->composer_draft, "int alpha = 1;") != NULL);
+                }
+            }
+
+            /* 2. Clean open file tab reloads cleanly on disk change (overlapping snprintf regression) */
+            mcode_ui_open_file_preview(&h.mcode, h.ui, p0->path, "src/uaf_sel.c");
+            step_frames(&h, 2);
+            CHECK(mcode_file_write(p0->path, "src/uaf_sel.c", "int reloaded_ok = 42;\n",
+                                   22, ferr, sizeof ferr));
+            mcode_ui_sync_open_file_tabs(&h.mcode, p0->path);
+            step_frames(&h, 2);
+            CHECK(h.mcode.active_tab >= 0 &&
+                  h.mcode.tabs[h.mcode.active_tab].text != NULL &&
+                  strstr(h.mcode.tabs[h.mcode.active_tab].text, "reloaded_ok") != NULL &&
+                  strcmp(h.mcode.tabs[h.mcode.active_tab].rel_path, "src/uaf_sel.c") == 0);
+
+            /* 3. Non-forced Primary+S blocks recreating a file deleted on disk */
+            if (h.mcode.active_tab >= 0) {
+                h.mcode.tabs[h.mcode.active_tab].dirty = true;
+                CHECK(mcode_file_delete(p0->path, "src/uaf_sel.c", ferr, sizeof ferr));
+                press_key(&h, CUI_KEY_S, CUI_MOD_PRIMARY);
+                step_frames(&h, 2);
+                CHECK(!mcode_file_stat(p0->path, "src/uaf_sel.c", NULL, NULL, NULL));
+                CHECK(h.mcode.tabs[h.mcode.active_tab].disk_deleted);
+            }
+            mcode_ui_close_inspector(&h.mcode);
+            step_frames(&h, 2);
+
+            /* 4. Clone URL starting with '-' is rejected (command injection regression) */
+            CHECK(!mcode_ui_start_clone(&h.mcode, h.ui, "  --upload-pack=sh  ", p0->path, "evil_repo"));
+            CHECK(h.mcode.project_dialog_err[0] != '\0');
+
+            /* 5. Per-thread thread-title & thread-composer isolation across thread switch */
+            mcode_thread *ta = mcode_store_add_thread(&h.mcode.store, p0, "Title Alpha",
+                                                      APP_AGENT_CLAUDE, "", false, p0->path, "main");
+            mcode_thread *tb = mcode_store_add_thread(&h.mcode.store, p0, "Title Beta",
+                                                      APP_AGENT_CLAUDE, "", false, p0->path, "main");
+            CHECK(ta != NULL && tb != NULL);
+            if (ta && tb) {
+                char ta_id[MCODE_ID_MAX], tb_id[MCODE_ID_MAX];
+                snprintf(ta_id, sizeof ta_id, "%s", ta->id);
+                snprintf(tb_id, sizeof tb_id, "%s", tb->id);
+                snprintf(ta->composer_draft, sizeof ta->composer_draft, "Draft Alpha");
+                snprintf(tb->composer_draft, sizeof tb->composer_draft, "Draft Beta");
+
+                mcode_ui_select_thread(&h.mcode, ta_id);
+                step_frames(&h, 3);
+                /* Edit composer on thread A so undo history records Draft Alpha */
+                mcode_ui_focus_composer(&h.mcode, h.ui);
+                step_frames(&h, 2);
+                type_text(&h, " edited");
+                step_frames(&h, 2);
+                /* Switch to thread B and hit Primary+Z: must NOT overwrite Draft Beta with Draft Alpha */
+                mcode_ui_select_thread(&h.mcode, tb_id);
+                step_frames(&h, 3);
+                mcode_ui_focus_composer(&h.mcode, h.ui);
+                step_frames(&h, 2);
+                press_key(&h, CUI_KEY_Z, CUI_MOD_PRIMARY);
+                step_frames(&h, 2);
+                mcode_thread *tb_now = mcode_store_find_thread(&h.mcode.store, tb_id);
+                CHECK(tb_now != NULL && strcmp(tb_now->composer_draft, "Draft Beta") == 0);
+
+                /* Find-in-Chat non-matching query clears chat_find_scroll_pending (no redraw spin) */
+                (void)mcode_thread_add_turn(tb_now, "Sample turn text");
+                step_frames(&h, 3);
+                h.mcode.chat_find_open = true;
+                snprintf(h.mcode.chat_find_query, sizeof h.mcode.chat_find_query, "zzzz_never_matches");
+                h.mcode.chat_find_scroll_pending = true;
+                h.mcode.chat_find_scroll_turn = 99;
+                step_frames(&h, 3);
+                CHECK(!h.mcode.chat_find_scroll_pending);
+                h.mcode.chat_find_open = false;
+                step_frames(&h, 2);
+
+                /* Failed prompt send restores composer draft instead of wiping it */
+                char saved_claude_bin[MCODE_PATH_MAX];
+                snprintf(saved_claude_bin, sizeof saved_claude_bin, "%s", h.chrome.settings.mcode.claude_bin);
+                snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
+                         "/nonexistent/mcode-missing-cli-binary");
+                h.mcode.cli_status.available[APP_AGENT_CLAUDE] = false;
+                snprintf(tb_now->composer_draft, sizeof tb_now->composer_draft, "Keep my unsent draft");
+                mcode_ui_focus_composer(&h.mcode, h.ui);
+                step_frames(&h, 2);
+                press_key(&h, CUI_KEY_ENTER, 0);
+                step_frames(&h, 3);
+                CHECK_STR(tb_now->composer_draft, "Keep my unsent draft");
+                snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
+                         "%s", saved_claude_bin);
+            }
+
+            /* 6. Terminal focus shortcut isolation + tab index adjustment + exited Restart UI */
+            CHECK(mcode_file_write(p0->path, "src/term_focus.c", "int x = 1;\n", 11, ferr, sizeof ferr));
+            mcode_ui_open_file_preview(&h.mcode, h.ui, p0->path, "src/term_focus.c");
+            h.mcode.store.show_terminal_panel = true;
+            mcode_ui_destroy_all_terminals(&h.mcode);
+            CHECK(mcode_ui_add_terminal_tab(&h.mcode, p0->path, p0->id));
+            CHECK(mcode_ui_add_terminal_tab(&h.mcode, p0->path, p0->id));
+            CHECK(mcode_ui_add_terminal_tab(&h.mcode, p0->path, p0->id));
+            CHECK(h.mcode.term_count == 3 && h.mcode.active_term == 2);
+            int kept_term_id = h.mcode.terms[2].id;
+            mcode_ui_close_terminal_tab(&h.mcode, 0);
+            CHECK(h.mcode.term_count == 2 && h.mcode.active_term == 1 &&
+                  h.mcode.terms[h.mcode.active_term].id == kept_term_id);
+
+            /* Focus terminal while a File tab is open -> Primary+F opens terminal find, not editor */
+            h.mcode.term_want_focus = true;
+            h.mcode.term_search_open = false;
+            step_frames(&h, 4);
+            CHECK(mcode_ui_terminal_is_focused(&h.mcode, h.ui));
+            press_key(&h, CUI_KEY_F, CUI_MOD_PRIMARY);
+            step_frames(&h, 3);
+            CHECK(h.mcode.term_search_open);
+
+            /* Exited terminal tab displays Restart button cleanly in both themes */
+#ifndef _WIN32
+            {
+                const char *true_argv[] = { "/usr/bin/true", NULL };
+                if (mcode_ui_add_terminal_tab_cmd(&h.mcode, p0->path, p0->id, "Exited Tab",
+                                                  "/usr/bin/true", true_argv)) {
+                    for (int wi = 0; wi < 40; ++wi) {
+                        bool running = false;
+                        mcode_ui_poll_terminals(&h.mcode, &running);
+                        cui_vterm_session *ts = mcode_ui_active_terminal(&h.mcode);
+                        if (ts && cui_vterm_has_exited(ts)) break;
+                        usleep(15000);
+                    }
+                    h.mcode.term_search_open = false;
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 4);
+                    cui_rect rst_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Restart"));
+                    CHECK(rst_r.w > 30.0f && rst_r.h > 14.0f);
+                    save_screenshot(&h, "78_terminal_restart_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "79_terminal_restart_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+                }
+            }
+#endif
+            h.mcode.store.show_terminal_panel = false;
+            mcode_ui_destroy_all_terminals(&h.mcode);
+            mcode_ui_close_inspector(&h.mcode);
+            step_frames(&h, 2);
+
+            /* 7. Project Search clears stale hits when root changes */
+            snprintf(h.mcode.project_search_root, sizeof h.mcode.project_search_root, "/old/other/project");
+            h.mcode.project_search_hit_count = 3;
+            snprintf(h.mcode.project_search_last_query, sizeof h.mcode.project_search_last_query, "stale");
+            mcode_ui_open_project_search(&h.mcode, h.ui);
+            CHECK(h.mcode.project_search_hit_count == 0);
+            CHECK_STR(h.mcode.project_search_last_query, "");
+            h.mcode.project_search_open = false;
+
+            /* 8. Folder rename modal updates open child file tab rel_path & title */
+            CHECK(mcode_dir_create(p0->path, "ren_from", ferr, sizeof ferr));
+            CHECK(mcode_file_write(p0->path, "ren_from/nested.txt", "hello\n", 6, ferr, sizeof ferr));
+            mcode_ui_open_file_preview(&h.mcode, h.ui, p0->path, "ren_from/nested.txt");
+            step_frames(&h, 2);
+            h.mcode.fs_modal_open = true;
+            h.mcode.fs_modal_kind = MCODE_FS_MODAL_RENAME;
+            snprintf(h.mcode.fs_modal_workdir, sizeof h.mcode.fs_modal_workdir, "%s", p0->path);
+            snprintf(h.mcode.fs_modal_target, sizeof h.mcode.fs_modal_target, "ren_from");
+            snprintf(h.mcode.fs_modal_input, sizeof h.mcode.fs_modal_input, "ren_to");
+            step_frames(&h, 2);
+            cui_id ren_dlg_id = cui_make_id(h.ui, "Rename");
+            cui_push_id_int(h.ui, (int)ren_dlg_id);
+            cui_rect ren_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "Rename"));
+            cui_pop_id(h.ui);
+            if (ren_btn.w > 20.0f && ren_btn.h > 14.0f) {
+                click_rect_center(&h, ren_btn);
+                step_frames(&h, 3);
+                CHECK(!h.mcode.fs_modal_open);
+                CHECK(h.mcode.active_tab >= 0);
+                if (h.mcode.active_tab >= 0) {
+                    CHECK_STR(h.mcode.tabs[h.mcode.active_tab].rel_path, "ren_to/nested.txt");
+                    CHECK_STR(h.mcode.tabs[h.mcode.active_tab].title, "nested.txt");
+                }
+            }
+            h.mcode.fs_modal_open = false;
             mcode_ui_close_inspector(&h.mcode);
             step_frames(&h, 2);
         }

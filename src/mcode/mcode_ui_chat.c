@@ -2572,7 +2572,9 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
     cui_card_end(ui);
     cui_tooltip(ui, tooltip);
 
-    if (clicked && !busy) {
+    if (busy) {
+        cui_popover_close(ui, "model-picker-pop");
+    } else if (clicked) {
         app->model_search[0] = '\0';
         cui_popover_toggle(ui, "model-picker-pop");
     }
@@ -2600,7 +2602,7 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
             };
             model_picker_result res = draw_model_picker_columns(app, ui, settings, &spec);
 
-            if (res.provider_clicked) {
+            if (!busy && res.provider_clicked) {
                 thread->agent = res.provider;
                 thread->session_id[0] = '\0';
                 const char *def_model = mcode_agent_default_model(settings, thread->agent);
@@ -2627,7 +2629,7 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
                 mcode_ui_save_default_model(app, thread->agent, NULL, NULL);
                 mcode_ui_mark_dirty(app);
                 cui_request_redraw(ui);
-            } else if (res.model_clicked || res.tier_clicked) {
+            } else if (!busy && (res.model_clicked || res.tier_clicked)) {
                 snprintf(thread->model, sizeof thread->model, "%s", res.model_id);
                 bool effort_cleared = false;
                 if (res.model_clicked && thread->reasoning_effort[0]) {
@@ -2650,12 +2652,12 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
                 mcode_ui_save_default_model(app, thread->agent, thread->model,
                                             effort_cleared ? "" : NULL);
                 mcode_ui_mark_dirty(app);
-            } else if (res.custom_submitted) {
+            } else if (!busy && res.custom_submitted) {
                 snprintf(thread->model, sizeof thread->model, "%s", res.model_id);
                 mcode_ui_save_default_model(app, thread->agent, thread->model, NULL);
                 mcode_ui_mark_dirty(app);
                 close_pop = true;
-            } else if (res.effort_clicked) {
+            } else if (!busy && res.effort_clicked) {
                 snprintf(thread->reasoning_effort, sizeof thread->reasoning_effort, "%s", res.effort);
                 mcode_ui_save_default_model(app, thread->agent,
                                             thread->model[0] ? thread->model : NULL,
@@ -2671,7 +2673,7 @@ static void draw_thread_model_selector(mcode_app *app, cui_ctx *ui, mcode_thread
                     static const char *const k_speed_icons[2] = { NULL, CUI_ICON_ZAP };
                     int spd_idx = is_fast ? 1 : 0;
                     if (cui_segmented(ui, "speed-tier-seg", k_speed_labels, 2, &spd_idx,
-                                      .size = CUI_SIZE_SM, .icons = k_speed_icons)) {
+                                      .size = CUI_SIZE_SM, .icons = k_speed_icons) && !busy) {
                         thread->speed_mode = (spd_idx == 1) ? MCODE_SPEED_FAST : MCODE_SPEED_STANDARD;
                         is_fast = (spd_idx == 1);
                         mcode_ui_mark_dirty(app);
@@ -3050,7 +3052,9 @@ static void draw_thread_permission_selector(mcode_app *app, cui_ctx *ui, mcode_t
     snprintf(tip, sizeof tip, "%s — %s", k_modes[cur_idx].title, k_modes[cur_idx].desc);
     cui_tooltip(ui, tip);
 
-    if (clicked && !busy) {
+    if (busy) {
+        cui_popover_close(ui, "perm-mode-pop");
+    } else if (clicked) {
         cui_popover_toggle(ui, "perm-mode-pop");
     }
 
@@ -3099,7 +3103,7 @@ static void draw_thread_permission_selector(mcode_app *app, cui_ctx *ui, mcode_t
                 cui_card_end(ui);
                 cui_pop_id(ui);
 
-                if (row_click) {
+                if (row_click && !busy) {
                     thread->perm_mode = k_modes[i].mode;
                     thread->auto_approve = (k_modes[i].mode == MCODE_PERM_FULL_ACCESS);
                     mcode_ui_save_default_perm_mode(app, k_modes[i].mode);
@@ -3209,7 +3213,6 @@ static void draw_queued_item_row(cui_ctx *ui, const mcode_queued_msg *qm, int id
         if (preview[0]) {
             cui_text(ui, preview, .size = 12.5f,
                      .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL, .nowrap = true);
-            cui_tooltip(ui, mcode_str_cstr(&qm->text));
         } else if (!img_lbl[0]) {
             cui_text(ui, "(empty)", .size = 12.5f,
                      .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL, .nowrap = true);
@@ -3293,7 +3296,6 @@ static void draw_message_queue_dock(mcode_app *app, cui_ctx *ui, mcode_thread *t
                 if (spreview[0]) {
                     cui_text(ui, spreview, .size = 12.5f, .color = CUI_COLOR_FOREGROUND,
                              .width = CUI_FILL, .nowrap = true);
-                    cui_tooltip(ui, mcode_str_cstr(&thread->pending_steer));
                 } else {
                     cui_spacer(ui);
                 }
@@ -3837,10 +3839,10 @@ static bool try_execute_codex_local_slash(mcode_app *app, cui_ctx *ui, mcode_thr
     while (*a && isspace((unsigned char)*a)) ++a;
     size_t alen = strlen(a);
     while (alen > 0 && isspace((unsigned char)a[alen - 1])) --alen;
-    char arg[1024];
-    size_t acp = alen < sizeof arg - 1 ? alen : sizeof arg - 1;
-    memcpy(arg, a, acp);
-    arg[acp] = '\0';
+    char *arg = malloc(alen + 1);
+    if (!arg) return false;
+    memcpy(arg, a, alen);
+    arg[alen] = '\0';
 
     const char *const *img_ptrs = (imgs && imgs->count > 0) ? (const char *const *)imgs->items : NULL;
     int img_count = imgs ? imgs->count : 0;
@@ -3853,30 +3855,43 @@ static bool try_execute_codex_local_slash(mcode_app *app, cui_ctx *ui, mcode_thr
         if (arg[0]) {
             if (want_steer) mcode_ui_steer_message_ex(app, ui, thread, arg, img_ptrs, img_count);
             else if (want_queue) mcode_ui_queue_message_ex(app, ui, thread, arg, img_ptrs, img_count);
-            else mcode_ui_send_prompt_ex(app, ui, thread, arg, img_ptrs, img_count);
+            else if (!mcode_ui_send_prompt_ex(app, ui, thread, arg, img_ptrs, img_count)) {
+                snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", raw);
+                if (imgs) mcode_image_list_copy(&thread->composer_images, imgs);
+            }
         } else {
+            if (imgs && imgs->count > 0) mcode_image_list_copy(&thread->composer_images, imgs);
             app_chrome_notify(app->chrome, ui, "Switched to Plan mode.", CUI_TONE_INFO);
         }
+        free(arg);
         return true;
     }
 
     if (chat_str_eq_ci(cmd, "/fast")) {
+        if (imgs && imgs->count > 0) mcode_image_list_copy(&thread->composer_images, imgs);
         bool next_fast = !mcode_thread_is_fast_mode(&app->models, thread);
         if (arg[0] && !chat_str_eq_ci(arg, "toggle")) {
             if (chat_str_eq_ci(arg, "on") || chat_str_eq_ci(arg, "fast") || chat_str_eq_ci(arg, "true")) next_fast = true;
             else if (chat_str_eq_ci(arg, "off") || chat_str_eq_ci(arg, "standard") || chat_str_eq_ci(arg, "false")) next_fast = false;
-            else { app_chrome_notify(app->chrome, ui, "Usage: /fast [on|off]", CUI_TONE_WARNING); return true; }
+            else {
+                free(arg);
+                app_chrome_notify(app->chrome, ui, "Usage: /fast [on|off]", CUI_TONE_WARNING);
+                return true;
+            }
         }
         thread->speed_mode = next_fast ? MCODE_SPEED_FAST : MCODE_SPEED_STANDARD;
         mcode_ui_mark_dirty(app);
         app_chrome_notify(app->chrome, ui, next_fast ? "Fast mode enabled." : "Fast mode disabled (Standard).", CUI_TONE_INFO);
+        free(arg);
         return true;
     }
 
     if (chat_str_eq_ci(cmd, "/shell") && !arg[0]) {
+        if (imgs && imgs->count > 0) mcode_image_list_copy(&thread->composer_images, imgs);
         snprintf(thread->composer_draft, sizeof thread->composer_draft, "/shell ");
         app->composer_cursor_to_end = true;
         app_chrome_notify(app->chrome, ui, "Enter a shell command after /shell.", CUI_TONE_INFO);
+        free(arg);
         return true;
     }
 
@@ -3885,8 +3900,10 @@ static bool try_execute_codex_local_slash(mcode_app *app, cui_ctx *ui, mcode_thr
         char msg[128];
         snprintf(msg, sizeof msg, "Queued %s for after the current turn.", cmd);
         app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+        free(arg);
         return true;
     }
+    free(arg);
     return false;
 }
 
@@ -4181,8 +4198,9 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
                         mcode_ui_steer_message_ex(app, ui, thread, cmd_copy, img_ptrs, imgs.count);
                     } else if (busy) {
                         mcode_ui_queue_message_ex(app, ui, thread, cmd_copy, img_ptrs, imgs.count);
-                    } else {
-                        mcode_ui_send_prompt_ex(app, ui, thread, cmd_copy, img_ptrs, imgs.count);
+                    } else if (!mcode_ui_send_prompt_ex(app, ui, thread, cmd_copy, img_ptrs, imgs.count)) {
+                        snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", cmd_copy);
+                        mcode_image_list_copy(&thread->composer_images, &imgs);
                     }
                 }
                 mcode_image_list_free(&imgs);
@@ -4200,9 +4218,10 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
             if (!mcode_ui_resolve_local_path(rel, root, false, resolved, sizeof resolved)) {
                 snprintf(resolved, sizeof resolved, "%s", rel);
             }
-            (void)mcode_ui_attach_composer_path(app, ui, thread, resolved, NULL);
-            thread->composer_draft[tok_start] = '\0';
-            app->composer_cursor_to_end = true;
+            if (mcode_ui_attach_composer_path(app, ui, thread, resolved, NULL)) {
+                thread->composer_draft[tok_start] = '\0';
+                app->composer_cursor_to_end = true;
+            }
         } else {
             bool need_quotes = false;
             for (const char *p = rel; *p; ++p) {
@@ -4220,12 +4239,20 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
 }
 
 static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thread, bool centered) {
+    if (strcmp(app->last_composer_thread_id, thread->id) != 0) {
+        snprintf(app->last_composer_thread_id, sizeof app->last_composer_thread_id, "%s", thread->id);
+        cui_popover_close(ui, "model-picker-pop");
+        cui_popover_close(ui, "perm-mode-pop");
+    }
+
     bool busy = (thread->active_run != NULL);
     const app_settings *settings = app_chrome_settings(app->chrome);
     bool steer_default = (settings && settings->mcode.busy_submit_mode == APP_BUSY_SUBMIT_STEER);
     bool draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
 
+    cui_push_id(ui, thread->id);
     cui_id composer_id = cui_make_id(ui, "thread-composer");
+    cui_pop_id(ui);
     cui_id composer_fid = composer_id ^ 0xF1E1Du;
 
     if (!centered) {
@@ -4308,6 +4335,14 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         /* Autocomplete may have executed /clear or /fork and switched threads */
         thread = mcode_store_selected_thread(&app->store);
         if (!thread) return;
+        if (strcmp(app->last_composer_thread_id, thread->id) != 0) {
+            snprintf(app->last_composer_thread_id, sizeof app->last_composer_thread_id, "%s", thread->id);
+            cui_push_id(ui, thread->id);
+            composer_id = cui_make_id(ui, "thread-composer");
+            cui_pop_id(ui);
+            composer_fid = composer_id ^ 0xF1E1Du;
+            cui_set_focus(ui, composer_fid);
+        }
         busy = (thread->active_run != NULL);
         draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
         composer_focused = cui_is_focused(ui, composer_fid);
@@ -4437,12 +4472,14 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
 
     cui_box(ui, .dir = CUI_STACK, .width = CUI_FILL,
             .align = CUI_ALIGN_START, .justify = CUI_JUSTIFY_END) {
+        cui_push_id(ui, thread->id);
         ev = cui_chat_composer(ui, "thread-composer",
                                thread->composer_draft, sizeof thread->composer_draft,
                                .placeholder = placeholder,
                                .busy = busy,
                                .max_lines = 8,
                                .width = CUI_FILL);
+        cui_pop_id(ui);
 
         cui_row(ui, .width = CUI_FILL,
                 .pad_left = toolbar_left, .pad_right = 48.0f, .pad_bottom = 11.0f,
@@ -4541,7 +4578,10 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                 const char *const *img_ptrs = (const char *const *)imgs.items;
                 if (want_steer) mcode_ui_steer_message_ex(app, ui, thread, copy, img_ptrs, imgs.count);
                 else if (want_queue) mcode_ui_queue_message_ex(app, ui, thread, copy, img_ptrs, imgs.count);
-                else mcode_ui_send_prompt_ex(app, ui, thread, copy, img_ptrs, imgs.count);
+                else if (!mcode_ui_send_prompt_ex(app, ui, thread, copy, img_ptrs, imgs.count)) {
+                    snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", copy);
+                    mcode_image_list_copy(&thread->composer_images, &imgs);
+                }
             }
             free(copy);
         }
@@ -4597,6 +4637,7 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 0) {
         if (thread->turn_count == 0) {
             app->last_chat_scroll_thread_id[0] = '\0';
+            app->chat_find_scroll_pending = false;
             const char *proj_name = thread_project_display_name(app, thread);
             char hero_title[MCODE_NAME_MAX + 64];
             if (proj_name && proj_name[0]) {
@@ -4634,8 +4675,12 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             bool has_layout = (view_r.h > 0.0f && content_r.h > 0.0f);
 
             uint64_t cur_frame = cui_frame_count(ui);
-            bool reentering = (strcmp(app->last_chat_scroll_thread_id, thread->id) != 0 ||
+            bool switched_thread = (strcmp(app->last_chat_scroll_thread_id, thread->id) != 0);
+            bool reentering = (switched_thread ||
                                app->last_chat_scroll_frame + 1 != cur_frame);
+            if (switched_thread) {
+                app->chat_find_scroll_pending = false;
+            }
             if (view_r.w > 2.0f * MCODE_CHAT_SCROLL_PAD) {
                 if (app->last_chat_view_w > 0.0f &&
                     fabsf(view_r.w - app->last_chat_view_w) > 1.0f) {
@@ -4665,6 +4710,7 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             bool user_scrolled = !reentering &&
                 ((mouse_in_view && wheel.y != 0.0f) || mouse_on_bar);
             if (user_scrolled) {
+                thread->scroll_to_bottom_frames = 0;
                 thread->scroll_restore_pending = false;
                 thread->scroll_restore_frames = 0;
                 thread->scroll_restore_settled = 0;
@@ -4715,8 +4761,10 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                             app->chat_find_scroll_turn = find_match_turns[0];
                         }
                     }
-                    if (find_match_count == 0) app->chat_find_match_idx = 0;
-                    else if (app->chat_find_match_idx >= find_match_count) app->chat_find_match_idx = 0;
+                    if (find_match_count == 0) {
+                        app->chat_find_match_idx = 0;
+                        app->chat_find_scroll_pending = false;
+                    } else if (app->chat_find_match_idx >= find_match_count) app->chat_find_match_idx = 0;
                     else if (app->chat_find_match_idx < 0) app->chat_find_match_idx = find_match_count - 1;
 
                     if ((sfl & CUI_SUBMITTED) && find_match_count > 0) {
@@ -4790,12 +4838,19 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             if (thread) {
                 thread->scroll_ui_ready = true;
 
+            if (!app->chat_find_open) {
+                app->chat_find_scroll_pending = false;
+            }
             if (app->chat_find_scroll_pending && app->chat_find_open) {
                 thread->scroll_to_bottom_frames = 0;
                 thread->scroll_restore_pending = false;
                 thread->scroll_restore_frames = 0;
                 thread->scroll_restore_settled = 0;
-                if (has_layout && find_target_rect.h > 0.0f) {
+                if (find_match_count == 0 ||
+                    app->chat_find_scroll_turn < 0 ||
+                    app->chat_find_scroll_turn >= thread->turn_count) {
+                    app->chat_find_scroll_pending = false;
+                } else if (has_layout && find_target_rect.h > 0.0f) {
                     float target_y = (find_target_rect.y - content_r.y) - 12.0f;
                     if (target_y < 0.0f) target_y = 0.0f;
                     cui_scroll_to(ui, "chat-transcript", target_y);
@@ -4804,6 +4859,9 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                     thread->has_scroll_y = true;
                     app->chat_find_scroll_pending = false;
                     cui_request_redraw(ui);
+                } else if (has_layout) {
+                    /* Layout settled without a matching turn rect; stop retrying to avoid a redraw spin. */
+                    app->chat_find_scroll_pending = false;
                 } else {
                     cui_request_redraw(ui);
                 }

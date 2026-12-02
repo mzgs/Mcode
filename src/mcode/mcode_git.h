@@ -195,7 +195,6 @@ bool mcode_git_op_poll(mcode_git_op *op, bool *ok_out, char *msg_out, size_t msg
 
 /* Request cancellation / immediate termination (safe during shutdown). */
 void mcode_git_op_stop(mcode_git_op *op);
-void mcode_git_op_kill(mcode_git_op *op);
 
 /* Join worker thread and free resources. */
 void mcode_git_op_destroy(mcode_git_op *op);

@@ -23,7 +23,7 @@
 
 /* ---- Pure helpers ---- */
 
-const char *mcode_cli_github_repo(app_agent_kind agent) {
+static const char *mcode_cli_github_repo(app_agent_kind agent) {
     switch (agent) {
     case APP_AGENT_CLAUDE: return "anthropics/claude-code";
     case APP_AGENT_CODEX:  return "openai/codex";
@@ -158,13 +158,24 @@ typedef enum {
     CLI_UPD_METHOD_NPM_GLOBAL,      /* `npm install -g <pkg>@latest` */
 } cli_update_method;
 
+static void copy_norm_slashes(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t i = 0;
+    for (; src[i] && i + 1 < cap; ++i) {
+        dst[i] = (src[i] == '\\') ? '/' : src[i];
+    }
+    dst[i] = '\0';
+}
+
 static cli_update_method detect_update_method(app_agent_kind agent,
                                               const char *resolved_path,
                                               const char *real_path,
                                               const char **out_pkg) {
     if (out_pkg) *out_pkg = "";
-    const char *p1 = resolved_path ? resolved_path : "";
-    const char *p2 = (real_path && real_path[0]) ? real_path : p1;
+    char p1[APP_CLI_PATH_MAX], p2[APP_CLI_PATH_MAX];
+    copy_norm_slashes(resolved_path ? resolved_path : "", p1, sizeof p1);
+    copy_norm_slashes((real_path && real_path[0]) ? real_path : p1, p2, sizeof p2);
 
     if (agent == APP_AGENT_CLAUDE) {
         if (strstr(p2, "/Caskroom/claude-code/") || strstr(p1, "/Caskroom/claude-code/")) {
@@ -262,11 +273,14 @@ static void find_sibling_or_path_tool(const char *cli_path, const char *tool,
     /* Prefer a package manager living beside the CLI binary (e.g. nvm/fnm/volta/homebrew). */
     if (cli_path && cli_path[0]) {
         const char *slash = strrchr(cli_path, '/');
+        const char *bslash = strrchr(cli_path, '\\');
+        if (bslash && (!slash || bslash > slash)) slash = bslash;
         if (slash && slash > cli_path) {
             char cand[APP_CLI_PATH_MAX];
             size_t dlen = (size_t)(slash - cli_path);
+            char sep = *slash;
             if (dlen + 1 + strlen(tool) < sizeof cand) {
-                snprintf(cand, sizeof cand, "%.*s/%s", (int)dlen, cli_path, tool);
+                snprintf(cand, sizeof cand, "%.*s%c%s", (int)dlen, cli_path, sep, tool);
                 if (mcode_find_executable(cand, out, cap)) return;
             }
         }
@@ -472,6 +486,8 @@ static void *check_worker_main(void *arg) {
         }
         if (got_installed) {
             snprintf(info->installed_version, sizeof info->installed_version, "%s", installed_ver);
+        } else {
+            info->installed_version[0] = '\0';
         }
         if (got_latest) {
             snprintf(info->latest_version, sizeof info->latest_version, "%s", latest_ver);
@@ -481,7 +497,11 @@ static void *check_worker_main(void *arg) {
         info->checked_epoch = mcode_now_epoch();
 
         if (!info->updating) {
-            if (info->installed_version[0] && info->latest_version[0]) {
+            if (!got_installed) {
+                info->update_available = false;
+                info->state = MCODE_CLI_UPD_ERROR;
+                snprintf(info->error, sizeof info->error, "Could not read installed CLI version.");
+            } else if (info->installed_version[0] && info->latest_version[0]) {
                 int cmp = app_updater_compare_versions(info->latest_version, info->installed_version);
                 if (cmp > 0) {
                     info->update_available = true;
@@ -496,10 +516,6 @@ static void *check_worker_main(void *arg) {
                     info->state = MCODE_CLI_UPD_ERROR;
                     snprintf(info->error, sizeof info->error, "Unrecognized version format.");
                 }
-            } else if (!got_installed) {
-                info->update_available = false;
-                info->state = MCODE_CLI_UPD_ERROR;
-                snprintf(info->error, sizeof info->error, "Could not read installed CLI version.");
             } else if (err_msg[0]) {
                 /* Preserve previous update_available status only if we already knew latest_version. */
                 if (!info->latest_version[0]) {
@@ -518,7 +534,12 @@ static void *check_worker_main(void *arg) {
                      info->installed_version);
             snprintf(res->latest_version, sizeof res->latest_version, "%s",
                      info->latest_version);
-            if (!info->update_available && info->installed_version[0]) {
+            if (!got_installed || info->state == MCODE_CLI_UPD_ERROR) {
+                res->ok = false;
+                snprintf(res->message, sizeof res->message,
+                         "%s update finished, but verifying the installed version failed.",
+                         mcode_agent_label(ag));
+            } else if (!info->update_available && info->installed_version[0]) {
                 res->ok = true;
                 snprintf(res->message, sizeof res->message, "Updated %s to %s.",
                          mcode_agent_label(ag), info->installed_version);
@@ -562,6 +583,7 @@ typedef struct mcode_cli_install_job {
     mcode_proc *proc;
     char bin_path[APP_CLI_PATH_MAX];
     char last_line[160];
+    bool spawning;
     bool finished;
     bool killed;
     int exit_code;
@@ -766,7 +788,7 @@ void mcode_cli_updates_check_all(mcode_cli_updates *u, const mcode_cli_status *c
 
 bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_status *clis,
                                      app_agent_kind agent) {
-    if (!u || !clis || agent < 0 || agent >= APP_AGENT_COUNT) return false;
+    if (!u || !u->initialized || !clis || agent < 0 || agent >= APP_AGENT_COUNT) return false;
     if (!clis->available[agent] || !clis->resolved_path[agent][0]) return false;
 
     const char *bin = clis->resolved_path[agent];
@@ -837,6 +859,7 @@ bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_statu
     }
     job->owner = u;
     job->agent = agent;
+    job->spawning = true;
     snprintf(job->bin_path, sizeof job->bin_path, "%s", bin);
 
     u->install_jobs[agent] = job;
@@ -850,7 +873,7 @@ bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_statu
     u->dirty = true;
     mcode_mutex_unlock(&u->mu);
 
-    job->proc = mcode_proc_spawn(&(mcode_proc_desc){
+    mcode_proc *proc = mcode_proc_spawn(&(mcode_proc_desc){
         .argv = argv,
         .cwd = NULL,
         .merge_stderr = true,
@@ -859,8 +882,11 @@ bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_statu
         .on_exit = on_install_exit,
         .user = job,
     });
-    if (!job->proc) {
-        mcode_mutex_lock(&u->mu);
+
+    mcode_mutex_lock(&u->mu);
+    job->proc = proc;
+    job->spawning = false;
+    if (!proc) {
         u->install_jobs[agent] = NULL;
         u->items[agent].updating = false;
         u->items[agent].state = u->items[agent].update_available
@@ -873,13 +899,17 @@ bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_statu
         free(job);
         return false;
     }
+    if (u->abort_requested) {
+        mcode_proc_kill(proc);
+    }
+    mcode_mutex_unlock(&u->mu);
 
     app_log_info("Started CLI update for %s: %s", mcode_agent_label(agent), cmd_disp);
     return true;
 }
 
 bool mcode_cli_updates_poll(mcode_cli_updates *u, const mcode_cli_status *clis) {
-    if (!u) return false;
+    if (!u || !u->initialized) return false;
 
     mcode_cli_check_job *done_checks[APP_AGENT_COUNT] = { 0 };
     mcode_cli_install_job *done_installs[APP_AGENT_COUNT] = { 0 };
@@ -897,7 +927,7 @@ bool mcode_cli_updates_poll(mcode_cli_updates *u, const mcode_cli_status *clis) 
             u->check_jobs[i] = NULL;
             changed = true;
         }
-        if (u->install_jobs[i] && u->install_jobs[i]->finished) {
+        if (u->install_jobs[i] && u->install_jobs[i]->finished && !u->install_jobs[i]->spawning) {
             mcode_cli_install_job *ij = u->install_jobs[i];
             u->install_jobs[i] = NULL;
             done_installs[i] = ij;
@@ -949,7 +979,7 @@ bool mcode_cli_updates_poll(mcode_cli_updates *u, const mcode_cli_status *clis) 
 }
 
 bool mcode_cli_updates_take_result(mcode_cli_updates *u, mcode_cli_update_result *out) {
-    if (!u) return false;
+    if (!u || !u->initialized) return false;
     bool found = false;
     mcode_mutex_lock(&u->mu);
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
@@ -967,7 +997,7 @@ bool mcode_cli_updates_take_result(mcode_cli_updates *u, mcode_cli_update_result
 void mcode_cli_updates_snapshot_get(mcode_cli_updates *u, mcode_cli_updates_snapshot *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
-    if (!u) return;
+    if (!u || !u->initialized) return;
 
     mcode_mutex_lock(&u->mu);
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
@@ -982,7 +1012,7 @@ void mcode_cli_updates_snapshot_get(mcode_cli_updates *u, mcode_cli_updates_snap
 }
 
 bool mcode_cli_updates_is_busy(mcode_cli_updates *u) {
-    if (!u) return false;
+    if (!u || !u->initialized) return false;
     mcode_mutex_lock(&u->mu);
     bool busy = false;
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
@@ -996,7 +1026,7 @@ bool mcode_cli_updates_is_busy(mcode_cli_updates *u) {
 }
 
 int mcode_cli_updates_available_count(mcode_cli_updates *u) {
-    if (!u) return 0;
+    if (!u || !u->initialized) return 0;
     mcode_mutex_lock(&u->mu);
     int n = 0;
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {

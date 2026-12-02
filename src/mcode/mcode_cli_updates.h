@@ -65,7 +65,6 @@ typedef struct {
 } mcode_cli_updates;
 
 /* Pure helpers (exposed for unit tests). */
-const char *mcode_cli_github_repo(app_agent_kind agent);
 bool mcode_cli_extract_version(const char *raw, char *out, size_t cap);
 bool mcode_cli_parse_release_redirect(const char *resolved_url,
                                       char *tag_out, size_t tag_cap,

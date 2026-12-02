@@ -109,7 +109,10 @@ static void draw_cli_update_card(mcode_app *app, cui_ctx *ui, app_agent_kind age
                 if (info->update_cmd_display[0]) {
                     if (cui_icon_button(ui, CUI_ICON_SQUARE_TERMINAL, .size = CUI_SIZE_SM,
                                         .variant = CUI_BUTTON_GHOST,
-                                        .tooltip = "Run update command in Terminal")) {
+                                        .disabled = ag_busy,
+                                        .tooltip = ag_busy
+                                            ? "Finish active turns for this provider before updating"
+                                            : "Run update command in Terminal")) {
                         mcode_ui_run_terminal_cmd(app, ui, info->update_cmd_display,
                                                   active_terminal_cwd(app));
                         if (out_close_pop) *out_close_pop = true;
@@ -208,6 +211,18 @@ void mcode_ui_draw_status_cli_updates(mcode_app *app, cui_ctx *ui) {
 
     mcode_cli_updates_snapshot snap;
     mcode_cli_updates_snapshot_get(&app->cli_updates, &snap);
+    snap.available_count = 0;
+    snap.updating_count = 0;
+    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+        if (!app->cli_status.available[i]) {
+            snap.items[i].installed = false;
+            snap.items[i].update_available = false;
+            snap.items[i].updating = false;
+            continue;
+        }
+        if (snap.items[i].updating) snap.updating_count++;
+        else if (snap.items[i].installed && snap.items[i].update_available) snap.available_count++;
+    }
 
     bool open = cui_popover_is_open(ui, "mcode-cli-updates-pop");
     if (snap.available_count == 0 && snap.updating_count == 0 &&

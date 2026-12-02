@@ -43,6 +43,7 @@ struct mcode_remote_image_loader {
     mcode_mutex mu;
     int refcount;
     int active_workers;
+    int next_recycle;
     bool shutting_down;
     bool completed_flag;
     rfetch_slot slots[MCODE_REMOTE_SLOTS];
@@ -325,6 +326,54 @@ void mcode_ui_images_begin_frame(mcode_app *app, cui_ctx *ui) {
     cache->retired_flushed_frame = frame;
 }
 
+/* Bounds-check PNG/JPEG dimensions before falling back to stb_image via
+ * cui_image_load(), which otherwise decodes arbitrary decompression bombs. */
+static bool probe_png_jpeg_dims_safe(const char *path) {
+    enum { MAX_DIM = 8192, MAX_PIXELS = 33554432 }; /* 32 MP cap (~128 MB RGBA) */
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    unsigned char hdr[24];
+    size_t n = fread(hdr, 1, sizeof hdr, fp);
+    if (n >= 24 && memcmp(hdr, "\x89PNG\r\n\x1a\n", 8) == 0 &&
+        memcmp(hdr + 12, "IHDR", 4) == 0) {
+        uint32_t w = ((uint32_t)hdr[16] << 24) | ((uint32_t)hdr[17] << 16) |
+                     ((uint32_t)hdr[18] << 8) | (uint32_t)hdr[19];
+        uint32_t h = ((uint32_t)hdr[20] << 24) | ((uint32_t)hdr[21] << 16) |
+                     ((uint32_t)hdr[22] << 8) | (uint32_t)hdr[23];
+        fclose(fp);
+        return w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM &&
+               (uint64_t)w * (uint64_t)h <= MAX_PIXELS;
+    }
+    if (n >= 2 && hdr[0] == 0xFF && hdr[1] == 0xD8) {
+        if (fseek(fp, 2, SEEK_SET) != 0) { fclose(fp); return false; }
+        for (int iter = 0; iter < 512; ++iter) {
+            int b = fgetc(fp);
+            while (b != EOF && b != 0xFF) b = fgetc(fp);
+            while (b == 0xFF) b = fgetc(fp);
+            if (b == EOF || b == 0xD9 || b == 0xDA) break;
+            if (b == 0x01 || (b >= 0xD0 && b <= 0xD7)) continue;
+            int hi = fgetc(fp), lo = fgetc(fp);
+            if (hi == EOF || lo == EOF) break;
+            int seg_len = (hi << 8) | lo;
+            if (seg_len < 2) break;
+            bool is_sof = ((b >= 0xC0 && b <= 0xC3) || (b >= 0xC5 && b <= 0xC7) ||
+                           (b >= 0xC9 && b <= 0xCB) || (b >= 0xCD && b <= 0xCF));
+            if (is_sof) {
+                unsigned char sof[5];
+                if (seg_len < 7 || fread(sof, 1, 5, fp) != 5) break;
+                uint32_t h = ((uint32_t)sof[1] << 8) | (uint32_t)sof[2];
+                uint32_t w = ((uint32_t)sof[3] << 8) | (uint32_t)sof[4];
+                fclose(fp);
+                return w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM &&
+                       (uint64_t)w * (uint64_t)h <= MAX_PIXELS;
+            }
+            if (fseek(fp, seg_len - 2, SEEK_CUR) != 0) break;
+        }
+    }
+    fclose(fp);
+    return false;
+}
+
 static void cache_entry_load(mcode_image_cache *cache, mcode_image_cache_entry *e, cui_ctx *ui,
                              const char *abs_path, int64_t fsz, int64_t msec, int64_t mnsec,
                              double now) {
@@ -345,7 +394,7 @@ static void cache_entry_load(mcode_image_cache *cache, mcode_image_cache_entry *
     if (app_image_decode_file_rgba(abs_path, 4096, &rgba, &w, &h)) {
         tex = cui_image_create(ui, w, h, rgba);
         free(rgba);
-    } else {
+    } else if (probe_png_jpeg_dims_safe(abs_path)) {
         tex = cui_image_load(ui, abs_path, &w, &h);
     }
     if (tex && w > 0 && h > 0) {
@@ -457,6 +506,11 @@ int mcode_images_prune_dir(const char *dir, size_t max_bytes, int64_t max_age_se
             if (fd.cFileName[0] == '.' || (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
             const char *name = fd.cFileName;
 #else
+    struct stat dir_st;
+    if (lstat(dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+        free(items);
+        return 0;
+    }
     DIR *d = opendir(dir);
     if (d) {
         struct dirent *ent;
@@ -468,7 +522,11 @@ int mcode_images_prune_dir(const char *dir, size_t max_bytes, int64_t max_age_se
             int n = snprintf(full, sizeof full, "%s/%s", dir, name);
             if (n <= 0 || (size_t)n >= sizeof full) continue;
             struct stat st;
+#ifdef _WIN32
             if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+#else
+            if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+#endif
             int64_t mt = (int64_t)st.st_mtime;
             if (max_age_sec > 0 && now_epoch > mt && (now_epoch - mt) > max_age_sec) {
                 if (remove(full) == 0) ++removed;
@@ -516,13 +574,28 @@ static void resolve_cache_subdir(mcode_app *app, const char *subdir, char *out, 
     if (app_settings_dir(base, sizeof base, sp, true) && base[0]) {
         snprintf(out, cap, "%s/%s", base, subdir);
     } else {
+#ifdef _WIN32
+        const char *tmp = getenv("TEMP");
+        if (!tmp || !tmp[0]) tmp = getenv("TMP");
+        snprintf(out, cap, "%s/mcode-%s", (tmp && tmp[0]) ? tmp : ".", subdir);
+#else
         const char *tmp = getenv("TMPDIR");
-        snprintf(out, cap, "%s/mcode-%s", (tmp && tmp[0]) ? tmp : "/tmp", subdir);
+        snprintf(out, cap, "%s/mcode-%lu-%s",
+                 (tmp && tmp[0]) ? tmp : "/tmp", (unsigned long)getuid(), subdir);
+#endif
     }
 #ifdef _WIN32
     (void)_mkdir(out);
 #else
-    (void)mkdir(out, 0700);
+    struct stat st;
+    if (lstat(out, &st) == 0) {
+        if (!S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+            out[0] = '\0';
+            return;
+        }
+    } else {
+        (void)mkdir(out, 0700);
+    }
 #endif
 }
 
@@ -531,10 +604,23 @@ void mcode_ui_images_prune_cache(mcode_app *app) {
     char dir[MCODE_PATH_MAX] = "";
     resolve_cache_subdir(app, "remote_images", dir, sizeof dir);
     /* Cap remote image cache at 100 MiB and 30 days */
-    (void)mcode_images_prune_dir(dir, 100u * 1024u * 1024u, 30LL * 24LL * 3600LL);
+    if (dir[0]) (void)mcode_images_prune_dir(dir, 100u * 1024u * 1024u, 30LL * 24LL * 3600LL);
     char pasted_dir[MCODE_PATH_MAX] = "";
     resolve_cache_subdir(app, "pasted_images", pasted_dir, sizeof pasted_dir);
-    (void)mcode_images_prune_dir(pasted_dir, 100u * 1024u * 1024u, 90LL * 24LL * 3600LL);
+    if (pasted_dir[0]) (void)mcode_images_prune_dir(pasted_dir, 100u * 1024u * 1024u, 90LL * 24LL * 3600LL);
+    /* Also prune extracted before/after image diff cache (50 MiB, 7 days). */
+    char diff_dir[MCODE_PATH_MAX] = "";
+    if (app->state_path[0]) {
+        char base[MCODE_PATH_MAX];
+        snprintf(base, sizeof base, "%s", app->state_path);
+        char *sl = strrchr(base, '/');
+#ifdef _WIN32
+        char *bs = strrchr(base, '\\');
+        if (bs && (!sl || bs > sl)) sl = bs;
+#endif
+        if (sl) { *sl = '\0'; snprintf(diff_dir, sizeof diff_dir, "%s/cache/diff-img", base); }
+    }
+    if (diff_dir[0]) (void)mcode_images_prune_dir(diff_dir, 50u * 1024u * 1024u, 7LL * 24LL * 3600LL);
 }
 
 bool mcode_ui_paste_clipboard_image(mcode_app *app, char *out_path, size_t out_cap) {
@@ -571,10 +657,13 @@ bool mcode_ui_resolve_remote_image(mcode_app *app, const char *url,
                                    char *out_path, size_t out_cap, bool *out_loading) {
     if (out_path && out_cap > 0) out_path[0] = '\0';
     if (out_loading) *out_loading = false;
-    if (!app || !mcode_image_is_http_url(url) || strlen(url) >= MCODE_PATH_MAX) return false;
+    if (!app || !url) return false;
+    while (*url == ' ' || *url == '\t') ++url;
+    if (!mcode_image_is_http_url(url) || strlen(url) >= MCODE_PATH_MAX) return false;
 
     char cpath[MCODE_PATH_MAX] = "";
     remote_cache_path(app, url, cpath, sizeof cpath);
+    if (!cpath[0]) return false;
     if (path_exists_on_disk(cpath)) {
         if (out_path && out_cap > 0) snprintf(out_path, out_cap, "%s", cpath);
         return true;
@@ -593,22 +682,33 @@ bool mcode_ui_resolve_remote_image(mcode_app *app, const char *url,
     mcode_mutex_lock(&L->mu);
     int found = -1, empty = -1, reusable = -1;
     for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
-        if (L->slots[i].state == RFETCH_EMPTY) {
-            if (empty < 0) empty = i;
-        } else if (strcmp(L->slots[i].url, url) == 0) {
-            found = i;
+        int idx = (L->next_recycle + i) % MCODE_REMOTE_SLOTS;
+        if (L->slots[idx].state == RFETCH_EMPTY) {
+            if (empty < 0) empty = idx;
+        } else if (strcmp(L->slots[idx].url, url) == 0) {
+            found = idx;
             break;
-        } else if (L->slots[i].state == RFETCH_DONE && reusable < 0) {
-            reusable = i;
+        } else if ((L->slots[idx].state == RFETCH_DONE || L->slots[idx].state == RFETCH_FAILED) &&
+                   reusable < 0) {
+            reusable = idx;
         }
     }
     if (empty < 0) empty = reusable;
+    int enqueue_idx = -1;
     if (found >= 0) {
         rfetch_state st = L->slots[found].state;
-        if (st == RFETCH_DONE && path_exists_on_disk(cpath)) ready = true;
-        else if (st == RFETCH_PENDING || st == RFETCH_FETCHING) loading = true;
+        if (st == RFETCH_DONE) {
+            if (path_exists_on_disk(cpath)) ready = true;
+            else if (!L->shutting_down) enqueue_idx = found;
+        } else if (st == RFETCH_PENDING || st == RFETCH_FETCHING) {
+            loading = true;
+        }
     } else if (!L->shutting_down && empty >= 0) {
-        rfetch_slot *s = &L->slots[empty];
+        enqueue_idx = empty;
+        L->next_recycle = (empty + 1) % MCODE_REMOTE_SLOTS;
+    }
+    if (enqueue_idx >= 0) {
+        rfetch_slot *s = &L->slots[enqueue_idx];
         s->state = RFETCH_PENDING;
         snprintf(s->url, sizeof s->url, "%s", url);
         snprintf(s->cache_path, sizeof s->cache_path, "%s", cpath);
@@ -617,7 +717,12 @@ bool mcode_ui_resolve_remote_image(mcode_app *app, const char *url,
             L->refcount++;
             L->active_workers++;
             if (!mcode_thread_create(NULL, rloader_worker, L)) {
-                L->active_workers--; L->refcount--;
+                L->active_workers--;
+                L->refcount--;
+                if (L->active_workers == 0) {
+                    s->state = RFETCH_FAILED;
+                    loading = false;
+                }
             }
         }
     }

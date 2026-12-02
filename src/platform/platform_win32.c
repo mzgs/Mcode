@@ -5,6 +5,7 @@
 
 #include "app_config.h"
 #include "fs_watch_filter.h"
+#include "net_safety.h"
 #include "platform.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -178,6 +179,14 @@ static bool win32_b64_encode(const char *src, char *dst, size_t cap) {
     return true;
 }
 
+static bool win32_powershell_exe(wchar_t *out, size_t cap) {
+    wchar_t sysdir[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sysdir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    int w = swprintf(out, cap, L"%ls\\WindowsPowerShell\\v1.0\\powershell.exe", sysdir);
+    return w > 0 && (size_t)w < cap;
+}
+
 void app_notify_os(const char *title, const char *body, bool play_sound) {
     if (play_sound) MessageBeep(MB_OK);
     if ((!title || !title[0]) && (!body || !body[0])) return;
@@ -198,11 +207,12 @@ void app_notify_os(const char *title, const char *body, bool play_sound) {
              "$n.Icon=[System.Drawing.SystemIcons]::Information;$n.Visible=$true;"
              "$n.ShowBalloonTip(4000,$t,$b,[System.Windows.Forms.ToolTipIcon]::Info);"
              "Start-Sleep -Seconds 5;$n.Dispose()\"", t_b64, b_b64);
-    wchar_t wcmd[1400];
-    if (MultiByteToWideChar(CP_UTF8, 0, cmd_u8, -1, wcmd, 1400) > 0) {
+    wchar_t wcmd[1400], ps_exe[MAX_PATH];
+    if (win32_powershell_exe(ps_exe, MAX_PATH) &&
+        MultiByteToWideChar(CP_UTF8, 0, cmd_u8, -1, wcmd, 1400) > 0) {
         STARTUPINFOW si = { .cb = sizeof si };
         PROCESS_INFORMATION pi = { 0 };
-        if (CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        if (CreateProcessW(ps_exe, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
@@ -638,6 +648,7 @@ bool app_http_resolve_redirect(const char *url, char *final_url, size_t capacity
 bool app_http_download_file(const char *url, const char *dest_path, size_t max_bytes,
                             app_updater_abort_fn should_abort, void *abort_user) {
     if (!url || !url[0] || !dest_path || !dest_path[0]) return false;
+    if (!app_url_is_public_http(url)) return false;
     wchar_t wide_url[2048], wdest[4096], host[256] = { 0 }, path[2048] = { 0 };
     if (MultiByteToWideChar(CP_UTF8, 0, url, -1, wide_url, 2048) <= 0 ||
         MultiByteToWideChar(CP_UTF8, 0, dest_path, -1, wdest, 4096) <= 0) {
@@ -653,8 +664,12 @@ bool app_http_download_file(const char *url, const char *dest_path, size_t max_b
         return false;
     }
 
-    HINTERNET session = WinHttpOpen(L"Mcode/" L"0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    HINTERNET session = WinHttpOpen(L"Mcode/" L"0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        session = WinHttpOpen(L"Mcode/" L"0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
     HINTERNET connect = NULL, request = NULL;
     FILE *f = NULL;
     bool ok = false;
@@ -675,6 +690,15 @@ bool app_http_download_file(const char *url, const char *dest_path, size_t max_b
                                 WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
             !WinHttpReceiveResponse(request, NULL)) {
             break;
+        }
+        wchar_t final_w[2048] = { 0 };
+        DWORD final_sz = (DWORD)sizeof final_w;
+        if (WinHttpQueryOption(request, WINHTTP_OPTION_URL, final_w, &final_sz)) {
+            char final_u8[2048] = "";
+            if (WideCharToMultiByte(CP_UTF8, 0, final_w, -1, final_u8, (int)sizeof final_u8, NULL, NULL) <= 0 ||
+                !app_url_is_public_http(final_u8)) {
+                break;
+            }
         }
         DWORD status = 0, ssz = sizeof status;
         if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -805,8 +829,8 @@ bool app_updater_can_self_update(void) {
     return true;
 }
 
-static bool win32_run_hidden(const wchar_t *cmdline, app_updater_abort_fn should_abort,
-                             void *abort_user) {
+static bool win32_run_hidden(const wchar_t *app_path, const wchar_t *cmdline,
+                             app_updater_abort_fn should_abort, void *abort_user) {
     wchar_t buf[4096];
     wcsncpy(buf, cmdline, 4095);
     buf[4095] = L'\0';
@@ -815,7 +839,7 @@ static bool win32_run_hidden(const wchar_t *cmdline, app_updater_abort_fn should
     ZeroMemory(&si, sizeof si);
     ZeroMemory(&pi, sizeof pi);
     si.cb = sizeof si;
-    if (!CreateProcessW(NULL, buf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    if (!CreateProcessW(app_path, buf, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         return false;
     }
     bool aborted = false;
@@ -940,13 +964,21 @@ bool app_updater_install_release(const char *repo, const char *tag,
         return false;
     }
 
-    wchar_t work_dir[MAX_PATH] = { 0 }, zip_w[MAX_PATH], sums_w[MAX_PATH], ext_w[MAX_PATH], script_w[MAX_PATH];
+    wchar_t ps_exe[MAX_PATH] = { 0 };
+    if (!win32_powershell_exe(ps_exe, MAX_PATH)) {
+        win32_set_err(err, err_cap, "Could not locate Windows PowerShell.");
+        return false;
+    }
+
+    wchar_t work_dir[MAX_PATH] = { 0 }, zip_w[MAX_PATH] = { 0 }, sums_w[MAX_PATH] = { 0 },
+            ext_w[MAX_PATH] = { 0 }, script_w[MAX_PATH] = { 0 };
     DWORD pid = GetCurrentProcessId();
     ULONGLONG tick = GetTickCount64();
     bool dir_created = false;
     for (unsigned int attempt = 0; attempt < 32; ++attempt) {
-        swprintf(work_dir, MAX_PATH, L"%lsapp-update-%lu-%llu-%u",
-                 tmp_root, (unsigned long)pid, (unsigned long long)tick, attempt);
+        int wn = swprintf(work_dir, MAX_PATH, L"%lsapp-update-%lu-%llu-%u",
+                          tmp_root, (unsigned long)pid, (unsigned long long)tick, attempt);
+        if (wn <= 0 || wn >= MAX_PATH) break;
         if (CreateDirectoryW(work_dir, NULL)) {
             dir_created = true;
             break;
@@ -959,16 +991,21 @@ bool app_updater_install_release(const char *repo, const char *tag,
 
     bool ok = false;
     do {
-        swprintf(zip_w, MAX_PATH, L"%ls\\update.zip", work_dir);
-        swprintf(sums_w, MAX_PATH, L"%ls\\SHA256SUMS.txt", work_dir);
-        swprintf(ext_w, MAX_PATH, L"%ls\\extract", work_dir);
+        int n1 = swprintf(zip_w, MAX_PATH, L"%ls\\update.zip", work_dir);
+        int n2 = swprintf(sums_w, MAX_PATH, L"%ls\\SHA256SUMS.txt", work_dir);
+        int n3 = swprintf(ext_w, MAX_PATH, L"%ls\\extract", work_dir);
+        int n4 = swprintf(script_w, MAX_PATH, L"%ls\\apply_update.cmd", work_dir);
+        if (n1 <= 0 || n1 >= MAX_PATH || n2 <= 0 || n2 >= MAX_PATH ||
+            n3 <= 0 || n3 >= MAX_PATH || n4 <= 0 || n4 >= MAX_PATH) {
+            win32_set_err(err, err_cap, "Temporary update path is too long.");
+            break;
+        }
         if (!CreateDirectoryW(ext_w, NULL)) {
             win32_set_err(err, err_cap, "Could not create extraction directory.");
             break;
         }
-        swprintf(script_w, MAX_PATH, L"%ls\\apply_update.cmd", work_dir);
 
-        char zip_u8[1024], sums_u8[1024], ext_u8[1024];
+        char zip_u8[1024] = "", sums_u8[1024] = "", ext_u8[1024] = "";
         if (WideCharToMultiByte(CP_UTF8, 0, zip_w, -1, zip_u8, (int)sizeof zip_u8, NULL, NULL) <= 0 ||
             WideCharToMultiByte(CP_UTF8, 0, sums_w, -1, sums_u8, (int)sizeof sums_u8, NULL, NULL) <= 0 ||
             WideCharToMultiByte(CP_UTF8, 0, ext_w, -1, ext_u8, (int)sizeof ext_u8, NULL, NULL) <= 0) {
@@ -992,24 +1029,29 @@ bool app_updater_install_release(const char *repo, const char *tag,
             break;
         }
 
-        if (app_http_download_file(sums_url, sums_u8, 256u * 1024u, should_abort, abort_user)) {
-            char expected_hex[65] = "";
-            if (!win32_extract_expected_sha256(sums_w, asset_name, expected_hex)) {
-                win32_set_err(err, err_cap, "Release SHA256SUMS.txt did not contain this archive.");
-                break;
-            }
-            char verify_u8[2200];
-            snprintf(verify_u8, sizeof verify_u8,
-                     "powershell.exe -NoProfile -NonInteractive -Command "
-                     "\"$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'));"
-                     "$h=(Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant();"
-                     "if($h -ne '%s'){exit 1}\"", zip_b64, expected_hex);
-            wchar_t verify_w[2200];
-            if (MultiByteToWideChar(CP_UTF8, 0, verify_u8, -1, verify_w, 2200) <= 0 ||
-                !win32_run_hidden(verify_w, should_abort, abort_user)) {
-                win32_set_err(err, err_cap, "Downloaded update failed SHA-256 checksum verification.");
-                break;
-            }
+        if (!app_http_download_file(sums_url, sums_u8, 256u * 1024u, should_abort, abort_user)) {
+            win32_set_err(err, err_cap,
+                          (should_abort && should_abort(abort_user))
+                              ? "Update cancelled."
+                              : "Could not download release SHA256SUMS.txt for verification.");
+            break;
+        }
+        char expected_hex[65] = "";
+        if (!win32_extract_expected_sha256(sums_w, asset_name, expected_hex)) {
+            win32_set_err(err, err_cap, "Release SHA256SUMS.txt did not contain this archive.");
+            break;
+        }
+        char verify_u8[2200];
+        snprintf(verify_u8, sizeof verify_u8,
+                 "powershell.exe -NoProfile -NonInteractive -Command "
+                 "\"$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'));"
+                 "$h=(Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant();"
+                 "if($h -ne '%s'){exit 1}\"", zip_b64, expected_hex);
+        wchar_t verify_w[2200];
+        if (MultiByteToWideChar(CP_UTF8, 0, verify_u8, -1, verify_w, 2200) <= 0 ||
+            !win32_run_hidden(ps_exe, verify_w, should_abort, abort_user)) {
+            win32_set_err(err, err_cap, "Downloaded update failed SHA-256 checksum verification.");
+            break;
         }
 
         char extract_u8[3800];
@@ -1021,18 +1063,27 @@ bool app_updater_install_release(const char *repo, const char *tag,
                  zip_b64, ext_b64);
         wchar_t extract_cmd[3800];
         if (MultiByteToWideChar(CP_UTF8, 0, extract_u8, -1, extract_cmd, 3800) <= 0 ||
-            !win32_run_hidden(extract_cmd, should_abort, abort_user)) {
+            !win32_run_hidden(ps_exe, extract_cmd, should_abort, abort_user)) {
             win32_set_err(err, err_cap, "Could not extract the Windows update archive.");
             break;
         }
 
-        /* Locate extracted .exe */
-        wchar_t search[MAX_PATH], new_exe[MAX_PATH] = L"";
-        swprintf(search, MAX_PATH, L"%ls\\*.exe", ext_w);
+        /* Locate extracted .exe (skipping directories) */
+        wchar_t search[MAX_PATH] = { 0 }, new_exe[MAX_PATH] = L"";
+        int sn = swprintf(search, MAX_PATH, L"%ls\\*.exe", ext_w);
+        if (sn <= 0 || sn >= MAX_PATH) {
+            win32_set_err(err, err_cap, "Extraction path is too long.");
+            break;
+        }
         WIN32_FIND_DATAW fd;
         HANDLE fh = FindFirstFileW(search, &fd);
         if (fh != INVALID_HANDLE_VALUE) {
-            swprintf(new_exe, MAX_PATH, L"%ls\\%ls", ext_w, fd.cFileName);
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                int en = swprintf(new_exe, MAX_PATH, L"%ls\\%ls", ext_w, fd.cFileName);
+                if (en <= 0 || en >= MAX_PATH) new_exe[0] = L'\0';
+                break;
+            } while (FindNextFileW(fh, &fd));
             FindClose(fh);
         }
         if (!new_exe[0]) {
@@ -1045,12 +1096,12 @@ bool app_updater_install_release(const char *repo, const char *tag,
             win32_set_err(err, err_cap, "Could not stage update script.");
             break;
         }
-        char cur_u8[1024], new_u8[1024], work_u8[1024];
-        char cur_esc[2048], new_esc[2048], work_esc[2048];
-        WideCharToMultiByte(CP_UTF8, 0, cur_exe, -1, cur_u8, (int)sizeof cur_u8, NULL, NULL);
-        WideCharToMultiByte(CP_UTF8, 0, new_exe, -1, new_u8, (int)sizeof new_u8, NULL, NULL);
-        WideCharToMultiByte(CP_UTF8, 0, work_dir, -1, work_u8, (int)sizeof work_u8, NULL, NULL);
-        if (!win32_escape_cmd_percent(cur_u8, cur_esc, sizeof cur_esc) ||
+        char cur_u8[1024] = "", new_u8[1024] = "", work_u8[1024] = "";
+        char cur_esc[2048] = "", new_esc[2048] = "", work_esc[2048] = "";
+        if (WideCharToMultiByte(CP_UTF8, 0, cur_exe, -1, cur_u8, (int)sizeof cur_u8, NULL, NULL) <= 0 ||
+            WideCharToMultiByte(CP_UTF8, 0, new_exe, -1, new_u8, (int)sizeof new_u8, NULL, NULL) <= 0 ||
+            WideCharToMultiByte(CP_UTF8, 0, work_dir, -1, work_u8, (int)sizeof work_u8, NULL, NULL) <= 0 ||
+            !win32_escape_cmd_percent(cur_u8, cur_esc, sizeof cur_esc) ||
             !win32_escape_cmd_percent(new_u8, new_esc, sizeof new_esc) ||
             !win32_escape_cmd_percent(work_u8, work_esc, sizeof work_esc)) {
             fclose(sf);
@@ -1068,13 +1119,18 @@ bool app_updater_install_release(const char *repo, const char *tag,
                 ")\r\n"
                 ":swap\r\n"
                 "move /Y \"%s\" \"%s\" >NUL\r\n"
+                "if errorlevel 1 exit /b 1\r\n"
                 "start \"\" \"%s\"\r\n"
                 "rd /S /Q \"%s\" >NUL 2>&1\r\n",
                 (unsigned long)pid, (unsigned long)pid, new_esc, cur_esc, cur_esc, work_esc);
         fclose(sf);
 
         if (relaunch_path && relaunch_cap > 0) {
-            WideCharToMultiByte(CP_UTF8, 0, script_w, -1, relaunch_path, (int)relaunch_cap, NULL, NULL);
+            if (WideCharToMultiByte(CP_UTF8, 0, script_w, -1, relaunch_path, (int)relaunch_cap, NULL, NULL) <= 0) {
+                relaunch_path[0] = '\0';
+                win32_set_err(err, err_cap, "Update relaunch path is too long.");
+                break;
+            }
         }
         ok = true;
     } while (0);

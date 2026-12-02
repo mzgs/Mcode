@@ -4,6 +4,7 @@
 
 #include "app_config.h"
 #include "fs_watch_filter.h"
+#include "net_safety.h"
 #include "platform.h"
 #include <cui/cui_app.h>
 #include <ctype.h>
@@ -123,6 +124,17 @@ bool app_os_info(char *out, size_t capacity) {
 #ifdef APP_HAVE_X11
 static Display *g_x11_dpy = NULL;
 static bool g_x11_tried = false;
+static int (*g_x11_prev_err_handler)(Display *, XErrorEvent *) = NULL;
+static volatile sig_atomic_t g_x11_last_err = 0;
+
+static int x11_nonfatal_error_handler(Display *dpy, XErrorEvent *ev) {
+    if (dpy == g_x11_dpy && ev) {
+        g_x11_last_err = ev->error_code;
+        return 0;
+    }
+    if (g_x11_prev_err_handler) return g_x11_prev_err_handler(dpy, ev);
+    return 0;
+}
 
 static Display *x11_display(void) {
     if (!g_x11_tried) {
@@ -131,8 +143,10 @@ static Display *x11_display(void) {
         if (g_x11_dpy) {
             int fd = ConnectionNumber(g_x11_dpy);
             if (fd >= 0) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+            g_x11_prev_err_handler = XSetErrorHandler(x11_nonfatal_error_handler);
         }
     }
+    g_x11_last_err = 0;
     return g_x11_dpy;
 }
 
@@ -854,26 +868,63 @@ bool app_http_resolve_redirect(const char *url, char *final_url, size_t capacity
 bool app_http_download_file(const char *url, const char *dest_path, size_t max_bytes,
                             app_updater_abort_fn should_abort, void *abort_user) {
     if (!url || !dest_path || !dest_path[0]) return false;
-    if (strncasecmp(url, "http://", 7) != 0 && strncasecmp(url, "https://", 8) != 0) return false;
+    bool orig_https = (strncasecmp(url, "https://", 8) == 0);
+    if (!orig_https && strncasecmp(url, "http://", 7) != 0) return false;
+
+    char cur_url[2048];
+    if (snprintf(cur_url, sizeof cur_url, "%s", url) >= (int)sizeof cur_url) return false;
     char max_fs[32];
     snprintf(max_fs, sizeof max_fs, "%zu", max_bytes > 0 ? max_bytes : (size_t)(20 * 1024 * 1024));
-    char *argv[] = {
-        "curl", "-fsSL", "--proto", "=http,https", "--proto-redir", "=http,https",
-        "--max-time", "20", "--max-filesize", max_fs,
-        "-H", "Accept: image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.1",
-        "-o", (char *)dest_path, "--", (char *)url, NULL
-    };
-    if (!linux_run_process(argv, NULL, 0, should_abort, abort_user, NULL, NULL, NULL, 0)) {
-        (void)unlink(dest_path);
-        return false;
+
+    for (int hop = 0; hop < 6; ++hop) {
+        if (!app_url_is_public_http(cur_url)) {
+            (void)unlink(dest_path);
+            return false;
+        }
+        if (orig_https && strncasecmp(cur_url, "https://", 8) != 0) {
+            (void)unlink(dest_path);
+            return false;
+        }
+        char meta[2200] = "";
+        char *argv[] = {
+            "curl", "-sS", "--proto", orig_https ? "=https" : "=http,https",
+            "--max-time", "20", "--max-filesize", max_fs,
+            "-H", "Accept: image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.1",
+            "-o", (char *)dest_path, "-w", "%{http_code} %{redirect_url}",
+            "--", cur_url, NULL
+        };
+        if (!linux_run_process(argv, meta, sizeof meta, should_abort, abort_user,
+                               NULL, NULL, NULL, 0)) {
+            (void)unlink(dest_path);
+            return false;
+        }
+        int code = atoi(meta);
+        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+            const char *sp = strchr(meta, ' ');
+            if (!sp || !sp[1]) {
+                (void)unlink(dest_path);
+                return false;
+            }
+            if (snprintf(cur_url, sizeof cur_url, "%s", sp + 1) >= (int)sizeof cur_url) {
+                (void)unlink(dest_path);
+                return false;
+            }
+            continue;
+        }
+        if (code < 200 || code >= 300) {
+            (void)unlink(dest_path);
+            return false;
+        }
+        struct stat st;
+        if (stat(dest_path, &st) != 0 || st.st_size <= 0 ||
+            (max_bytes > 0 && (size_t)st.st_size > max_bytes)) {
+            (void)unlink(dest_path);
+            return false;
+        }
+        return true;
     }
-    struct stat st;
-    if (stat(dest_path, &st) != 0 || st.st_size <= 0 ||
-        (max_bytes > 0 && (size_t)st.st_size > max_bytes)) {
-        (void)unlink(dest_path);
-        return false;
-    }
-    return true;
+    (void)unlink(dest_path);
+    return false;
 }
 
 typedef struct {
@@ -1099,12 +1150,16 @@ bool app_updater_install_release(const char *repo, const char *tag,
             "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
             "--max-time", "20", "-o", sums_path, "--", sums_url, NULL
         };
-        if (linux_run_process(sums_argv, NULL, 0, should_abort, abort_user, NULL, NULL, NULL, 0)) {
-            if (!linux_verify_sha256_sums(sums_path, asset_name, archive_path,
-                                          should_abort, abort_user)) {
-                linux_set_err(err, err_cap, "Downloaded update failed SHA-256 checksum verification.");
-                break;
-            }
+        if (!linux_run_process(sums_argv, NULL, 0, should_abort, abort_user,
+                               "Update cancelled.",
+                               "Could not download release SHA256SUMS.txt for verification.",
+                               err, err_cap)) {
+            break;
+        }
+        if (!linux_verify_sha256_sums(sums_path, asset_name, archive_path,
+                                      should_abort, abort_user)) {
+            linux_set_err(err, err_cap, "Downloaded update failed SHA-256 checksum verification.");
+            break;
         }
         if (mkdir(extract_dir, 0700) != 0) {
             linux_set_err(err, err_cap, "Could not create extraction directory.");

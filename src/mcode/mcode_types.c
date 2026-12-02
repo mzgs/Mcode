@@ -280,7 +280,7 @@ void mcode_turn_free(mcode_turn *turn) {
     turn->plan_title[0] = '\0';
 }
 
-void mcode_thread_free_runtime(mcode_thread *thread) {
+static void mcode_thread_free_runtime(mcode_thread *thread) {
     if (!thread) return;
     free(thread->diff_files);
     thread->diff_files = NULL;

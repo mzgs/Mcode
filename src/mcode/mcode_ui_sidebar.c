@@ -186,10 +186,6 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
             char qbuf[16];
             snprintf(qbuf, sizeof qbuf, "+%d", t->queued_count);
             cui_badge(ui, qbuf, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
-            char qtip[64];
-            snprintf(qtip, sizeof qtip, "%d queued %s", t->queued_count,
-                     t->queued_count == 1 ? "message" : "messages");
-            cui_tooltip(ui, qtip);
         }
 
         float icon_alpha = is_selected ? 0.65f

@@ -124,6 +124,7 @@ typedef struct {
     char cwd[MCODE_PATH_MAX];
     char label[64];
     char project_id[MCODE_ID_MAX];
+    bool is_custom_cmd;
 } mcode_term_tab;
 
 typedef enum {
@@ -323,6 +324,7 @@ typedef struct {
 
     bool project_search_open;
     bool project_search_want_focus;
+    char project_search_root[MCODE_PATH_MAX];
     char project_search_query[160];
     char project_search_replace[160];
     char project_search_include[160];
@@ -349,6 +351,7 @@ typedef struct {
     char chat_autocomplete_dismissed[128];
     char chat_autocomplete_last_query[128];
     bool composer_cursor_to_end;
+    char last_composer_thread_id[MCODE_ID_MAX];
 
     /* Commit / PR dialog state */
     bool git_dialog_open;
@@ -446,6 +449,8 @@ typedef struct {
     bool term_want_focus;
     bool term_search_open;
     bool term_search_want_focus;
+    cui_id term_widget_id;
+    cui_id term_find_id;
     char term_search_buf[128];
     char term_search_applied[128];
 } mcode_app;

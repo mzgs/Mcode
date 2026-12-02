@@ -394,7 +394,6 @@ mcode_turn *mcode_thread_add_turn(mcode_thread *thread, const char *prompt);
 mcode_block *mcode_turn_add_block(mcode_turn *turn, mcode_block_kind kind);
 mcode_block *mcode_turn_find_tool(mcode_turn *turn, const char *tool_id);
 void mcode_turn_free(mcode_turn *turn);
-void mcode_thread_free_runtime(mcode_thread *thread);
 void mcode_thread_free(mcode_thread *thread);
 
 static inline int mcode_thread_turn_count(const mcode_thread *t) {

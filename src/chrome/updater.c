@@ -524,19 +524,29 @@ bool app_updater_relaunch(const char *relaunch_path) {
     wchar_t wpath[2048];
     if (MultiByteToWideChar(CP_UTF8, 0, relaunch_path, -1, wpath, 2048) <= 0) return false;
     wchar_t wcmd[2200];
+    wchar_t cmd_exe[MAX_PATH] = { 0 };
+    const wchar_t *app_name = NULL;
     size_t len = wcslen(wpath);
     bool is_cmd = (len >= 4 && _wcsicmp(wpath + len - 4, L".cmd") == 0);
+    int wn = 0;
     if (is_cmd) {
-        swprintf(wcmd, 2200, L"cmd.exe /d /s /c \"\"%ls\"\"", wpath);
+        UINT sn = GetSystemDirectoryW(cmd_exe, MAX_PATH);
+        if (sn == 0 || sn >= MAX_PATH) return false;
+        int cn = swprintf(cmd_exe + sn, MAX_PATH - sn, L"\\cmd.exe");
+        if (cn <= 0 || (size_t)(sn + (UINT)cn) >= MAX_PATH) return false;
+        app_name = cmd_exe;
+        wn = swprintf(wcmd, 2200, L"cmd.exe /d /s /c \"\"%ls\"\"", wpath);
     } else {
-        swprintf(wcmd, 2200, L"\"%ls\"", wpath);
+        app_name = wpath;
+        wn = swprintf(wcmd, 2200, L"\"%ls\"", wpath);
     }
+    if (wn <= 0 || wn >= 2200) return false;
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof si);
     ZeroMemory(&pi, sizeof pi);
     si.cb = sizeof si;
-    if (!CreateProcessW(NULL, wcmd, NULL, NULL, FALSE,
+    if (!CreateProcessW(app_name, wcmd, NULL, NULL, FALSE,
                         CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
         return false;
     }

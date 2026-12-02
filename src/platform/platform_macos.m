@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #include "app_config.h"
 #include "fs_watch_filter.h"
+#include "net_safety.h"
 #include "platform.h"
 #include <limits.h>
 #include <math.h>
@@ -786,7 +787,142 @@ bool app_reveal_in_file_manager(const char *path) {
     }
 }
 
+@interface McodeUrlFetchDelegate : NSObject <NSURLSessionDownloadDelegate, NSURLSessionTaskDelegate>
+@property (nonatomic, copy) NSString *destPath;
+@property (nonatomic, assign) BOOL origHttps;
+@property (nonatomic, assign) BOOL requirePublic;
+@property (nonatomic, assign) uint64_t maxBytes;
+@property (nonatomic, strong) dispatch_semaphore_t sem;
+@property (nonatomic, copy) NSString *resolved;
+@property (nonatomic, copy) NSString *errMsg;
+@property (nonatomic, assign) BOOL movedFile;
+@end
+
+@implementation McodeUrlFetchDelegate
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    (void)session;
+    (void)response;
+    NSURL *nextUrl = request.URL;
+    NSString *nextScheme = nextUrl.scheme.lowercaseString;
+    if (self.origHttps && ![nextScheme isEqualToString:@"https"]) {
+        self.errMsg = @"Refused insecure redirect from HTTPS to HTTP.";
+        completionHandler(nil);
+        [task cancel];
+        return;
+    }
+    if (![nextScheme isEqualToString:@"http"] && ![nextScheme isEqualToString:@"https"]) {
+        self.errMsg = @"Refused redirect to unsupported URL scheme.";
+        completionHandler(nil);
+        [task cancel];
+        return;
+    }
+    if (self.requirePublic) {
+        const char *u8 = nextUrl.absoluteString.UTF8String;
+        if (!u8 || !app_url_is_public_http(u8)) {
+            self.errMsg = @"Refused redirect to a private or local network address.";
+            completionHandler(nil);
+            [task cancel];
+            return;
+        }
+    }
+    completionHandler(request);
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+      didWriteData:(int64_t)bytesWritten
+ totalBytesWritten:(int64_t)totalBytesWritten
+totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    (void)session;
+    (void)bytesWritten;
+    if (self.maxBytes > 0 &&
+        ((totalBytesWritten > 0 && (uint64_t)totalBytesWritten > self.maxBytes) ||
+         (totalBytesExpectedToWrite > 0 && (uint64_t)totalBytesExpectedToWrite > self.maxBytes))) {
+        self.errMsg = @"Downloaded file exceeded maximum allowed size.";
+        [downloadTask cancel];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+didFinishDownloadingToURL:(NSURL *)location {
+    (void)session;
+    if (self.errMsg || !self.destPath) return;
+    NSURLResponse *response = downloadTask.response;
+    if (![response isKindOfClass:[NSHTTPURLResponse class]]) {
+        self.errMsg = @"Unexpected download response.";
+        return;
+    }
+    NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+    NSInteger code = http.statusCode;
+    BOOL finalHttps = [http.URL.scheme.lowercaseString isEqualToString:@"https"];
+    if (self.origHttps && !finalHttps) {
+        self.errMsg = @"Refused insecure redirect from HTTPS to HTTP.";
+        return;
+    }
+    if (code == 200 && location) {
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:location.path error:nil];
+        unsigned long long sz = [attrs fileSize];
+        if (self.maxBytes > 0 && sz > self.maxBytes) {
+            self.errMsg = @"Downloaded file exceeded maximum allowed size.";
+            return;
+        }
+        NSError *moveErr = nil;
+        [[NSFileManager defaultManager] removeItemAtPath:self.destPath error:nil];
+        if (![[NSFileManager defaultManager] moveItemAtURL:location
+                                                     toURL:[NSURL fileURLWithPath:self.destPath]
+                                                     error:&moveErr]) {
+            self.errMsg = moveErr.localizedDescription ?: @"Could not save downloaded file.";
+        } else {
+            self.movedFile = YES;
+        }
+    } else if (code == 404) {
+        self.errMsg = @"No macOS update archive was found for this release.";
+    } else {
+        self.errMsg = [NSString stringWithFormat:@"Download failed (HTTP %ld).", (long)code];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    (void)session;
+    if (!self.errMsg) {
+        if (error) {
+            self.errMsg = error.localizedDescription ?: (self.destPath ? @"Download failed." : @"Network error.");
+        } else if (!self.destPath) {
+            NSURLResponse *response = task.response;
+            if (![response isKindOfClass:[NSHTTPURLResponse class]]) {
+                self.errMsg = @"Unexpected server response.";
+            } else {
+                NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+                NSInteger code = http.statusCode;
+                BOOL finalHttps = [http.URL.scheme.lowercaseString isEqualToString:@"https"];
+                if (self.origHttps && !finalHttps) {
+                    self.errMsg = @"Refused insecure redirect from HTTPS to HTTP.";
+                } else if (code < 200 || code >= 400) {
+                    self.errMsg = [NSString stringWithFormat:@"Server returned HTTP %ld.", (long)code];
+                } else {
+                    self.resolved = http.URL.absoluteString;
+                    if (!self.resolved.length) self.errMsg = @"Empty redirect response.";
+                }
+            }
+        } else if (!self.movedFile) {
+            self.errMsg = @"Download did not produce a file.";
+        }
+    }
+    dispatch_semaphore_signal(self.sem);
+}
+
+@end
+
 static bool macos_url_fetch(NSURL *url, NSString *destPath,
+                            size_t maxBytes, bool requirePublic,
                             NSTimeInterval reqTimeout, NSTimeInterval resTimeout,
                             app_updater_abort_fn should_abort, void *abort_user,
                             NSString **outFinalUrl, char *err, size_t err_cap) {
@@ -794,10 +930,27 @@ static bool macos_url_fetch(NSURL *url, NSString *destPath,
         macos_set_err(err, err_cap, destPath ? "Update cancelled." : "Update check cancelled.");
         return false;
     }
+    if (requirePublic) {
+        const char *u8 = url.absoluteString.UTF8String;
+        if (!u8 || !app_url_is_public_http(u8)) {
+            macos_set_err(err, err_cap, "Refused request to a private or local network address.");
+            return false;
+        }
+    }
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     cfg.timeoutIntervalForRequest = reqTimeout;
     cfg.timeoutIntervalForResource = resTimeout;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+
+    McodeUrlFetchDelegate *del = [[McodeUrlFetchDelegate alloc] init];
+    del.destPath = destPath;
+    del.origHttps = [url.scheme.lowercaseString isEqualToString:@"https"];
+    del.requirePublic = requirePublic ? YES : NO;
+    del.maxBytes = (uint64_t)maxBytes;
+    del.sem = dispatch_semaphore_create(0);
+
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg
+                                                          delegate:del
+                                                     delegateQueue:nil];
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     if (!destPath) req.HTTPMethod = @"HEAD";
@@ -805,57 +958,14 @@ static bool macos_url_fetch(NSURL *url, NSString *destPath,
     [req setValue:[NSString stringWithFormat:@"%s/%s", APP_NAME, APP_VERSION]
 forHTTPHeaderField:@"User-Agent"];
 
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSString *resolved = nil;
-    __block NSString *errMsg = nil;
-    void (^finish)(NSURL *, NSURLResponse *, NSError *) =
-        ^(NSURL *location, NSURLResponse *response, NSError *error) {
-        if (error) {
-            errMsg = error.localizedDescription ?: (destPath ? @"Download failed." : @"Network error.");
-        } else if (![response isKindOfClass:[NSHTTPURLResponse class]]) {
-            errMsg = destPath ? @"Unexpected download response." : @"Unexpected server response.";
-        } else {
-            NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-            NSInteger code = http.statusCode;
-            BOOL origHttps = [url.scheme.lowercaseString isEqualToString:@"https"];
-            BOOL finalHttps = [http.URL.scheme.lowercaseString isEqualToString:@"https"];
-            if (origHttps && !finalHttps) {
-                errMsg = @"Refused insecure redirect from HTTPS to HTTP.";
-            } else if (!destPath) {
-                if (code < 200 || code >= 400) {
-                    errMsg = [NSString stringWithFormat:@"Server returned HTTP %ld.", (long)code];
-                } else {
-                    resolved = http.URL.absoluteString;
-                    if (!resolved.length) errMsg = @"Empty redirect response.";
-                }
-            } else if (code == 200 && location) {
-                NSError *moveErr = nil;
-                if (![[NSFileManager defaultManager] moveItemAtURL:location
-                                                             toURL:[NSURL fileURLWithPath:destPath]
-                                                             error:&moveErr]) {
-                    errMsg = moveErr.localizedDescription ?: @"Could not save update archive.";
-                }
-            } else if (code == 404) {
-                errMsg = @"No macOS update archive was found for this release.";
-            } else {
-                errMsg = [NSString stringWithFormat:@"Download failed (HTTP %ld).", (long)code];
-            }
-        }
-        dispatch_semaphore_signal(sem);
-    };
-
     NSURLSessionTask *task = destPath
-        ? (NSURLSessionTask *)[session downloadTaskWithRequest:req completionHandler:finish]
-        : (NSURLSessionTask *)[session dataTaskWithRequest:req
-                                         completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-              (void)data;
-              finish(nil, r, e);
-          }];
+        ? (NSURLSessionTask *)[session downloadTaskWithRequest:req]
+        : (NSURLSessionTask *)[session dataTaskWithRequest:req];
     [task resume];
 
     bool aborted = false;
     for (;;) {
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC)) == 0) break;
+        if (dispatch_semaphore_wait(del.sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC)) == 0) break;
         if (!aborted && should_abort && should_abort(abort_user)) {
             aborted = true;
             [task cancel];
@@ -865,14 +975,16 @@ forHTTPHeaderField:@"User-Agent"];
     if (!aborted) [session finishTasksAndInvalidate];
 
     if (aborted || (should_abort && should_abort(abort_user))) {
+        if (destPath) [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
         macos_set_err(err, err_cap, destPath ? "Update cancelled." : "Update check cancelled.");
         return false;
     }
-    if (errMsg) {
-        macos_set_err(err, err_cap, errMsg.UTF8String);
+    if (del.errMsg) {
+        if (destPath) [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
+        macos_set_err(err, err_cap, del.errMsg.UTF8String);
         return false;
     }
-    if (outFinalUrl) *outFinalUrl = resolved;
+    if (outFinalUrl) *outFinalUrl = del.resolved;
     return true;
 }
 
@@ -892,7 +1004,7 @@ bool app_http_resolve_redirect(const char *url, char *final_url, size_t capacity
             return false;
         }
         NSString *resolved = nil;
-        if (!macos_url_fetch(nsUrl, nil, 15.0, 20.0, should_abort, abort_user, &resolved, err, err_cap)) {
+        if (!macos_url_fetch(nsUrl, nil, 0, false, 15.0, 20.0, should_abort, abort_user, &resolved, err, err_cap)) {
             return false;
         }
         const char *utf8 = resolved.UTF8String;
@@ -918,7 +1030,7 @@ bool app_http_download_file(const char *url, const char *dest_path, size_t max_b
         NSString *dst = [NSString stringWithUTF8String:dest_path];
         if (!dst.length) return false;
         [[NSFileManager defaultManager] removeItemAtPath:dst error:nil];
-        if (!macos_url_fetch(nsUrl, dst, 12.0, 25.0, should_abort, abort_user, NULL, NULL, 0)) {
+        if (!macos_url_fetch(nsUrl, dst, max_bytes, true, 12.0, 25.0, should_abort, abort_user, NULL, NULL, 0)) {
             [[NSFileManager defaultManager] removeItemAtPath:dst error:nil];
             return false;
         }
@@ -1052,6 +1164,25 @@ static bool macos_run_tool(NSString *launchPath, NSArray<NSString *> *args,
     return ok;
 }
 
+static NSString *macos_codesign_designated_req(NSString *bundlePath) {
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/codesign"];
+    task.arguments = @[ @"-d", @"-r", @"-", bundlePath ];
+    NSPipe *outPipe = [NSPipe pipe];
+    task.standardOutput = outPipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    if (![task launchAndReturnError:nil]) return nil;
+    NSData *data = [[outPipe fileHandleForReading] readDataToEndOfFile];
+    [task waitUntilExit];
+    if (task.terminationStatus != 0 || !data.length) return nil;
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    NSRange r = [text rangeOfString:@"designated => "];
+    if (r.location == NSNotFound) return nil;
+    NSString *req = [[text substringFromIndex:NSMaxRange(r)]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return req.length ? req : nil;
+}
+
 static bool macos_verify_sha256_sums(NSString *sumsPath, NSString *assetName, NSString *filePath,
                                      app_updater_abort_fn should_abort, void *abort_user) {
     NSString *contents = [NSString stringWithContentsOfFile:sumsPath
@@ -1145,15 +1276,21 @@ bool app_updater_install_release(const char *repo, const char *tag,
         bool ok = false;
 
         do {
-            if (!macos_url_fetch(url, archivePath, 30.0, 180.0, should_abort, abort_user, NULL, err, err_cap)) {
+            if (!macos_url_fetch(url, archivePath, 256u * 1024u * 1024u, true,
+                                 30.0, 180.0, should_abort, abort_user, NULL, err, err_cap)) {
                 break;
             }
-            if (sumsUrl &&
-                macos_url_fetch(sumsUrl, sumsPath, 10.0, 20.0, should_abort, abort_user, NULL, NULL, 0)) {
-                if (!macos_verify_sha256_sums(sumsPath, assetName, archivePath, should_abort, abort_user)) {
-                    macos_set_err(err, err_cap, "Downloaded update failed SHA-256 checksum verification.");
-                    break;
+            if (!sumsUrl ||
+                !macos_url_fetch(sumsUrl, sumsPath, 256u * 1024u, true,
+                                 10.0, 20.0, should_abort, abort_user, NULL, err, err_cap)) {
+                if (err && err_cap && !err[0]) {
+                    macos_set_err(err, err_cap, "Could not download release SHA256SUMS.txt for verification.");
                 }
+                break;
+            }
+            if (!macos_verify_sha256_sums(sumsPath, assetName, archivePath, should_abort, abort_user)) {
+                macos_set_err(err, err_cap, "Downloaded update failed SHA-256 checksum verification.");
+                break;
             }
             if (![fm createDirectoryAtPath:extractDir withIntermediateDirectories:YES attributes:nil error:nil]) {
                 macos_set_err(err, err_cap, "Could not prepare extraction directory.");
@@ -1190,19 +1327,27 @@ bool app_updater_install_release(const char *repo, const char *tag,
                                 should_abort, abort_user, "Could not stage updated app bundle.", err, err_cap)) {
                 break;
             }
-            /* Verify code signature before stripping quarantine whenever the installed app is signed. */
+            /* Verify staged bundle matches the installed bundle's signing identity before stripping quarantine. */
             bool curSigned = macos_run_tool(@"/usr/bin/codesign",
                                             @[ @"--verify", @"--deep", @"--strict", bundlePath ],
                                             should_abort, abort_user, NULL, NULL, 0);
-            if (curSigned &&
-                !macos_run_tool(@"/usr/bin/codesign",
-                                @[ @"--verify", @"--deep", @"--strict", stagedPath ],
-                                should_abort, abort_user,
-                                "Downloaded app bundle failed code signature verification.", err, err_cap)) {
-                break;
+            NSString *desigReq = curSigned ? macos_codesign_designated_req(bundlePath) : nil;
+            BOOL hasCertIdentity = desigReq != nil &&
+                ([desigReq rangeOfString:@"certificate"].location != NSNotFound ||
+                 [desigReq rangeOfString:@"anchor"].location != NSNotFound);
+            if (curSigned) {
+                NSArray<NSString *> *verifyArgs = hasCertIdentity
+                    ? @[ @"--verify", @"--deep", @"--strict", @"-R", desigReq, stagedPath ]
+                    : @[ @"--verify", @"--deep", @"--strict", stagedPath ];
+                if (!macos_run_tool(@"/usr/bin/codesign", verifyArgs, should_abort, abort_user,
+                                    "Downloaded app bundle failed code signature verification.", err, err_cap)) {
+                    break;
+                }
             }
-            (void)macos_run_tool(@"/usr/bin/xattr", @[ @"-dr", @"com.apple.quarantine", stagedPath ],
-                                 should_abort, abort_user, NULL, NULL, 0);
+            if (hasCertIdentity) {
+                (void)macos_run_tool(@"/usr/bin/xattr", @[ @"-dr", @"com.apple.quarantine", stagedPath ],
+                                     should_abort, abort_user, NULL, NULL, 0);
+            }
 
             if (should_abort && should_abort(abort_user)) {
                 macos_set_err(err, err_cap, "Update cancelled.");

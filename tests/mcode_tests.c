@@ -406,6 +406,28 @@ static void test_cli_updates_helpers(void) {
     mcode_cli_format_update_cmd(APP_AGENT_CLAUDE, "/opt/homebrew/bin/claude",
                                 "/opt/homebrew/Cellar/claude/1.0/bin/claude", cmd, sizeof cmd);
     CHECK(cmd[0] != '\0');
+
+    /* Windows backslash paths normalize properly for bun / pnpm detection */
+    cmd[0] = '\0';
+    mcode_cli_format_update_cmd(APP_AGENT_CODEX, "C:\\Users\\dev\\.bun\\bin\\codex.exe",
+                                NULL, cmd, sizeof cmd);
+    CHECK(strstr(cmd, "bun") != NULL);
+    cmd[0] = '\0';
+    mcode_cli_format_update_cmd(APP_AGENT_CODEX, "C:\\Users\\dev\\AppData\\Local\\pnpm\\codex.cmd",
+                                NULL, cmd, sizeof cmd);
+    CHECK(strstr(cmd, "pnpm") != NULL);
+
+    /* Uninitialized zeroed mcode_cli_updates handles all public APIs safely */
+    mcode_cli_updates uninit;
+    memset(&uninit, 0, sizeof uninit);
+    mcode_cli_updates_snapshot snap;
+    mcode_cli_updates_snapshot_get(&uninit, &snap);
+    CHECK(snap.available_count == 0 && snap.updating_count == 0);
+    CHECK(mcode_cli_updates_available_count(&uninit) == 0);
+    CHECK(!mcode_cli_updates_is_busy(&uninit));
+    CHECK(!mcode_cli_updates_poll(&uninit, NULL));
+    mcode_cli_updates_begin_shutdown(&uninit);
+    mcode_cli_updates_free(&uninit);
 }
 
 static bool file_has_sqlite_header(const char *path) {
@@ -3194,6 +3216,373 @@ static void test_search_replace_large_files_and_fs_watch(void) {
     mcode_mutex_destroy(&wctx.mu);
 }
 
+#ifndef _WIN32
+typedef struct {
+    mcode_proc *proc;
+    bool write_returned;
+    bool write_ok;
+} blocked_write_ctx;
+
+static void *blocked_write_thread(void *arg) {
+    blocked_write_ctx *ctx = (blocked_write_ctx *)arg;
+    char *big = malloc(2u * 1024u * 1024u);
+    if (big) {
+        memset(big, 'A', 2u * 1024u * 1024u);
+        ctx->write_ok = mcode_proc_write(ctx->proc, big, 2u * 1024u * 1024u);
+        free(big);
+    }
+    ctx->write_returned = true;
+    return NULL;
+}
+#endif
+
+static void test_audit_bugfix_regressions(void) {
+    /* 1. SSRF / private network URL blocking in app_http_download_file */
+    {
+        char tmp_dir[MCODE_PATH_MAX], dst[MCODE_PATH_MAX];
+        make_temp_dir(tmp_dir, sizeof tmp_dir, "ssrf");
+        snprintf(dst, sizeof dst, "%s/out.bin", tmp_dir);
+        static const char *const k_blocked[] = {
+            "http://127.0.0.1:9/a.png",
+            "http://localhost/a.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/a.png",
+            "http://10.0.0.1/a.png",
+            "http://192.168.1.1/a.png",
+            "http://0x7f000001/a.png",
+            "file:///etc/hosts",
+        };
+        for (size_t i = 0; i < sizeof(k_blocked) / sizeof(k_blocked[0]); ++i) {
+            CHECK(!app_http_download_file(k_blocked[i], dst, 65536, NULL, NULL));
+        }
+    }
+
+    /* 2. Store aliasing on remove + switch DB path preserving unloaded turns + read-only DB */
+    {
+        char dir[MCODE_PATH_MAX], db1[MCODE_PATH_MAX], db2[MCODE_PATH_MAX];
+        make_temp_dir(dir, sizeof dir, "store-reg");
+        snprintf(db1, sizeof db1, "%s/a.db", dir);
+        snprintf(db2, sizeof db2, "%s/b.db", dir);
+
+        mcode_store s;
+        mcode_store_init(&s);
+        mcode_project *p = mcode_store_add_project(&s, dir, "RegProj");
+        CHECK(p != NULL);
+        mcode_thread *t1 = mcode_store_add_thread(&s, p, "T1", APP_AGENT_CLAUDE, "", false, dir, "main");
+        mcode_thread *t2 = mcode_store_add_thread(&s, p, "T2", APP_AGENT_CODEX, "", false, dir, "main");
+        CHECK(t1 != NULL && t2 != NULL);
+        if (t1 && t2) {
+            mcode_turn *u1 = mcode_thread_add_turn(t1, "Hello T1");
+            mcode_block *b1 = mcode_turn_add_block(u1, MCODE_BLOCK_TEXT);
+            mcode_str_set(&b1->text, "Reply T1");
+            mcode_turn *u2 = mcode_thread_add_turn(t2, "Hello T2");
+            mcode_block *b2 = mcode_turn_add_block(u2, MCODE_BLOCK_TEXT);
+            mcode_str_set(&b2->text, "Reply T2");
+            snprintf(s.selected_thread_id, sizeof s.selected_thread_id, "%s", t1->id);
+            CHECK(mcode_store_save(&s, db1));
+
+            /* Remove using aliased pointer into threads array */
+            char t1_id[MCODE_ID_MAX], t2_id[MCODE_ID_MAX];
+            snprintf(t1_id, sizeof t1_id, "%s", t1->id);
+            snprintf(t2_id, sizeof t2_id, "%s", t2->id);
+            mcode_store_free(&s);
+
+            /* Reload lazily: only t1 turns are hydrated initially; saving to db2 must keep t2's turns */
+            mcode_store_init(&s);
+            CHECK(mcode_store_load(&s, db1));
+            mcode_thread *lt2 = mcode_store_find_thread(&s, t2_id);
+            CHECK(lt2 != NULL && !lt2->turns_loaded);
+            CHECK(mcode_store_save(&s, db2));
+            mcode_store_free(&s);
+
+            mcode_store_init(&s);
+            CHECK(mcode_store_load(&s, db2));
+            mcode_thread *rt2 = mcode_store_find_or_load_thread(&s, t2_id);
+            CHECK(rt2 != NULL);
+            if (rt2) {
+                CHECK(mcode_store_ensure_turns_loaded(&s, rt2));
+                CHECK(rt2->turn_count == 1);
+                if (rt2->turn_count == 1) CHECK_STR(mcode_str_cstr(&rt2->turns[0].prompt), "Hello T2");
+            }
+            /* Test aliasing removal directly */
+            mcode_thread *rt1 = mcode_store_find_thread(&s, t1_id);
+            CHECK(rt1 != NULL);
+            if (rt1) {
+                mcode_store_remove_thread(&s, rt1->id);
+                CHECK(mcode_store_find_thread(&s, t1_id) == NULL);
+            }
+            if (s.project_count > 0) {
+                char pid_copy[MCODE_ID_MAX];
+                snprintf(pid_copy, sizeof pid_copy, "%s", s.projects[0].id);
+                mcode_store_remove_project(&s, s.projects[0].id);
+                CHECK(mcode_store_find_project(&s, pid_copy) == NULL);
+            }
+            mcode_store_free(&s);
+
+#ifndef _WIN32
+            /* Read-only DB: load hydrates non-selected threads before closing handle */
+            CHECK(chmod(db2, 0444) == 0);
+            mcode_store_init(&s);
+            CHECK(mcode_store_load(&s, db2));
+            mcode_thread *rot2 = mcode_store_find_thread(&s, t2_id);
+            CHECK(rot2 != NULL && rot2->turns_loaded && rot2->turn_count == 1);
+            mcode_store_free(&s);
+            (void)chmod(db2, 0644);
+#endif
+        } else {
+            mcode_store_free(&s);
+        }
+    }
+
+    /* 3. Git unstage on tracked file (must NOT stage deletion) + monorepo subdirectory */
+    {
+        char repo[MCODE_PATH_MAX], sub[MCODE_PATH_MAX], err[256] = "";
+        make_temp_dir(repo, sizeof repo, "git-reg");
+        CHECK(mcode_git_init_repo(repo, err, sizeof err));
+        CHECK(mcode_dir_create(repo, "sub", err, sizeof err));
+        CHECK(mcode_file_write(repo, "sub/a.txt", "v1\n", 3, err, sizeof err));
+
+        /* Unborn HEAD unstage must keep working file */
+        CHECK(mcode_git_stage_file(repo, "sub/a.txt", err, sizeof err));
+        CHECK(mcode_git_unstage_file(repo, "sub/a.txt", err, sizeof err));
+        CHECK(mcode_file_stat(repo, "sub/a.txt", NULL, NULL, NULL));
+
+        /* Commit initial file, then modify & stage -> unstage must NOT stage deletion */
+        CHECK(mcode_git_commit_all(repo, "init", err, sizeof err));
+        CHECK(mcode_file_write(repo, "sub/a.txt", "v2\n", 3, err, sizeof err));
+        CHECK(mcode_git_stage_file(repo, "sub/a.txt", err, sizeof err));
+        CHECK(mcode_git_unstage_file(repo, "sub/a.txt", err, sizeof err));
+
+        mcode_diff_file *gfiles = NULL;
+        int gn = 0;
+        CHECK(mcode_git_list_changes(repo, &gfiles, &gn, NULL, NULL));
+        CHECK(gn == 1);
+        if (gn == 1 && gfiles) {
+            CHECK_STR(gfiles[0].path, "sub/a.txt");
+            CHECK(!gfiles[0].staged);
+            CHECK(strcmp(gfiles[0].status, "D") != 0);
+        }
+        free(gfiles);
+        gfiles = NULL;
+
+        /* Monorepo subdirectory operations handle repo-root-relative paths returned by git status */
+        snprintf(sub, sizeof sub, "%s/sub", repo);
+        CHECK(mcode_git_list_changes(sub, &gfiles, &gn, NULL, NULL));
+        CHECK(gn == 1);
+        if (gn == 1 && gfiles) {
+            CHECK_STR(gfiles[0].path, "sub/a.txt");
+            CHECK(!gfiles[0].staged);
+            char *old_s = NULL, *new_s = NULL;
+            CHECK(mcode_git_load_file_diff(sub, &gfiles[0], &old_s, &new_s));
+            if (old_s && new_s) {
+                CHECK(strstr(old_s, "v1") != NULL && strstr(new_s, "v2") != NULL);
+            }
+            free(old_s);
+            free(new_s);
+            CHECK(mcode_git_stage_file(sub, gfiles[0].path, err, sizeof err));
+        }
+        free(gfiles);
+        gfiles = NULL;
+
+        CHECK(mcode_git_list_changes(sub, &gfiles, &gn, NULL, NULL));
+        CHECK(gn == 1 && gfiles && gfiles[0].staged);
+        if (gn == 1 && gfiles) {
+            CHECK(mcode_git_unstage_file(sub, gfiles[0].path, err, sizeof err));
+        }
+        free(gfiles);
+        gfiles = NULL;
+        CHECK(mcode_git_list_changes(sub, &gfiles, &gn, NULL, NULL));
+        CHECK(gn == 1 && gfiles && !gfiles[0].staged);
+        free(gfiles);
+        gfiles = NULL;
+    }
+
+#ifndef _WIN32
+    /* 4. Symlink escape containment in mcode_files & mcode_git_discard_file */
+    {
+        char out_dir[MCODE_PATH_MAX], repo_dir[MCODE_PATH_MAX], secret[MCODE_PATH_MAX];
+        char link_dir[MCODE_PATH_MAX], link_file[MCODE_PATH_MAX], dangling[MCODE_PATH_MAX];
+        char err[256] = "";
+        make_temp_dir(out_dir, sizeof out_dir, "sym-out");
+        make_temp_dir(repo_dir, sizeof repo_dir, "sym-repo");
+        CHECK(mcode_git_init_repo(repo_dir, err, sizeof err));
+        CHECK(mcode_file_write(out_dir, "secret.txt", "TOP_SECRET\n", 11, err, sizeof err));
+        snprintf(secret, sizeof secret, "%s/secret.txt", out_dir);
+        snprintf(link_dir, sizeof link_dir, "%s/ext_dir", repo_dir);
+        snprintf(link_file, sizeof link_file, "%s/ext_file.txt", repo_dir);
+        snprintf(dangling, sizeof dangling, "%s/dangling.txt", repo_dir);
+        CHECK(symlink(out_dir, link_dir) == 0);
+        CHECK(symlink(secret, link_file) == 0);
+        char dang_target[MCODE_PATH_MAX];
+        snprintf(dang_target, sizeof dang_target, "%s/should_not_exist.txt", out_dir);
+        CHECK(symlink(dang_target, dangling) == 0);
+
+        char *buf = NULL;
+        size_t cap = 0;
+        bool is_bin = false, trunc = false;
+        int64_t fsz = 0;
+        CHECK(!mcode_file_read_preview(repo_dir, "ext_dir/secret.txt", &buf, &cap, &is_bin, &trunc, &fsz));
+        CHECK(!mcode_file_read_preview(repo_dir, "ext_file.txt", &buf, &cap, &is_bin, &trunc, &fsz));
+        CHECK(!mcode_file_write(repo_dir, "ext_dir/secret.txt", "hacked", 6, err, sizeof err));
+        CHECK(!mcode_file_write(repo_dir, "ext_file.txt", "hacked", 6, err, sizeof err));
+        CHECK(!mcode_file_write(repo_dir, "dangling.txt", "hacked", 6, err, sizeof err));
+        CHECK(!mcode_file_create(repo_dir, "ext_dir/new.txt", err, sizeof err));
+        CHECK(!mcode_dir_create(repo_dir, "ext_dir/newdir", err, sizeof err));
+        CHECK(!mcode_file_delete(repo_dir, "ext_dir/secret.txt", err, sizeof err));
+        CHECK(!mcode_git_discard_file(repo_dir, "ext_dir/secret.txt", true, err, sizeof err));
+
+        /* Symlinked directory must not be traversed by project file listing */
+        char (*listed)[512] = NULL;
+        int lcnt = mcode_project_list_files(repo_dir, false, &listed, 64);
+        for (int i = 0; i < lcnt; ++i) {
+            CHECK(strstr(listed[i], "secret.txt") == NULL);
+        }
+        free(listed);
+
+        /* Deleting the leaf symlink itself removes the link without deleting secret.txt */
+        CHECK(mcode_file_delete(repo_dir, "ext_file.txt", err, sizeof err));
+        CHECK(mcode_file_stat(out_dir, "secret.txt", NULL, NULL, NULL));
+        CHECK(!mcode_file_stat(out_dir, "should_not_exist.txt", NULL, NULL, NULL));
+        char check_buf[64] = "";
+        read_small_file(secret, check_buf, sizeof check_buf);
+        CHECK_STR(check_buf, "TOP_SECRET\n");
+    }
+
+    /* 5. Non-deadlocking mcode_proc_write when child ignores stdin and is killed */
+    {
+        const char *argv[] = { "/bin/sleep", "30", NULL };
+        mcode_proc *p = mcode_proc_spawn(&(mcode_proc_desc){
+            .argv = argv,
+            .merge_stderr = true,
+        });
+        CHECK(p != NULL);
+        if (p) {
+            blocked_write_ctx ctx = { .proc = p, .write_returned = false, .write_ok = true };
+            mcode_thread_handle th;
+            CHECK(mcode_thread_create(&th, blocked_write_thread, &ctx));
+            usleep(60000);
+            mcode_proc_kill(p);
+            mcode_thread_join(th);
+            CHECK(ctx.write_returned && !ctx.write_ok);
+            mcode_proc_destroy(p);
+        }
+    }
+
+    /* 6. Codex mcpToolCall object error + AGY ACP tool_name preservation & -32601 reply */
+    {
+        char tmp_dir[MCODE_PATH_MAX], mock_codex[MCODE_PATH_MAX], mock_agy[MCODE_PATH_MAX], agy_log[MCODE_PATH_MAX];
+        make_temp_dir(tmp_dir, sizeof tmp_dir, "agent-reg");
+        snprintf(mock_codex, sizeof mock_codex, "%s/mock-codex-mcp.sh", tmp_dir);
+        snprintf(mock_agy, sizeof mock_agy, "%s/mock-agy-upd.sh", tmp_dir);
+        snprintf(agy_log, sizeof agy_log, "%s/agy-upd.log", tmp_dir);
+
+        FILE *f = fopen(mock_codex, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                "#!/bin/sh\n"
+                "while IFS= read -r line; do\n"
+                "  case \"$line\" in\n"
+                "    *'\"method\":\"initialize\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"test\"}}\\n'\n"
+                "      ;;\n"
+                "    *'\"method\":\"thread/start\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"ct1\"}}}\\n'\n"
+                "      ;;\n"
+                "    *'\"method\":\"turn/start\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"tr1\"}}}\\n'\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/started\",\"params\":{\"item\":{\"id\":\"m1\",\"type\":\"mcpToolCall\",\"server\":\"fs\",\"tool\":\"read\"}}}\\n'\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"m1\",\"type\":\"mcpToolCall\",\"server\":\"fs\",\"tool\":\"read\",\"status\":\"failed\",\"error\":{\"message\":\"MCP boom\"}}}}\\n'\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"tr1\",\"status\":\"completed\"}}}\\n'\n"
+                "      exit 0\n"
+                "      ;;\n"
+                "  esac\n"
+                "done\n");
+            fclose(f);
+            (void)chmod(mock_codex, 0755);
+        }
+
+        app_settings st;
+        memset(&st, 0, sizeof st);
+        snprintf(st.mcode.codex_bin, sizeof st.mcode.codex_bin, "%s", mock_codex);
+        mcode_thread tc;
+        memset(&tc, 0, sizeof tc);
+        tc.agent = APP_AGENT_CODEX;
+        snprintf(tc.workdir, sizeof tc.workdir, "%s", tmp_dir);
+        char err[128] = "";
+        mcode_agent_run *run = mcode_agent_start_ex(&tc, &st, NULL, NULL, "Run MCP", NULL, 0, err, sizeof err);
+        CHECK(run != NULL);
+        if (run) poll_agent_run_to_completion(run, &tc);
+        bool saw_mcp_err = false;
+        if (tc.turn_count > 0) {
+            for (int bi = 0; bi < tc.turns[0].block_count; ++bi) {
+                const mcode_block *b = &tc.turns[0].blocks[bi];
+                if (b->kind == MCODE_BLOCK_TOOL && b->status == CUI_TASK_FAILED &&
+                    strstr(mcode_str_cstr(&b->output), "MCP boom") != NULL) {
+                    saw_mcp_err = true;
+                }
+            }
+        }
+        CHECK(saw_mcp_err);
+        mcode_thread_free(&tc);
+
+        f = fopen(mock_agy, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                "#!/bin/sh\n"
+                ": > '%s'\n"
+                "while IFS= read -r line; do\n"
+                "  printf '%%s\\n' \"$line\" >> '%s'\n"
+                "  case \"$line\" in\n"
+                "    *'\"method\":\"initialize\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'\n"
+                "      ;;\n"
+                "    *'\"method\":\"session/new\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"as1\"}}\\n'\n"
+                "      ;;\n"
+                "    *'\"method\":\"session/prompt\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc1\",\"title\":\"read_file\",\"rawInput\":{\"path\":\"a.c\"}}}}\\n'\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc1\",\"status\":\"completed\",\"rawOutput\":\"ok\"}}}\\n'\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"custom/unknown\",\"params\":{}}\\n'\n"
+                "      ;;\n"
+                "    *'\"id\":77'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"stopReason\":\"end_turn\"}}\\n'\n"
+                "      exit 0\n"
+                "      ;;\n"
+                "  esac\n"
+                "done\n",
+                agy_log, agy_log);
+            fclose(f);
+            (void)chmod(mock_agy, 0755);
+        }
+
+        snprintf(st.mcode.agy_bin, sizeof st.mcode.agy_bin, "%s", mock_agy);
+        mcode_thread ta;
+        memset(&ta, 0, sizeof ta);
+        ta.agent = APP_AGENT_AGY;
+        snprintf(ta.workdir, sizeof ta.workdir, "%s", tmp_dir);
+        run = mcode_agent_start_ex(&ta, &st, NULL, NULL, "Test ACP", NULL, 0, err, sizeof err);
+        CHECK(run != NULL);
+        if (run) poll_agent_run_to_completion(run, &ta);
+        bool preserved_tool_name = false;
+        if (ta.turn_count > 0) {
+            for (int bi = 0; bi < ta.turns[0].block_count; ++bi) {
+                const mcode_block *b = &ta.turns[0].blocks[bi];
+                if (b->kind == MCODE_BLOCK_TOOL && strcmp(b->tool_name, "read_file") == 0) {
+                    preserved_tool_name = true;
+                }
+            }
+        }
+        CHECK(preserved_tool_name);
+        char rpc_buf[8192] = "";
+        read_small_file(agy_log, rpc_buf, sizeof rpc_buf);
+        CHECK(strstr(rpc_buf, "-32601") != NULL);
+        mcode_thread_free(&ta);
+    }
+#endif
+}
+
 int main(void) {
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
@@ -3217,6 +3606,7 @@ int main(void) {
     test_external_editor_and_detached_launch();
     test_image_cache_eviction();
     test_image_attachments_and_store();
+    test_audit_bugfix_regressions();
 
     if (g_failures > 0) {
         fprintf(stderr, "mcode_tests: %d failure(s)\n", g_failures);

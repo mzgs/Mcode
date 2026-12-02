@@ -1748,12 +1748,19 @@ static bool send_inspector_tab_to_chat(mcode_app *app, cui_ctx *ui,
         if (!tab->is_binary && tab->text &&
             mcode_ui_extract_selection_lines(tab->text, tab->editor_cursor, tab->editor_anchor,
                                              &s0, &s1, &l0, &l1)) {
+            size_t slen = (size_t)(s1 - s0);
+            char *sel_copy = malloc(slen + 1);
+            if (!sel_copy) return false;
+            memcpy(sel_copy, tab->text + s0, slen);
+            sel_copy[slen] = '\0';
             const mcode_thread *t = mcode_store_selected_thread(&app->store);
             char hdr[MCODE_PATH_MAX + 560];
             format_file_range_header(t, workdir, rel_path, l0, l1, hdr, sizeof hdr);
-            return mcode_ui_send_snippet_to_chat(app, ui, hdr, mcode_lang_from_path(rel_path),
-                                                 tab->text + s0, (size_t)(s1 - s0),
-                                                 "Sent selection to chat.");
+            bool ok = mcode_ui_send_snippet_to_chat(app, ui, hdr, mcode_lang_from_path(rel_path),
+                                                    sel_copy, slen,
+                                                    "Sent selection to chat.");
+            free(sel_copy);
+            return ok;
         }
         char target[MCODE_PATH_MAX + 512];
         if (workdir[0]) snprintf(target, sizeof target, "%s/%s", workdir, rel_path);
@@ -1777,10 +1784,17 @@ static bool send_inspector_tab_to_chat(mcode_app *app, cui_ctx *ui,
         if (tab->text &&
             mcode_ui_extract_selection_lines(tab->text, tab->editor_cursor, tab->editor_anchor,
                                              &s0, &s1, &l0, &l1)) {
+            size_t slen = (size_t)(s1 - s0);
+            char *sel_copy = malloc(slen + 1);
+            if (!sel_copy) return false;
+            memcpy(sel_copy, tab->text + s0, slen);
+            sel_copy[slen] = '\0';
             snprintf(hdr, sizeof hdr, "Commit %.8s:", commit_hash[0] ? commit_hash : "diff");
-            return mcode_ui_send_snippet_to_chat(app, ui, hdr, "diff",
-                                                 tab->text + s0, (size_t)(s1 - s0),
-                                                 "Sent commit excerpt to chat.");
+            bool ok = mcode_ui_send_snippet_to_chat(app, ui, hdr, "diff",
+                                                    sel_copy, slen,
+                                                    "Sent commit excerpt to chat.");
+            free(sel_copy);
+            return ok;
         }
         snprintf(hdr, sizeof hdr, "commit %.8s", commit_hash[0] ? commit_hash : "HEAD");
         return mcode_ui_send_snippet_to_chat(app, ui, hdr, NULL, NULL, 0,
@@ -2261,29 +2275,34 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         close_now = true;
                     }
                 } else if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR && editor_ctx_tab) {
+                    /* Snapshot fields before actions that may close/shift app->tabs[]. */
+                    mcode_tab_kind ed_kind = editor_ctx_tab->kind;
+                    int ed_line = editor_ctx_tab->editor_line;
+                    char ed_commit_hash[64];
+                    snprintf(ed_commit_hash, sizeof ed_commit_hash, "%s", editor_ctx_tab->commit_hash);
                     const char *send_lbl = editor_ctx_has_sel
                         ? "Send Selection to Chat"
-                        : (editor_ctx_tab->kind == MCODE_TAB_COMMIT
+                        : (ed_kind == MCODE_TAB_COMMIT
                                ? "Mention Commit in Chat"
                                : "Mention File in Chat");
                     if (draw_context_menu_item(ui, "ed-send-chat", CUI_ICON_MESSAGE_SQUARE,
                                                send_lbl, false)) {
                         send_inspector_tab_to_chat(app, ui, editor_ctx_tab);
+                        editor_ctx_tab = NULL;
                         close_now = true;
                     }
                     if (editor_ctx_has_sel &&
                         draw_context_menu_item(ui, "ed-copy", CUI_ICON_COPY, "Copy", false)) {
-                        copy_editor_selection_to_clipboard(ui, editor_ctx_tab);
+                        if (editor_ctx_tab) copy_editor_selection_to_clipboard(ui, editor_ctx_tab);
                         close_now = true;
                     }
-                    if (editor_ctx_tab->kind == MCODE_TAB_FILE && has_workdir) {
+                    if (ed_kind == MCODE_TAB_FILE && has_workdir) {
                         draw_context_menu_sep(ui);
                         if (draw_context_menu_item(ui, "ed-open-ext", CUI_ICON_CODE,
                                                    ed_lbl, false)) {
                             char full[MCODE_PATH_MAX + 512];
                             snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
-                            mcode_ui_open_in_editor(app, ui, full, workdir,
-                                                    editor_ctx_tab->editor_line, false);
+                            mcode_ui_open_in_editor(app, ui, full, workdir, ed_line, false);
                             close_now = true;
                         }
                         if (draw_context_menu_item(ui, "ed-copy-rel", CUI_ICON_COPY,
@@ -2292,12 +2311,11 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                             app_chrome_notify(app->chrome, ui, "Copied relative path.", CUI_TONE_INFO);
                             close_now = true;
                         }
-                    } else if (editor_ctx_tab->kind == MCODE_TAB_COMMIT &&
-                               editor_ctx_tab->commit_hash[0]) {
+                    } else if (ed_kind == MCODE_TAB_COMMIT && ed_commit_hash[0]) {
                         draw_context_menu_sep(ui);
                         if (draw_context_menu_item(ui, "ed-copy-hash", CUI_ICON_COPY,
                                                    "Copy Commit Hash", false)) {
-                            cui_clipboard_set(ui, editor_ctx_tab->commit_hash);
+                            cui_clipboard_set(ui, ed_commit_hash);
                             app_chrome_notify(app->chrome, ui, "Copied commit hash.", CUI_TONE_INFO);
                             close_now = true;
                         }
@@ -2435,7 +2453,18 @@ static void prepare_image_diff_tab(mcode_app *app, mcode_inspector_tab *tab) {
 #endif
         if (sl) { *sl = '\0'; snprintf(cache_dir, sizeof cache_dir, "%s/cache/diff-img", base); }
     }
-    if (!cache_dir[0]) snprintf(cache_dir, sizeof cache_dir, "/tmp/mcode-diff-img");
+    if (!cache_dir[0]) {
+#ifdef _WIN32
+        const char *tmp = getenv("TEMP");
+        if (!tmp || !tmp[0]) tmp = getenv("TMP");
+        if (!tmp || !tmp[0]) tmp = ".";
+        snprintf(cache_dir, sizeof cache_dir, "%s/mcode-diff-img", tmp);
+#else
+        const char *tmp = getenv("TMPDIR");
+        if (!tmp || !tmp[0]) tmp = "/tmp";
+        snprintf(cache_dir, sizeof cache_dir, "%s/mcode-diff-img", tmp);
+#endif
+    }
 
     const char *ext = strrchr(tab->rel_path, '.');
     if (!ext || strlen(ext) > 8) ext = ".png";
@@ -2553,8 +2582,11 @@ static cui_code_editor_result draw_code_editor_pane(mcode_app *app, cui_ctx *ui,
                                false, false, false, false, false, false,
                                tab->workdir, tab->rel_path);
     }
-    /* Primary+F opens editor Find even when editor wasn't focused yet */
-    if (!mcode_ui_any_modal_open(app) && cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_F)) {
+    /* Primary+F opens editor Find unless another text input or the terminal owns focus */
+    if (!mcode_ui_any_modal_open(app) &&
+        !mcode_ui_terminal_is_focused(app, ui) &&
+        (er.focused || !cui_wants_keyboard(ui)) &&
+        cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_F)) {
         cui_code_editor_find(ui, id, "");
         cui_key_consume(ui, CUI_KEY_F);
         cui_request_redraw(ui);
@@ -2576,7 +2608,9 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
     }
 
     /* Keyboard shortcuts for active inspector tab: Primary+S save, Primary+W close tab */
-    if (!mcode_ui_any_modal_open(app) && app->active_tab >= 0 && app->active_tab < app->tab_count) {
+    bool term_focused = mcode_ui_terminal_is_focused(app, ui);
+    if (!mcode_ui_any_modal_open(app) && !term_focused &&
+        app->active_tab >= 0 && app->active_tab < app->tab_count) {
         mcode_inspector_tab *at = &app->tabs[app->active_tab];
         if (at->kind == MCODE_TAB_FILE && !at->is_binary && !at->truncated &&
             cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_S)) {
@@ -2594,6 +2628,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
 
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
+    bool editor_focused = false;
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
                .bg = CUI_COLOR_BACKGROUND, .gap = 0) {
@@ -3130,6 +3165,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         cui_code_editor_result er = draw_code_editor_pane(
                             app, ui, cur, "mcode-file-editor",
                             mcode_lang_from_path(cur->rel_path), cur->truncated, 12.5f);
+                        if (er.focused) editor_focused = true;
                         if (er.changed && !cur->truncated) cur->dirty = true;
                         if (!cur->truncated && cur->text &&
                             ((size_t)er.length + 16384 >= cur->buf_cap || er.refused) &&
@@ -3149,7 +3185,9 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
             }
         } else if (cur->kind == MCODE_TAB_COMMIT) {
             cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 8, .gap = 6) {
-                (void)draw_code_editor_pane(app, ui, cur, "mcode-commit-diff", "diff", true, 12.0f);
+                cui_code_editor_result er = draw_code_editor_pane(
+                    app, ui, cur, "mcode-commit-diff", "diff", true, 12.0f);
+                if (er.focused) editor_focused = true;
             }
         }
 
@@ -3157,6 +3195,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
         cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
             ? &app->tabs[app->active_tab] : NULL;
         if (cur && !mcode_ui_any_modal_open(app) &&
+            !term_focused && (editor_focused || !cui_wants_keyboard(ui)) &&
             cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_L)) {
             cui_key_consume(ui, CUI_KEY_L);
             cui_input_text_consume(ui);

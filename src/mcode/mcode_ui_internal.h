@@ -132,7 +132,7 @@ void mcode_ui_save_default_model(mcode_app *app, app_agent_kind agent,
                                  const char *model, const char *effort);
 void mcode_ui_save_default_perm_mode(mcode_app *app, mcode_permission_mode mode);
 
-void mcode_ui_send_prompt_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+bool mcode_ui_send_prompt_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                              const char *prompt, const char *const *images, int image_count);
 void mcode_ui_queue_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                const char *prompt, const char *const *images, int image_count);
@@ -145,6 +145,7 @@ void mcode_ui_stop_thread(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id);
 
 bool mcode_ui_ensure_terminal(mcode_app *app, const char *cwd);
+bool mcode_ui_terminal_is_focused(const mcode_app *app, cui_ctx *ui);
 void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, const char *cwd);
 
 void mcode_ui_format_elapsed(float seconds, char *out, size_t cap);
