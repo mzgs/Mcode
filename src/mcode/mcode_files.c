@@ -22,6 +22,30 @@
 #include <direct.h>
 #include <windows.h>
 #include <sys/stat.h>
+#include <wchar.h>
+
+static bool win32_u8_to_w(const char *s, wchar_t *wout, size_t wcap) {
+    if (!s || !s[0] || !wout || wcap == 0) return false;
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, wout, (int)wcap);
+    if (n <= 0 || (size_t)n > wcap) return false;
+    for (int i = 0; i < n; ++i) if (wout[i] == L'/') wout[i] = L'\\';
+    return true;
+}
+
+static bool win32_w_to_u8(const wchar_t *ws, char *out, size_t cap) {
+    if (!ws || !out || cap == 0) return false;
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, out, (int)cap, NULL, NULL);
+    return n > 0 && (size_t)n <= cap;
+}
+
+static FILE *win32_fopen_u8(const char *path, const wchar_t *mode) {
+    wchar_t wpath[MCODE_PATH_MAX + 560];
+    if (!win32_u8_to_w(path, wpath, sizeof wpath / sizeof wpath[0])) {
+        errno = EINVAL;
+        return NULL;
+    }
+    return _wfopen(wpath, mode);
+}
 #endif
 
 enum {
@@ -282,12 +306,16 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool 
 #else
     char pattern[MCODE_PATH_MAX + 520];
     snprintf(pattern, sizeof pattern, "%s\\*", dir_path);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
+    wchar_t wpat[MCODE_PATH_MAX + 560];
+    WIN32_FIND_DATAW fd;
+    HANDLE h = win32_u8_to_w(pattern, wpat, sizeof wpat / sizeof wpat[0])
+        ? FindFirstFileW(wpat, &fd) : INVALID_HANDLE_VALUE;
     if (h != INVALID_HANDLE_VALUE) {
         do {
-            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-            if (strcmp(fd.cFileName, ".git") == 0) continue;
+            char ename[256];
+            if (!win32_w_to_u8(fd.cFileName, ename, sizeof ename)) continue;
+            if (strcmp(ename, ".") == 0 || strcmp(ename, "..") == 0) continue;
+            if (strcmp(ename, ".git") == 0) continue;
             if (ent_count >= MCODE_FS_MAX_DIR_ENTRIES) break;
             if (ent_count >= ent_cap) {
                 int ncap = ent_cap * 2;
@@ -296,12 +324,12 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool 
                 entries = grown;
                 ent_cap = ncap;
             }
-            snprintf(entries[ent_count].name, sizeof entries[ent_count].name, "%s", fd.cFileName);
+            snprintf(entries[ent_count].name, sizeof entries[ent_count].name, "%s", ename);
             entries[ent_count].is_dir =
                 (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
                 (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
             ent_count++;
-        } while (FindNextFileA(h, &fd));
+        } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
 #endif
@@ -464,13 +492,17 @@ bool mcode_rel_path_is_safe(const char *rel) {
 static bool fs_canonical_existing(const char *path, char *out, size_t cap) {
     if (!path || !path[0] || !out || cap == 0) return false;
 #ifdef _WIN32
-    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    wchar_t wpath[MCODE_PATH_MAX + 560];
+    if (!win32_u8_to_w(path, wpath, sizeof wpath / sizeof wpath[0])) return false;
+    HANDLE h = CreateFileW(wpath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (h == INVALID_HANDLE_VALUE) return false;
-    char tmp[MCODE_PATH_MAX + 512];
-    DWORD n = GetFinalPathNameByHandleA(h, tmp, (DWORD)sizeof tmp, FILE_NAME_NORMALIZED);
+    wchar_t wtmp[MCODE_PATH_MAX + 560];
+    DWORD n = GetFinalPathNameByHandleW(h, wtmp, (DWORD)(sizeof wtmp / sizeof wtmp[0]), FILE_NAME_NORMALIZED);
     CloseHandle(h);
-    if (n == 0 || n >= sizeof tmp) return false;
+    if (n == 0 || n >= (DWORD)(sizeof wtmp / sizeof wtmp[0])) return false;
+    char tmp[MCODE_PATH_MAX + 560];
+    if (!win32_w_to_u8(wtmp, tmp, sizeof tmp)) return false;
     const char *src = tmp;
     if (strncmp(src, "\\\\?\\UNC\\", 8) == 0) {
         if (snprintf(out, cap, "//%s", src + 8) >= (int)cap) return false;
@@ -511,7 +543,9 @@ static bool fs_path_is_within(const char *canon_root, const char *canon_target) 
 
 static bool fs_is_symlink_or_reparse(const char *path) {
 #ifdef _WIN32
-    DWORD attrs = GetFileAttributesA(path);
+    wchar_t wpath[MCODE_PATH_MAX + 560];
+    if (!win32_u8_to_w(path, wpath, sizeof wpath / sizeof wpath[0])) return false;
+    DWORD attrs = GetFileAttributesW(wpath);
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 #else
     struct stat st;
@@ -598,8 +632,10 @@ bool mcode_file_stat(const char *root_path, const char *rel_path,
         return false;
     }
 #ifdef _WIN32
+    wchar_t wfull[MCODE_PATH_MAX + 560];
     struct _stat64 st;
-    if (_stat64(full, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) return false;
+    if (!win32_u8_to_w(full, wfull, sizeof wfull / sizeof wfull[0]) ||
+        _wstat64(wfull, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) return false;
     if (out_size) *out_size = st.st_size < 0 ? 0 : (int64_t)st.st_size;
     if (out_mtime_sec) *out_mtime_sec = (int64_t)st.st_mtime;
     if (out_mtime_nsec) *out_mtime_nsec = 0;
@@ -637,8 +673,10 @@ bool mcode_file_read_preview_ex(const char *root_path, const char *rel_path,
 
     int64_t sz = 0;
 #ifdef _WIN32
+    wchar_t wfull[MCODE_PATH_MAX + 560];
     struct _stat64 st;
-    if (_stat64(full, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) return false;
+    if (!win32_u8_to_w(full, wfull, sizeof wfull / sizeof wfull[0]) ||
+        _wstat64(wfull, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) return false;
     sz = (int64_t)st.st_size;
 #else
     struct stat st;
@@ -647,7 +685,11 @@ bool mcode_file_read_preview_ex(const char *root_path, const char *rel_path,
 #endif
     if (sz < 0) sz = 0;
 
+#ifdef _WIN32
+    FILE *f = _wfopen(wfull, L"rb");
+#else
     FILE *f = fopen(full, "rb");
+#endif
     if (!f) return false;
     if (out_file_size) *out_file_size = sz;
 
@@ -697,19 +739,24 @@ bool mcode_file_read_preview(const char *root_path, const char *rel_path,
 
 bool mcode_mkdir_p(const char *path) {
     if (!path || !path[0]) return false;
+#ifdef _WIN32
+    wchar_t wbuf[MCODE_PATH_MAX + 560];
+    if (!win32_u8_to_w(path, wbuf, sizeof wbuf / sizeof wbuf[0])) return false;
+    wchar_t *start = wbuf;
+    if (((wbuf[0] >= L'A' && wbuf[0] <= L'Z') || (wbuf[0] >= L'a' && wbuf[0] <= L'z')) &&
+        wbuf[1] == L':') {
+        start = wbuf + (wbuf[2] == L'\\' ? 3 : 2);
+    } else if (*start == L'\\') {
+        ++start;
+    }
+    for (wchar_t *p = start; *p; ++p) {
+        if (*p == L'\\') { *p = L'\0'; if (wbuf[0]) (void)_wmkdir(wbuf); *p = L'\\'; }
+    }
+    return _wmkdir(wbuf) == 0 || errno == EEXIST;
+#else
     char buf[MCODE_PATH_MAX + 512];
     int n = snprintf(buf, sizeof buf, "%s", path);
     if (n <= 0 || (size_t)n >= sizeof buf) return false;
-#ifdef _WIN32
-    for (char *p = buf; *p; ++p) if (*p == '/') *p = '\\';
-    char *start = buf;
-    if (isalpha((unsigned char)buf[0]) && buf[1] == ':') start = buf + (buf[2] == '\\' ? 3 : 2);
-    else if (*start == '\\') ++start;
-    for (char *p = start; *p; ++p) {
-        if (*p == '\\') { *p = '\0'; if (buf[0]) (void)_mkdir(buf); *p = '\\'; }
-    }
-    return _mkdir(buf) == 0 || errno == EEXIST;
-#else
     for (char *p = buf + 1; *p; ++p) {
         if (*p == '/') { *p = '\0'; (void)mkdir(buf, 0755); *p = '/'; }
     }
@@ -752,7 +799,13 @@ bool mcode_file_write(const char *root_path, const char *rel_path,
         if (err && err_cap) snprintf(err, err_cap, "Temporary path is too long.");
         return false;
     }
-    FILE *f = fopen(tmp, "wb");
+    wchar_t wtmp[MCODE_PATH_MAX + 560], wfull[MCODE_PATH_MAX + 560];
+    if (!win32_u8_to_w(tmp, wtmp, sizeof wtmp / sizeof wtmp[0]) ||
+        !win32_u8_to_w(full, wfull, sizeof wfull / sizeof wfull[0])) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid file path.");
+        return false;
+    }
+    FILE *f = _wfopen(wtmp, L"wb");
     if (!f) {
         int saved_err = errno;
         if (err && err_cap) snprintf(err, err_cap, "Could not open file for writing: %s", strerror(saved_err));
@@ -790,15 +843,19 @@ bool mcode_file_write(const char *root_path, const char *rel_path,
     if (fclose(f) != 0) ok = false;
     if (!ok) {
         int saved_err = errno;
+#ifdef _WIN32
+        (void)_wremove(wtmp);
+#else
         (void)remove(tmp);
+#endif
         if (err && err_cap) snprintf(err, err_cap, "Write failed: %s", strerror(saved_err));
         return false;
     }
 #ifdef _WIN32
-    bool moved = MoveFileExA(tmp, full, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    bool moved = MoveFileExW(wtmp, wfull, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
     if (!moved) {
         DWORD werr = GetLastError();
-        (void)remove(tmp);
+        (void)_wremove(wtmp);
         if (err && err_cap) snprintf(err, err_cap, "Could not save file (error %lu).", (unsigned long)werr);
         return false;
     }
@@ -827,11 +884,16 @@ bool mcode_file_create(const char *root_path, const char *rel_path,
         return false;
     }
 #ifdef _WIN32
-    if (GetFileAttributesA(full) != INVALID_FILE_ATTRIBUTES) {
+    wchar_t wfull[MCODE_PATH_MAX + 560];
+    if (!win32_u8_to_w(full, wfull, sizeof wfull / sizeof wfull[0])) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid file path: %s", rel_path);
+        return false;
+    }
+    if (GetFileAttributesW(wfull) != INVALID_FILE_ATTRIBUTES) {
         if (err && err_cap) snprintf(err, err_cap, "Path already exists: %s", rel_path);
         return false;
     }
-    HANDLE h = CreateFileA(full, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = CreateFileW(wfull, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         if (err && err_cap) snprintf(err, err_cap, "Could not create file: %s", rel_path);
         return false;
@@ -869,7 +931,12 @@ bool mcode_dir_create(const char *root_path, const char *rel_path,
         return false;
     }
 #ifdef _WIN32
-    if (GetFileAttributesA(full) != INVALID_FILE_ATTRIBUTES) {
+    wchar_t wfull[MCODE_PATH_MAX + 560];
+    if (!win32_u8_to_w(full, wfull, sizeof wfull / sizeof wfull[0])) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid folder name: %s", rel_path);
+        return false;
+    }
+    if (GetFileAttributesW(wfull) != INVALID_FILE_ATTRIBUTES) {
 #else
     struct stat st;
     if (lstat(full, &st) == 0) {
@@ -895,8 +962,14 @@ bool mcode_file_rename(const char *root_path, const char *old_rel,
         return false;
     }
 #ifdef _WIN32
+    wchar_t wold[MCODE_PATH_MAX + 560], wnew[MCODE_PATH_MAX + 560];
+    if (!win32_u8_to_w(old_full, wold, sizeof wold / sizeof wold[0]) ||
+        !win32_u8_to_w(new_full, wnew, sizeof wnew / sizeof wnew[0])) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid path.");
+        return false;
+    }
     bool same_case_only = (_stricmp(old_rel, new_rel) == 0 && strcmp(old_rel, new_rel) != 0);
-    if (!same_case_only && GetFileAttributesA(new_full) != INVALID_FILE_ATTRIBUTES) {
+    if (!same_case_only && GetFileAttributesW(wnew) != INVALID_FILE_ATTRIBUTES) {
         if (err && err_cap) snprintf(err, err_cap, "Destination already exists: %s", new_rel);
         return false;
     }
@@ -916,7 +989,11 @@ bool mcode_file_rename(const char *root_path, const char *old_rel,
         if (err && err_cap) snprintf(err, err_cap, "Could not create destination parent folder.");
         return false;
     }
+#ifdef _WIN32
+    if (_wrename(wold, wnew) != 0) {
+#else
     if (rename(old_full, new_full) != 0) {
+#endif
         if (err && err_cap) snprintf(err, err_cap, "Rename failed: %s", strerror(errno));
         return false;
     }
@@ -926,28 +1003,34 @@ bool mcode_file_rename(const char *root_path, const char *old_rel,
 static bool remove_recursive(const char *path, int depth) {
     if (!path || !path[0] || depth > 48) return false;
 #ifdef _WIN32
-    DWORD attrs = GetFileAttributesA(path);
+    wchar_t wpath[MCODE_PATH_MAX + 560];
+    if (!win32_u8_to_w(path, wpath, sizeof wpath / sizeof wpath[0])) return false;
+    DWORD attrs = GetFileAttributesW(wpath);
     if (attrs == INVALID_FILE_ATTRIBUTES) return false;
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
-        return (attrs & FILE_ATTRIBUTE_DIRECTORY) ? (_rmdir(path) == 0) : (DeleteFileA(path) != 0);
+        return (attrs & FILE_ATTRIBUTE_DIRECTORY) ? (_wrmdir(wpath) == 0) : (DeleteFileW(wpath) != 0);
     }
     if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
         char pattern[MCODE_PATH_MAX + 520];
         snprintf(pattern, sizeof pattern, "%s\\*", path);
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA(pattern, &fd);
+        wchar_t wpat[MCODE_PATH_MAX + 560];
+        WIN32_FIND_DATAW fd;
+        HANDLE h = win32_u8_to_w(pattern, wpat, sizeof wpat / sizeof wpat[0])
+            ? FindFirstFileW(wpat, &fd) : INVALID_HANDLE_VALUE;
         if (h != INVALID_HANDLE_VALUE) {
             do {
-                if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+                char ename[256];
+                if (!win32_w_to_u8(fd.cFileName, ename, sizeof ename)) continue;
+                if (strcmp(ename, ".") == 0 || strcmp(ename, "..") == 0) continue;
                 char child[MCODE_PATH_MAX + 768];
-                snprintf(child, sizeof child, "%s/%s", path, fd.cFileName);
+                snprintf(child, sizeof child, "%s/%s", path, ename);
                 remove_recursive(child, depth + 1);
-            } while (FindNextFileA(h, &fd));
+            } while (FindNextFileW(h, &fd));
             FindClose(h);
         }
-        return _rmdir(path) == 0;
+        return _wrmdir(wpath) == 0;
     }
-    return remove(path) == 0;
+    return _wremove(wpath) == 0;
 #else
     struct stat st;
     if (lstat(path, &st) != 0) return false;
@@ -1021,12 +1104,15 @@ static void walk_project_files_rec(const char *root, const char *rel_prefix, int
 #ifdef _WIN32
     char pattern[MCODE_PATH_MAX + 520];
     snprintf(pattern, sizeof pattern, "%s\\*", dir_path);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
+    wchar_t wpat[MCODE_PATH_MAX + 560];
+    WIN32_FIND_DATAW fd;
+    HANDLE h = win32_u8_to_w(pattern, wpat, sizeof wpat / sizeof wpat[0])
+        ? FindFirstFileW(wpat, &fd) : INVALID_HANDLE_VALUE;
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (*count >= max_files) break;
-        const char *ename = fd.cFileName;
+        char ename[256];
+        if (!win32_w_to_u8(fd.cFileName, ename, sizeof ename)) continue;
         if (strcmp(ename, ".") == 0 || strcmp(ename, "..") == 0) continue;
         bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
                       (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
@@ -1067,7 +1153,7 @@ static void walk_project_files_rec(const char *root, const char *rel_prefix, int
             }
         }
 #ifdef _WIN32
-    } while (FindNextFileA(h, &fd));
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
 #else
     }
@@ -1395,7 +1481,11 @@ int mcode_project_search_text_ex(const char *root_path, bool is_git_repo,
         }
         char full[MCODE_PATH_MAX + 512];
         snprintf(full, sizeof full, "%s/%s", root_path, files[i]);
+#ifdef _WIN32
+        FILE *f = win32_fopen_u8(full, L"rb");
+#else
         FILE *f = fopen(full, "rb");
+#endif
         if (!f) continue;
         unsigned char probe[512];
         size_t pn = fread(probe, 1, sizeof probe, f);

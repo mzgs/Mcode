@@ -24,6 +24,22 @@
 #else
 #include <direct.h>
 #include <sys/stat.h>
+#include <wchar.h>
+
+static bool git_win32_u8_to_w(const char *s, wchar_t *wout, size_t wcap) {
+    if (!s || !s[0] || !wout || wcap == 0) return false;
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, wout, (int)wcap);
+    if (n <= 0 || (size_t)n > wcap) return false;
+    for (int i = 0; i < n; ++i) if (wout[i] == L'/') wout[i] = L'\\';
+    return true;
+}
+
+static FILE *git_fopen_u8(const char *path, const wchar_t *wmode, const char *mode) {
+    (void)mode;
+    wchar_t wpath[MCODE_PATH_MAX + 560];
+    if (!git_win32_u8_to_w(path, wpath, sizeof wpath / sizeof wpath[0])) return NULL;
+    return _wfopen(wpath, wmode);
+}
 #endif
 
 static void trim_trailing(char *s) {
@@ -115,19 +131,29 @@ bool mcode_git_init_repo(const char *dir, char *err, size_t err_cap) {
 
 static bool path_is_dir(const char *path) {
     if (!path || !path[0]) return false;
+#ifdef _WIN32
+    wchar_t wpath[MCODE_PATH_MAX + 560];
+    struct _stat64 st;
+    if (!git_win32_u8_to_w(path, wpath, sizeof wpath / sizeof wpath[0])) return false;
+    return _wstat64(wpath, &st) == 0 && (st.st_mode & _S_IFMT) == _S_IFDIR;
+#else
     struct stat st;
     if (stat(path, &st) != 0) return false;
-#ifdef _WIN32
-    return (st.st_mode & _S_IFMT) == _S_IFDIR;
-#else
     return S_ISDIR(st.st_mode);
 #endif
 }
 
 static bool path_exists(const char *path) {
     if (!path || !path[0]) return false;
+#ifdef _WIN32
+    wchar_t wpath[MCODE_PATH_MAX + 560];
+    struct _stat64 st;
+    if (!git_win32_u8_to_w(path, wpath, sizeof wpath / sizeof wpath[0])) return false;
+    return _wstat64(wpath, &st) == 0;
+#else
     struct stat st;
     return stat(path, &st) == 0;
+#endif
 }
 
 void mcode_git_default_projects_dir(char *out, size_t cap) {
@@ -482,10 +508,9 @@ static const char *git_effective_root(const char *workdir, const char *rel_path,
         char wd_full[MCODE_PATH_MAX + 512], top_full[MCODE_PATH_MAX + 512];
         int wn = snprintf(wd_full, sizeof wd_full, "%s/%s", workdir, rel_path);
         int tn = snprintf(top_full, sizeof top_full, "%s/%s", top_buf, rel_path);
-        struct stat st_w, st_t;
         if (wn > 0 && (size_t)wn < sizeof wd_full &&
             tn > 0 && (size_t)tn < sizeof top_full &&
-            stat(top_full, &st_t) != 0 && stat(wd_full, &st_w) == 0) {
+            !path_exists(top_full) && path_exists(wd_full)) {
             return workdir;
         }
     }
@@ -504,7 +529,11 @@ static bool git_has_head(const char *workdir) {
 static int count_file_lines(const char *workdir, const char *rel_path) {
     char full[MCODE_PATH_MAX + 512];
     snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+#ifdef _WIN32
+    FILE *f = git_fopen_u8(full, L"rb", "rb");
+#else
     FILE *f = fopen(full, "rb");
+#endif
     if (!f) return 0;
     int lines = 0;
     int last = 0;
@@ -647,7 +676,11 @@ bool mcode_git_list_changes(const char *workdir,
 }
 
 static char *read_file_capped(const char *path, size_t max_bytes) {
+#ifdef _WIN32
+    FILE *f = git_fopen_u8(path, L"rb", "rb");
+#else
     FILE *f = fopen(path, "rb");
+#endif
     if (!f) return strdup("");
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
@@ -2878,7 +2911,10 @@ static void remove_file_and_empty_parents(const char *root, const char *rel) {
     while (root_len > 1 && (root[root_len - 1] == '/' || root[root_len - 1] == '\\')) --root_len;
 
 #ifdef _WIN32
-    if (_unlink(full) != 0) (void)remove(full);
+    wchar_t wfull[MCODE_PATH_MAX + 560];
+    if (git_win32_u8_to_w(full, wfull, sizeof wfull / sizeof wfull[0])) {
+        if (_wunlink(wfull) != 0) (void)_wremove(wfull);
+    }
 #else
     (void)unlink(full);
 #endif
@@ -2889,7 +2925,8 @@ static void remove_file_and_empty_parents(const char *root, const char *rel) {
         if (!slash || (size_t)(slash - full) <= root_len) break;
         *slash = '\0';
 #ifdef _WIN32
-        if (_rmdir(full) != 0) break;
+        wchar_t wdir[MCODE_PATH_MAX + 560];
+        if (!git_win32_u8_to_w(full, wdir, sizeof wdir / sizeof wdir[0]) || _wrmdir(wdir) != 0) break;
 #else
         if (rmdir(full) != 0) break;
 #endif
@@ -2918,7 +2955,8 @@ bool mcode_git_capture_tree(const char *workdir, char *out_tree, size_t out_cap)
     const char *argv_rt[] = { "git", "read-tree", "HEAD", NULL };
     (void)mcode_proc_run_capture_env(argv_rt, root, env, true, &rc, NULL, NULL);
 
-    const char *argv_aa[] = { "git", "add", "-A", NULL };
+    /* Disable autocrlf so checkpoints snapshot exact working-tree bytes on Windows. */
+    const char *argv_aa[] = { "git", "-c", "core.autocrlf=false", "add", "-A", NULL };
     const char *argv_wt[] = { "git", "write-tree", NULL };
     char *tree = NULL;
     bool ok = mcode_proc_run_capture_env(argv_aa, root, env, true, &rc, NULL, NULL) && rc == 0 &&
@@ -2997,9 +3035,9 @@ bool mcode_git_restore_tree(const char *workdir, const char *tree_hash,
     }
     free(extras);
 
-    /* Restore all files from the checkpoint tree into the working tree. */
+    /* Restore exact bytes from the checkpoint tree without CRLF rewriting. */
     out = NULL;
-    const char *argv_co[] = { "git", "checkout-index", "-a", "-f", NULL };
+    const char *argv_co[] = { "git", "-c", "core.autocrlf=false", "checkout-index", "-a", "-f", NULL };
     bool ok = mcode_proc_run_capture_env(argv_co, root, env, true, &rc, &out, NULL) && rc == 0;
     (void)remove(tmp_idx);
     if (!ok && err && err_cap) {

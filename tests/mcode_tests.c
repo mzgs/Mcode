@@ -831,8 +831,10 @@ static void test_git_workflows(void) {
     int rc = 0;
     const char *cfg_name[] = { "git", "config", "user.name", "Mcode Test", NULL };
     const char *cfg_mail[] = { "git", "config", "user.email", "test@mcode.local", NULL };
+    const char *cfg_crlf[] = { "git", "config", "core.autocrlf", "false", NULL };
     (void)mcode_proc_run_capture(cfg_name, repo, true, &rc, NULL, NULL);
     (void)mcode_proc_run_capture(cfg_mail, repo, true, &rc, NULL, NULL);
+    (void)mcode_proc_run_capture(cfg_crlf, repo, true, &rc, NULL, NULL);
 
     CHECK(mcode_file_write(repo, ".gitignore", "ignored.log\n", 12, err, sizeof err));
     CHECK(mcode_file_write(repo, "a.txt", "hello\n", 6, err, sizeof err));
@@ -3417,6 +3419,23 @@ static void test_audit_bugfix_regressions(void) {
         mcode_replace_result urres;
         CHECK(mcode_project_replace_text(repo, true, "ut_tok_([0-9]+)", "ut_new_$1", &uopts, &urres, err, sizeof err));
         CHECK(urres.files_changed == 1 && urres.replacements == 1);
+
+        /* Checkpoint capture/restore must preserve LF bytes and keep clean files clean under core.autocrlf=true */
+        {
+            CHECK(mcode_file_delete(repo, "sub/untracked_sr.c", err, sizeof err));
+            CHECK(mcode_git_commit_all(repo, "clean base", err, sizeof err));
+            const char *cfg_ac[] = { "git", "config", "core.autocrlf", "true", NULL };
+            CHECK(run_git_cmd(repo, cfg_ac));
+            char ckpt[64] = "";
+            CHECK(mcode_git_capture_tree(repo, ckpt, sizeof ckpt));
+            CHECK(mcode_file_write(repo, "sub/a.txt", "mutated\n", 8, err, sizeof err));
+            CHECK(mcode_git_restore_tree(repo, ckpt, err, sizeof err));
+            check_file_eq(repo, "sub/a.txt", "v2\n");
+            CHECK(mcode_git_list_changes(repo, &gfiles, &gn, NULL, NULL));
+            CHECK(gn == 0);
+            free(gfiles);
+            gfiles = NULL;
+        }
     }
 
 #ifndef _WIN32
