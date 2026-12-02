@@ -261,6 +261,23 @@ static void check_shortcut_modal_cycle(ui_harness *h, cui_key key, int mods, boo
     CHECK(!*open_flag);
 }
 
+/* Swap the active tab's live PTY for a no_pty session before cui_vterm_feed();
+ * Windows ConPTY emits async ESC[2J on startup/resize that wipes client-fed text. */
+static cui_vterm_session *replace_active_term_headless(ui_harness *h) {
+    int idx = h->mcode.active_term;
+    if (idx < 0 || idx >= h->mcode.term_count) return NULL;
+    cui_vterm_desc vd;
+    memset(&vd, 0, sizeof vd);
+    vd.no_pty = true;
+    vd.scrollback_lines = 200;
+    cui_vterm_session *vt = cui_vterm_create(&vd);
+    if (!vt) return NULL;
+    if (h->mcode.terms[idx].session) cui_vterm_destroy(h->mcode.terms[idx].session);
+    h->mcode.terms[idx].session = vt;
+    step_frame(h);
+    return vt;
+}
+
 static const char *s_fake_clip_text = "";
 static char s_fake_clip_set_buf[MCODE_PATH_MAX] = "";
 static const char *fake_get_clipboard(void *user) { (void)user; return s_fake_clip_text; }
@@ -6062,7 +6079,8 @@ int main(int argc, char **argv) {
         CHECK_STR(h.mcode.terms[0].project_id, pa_id);
         CHECK_STR(h.mcode.terms[0].cwd, pa_path);
         int tab_a1_id = h.mcode.terms[0].id;
-        cui_vterm_session *sess_a1 = mcode_ui_active_terminal(&h.mcode);
+        CHECK(mcode_ui_active_terminal(&h.mcode) != NULL);
+        cui_vterm_session *sess_a1 = replace_active_term_headless(&h);
         CHECK(sess_a1 != NULL);
         if (sess_a1) {
             const char *msg_a = "\r\n$ echo PROJ_A_STATE\r\nPROJ_A_STATE_OK\r\n";
@@ -6101,7 +6119,9 @@ int main(int argc, char **argv) {
         cui_pop_id(h.ui);
         CHECK(visible_b_tab.w > 30.0f && fabsf(visible_b_tab.x - tab_a1_r.x) < 1.0f);
 
-        cui_vterm_session *sess_b1 = mcode_ui_active_terminal(&h.mcode);
+        CHECK(mcode_ui_active_terminal(&h.mcode) != NULL &&
+              mcode_ui_active_terminal(&h.mcode) != sess_a1);
+        cui_vterm_session *sess_b1 = replace_active_term_headless(&h);
         CHECK(sess_b1 != NULL && sess_b1 != sess_a1);
         if (sess_b1) {
             const char *msg_b = "\r\n$ npm test\r\nPROJ_B_STATE_OK\r\n";
