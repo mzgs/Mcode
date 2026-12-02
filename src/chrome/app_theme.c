@@ -1,7 +1,8 @@
 #include "app_theme.h"
 
-#define RGB(hex) CUI_RGB(hex)
-#define RGBA(hex) CUI_RGBA(hex)
+/* Aggregate brace initializers (not compound literals) so MSVC accepts them in static const tables. */
+#define RGB(hex)  { (uint8_t)(((uint32_t)(hex) >> 16) & 0xffu), (uint8_t)(((uint32_t)(hex) >> 8) & 0xffu), (uint8_t)((uint32_t)(hex) & 0xffu), 255u }
+#define RGBA(hex) { (uint8_t)(((uint32_t)(hex) >> 24) & 0xffu), (uint8_t)(((uint32_t)(hex) >> 16) & 0xffu), (uint8_t)(((uint32_t)(hex) >> 8) & 0xffu), (uint8_t)((uint32_t)(hex) & 0xffu) }
 
 static const app_theme_spec k_theme_specs[APP_THEME_COUNT] = {
     [APP_THEME_SYSTEM] = {
@@ -692,7 +693,7 @@ static cui_color rgb_alpha(uint32_t hex, uint8_t a) {
 cui_color app_theme_accent_color(bool is_dark, cui_accent accent) {
     if ((int)accent > CUI_ACCENT_NEUTRAL && (int)accent < CUI_ACCENT_COUNT) {
         const app_accent_spec *a = &k_accent_specs[accent];
-        return RGB(is_dark ? a->d_accent : a->accent);
+        return CUI_RGB(is_dark ? a->d_accent : a->accent);
     }
     return is_dark ? k_theme_specs[APP_THEME_DARK].info : k_theme_specs[APP_THEME_LIGHT].info;
 }
@@ -767,13 +768,13 @@ void app_theme_apply(cui_ctx *ui, app_theme_mode resolved_mode, cui_accent accen
     } else {
         const app_accent_spec *a = &k_accent_specs[accent];
         uint32_t glyph = s->is_dark ? a->d_control_glyph : a->control_glyph;
-        c[CUI_TOKEN_ACCENT]            = RGB(s->is_dark ? a->d_accent : a->accent);
-        c[CUI_TOKEN_ACCENT_STRONG]     = RGB(s->is_dark ? a->d_strong : a->strong);
+        c[CUI_TOKEN_ACCENT]            = CUI_RGB(s->is_dark ? a->d_accent : a->accent);
+        c[CUI_TOKEN_ACCENT_STRONG]     = CUI_RGB(s->is_dark ? a->d_strong : a->strong);
         c[CUI_TOKEN_ACCENT_SUBTLE]     = rgb_alpha(a->accent, s->is_dark ? a->d_subtle_a : a->subtle_a);
-        c[CUI_TOKEN_ACCENT_FOREGROUND] = RGB(s->is_dark ? a->d_fg : a->fg);
-        c[CUI_TOKEN_CONTROL_ON]        = RGB(s->is_dark ? a->d_control_on : a->control_on);
-        c[CUI_TOKEN_CONTROL_GLYPH]     = RGB(glyph);
-        c[CUI_TOKEN_CONTROL_THUMB_ON]  = RGB(glyph);
+        c[CUI_TOKEN_ACCENT_FOREGROUND] = CUI_RGB(s->is_dark ? a->d_fg : a->fg);
+        c[CUI_TOKEN_CONTROL_ON]        = CUI_RGB(s->is_dark ? a->d_control_on : a->control_on);
+        c[CUI_TOKEN_CONTROL_GLYPH]     = CUI_RGB(glyph);
+        c[CUI_TOKEN_CONTROL_THUMB_ON]  = CUI_RGB(glyph);
         c[CUI_TOKEN_FOCUS_RING]        = cui_mix(c[CUI_TOKEN_ACCENT], s->background,
                                                  s->is_dark ? 0.35f : 0.45f);
         for (int i = 0; i < 6; ++i) {

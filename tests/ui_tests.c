@@ -1,5 +1,10 @@
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#if !defined(_WIN32) && !defined(__APPLE__)
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #endif
 
 #include <cui/cui.h>
@@ -3838,8 +3843,12 @@ int main(int argc, char **argv) {
             step_frames(&h, 2);
             cui_push_id(h.ui, "mcode-status");
             bool idle_open = cui_popover_is_open(h.ui, "mcode-attention-pop");
+            /* Clean up if another status-bar item (e.g. a missing-CLI badge) occupies that slot. */
+            cui_popover_close(h.ui, "mcode-usage-pop");
             cui_pop_id(h.ui);
             CHECK(!idle_open);
+            h.chrome.settings_open = false;
+            step_frames(&h, 2);
         }
 
         char attn_cli[MCODE_PATH_MAX];

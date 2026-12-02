@@ -1,5 +1,10 @@
-#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#if !defined(_WIN32) && !defined(__APPLE__)
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #endif
 
 #include "mcode_agent.h"
@@ -1195,7 +1200,11 @@ static void test_default_projects_dir(void) {
     CHECK(strstr(created, ".mcode") != NULL && strstr(created, "projects") != NULL &&
           strstr(created, "starter") != NULL);
     struct stat st;
-    CHECK(stat(created, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR);
+#ifdef _WIN32
+    CHECK(stat(created, &st) == 0 && (st.st_mode & _S_IFMT) == _S_IFDIR);
+#else
+    CHECK(stat(created, &st) == 0 && S_ISDIR(st.st_mode));
+#endif
 
 #ifdef _WIN32
     SetEnvironmentVariableA("USERPROFILE", had_home ? saved_home : NULL);
@@ -3339,6 +3348,10 @@ static void test_audit_bugfix_regressions(void) {
         char repo[MCODE_PATH_MAX], sub[MCODE_PATH_MAX], err[256] = "";
         make_temp_dir(repo, sizeof repo, "git-reg");
         CHECK(mcode_git_init_repo(repo, err, sizeof err));
+        const char *cfg_name[] = { "git", "config", "user.name", "Mcode Test", NULL };
+        const char *cfg_mail[] = { "git", "config", "user.email", "test@mcode.local", NULL };
+        CHECK(run_git_cmd(repo, cfg_name));
+        CHECK(run_git_cmd(repo, cfg_mail));
         CHECK(mcode_dir_create(repo, "sub", err, sizeof err));
         CHECK(mcode_file_write(repo, "sub/a.txt", "v1\n", 3, err, sizeof err));
 
@@ -3395,6 +3408,15 @@ static void test_audit_bugfix_regressions(void) {
         CHECK(gn == 1 && gfiles && !gfiles[0].staged);
         free(gfiles);
         gfiles = NULL;
+
+        /* Untracked files inside a git repo must be found by both project search and replace */
+        CHECK(mcode_file_write(repo, "sub/untracked_sr.c", "int ut_tok_1 = 1;\n", 18, err, sizeof err));
+        mcode_search_hit uhits[8];
+        mcode_search_opts uopts = { .case_sensitive = true, .use_regex = true, .include_glob = "sub/**" };
+        CHECK(mcode_project_search_text_ex(repo, true, "ut_tok_([0-9]+)", &uopts, uhits, 8, err, sizeof err) == 1);
+        mcode_replace_result urres;
+        CHECK(mcode_project_replace_text(repo, true, "ut_tok_([0-9]+)", "ut_new_$1", &uopts, &urres, err, sizeof err));
+        CHECK(urres.files_changed == 1 && urres.replacements == 1);
     }
 
 #ifndef _WIN32

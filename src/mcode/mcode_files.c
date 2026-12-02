@@ -1297,8 +1297,13 @@ static bool run_grep_tool(const char *const *argv, const char *root_path, bool h
         if (c1 && c2 && (!has_col || c3)) {
             *c1 = *c2 = '\0';
             if (has_col) *c3 = '\0';
-            const char *path = p;
+            char *path = p;
             if (path[0] == '.' && (path[1] == '/' || path[1] == '\\')) path += 2;
+#ifdef _WIN32
+            for (char *s = path; *s; ++s) {
+                if (*s == '\\') *s = '/';
+            }
+#endif
             int line = atoi(c1 + 1), col = has_col ? atoi(c2 + 1) : 1;
             const char *snip = has_col ? (c3 + 1) : (c2 + 1);
             while (*snip == ' ' || *snip == '\t') ++snip;
@@ -1368,7 +1373,7 @@ int mcode_project_search_text_ex(const char *root_path, bool is_git_repo,
         const char *argv[16];
         int n = 0;
         argv[n++] = "git"; argv[n++] = "-c"; argv[n++] = "core.quotepath=false";
-        argv[n++] = "grep"; argv[n++] = "-n"; argv[n++] = "-I";
+        argv[n++] = "grep"; argv[n++] = "--untracked"; argv[n++] = "-n"; argv[n++] = "-I";
         argv[n++] = use_regex ? "-E" : "-F";
         argv[n++] = "--max-count"; argv[n++] = "12";
         if (!case_sensitive) argv[n++] = "-i";
@@ -1455,11 +1460,16 @@ static bool collect_candidate_files_from_cmd(const char *const *argv, const char
         eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
         while (len > 0 && p[len - 1] == '\r') --len;
-        const char *path = p;
+        char *path = p;
         if (len >= 2 && path[0] == '.' && (path[1] == '/' || path[1] == '\\')) {
             path += 2;
             len -= 2;
         }
+#ifdef _WIN32
+        for (size_t i = 0; i < len; ++i) {
+            if (path[i] == '\\') path[i] = '/';
+        }
+#endif
         if (len > 0 && !push_rel_path(&list, &count, &cap, max_files, path, len)) break;
         if (!eol) break;
     }
@@ -1545,7 +1555,7 @@ bool mcode_project_replace_text(const char *root_path, bool is_git_repo,
         const char *argv[16];
         int n = 0;
         argv[n++] = "git"; argv[n++] = "-c"; argv[n++] = "core.quotepath=false";
-        argv[n++] = "grep"; argv[n++] = "-l"; argv[n++] = "-I";
+        argv[n++] = "grep"; argv[n++] = "--untracked"; argv[n++] = "-l"; argv[n++] = "-I";
         argv[n++] = use_regex ? "-E" : "-F";
         if (!case_sensitive) argv[n++] = "-i";
         argv[n++] = "-e"; argv[n++] = query; argv[n] = NULL;

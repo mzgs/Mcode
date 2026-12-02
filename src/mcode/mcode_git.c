@@ -117,7 +117,11 @@ static bool path_is_dir(const char *path) {
     if (!path || !path[0]) return false;
     struct stat st;
     if (stat(path, &st) != 0) return false;
-    return (st.st_mode & S_IFMT) == S_IFDIR;
+#ifdef _WIN32
+    return (st.st_mode & _S_IFMT) == _S_IFDIR;
+#else
+    return S_ISDIR(st.st_mode);
+#endif
 }
 
 static bool path_exists(const char *path) {
