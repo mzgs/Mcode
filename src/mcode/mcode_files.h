@@ -18,6 +18,7 @@ typedef struct {
     bool children_loaded;
     bool git_ignored;
     bool has_changed_descendant;
+    bool selected;
     char git_status; /* 0, 'M', 'A', 'D', 'R', 'U' */
 } mcode_fs_node;
 
@@ -38,6 +39,9 @@ typedef struct {
     /* Cached latest git diff files snapshot for re-applying status when lazy-expanding folders. */
     mcode_diff_file *git_files;
     int git_file_count;
+
+    /* Relative path of the anchor item for Shift+click range selection. */
+    char anchor_path[512];
 } mcode_file_tree;
 
 void mcode_file_tree_init(mcode_file_tree *tree);
@@ -54,6 +58,14 @@ bool mcode_file_tree_toggle(mcode_file_tree *tree, int node_idx);
 
 /* Collapse all expanded directories in the tree. */
 void mcode_file_tree_collapse_all(mcode_file_tree *tree);
+
+/* Multi-select helpers (operate on visible nodes in display order). */
+int mcode_file_tree_selected_count(const mcode_file_tree *tree);
+void mcode_file_tree_clear_selection(mcode_file_tree *tree);
+void mcode_file_tree_select_only(mcode_file_tree *tree, int node_idx);
+void mcode_file_tree_toggle_select(mcode_file_tree *tree, int node_idx);
+void mcode_file_tree_select_range(mcode_file_tree *tree, int node_idx, bool additive);
+void mcode_file_tree_select_all_visible(mcode_file_tree *tree);
 
 /* Validate that `rel` is a safe relative path inside a workspace (rejects absolute, drive, `.`, `..`). */
 bool mcode_rel_path_is_safe(const char *rel);

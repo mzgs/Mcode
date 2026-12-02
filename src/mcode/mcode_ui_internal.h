@@ -77,11 +77,14 @@ void mcode_ui_export_thread_markdown(mcode_app *app, cui_ctx *ui, const mcode_th
 
 /* Multi-tab terminal helpers */
 cui_vterm_session *mcode_ui_active_terminal(mcode_app *app);
+bool mcode_ui_term_tab_matches(const mcode_term_tab *tab, const char *project_id, const char *cwd);
+bool mcode_ui_can_add_terminal_tab(const mcode_app *app, const char *project_id, const char *cwd);
 bool mcode_ui_add_terminal_tab(mcode_app *app, const char *cwd, const char *project_id);
 bool mcode_ui_add_terminal_tab_cmd(mcode_app *app, const char *cwd, const char *project_id,
                                    const char *label_override,
                                    const char *exe, const char *const *argv);
 void mcode_ui_close_terminal_tab(mcode_app *app, int idx);
+void mcode_ui_close_project_terminals(mcode_app *app, const char *project_id);
 bool mcode_ui_poll_terminals(mcode_app *app, bool *out_any_visible_running);
 void mcode_ui_destroy_all_terminals(mcode_app *app);
 
@@ -145,6 +148,8 @@ void mcode_ui_stop_thread(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id);
 
 bool mcode_ui_ensure_terminal(mcode_app *app, const char *cwd);
+bool mcode_ui_ensure_terminal_for(mcode_app *app, const char *project_id, const char *cwd,
+                                  bool focus_if_switched);
 bool mcode_ui_terminal_is_focused(const mcode_app *app, cui_ctx *ui);
 void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, const char *cwd);
 

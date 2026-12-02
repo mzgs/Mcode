@@ -83,6 +83,7 @@ void mcode_file_tree_clear(mcode_file_tree *tree) {
 
     tree->root_path[0] = '\0';
     tree->is_git_repo = false;
+    tree->anchor_path[0] = '\0';
 }
 
 void mcode_file_tree_free(mcode_file_tree *tree) {
@@ -388,6 +389,46 @@ static int compare_path_depth(const void *va, const void *vb) {
     return strcmp(a, b);
 }
 
+static bool node_is_visible(const mcode_file_tree *tree, int idx) {
+    if (!tree || idx < 0 || idx >= tree->count) return false;
+    int p = tree->nodes[idx].parent_idx;
+    while (p >= 0 && p < tree->count) {
+        if (!tree->nodes[p].expanded) return false;
+        p = tree->nodes[p].parent_idx;
+    }
+    return true;
+}
+
+static void collect_visible_rec(const mcode_file_tree *tree, int first_idx, int depth,
+                                int *out, int *count, int cap) {
+    if (!tree || depth > 48) return;
+    for (int idx = first_idx; idx >= 0 && idx < tree->count; idx = tree->nodes[idx].next_sibling) {
+        if (*count < cap) out[(*count)++] = idx;
+        if (tree->nodes[idx].is_dir && tree->nodes[idx].expanded &&
+            tree->nodes[idx].first_child >= 0) {
+            collect_visible_rec(tree, tree->nodes[idx].first_child, depth + 1, out, count, cap);
+        }
+    }
+}
+
+static void clear_descendant_selection(mcode_file_tree *tree, int dir_idx) {
+    if (!tree || dir_idx < 0 || dir_idx >= tree->count) return;
+    const char *prefix = tree->nodes[dir_idx].rel_path;
+    size_t plen = strlen(prefix);
+    for (int i = 0; i < tree->count; ++i) {
+        if (i == dir_idx || !tree->nodes[i].selected) continue;
+        if (strncmp(tree->nodes[i].rel_path, prefix, plen) == 0 &&
+            tree->nodes[i].rel_path[plen] == '/') {
+            tree->nodes[i].selected = false;
+        }
+    }
+    if (tree->anchor_path[0] &&
+        strncmp(tree->anchor_path, prefix, plen) == 0 &&
+        tree->anchor_path[plen] == '/') {
+        tree->anchor_path[0] = '\0';
+    }
+}
+
 void mcode_file_tree_refresh(mcode_file_tree *tree, const char *root_path, bool is_git_repo,
                              const mcode_diff_file *git_files, int git_file_count) {
     if (!tree) return;
@@ -406,20 +447,27 @@ void mcode_file_tree_refresh(mcode_file_tree *tree, const char *root_path, bool 
     bool same_root = (strcmp(tree->root_path, norm_root) == 0);
     char **saved_expanded = NULL;
     int saved_count = 0;
+    char **saved_selected = NULL;
+    int saved_sel_count = 0;
+    char saved_anchor[512] = "";
 
     if (same_root && tree->count > 0) {
+        snprintf(saved_anchor, sizeof saved_anchor, "%s", tree->anchor_path);
         saved_expanded = malloc((size_t)tree->count * sizeof *saved_expanded);
-        if (saved_expanded) {
-            for (int i = 0; i < tree->count; ++i) {
-                if (tree->nodes[i].is_dir && tree->nodes[i].expanded) {
-                    char *dup = strdup(tree->nodes[i].rel_path);
-                    if (dup) saved_expanded[saved_count++] = dup;
-                }
+        saved_selected = malloc((size_t)tree->count * sizeof *saved_selected);
+        for (int i = 0; i < tree->count; ++i) {
+            if (saved_expanded && tree->nodes[i].is_dir && tree->nodes[i].expanded) {
+                char *dup = strdup(tree->nodes[i].rel_path);
+                if (dup) saved_expanded[saved_count++] = dup;
             }
-            if (saved_count > 1) {
-                qsort(saved_expanded, (size_t)saved_count, sizeof saved_expanded[0],
-                      compare_path_depth);
+            if (saved_selected && tree->nodes[i].selected) {
+                char *dup = strdup(tree->nodes[i].rel_path);
+                if (dup) saved_selected[saved_sel_count++] = dup;
             }
+        }
+        if (saved_expanded && saved_count > 1) {
+            qsort(saved_expanded, (size_t)saved_count, sizeof saved_expanded[0],
+                  compare_path_depth);
         }
     }
 
@@ -449,6 +497,22 @@ void mcode_file_tree_refresh(mcode_file_tree *tree, const char *root_path, bool 
         }
         free(saved_expanded);
     }
+    if (saved_selected) {
+        for (int i = 0; i < saved_sel_count; ++i) {
+            int idx = find_node_by_rel_path(tree, saved_selected[i]);
+            if (idx >= 0 && node_is_visible(tree, idx)) {
+                tree->nodes[idx].selected = true;
+            }
+            free(saved_selected[i]);
+        }
+        free(saved_selected);
+    }
+    if (saved_anchor[0]) {
+        int aidx = find_node_by_rel_path(tree, saved_anchor);
+        if (aidx >= 0 && node_is_visible(tree, aidx)) {
+            snprintf(tree->anchor_path, sizeof tree->anchor_path, "%s", saved_anchor);
+        }
+    }
     apply_git_status_to_nodes(tree);
 }
 
@@ -458,6 +522,8 @@ bool mcode_file_tree_toggle(mcode_file_tree *tree, int node_idx) {
     tree->nodes[node_idx].expanded = !tree->nodes[node_idx].expanded;
     if (tree->nodes[node_idx].expanded && !tree->nodes[node_idx].children_loaded) {
         load_directory_children(tree, node_idx, true);
+    } else if (!tree->nodes[node_idx].expanded) {
+        clear_descendant_selection(tree, node_idx);
     }
     return tree->nodes[node_idx].expanded;
 }
@@ -466,7 +532,94 @@ void mcode_file_tree_collapse_all(mcode_file_tree *tree) {
     if (!tree) return;
     for (int i = 0; i < tree->count; ++i) {
         tree->nodes[i].expanded = false;
+        if (tree->nodes[i].depth > 0) tree->nodes[i].selected = false;
     }
+    if (strchr(tree->anchor_path, '/')) tree->anchor_path[0] = '\0';
+}
+
+int mcode_file_tree_selected_count(const mcode_file_tree *tree) {
+    if (!tree) return 0;
+    int n = 0;
+    for (int i = 0; i < tree->count; ++i) {
+        if (tree->nodes[i].selected) ++n;
+    }
+    return n;
+}
+
+void mcode_file_tree_clear_selection(mcode_file_tree *tree) {
+    if (!tree) return;
+    for (int i = 0; i < tree->count; ++i) {
+        tree->nodes[i].selected = false;
+    }
+    tree->anchor_path[0] = '\0';
+}
+
+void mcode_file_tree_select_only(mcode_file_tree *tree, int node_idx) {
+    if (!tree || node_idx < 0 || node_idx >= tree->count) return;
+    for (int i = 0; i < tree->count; ++i) {
+        tree->nodes[i].selected = (i == node_idx);
+    }
+    snprintf(tree->anchor_path, sizeof tree->anchor_path, "%s", tree->nodes[node_idx].rel_path);
+}
+
+void mcode_file_tree_toggle_select(mcode_file_tree *tree, int node_idx) {
+    if (!tree || node_idx < 0 || node_idx >= tree->count) return;
+    tree->nodes[node_idx].selected = !tree->nodes[node_idx].selected;
+    snprintf(tree->anchor_path, sizeof tree->anchor_path, "%s", tree->nodes[node_idx].rel_path);
+}
+
+void mcode_file_tree_select_range(mcode_file_tree *tree, int node_idx, bool additive) {
+    if (!tree || node_idx < 0 || node_idx >= tree->count) return;
+    if (tree->count <= 0) return;
+
+    int *vis = malloc((size_t)tree->count * sizeof *vis);
+    if (!vis) return;
+    int vis_count = 0;
+    collect_visible_rec(tree, tree->first_root, 0, vis, &vis_count, tree->count);
+
+    int target_vis = -1;
+    int anchor_vis = -1;
+    for (int i = 0; i < vis_count; ++i) {
+        if (vis[i] == node_idx) target_vis = i;
+        if (tree->anchor_path[0] &&
+            strcmp(tree->nodes[vis[i]].rel_path, tree->anchor_path) == 0) {
+            anchor_vis = i;
+        }
+    }
+
+    if (target_vis < 0) {
+        free(vis);
+        return;
+    }
+    if (anchor_vis < 0) {
+        free(vis);
+        if (additive) mcode_file_tree_toggle_select(tree, node_idx);
+        else mcode_file_tree_select_only(tree, node_idx);
+        return;
+    }
+
+    if (!additive) {
+        for (int i = 0; i < tree->count; ++i) tree->nodes[i].selected = false;
+    }
+    int lo = anchor_vis < target_vis ? anchor_vis : target_vis;
+    int hi = anchor_vis > target_vis ? anchor_vis : target_vis;
+    for (int i = lo; i <= hi; ++i) {
+        tree->nodes[vis[i]].selected = true;
+    }
+    free(vis);
+}
+
+void mcode_file_tree_select_all_visible(mcode_file_tree *tree) {
+    if (!tree || tree->count <= 0) return;
+    for (int i = 0; i < tree->count; ++i) tree->nodes[i].selected = false;
+    int *vis = malloc((size_t)tree->count * sizeof *vis);
+    if (!vis) return;
+    int vis_count = 0;
+    collect_visible_rec(tree, tree->first_root, 0, vis, &vis_count, tree->count);
+    for (int i = 0; i < vis_count; ++i) {
+        tree->nodes[vis[i]].selected = true;
+    }
+    free(vis);
 }
 
 bool mcode_rel_path_is_safe(const char *rel) {

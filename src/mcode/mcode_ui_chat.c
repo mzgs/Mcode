@@ -3293,22 +3293,11 @@ static const char *thread_project_display_name(mcode_app *app, const mcode_threa
 }
 
 static void draw_composer_options_strip(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
-    bool show_missing = !app->cli_status.available[thread->agent];
-    bool show_session = (thread->session_id[0] != '\0');
-    if (!show_missing && !show_session) return;
+    if (app->cli_status.available[thread->agent]) return;
 
     cui_row(ui, .width = CUI_FILL, .gap = 10, .align = CUI_ALIGN_CENTER, .wrap = true) {
-        if (show_missing) {
-            cui_badge(ui, "CLI not found", .icon = CUI_ICON_TRIANGLE_ALERT,
-                      .tone = CUI_TONE_DANGER, .size = CUI_SIZE_SM);
-        }
-        if (show_session) {
-            char sshort[36];
-            snprintf(sshort, sizeof sshort,
-                     thread->session_fork_pending ? "Fork of %.8s" : "Session %.8s",
-                     thread->session_id);
-            cui_muted(ui, sshort);
-        }
+        cui_badge(ui, "CLI not found", .icon = CUI_ICON_TRIANGLE_ALERT,
+                  .tone = CUI_TONE_DANGER, .size = CUI_SIZE_SM);
     }
 }
 

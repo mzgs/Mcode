@@ -18,7 +18,8 @@ enum {
     MCODE_NAV_HISTORY_MAX = 64,
     MCODE_IMAGE_CACHE_MAX = 40,
     MCODE_MAX_INSPECTOR_TABS = 12,
-    MCODE_MAX_TERM_TABS = 8,
+    MCODE_MAX_PROJECT_TERM_TABS = 8,
+    MCODE_MAX_TERM_TABS = 64,
     MCODE_MAX_GIT_BRANCHES = 64,
     MCODE_MAX_GIT_STASHES = 32,
     MCODE_MAX_GIT_COMMITS = 40,
@@ -125,13 +126,13 @@ typedef struct {
     char label[64];
     char project_id[MCODE_ID_MAX];
     bool is_custom_cmd;
+    uint64_t last_active_seq;
 } mcode_term_tab;
 
 typedef enum {
     MCODE_FS_MODAL_NEW_FILE = 0,
     MCODE_FS_MODAL_NEW_FOLDER,
     MCODE_FS_MODAL_RENAME,
-    MCODE_FS_MODAL_DELETE,
 } mcode_fs_modal_kind;
 
 typedef enum {
@@ -379,6 +380,7 @@ typedef struct {
 
     /* Right sidebar (Source Control + Project Files Tree) & Center Multi-Tab Inspector */
     mcode_file_tree file_tree;
+    int file_tree_click_mods;
     char git_workdir[MCODE_PATH_MAX];
     mcode_diff_file *git_files;
     int git_file_count;
@@ -445,6 +447,7 @@ typedef struct {
     int term_count;
     int active_term;
     int term_next_num;
+    uint64_t term_active_seq;
     bool composer_want_focus;
     bool term_want_focus;
     bool term_search_open;

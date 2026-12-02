@@ -808,6 +808,90 @@ static void test_files_crud_and_search(void) {
 
     /* Delete */
     CHECK(mcode_file_delete(dir, "sub", err, sizeof err));
+
+    /* File tree multi-select, range selection, refresh preservation, and collapse cleanup */
+    {
+        CHECK(mcode_file_create(dir, "a.txt", err, sizeof err));
+        CHECK(mcode_file_create(dir, "b.txt", err, sizeof err));
+        CHECK(mcode_file_create(dir, "c.txt", err, sizeof err));
+        CHECK(mcode_file_create(dir, "d.txt", err, sizeof err));
+        CHECK(mcode_file_create(dir, "folder/child.txt", err, sizeof err));
+
+        mcode_file_tree ft;
+        mcode_file_tree_init(&ft);
+        mcode_file_tree_refresh(&ft, dir, false, NULL, 0);
+        CHECK(ft.count == 5); /* folder, a.txt, b.txt, c.txt, d.txt */
+
+        int idx_folder = -1, idx_a = -1, idx_b = -1, idx_c = -1, idx_d = -1;
+        for (int i = 0; i < ft.count; ++i) {
+            if (strcmp(ft.nodes[i].rel_path, "folder") == 0) idx_folder = i;
+            else if (strcmp(ft.nodes[i].rel_path, "a.txt") == 0) idx_a = i;
+            else if (strcmp(ft.nodes[i].rel_path, "b.txt") == 0) idx_b = i;
+            else if (strcmp(ft.nodes[i].rel_path, "c.txt") == 0) idx_c = i;
+            else if (strcmp(ft.nodes[i].rel_path, "d.txt") == 0) idx_d = i;
+        }
+        CHECK(idx_folder >= 0 && idx_a >= 0 && idx_b >= 0 && idx_c >= 0 && idx_d >= 0);
+
+        /* Single select + toggle select */
+        mcode_file_tree_select_only(&ft, idx_a);
+        CHECK(mcode_file_tree_selected_count(&ft) == 1 && ft.nodes[idx_a].selected);
+        CHECK_STR(ft.anchor_path, "a.txt");
+
+        mcode_file_tree_toggle_select(&ft, idx_c);
+        CHECK(mcode_file_tree_selected_count(&ft) == 2 && ft.nodes[idx_a].selected && ft.nodes[idx_c].selected);
+        mcode_file_tree_toggle_select(&ft, idx_a);
+        CHECK(mcode_file_tree_selected_count(&ft) == 1 && !ft.nodes[idx_a].selected && ft.nodes[idx_c].selected);
+
+        /* Shift range select preserves anchor */
+        mcode_file_tree_select_only(&ft, idx_a);
+        mcode_file_tree_select_range(&ft, idx_c, false);
+        CHECK(mcode_file_tree_selected_count(&ft) == 3 &&
+              ft.nodes[idx_a].selected && ft.nodes[idx_b].selected && ft.nodes[idx_c].selected &&
+              !ft.nodes[idx_d].selected);
+        CHECK_STR(ft.anchor_path, "a.txt");
+        mcode_file_tree_select_range(&ft, idx_d, false);
+        CHECK(mcode_file_tree_selected_count(&ft) == 4 && ft.nodes[idx_d].selected);
+
+        /* Additive range select keeps prior non-contiguous selection */
+        mcode_file_tree_select_only(&ft, idx_folder);
+        mcode_file_tree_toggle_select(&ft, idx_b);
+        mcode_file_tree_select_range(&ft, idx_d, true);
+        CHECK(mcode_file_tree_selected_count(&ft) == 4 &&
+              ft.nodes[idx_folder].selected && !ft.nodes[idx_a].selected &&
+              ft.nodes[idx_b].selected && ft.nodes[idx_c].selected && ft.nodes[idx_d].selected);
+
+        /* Expand folder, select child, refresh preserves selection, collapse clears hidden selection */
+        CHECK(mcode_file_tree_toggle(&ft, idx_folder));
+        int idx_child = -1;
+        for (int i = 0; i < ft.count; ++i) {
+            if (strcmp(ft.nodes[i].rel_path, "folder/child.txt") == 0) idx_child = i;
+        }
+        CHECK(idx_child >= 0);
+        mcode_file_tree_select_only(&ft, idx_child);
+        mcode_file_tree_refresh(&ft, dir, false, NULL, 0);
+        CHECK(mcode_file_tree_selected_count(&ft) == 1);
+        CHECK_STR(ft.anchor_path, "folder/child.txt");
+
+        idx_folder = -1;
+        for (int i = 0; i < ft.count; ++i) {
+            if (strcmp(ft.nodes[i].rel_path, "folder") == 0) idx_folder = i;
+        }
+        CHECK(idx_folder >= 0 && !mcode_file_tree_toggle(&ft, idx_folder));
+        CHECK(mcode_file_tree_selected_count(&ft) == 0 && ft.anchor_path[0] == '\0');
+
+        /* Select all visible skips collapsed hidden children */
+        mcode_file_tree_select_all_visible(&ft);
+        CHECK(mcode_file_tree_selected_count(&ft) == 5);
+        mcode_file_tree_clear_selection(&ft);
+        CHECK(mcode_file_tree_selected_count(&ft) == 0);
+
+        mcode_file_tree_free(&ft);
+        CHECK(mcode_file_delete(dir, "a.txt", err, sizeof err));
+        CHECK(mcode_file_delete(dir, "b.txt", err, sizeof err));
+        CHECK(mcode_file_delete(dir, "c.txt", err, sizeof err));
+        CHECK(mcode_file_delete(dir, "d.txt", err, sizeof err));
+        CHECK(mcode_file_delete(dir, "folder", err, sizeof err));
+    }
 }
 
 static void check_file_eq(const char *root, const char *rel, const char *want) {

@@ -1328,10 +1328,115 @@ static void draw_source_control_lists(mcode_app *app, cui_ctx *ui,
     }
 }
 
+static void close_tabs_for_deleted_path(mcode_app *app, const char *workdir, const char *target) {
+    if (!app || !workdir || !target || !target[0]) return;
+    size_t tlen = strlen(target);
+    while (tlen > 0 && target[tlen - 1] == '/') --tlen;
+    for (int t = app->tab_count - 1; t >= 0; --t) {
+        if (app->tabs[t].kind != MCODE_TAB_FILE ||
+            strcmp(app->tabs[t].workdir, workdir) != 0) {
+            continue;
+        }
+        if (strcmp(app->tabs[t].rel_path, target) == 0 ||
+            (tlen > 0 &&
+             strncmp(app->tabs[t].rel_path, target, tlen) == 0 &&
+             app->tabs[t].rel_path[tlen] == '/')) {
+            mcode_ui_close_inspector_tab(app, t);
+        }
+    }
+}
+
+static void delete_file_tree_paths(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                   char (*paths)[512], int count) {
+    if (!app || !workdir || !workdir[0] || !paths || count <= 0) return;
+
+    int deleted = 0;
+    int failed = 0;
+    char first_err[256] = "";
+    char last_deleted[512] = "";
+
+    for (int i = 0; i < count; ++i) {
+        const char *p = paths[i];
+        if (!p[0]) continue;
+        /* Skip descendants when an ancestor directory is already in this delete batch. */
+        bool covered = false;
+        for (int j = 0; j < count; ++j) {
+            if (i == j || !paths[j][0]) continue;
+            size_t alen = strlen(paths[j]);
+            while (alen > 0 && paths[j][alen - 1] == '/') --alen;
+            if (alen > 0 && strncmp(p, paths[j], alen) == 0 && p[alen] == '/') {
+                covered = true;
+                break;
+            }
+        }
+        if (covered) continue;
+
+        char err[256] = "";
+        if (mcode_file_delete(workdir, p, err, sizeof err)) {
+            close_tabs_for_deleted_path(app, workdir, p);
+            snprintf(last_deleted, sizeof last_deleted, "%s", p);
+            ++deleted;
+        } else {
+            if (!first_err[0]) {
+                snprintf(first_err, sizeof first_err, "%s", err[0] ? err : "Delete failed.");
+            }
+            ++failed;
+        }
+    }
+
+    mcode_file_tree_clear_selection(&app->file_tree);
+    if (deleted > 0) {
+        mcode_ui_refresh_workspace_git(app);
+    }
+
+    if (ui && app->chrome) {
+        char msg[320];
+        if (failed == 0 && deleted == 1) {
+            const char *base = strrchr(last_deleted, '/');
+            snprintf(msg, sizeof msg, "Deleted %s.", base ? base + 1 : last_deleted);
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+        } else if (failed == 0 && deleted > 1) {
+            snprintf(msg, sizeof msg, "Deleted %d items.", deleted);
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+        } else if (failed > 0 && deleted == 0) {
+            app_chrome_notify(app->chrome, ui, first_err[0] ? first_err : "Delete failed.",
+                              CUI_TONE_DANGER);
+        } else if (failed > 0 && deleted > 0) {
+            snprintf(msg, sizeof msg, "Deleted %d; %d failed: %s",
+                     deleted, failed, first_err[0] ? first_err : "Delete failed.");
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_WARNING);
+        }
+    }
+}
+
+static void delete_selected_file_tree_items(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                            const char *fallback_rel) {
+    if (!app || !workdir || !workdir[0]) return;
+    int sel_count = mcode_file_tree_selected_count(&app->file_tree);
+    if (sel_count > 0 && app->file_tree.count > 0) {
+        char (*paths)[512] = malloc((size_t)sel_count * sizeof *paths);
+        if (!paths) return;
+        int n = 0;
+        for (int i = 0; i < app->file_tree.count && n < sel_count; ++i) {
+            if (app->file_tree.nodes[i].selected) {
+                snprintf(paths[n], sizeof paths[n], "%s", app->file_tree.nodes[i].rel_path);
+                ++n;
+            }
+        }
+        delete_file_tree_paths(app, ui, workdir, paths, n);
+        free(paths);
+    } else if (fallback_rel && fallback_rel[0]) {
+        char one[1][512];
+        snprintf(one[0], sizeof one[0], "%s", fallback_rel);
+        delete_file_tree_paths(app, ui, workdir, one, 1);
+    }
+}
+
 static void draw_files_header(mcode_app *app, cui_ctx *ui, const char *project_name,
                               const char *workdir) {
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
+    int sel_count = mcode_file_tree_selected_count(&app->file_tree);
 
     cui_vec2 mp = cui_mouse_pos(ui);
     cui_id hid = cui_make_id(ui, "exp-proj-hdr");
@@ -1367,6 +1472,11 @@ static void draw_files_header(mcode_app *app, cui_ctx *ui, const char *project_n
         cui_text(ui, (project_name && project_name[0]) ? project_name : "Files",
                  .font = CUI_FONT_MEDIUM, .size = 13.0f,
                  .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL, .nowrap = true);
+        if (sel_count > 1 && !any_hov) {
+            char sel_lbl[32];
+            snprintf(sel_lbl, sizeof sel_lbl, "%d selected", sel_count);
+            cui_text(ui, sel_lbl, .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+        }
         cui_card_end(ui);
 
         if (cui_last_hovered(ui) && cui_mouse_clicked(ui, CUI_MOUSE_RIGHT)) {
@@ -1417,7 +1527,8 @@ static int find_diff_index_for_path(const mcode_app *app, const char *rel_path) 
 }
 
 static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
-                                 const char *workdir, int first_idx, int depth) {
+                                 const char *workdir, int first_idx, int depth,
+                                 bool *tree_focused) {
     if (!app || depth > 48) return;
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
@@ -1425,23 +1536,22 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
     for (int idx = first_idx; idx >= 0 && idx < app->file_tree.count; ) {
         mcode_fs_node node = app->file_tree.nodes[idx];
         int next_sib = node.next_sibling;
-
-        bool selected = false;
-        if (!node.is_dir && app->active_tab >= 0 && app->active_tab < app->tab_count) {
-            const mcode_inspector_tab *at = &app->tabs[app->active_tab];
-            selected = (at->kind == MCODE_TAB_FILE &&
-                        strcmp(at->rel_path, node.rel_path) == 0);
-        }
+        bool selected = node.selected;
 
         cui_push_id(ui, node.rel_path);
         cui_id row_id = cui_make_id(ui, "fs-row");
         bool hov = rect_contains(cui_get_rect(ui, row_id), cui_mouse_pos(ui));
 
+        if (hov && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
+            app->file_tree_click_mods = cui_key_mods(ui);
+        }
+
         cui_color sel_tint = app_theme_has_accent(ui)
             ? cui_color_of(ui, CUI_COLOR_ACCENT)
             : cui_color_of(ui, CUI_COLOR_INFO);
         cui_color row_bg = selected
-            ? cui_mix(mcode_ui_chrome_bg(ui), sel_tint, dark ? 0.20f : 0.14f)
+            ? cui_mix(mcode_ui_chrome_bg(ui), sel_tint,
+                      hov ? (dark ? 0.27f : 0.19f) : (dark ? 0.21f : 0.14f))
             : (hov ? right_hover_bg(ui, dark ? 0.065f : 0.045f)
                    : CUI_RGBA(0x00000001u));
 
@@ -1458,6 +1568,9 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
             .radius = 5.0f,
             .bg = row_bg,
         });
+        if (tree_focused && cui_is_focused(ui, row_id)) {
+            *tree_focused = true;
+        }
 
         if (node.depth > 0) {
             cui_color guide = cui_alpha(fg, dark ? 0.08f : 0.07f);
@@ -1522,16 +1635,30 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
             cui_tooltip(ui, node.rel_path);
         }
         if (rclick) {
+            if (!app->file_tree.nodes[idx].selected) {
+                mcode_file_tree_select_only(&app->file_tree, idx);
+            }
             open_file_context_menu(app, ui, MCODE_FILE_CTX_TREE,
                                    idx, node.is_dir, node.expanded, false, false,
                                    false, false, workdir, node.rel_path);
         }
 
         if (clicked && !app->file_ctx_open && !app->file_ctx_swallow_left) {
-            if (node.is_dir) {
-                mcode_file_tree_toggle(&app->file_tree, idx);
+            int mods = cui_key_mods(ui) | app->file_tree_click_mods;
+            app->file_tree_click_mods = 0;
+            bool mod_toggle = (mods & CUI_MOD_PRIMARY) != 0;
+            bool mod_range = (mods & CUI_MOD_SHIFT) != 0;
+            if (mod_range) {
+                mcode_file_tree_select_range(&app->file_tree, idx, mod_toggle);
+            } else if (mod_toggle) {
+                mcode_file_tree_toggle_select(&app->file_tree, idx);
             } else {
-                mcode_ui_open_file_preview(app, ui, workdir, node.rel_path);
+                mcode_file_tree_select_only(&app->file_tree, idx);
+                if (node.is_dir) {
+                    mcode_file_tree_toggle(&app->file_tree, idx);
+                } else {
+                    mcode_ui_open_file_preview(app, ui, workdir, node.rel_path);
+                }
             }
         }
 
@@ -1542,7 +1669,8 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
             app->file_tree.nodes[idx].expanded &&
             app->file_tree.nodes[idx].first_child >= 0) {
             draw_file_tree_nodes(app, ui, workdir,
-                                 app->file_tree.nodes[idx].first_child, depth + 1);
+                                 app->file_tree.nodes[idx].first_child, depth + 1,
+                                 tree_focused);
         }
 
         idx = next_sib;
@@ -1551,6 +1679,9 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
 
 static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdir) {
     cui_color bg = right_sidebar_bg(ui);
+    if (!cui_mouse_down(ui, CUI_MOUSE_LEFT) && !cui_mouse_released(ui, CUI_MOUSE_LEFT)) {
+        app->file_tree_click_mods = 0;
+    }
     if (app->file_tree.first_root < 0) {
         cui_column(ui, .width = CUI_FILL, .pad_x = 16, .pad_y = 10) {
             cui_text(ui, "Empty folder", .size = 13.0f, .color = CUI_COLOR_TEXT_MUTED);
@@ -1558,11 +1689,46 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
         return;
     }
 
-    cui_scroll(ui, .id = "exp-files-scroll", .width = CUI_FILL, .height = CUI_FILL,
-               .gap = 0, .fade_edges = true, .fade_color = bg) {
-        cui_column(ui, .width = CUI_FILL, .pad_left = 4, .pad_right = 10,
-                   .pad_top = 2, .pad_bottom = 10, .gap = 1) {
-            draw_file_tree_nodes(app, ui, workdir, app->file_tree.first_root, 0);
+    bool tree_focused = false;
+    bool empty_clicked = false;
+    cui_box(ui, .dir = CUI_STACK, .width = CUI_FILL, .height = CUI_FILL) {
+        /* Hit-tested backdrop behind the scroll area: rows, scrollbar, and overlays sit above it. */
+        cui_canvas_state empty_bg = cui_canvas_ex(ui, "exp-files-empty", CUI_FILL, CUI_FILL,
+                                                  NULL, NULL, 0, NULL);
+        if (empty_bg.hovered && !empty_bg.covered && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
+            empty_clicked = true;
+        }
+        cui_scroll(ui, .id = "exp-files-scroll", .width = CUI_FILL, .height = CUI_FILL,
+                   .gap = 0, .fade_edges = true, .fade_color = bg) {
+            cui_column(ui, .width = CUI_FILL, .pad_left = 4, .pad_right = 10,
+                       .pad_top = 2, .pad_bottom = 28, .gap = 1) {
+                draw_file_tree_nodes(app, ui, workdir, app->file_tree.first_root, 0,
+                                     &tree_focused);
+            }
+        }
+    }
+
+    if (empty_clicked && !app->file_ctx_open && !app->file_ctx_swallow_left &&
+        !mcode_ui_any_modal_open(app) &&
+        !(cui_key_mods(ui) & (CUI_MOD_PRIMARY | CUI_MOD_SHIFT))) {
+        mcode_file_tree_clear_selection(&app->file_tree);
+    }
+
+    if (tree_focused && !mcode_ui_any_modal_open(app) && !app->file_ctx_open &&
+        !cui_wants_keyboard(ui)) {
+        int cur_sel = mcode_file_tree_selected_count(&app->file_tree);
+        if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_A)) {
+            mcode_file_tree_select_all_visible(&app->file_tree);
+            cui_key_consume(ui, CUI_KEY_A);
+        } else if (cur_sel > 0 && cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
+            mcode_file_tree_clear_selection(&app->file_tree);
+            cui_key_consume(ui, CUI_KEY_ESCAPE);
+        } else if (cur_sel > 0 && workdir && workdir[0] &&
+                   (cui_shortcut(ui, 0, CUI_KEY_DELETE) ||
+                    cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_BACKSPACE))) {
+            if (cui_key_pressed(ui, CUI_KEY_DELETE)) cui_key_consume(ui, CUI_KEY_DELETE);
+            if (cui_key_pressed(ui, CUI_KEY_BACKSPACE)) cui_key_consume(ui, CUI_KEY_BACKSPACE);
+            delete_selected_file_tree_items(app, ui, workdir, NULL);
         }
     }
 }
@@ -1903,13 +2069,32 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
         }
     }
 
+    bool tree_matches_wd = has_workdir && app->file_tree.root_path[0] &&
+                           strcmp(app->file_tree.root_path, workdir) == 0;
+    int tree_sel_count = (app->file_ctx_kind == MCODE_FILE_CTX_TREE && tree_matches_wd)
+                       ? mcode_file_tree_selected_count(&app->file_tree) : 0;
+    bool tree_multi = (tree_sel_count > 1);
+    int tree_sel_files = 0;
+    if (tree_multi) {
+        for (int i = 0; i < app->file_tree.count; ++i) {
+            if (app->file_tree.nodes[i].selected && !app->file_tree.nodes[i].is_dir) {
+                ++tree_sel_files;
+            }
+        }
+    }
+
     int item_count = 0;
     int sep_count = 0;
     if (app->file_ctx_kind == MCODE_FILE_CTX_TREE) {
-        item_count = (app->file_ctx_is_dir ? 3 : (tree_diff_idx >= 0 ? 2 : 1)) + 1;
-        if (has_workdir) {
-            item_count += 5;
-            sep_count = 2;
+        if (tree_multi) {
+            item_count = (tree_sel_files > 0 ? 1 : 0) + 1 + 1;
+            sep_count = 1;
+        } else {
+            item_count = (app->file_ctx_is_dir ? 3 : (tree_diff_idx >= 0 ? 2 : 1)) + 1;
+            if (has_workdir) {
+                item_count += 5;
+                sep_count = 2;
+            }
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHANGE) {
         item_count = 1 + (!app->file_ctx_is_deleted && has_workdir ? 1 : 0) + 1;
@@ -1985,90 +2170,146 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
 
             cui_column(ui, .width = CUI_FILL, .pad = 4, .gap = 1) {
                 if (app->file_ctx_kind == MCODE_FILE_CTX_TREE) {
-                    if (app->file_ctx_is_dir) {
-                        if (draw_context_menu_item(ui, "fs-toggle",
-                                                   app->file_ctx_is_expanded ? CUI_ICON_CHEVRON_RIGHT
-                                                                             : CUI_ICON_CHEVRON_DOWN,
-                                                   app->file_ctx_is_expanded ? "Collapse Folder"
-                                                                             : "Expand Folder",
-                                                   false)) {
-                            int idx = app->file_ctx_index;
-                            if (idx >= 0 && idx < app->file_tree.count &&
-                                strcmp(app->file_tree.nodes[idx].rel_path, rel_path) == 0) {
-                                mcode_file_tree_toggle(&app->file_tree, idx);
-                            }
-                            close_now = true;
-                        }
-                        if (has_workdir) {
-                            if (draw_context_menu_item(ui, "fs-new-file", CUI_ICON_PLUS,
-                                                       "New File Here...", false)) {
-                                mcode_ui_open_fs_modal(app, MCODE_FS_MODAL_NEW_FILE, workdir, rel_path);
+                    if (tree_multi) {
+                        if (tree_sel_files > 0) {
+                            char open_lbl[48];
+                            snprintf(open_lbl, sizeof open_lbl, "Open %d %s",
+                                     tree_sel_files, tree_sel_files == 1 ? "File" : "Files");
+                            if (draw_context_menu_item(ui, "fs-open-multi", CUI_ICON_FILE_TEXT,
+                                                       open_lbl, false)) {
+                                int opened = 0;
+                                for (int i = 0; i < app->file_tree.count &&
+                                                opened < MCODE_MAX_INSPECTOR_TABS; ++i) {
+                                    const mcode_fs_node *n = &app->file_tree.nodes[i];
+                                    if (!n->selected || n->is_dir) continue;
+                                    mcode_ui_open_file_preview(app, ui, workdir, n->rel_path);
+                                    ++opened;
+                                }
                                 close_now = true;
                             }
-                            if (draw_context_menu_item(ui, "fs-new-dir", CUI_ICON_FOLDER,
-                                                       "New Folder Here...", false)) {
-                                mcode_ui_open_fs_modal(app, MCODE_FS_MODAL_NEW_FOLDER, workdir, rel_path);
+                        }
+                        {
+                            char chat_lbl[48];
+                            snprintf(chat_lbl, sizeof chat_lbl, "Mention %d in Chat",
+                                     tree_sel_count);
+                            if (draw_context_menu_item(ui, "fs-send-chat", CUI_ICON_MESSAGE_SQUARE,
+                                                       chat_lbl, false)) {
+                                int sent = 0;
+                                for (int i = 0; i < app->file_tree.count; ++i) {
+                                    const mcode_fs_node *n = &app->file_tree.nodes[i];
+                                    if (!n->selected) continue;
+                                    char full[MCODE_PATH_MAX + 512];
+                                    snprintf(full, sizeof full, "%s/%s", workdir, n->rel_path);
+                                    if (mcode_ui_send_path_to_chat(app, ui, full, 0, n->is_dir)) {
+                                        ++sent;
+                                    }
+                                }
+                                if (sent > 1 && app->chrome) {
+                                    char msg[64];
+                                    snprintf(msg, sizeof msg, "Mentioned %d items in chat.", sent);
+                                    app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+                                }
+                                close_now = true;
+                            }
+                        }
+                        draw_context_menu_sep(ui);
+                        {
+                            char del_lbl[48];
+                            snprintf(del_lbl, sizeof del_lbl, "Delete %d Items", tree_sel_count);
+                            if (draw_context_menu_item(ui, "fs-delete", CUI_ICON_TRASH_2,
+                                                       del_lbl, false)) {
+                                delete_selected_file_tree_items(app, ui, workdir, rel_path);
                                 close_now = true;
                             }
                         }
                     } else {
-                        if (draw_context_menu_item(ui, "fs-preview", CUI_ICON_FILE_TEXT,
-                                                   "Open / Edit", false)) {
-                            mcode_ui_open_file_preview(app, ui, workdir, rel_path);
-                            close_now = true;
+                        if (app->file_ctx_is_dir) {
+                            if (draw_context_menu_item(ui, "fs-toggle",
+                                                       app->file_ctx_is_expanded ? CUI_ICON_CHEVRON_RIGHT
+                                                                                 : CUI_ICON_CHEVRON_DOWN,
+                                                       app->file_ctx_is_expanded ? "Collapse Folder"
+                                                                                 : "Expand Folder",
+                                                       false)) {
+                                int idx = app->file_ctx_index;
+                                if (idx >= 0 && idx < app->file_tree.count &&
+                                    strcmp(app->file_tree.nodes[idx].rel_path, rel_path) == 0) {
+                                    mcode_file_tree_toggle(&app->file_tree, idx);
+                                }
+                                close_now = true;
+                            }
+                            if (has_workdir) {
+                                if (draw_context_menu_item(ui, "fs-new-file", CUI_ICON_PLUS,
+                                                           "New File Here...", false)) {
+                                    mcode_ui_open_fs_modal(app, MCODE_FS_MODAL_NEW_FILE, workdir, rel_path);
+                                    close_now = true;
+                                }
+                                if (draw_context_menu_item(ui, "fs-new-dir", CUI_ICON_FOLDER,
+                                                           "New Folder Here...", false)) {
+                                    mcode_ui_open_fs_modal(app, MCODE_FS_MODAL_NEW_FOLDER, workdir, rel_path);
+                                    close_now = true;
+                                }
+                            }
+                        } else {
+                            if (draw_context_menu_item(ui, "fs-preview", CUI_ICON_FILE_TEXT,
+                                                       "Open / Edit", false)) {
+                                mcode_ui_open_file_preview(app, ui, workdir, rel_path);
+                                close_now = true;
+                            }
+                            if (tree_diff_idx >= 0 &&
+                                draw_context_menu_item(ui, "fs-diff", CUI_ICON_LAYERS,
+                                                       "View Diff", false)) {
+                                mcode_ui_open_diff_file(app, tree_diff_idx);
+                                close_now = true;
+                            }
                         }
-                        if (tree_diff_idx >= 0 &&
-                            draw_context_menu_item(ui, "fs-diff", CUI_ICON_LAYERS,
-                                                   "View Diff", false)) {
-                            mcode_ui_open_diff_file(app, tree_diff_idx);
-                            close_now = true;
+                        {
+                            bool is_img = !app->file_ctx_is_dir && mcode_image_has_supported_ext(rel_path);
+                            if (draw_context_menu_item(ui, "fs-send-chat", CUI_ICON_MESSAGE_SQUARE,
+                                                       is_img ? "Attach to Chat" : "Mention in Chat",
+                                                       false)) {
+                                char full[MCODE_PATH_MAX + 512];
+                                if (has_workdir) snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                                else snprintf(full, sizeof full, "%s", rel_path);
+                                mcode_ui_send_path_to_chat(app, ui, full, 0, app->file_ctx_is_dir);
+                                close_now = true;
+                            }
                         }
-                    }
-                    {
-                        bool is_img = !app->file_ctx_is_dir && mcode_image_has_supported_ext(rel_path);
-                        if (draw_context_menu_item(ui, "fs-send-chat", CUI_ICON_MESSAGE_SQUARE,
-                                                   is_img ? "Attach to Chat" : "Mention in Chat",
-                                                   false)) {
-                            char full[MCODE_PATH_MAX + 512];
-                            if (has_workdir) snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
-                            else snprintf(full, sizeof full, "%s", rel_path);
-                            mcode_ui_send_path_to_chat(app, ui, full, 0, app->file_ctx_is_dir);
-                            close_now = true;
-                        }
-                    }
-                    if (has_workdir) {
-                        draw_context_menu_sep(ui);
-                        if (draw_context_menu_item(ui, "fs-rename", CUI_ICON_PENCIL,
-                                                   "Rename...", false)) {
-                            mcode_ui_open_fs_modal(app, MCODE_FS_MODAL_RENAME, workdir, rel_path);
-                            close_now = true;
-                        }
-                        if (draw_context_menu_item(ui, "fs-delete", CUI_ICON_TRASH_2,
-                                                   "Delete...", false)) {
-                            mcode_ui_open_fs_modal(app, MCODE_FS_MODAL_DELETE, workdir, rel_path);
-                            close_now = true;
-                        }
-                        draw_context_menu_sep(ui);
-                        if (draw_context_menu_item(ui, "fs-reveal", CUI_ICON_FOLDER_OPEN,
-                                                   app_reveal_in_file_manager_label(), false)) {
-                            char full[MCODE_PATH_MAX + 512];
-                            snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
-                            reveal_in_file_manager(app, ui, full);
-                            close_now = true;
-                        }
-                        if (draw_context_menu_item(ui, "fs-editor", CUI_ICON_CODE,
-                                                   ed_lbl, false)) {
-                            char full[MCODE_PATH_MAX + 512];
-                            snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
-                            mcode_ui_open_in_editor(app, ui, full, workdir, 0, app->file_ctx_is_dir);
-                            close_now = true;
-                        }
-                        if (draw_context_menu_item(ui, "fs-ext", CUI_ICON_EXTERNAL_LINK,
-                                                   "Open Externally", false)) {
-                            char full[MCODE_PATH_MAX + 512];
-                            snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
-                            cui_app_open_url(full);
-                            close_now = true;
+                        if (has_workdir) {
+                            draw_context_menu_sep(ui);
+                            if (draw_context_menu_item(ui, "fs-rename", CUI_ICON_PENCIL,
+                                                       "Rename...", false)) {
+                                mcode_ui_open_fs_modal(app, MCODE_FS_MODAL_RENAME, workdir, rel_path);
+                                close_now = true;
+                            }
+                            if (draw_context_menu_item(ui, "fs-delete", CUI_ICON_TRASH_2,
+                                                       "Delete", false)) {
+                                char target[1][512];
+                                snprintf(target[0], sizeof target[0], "%s", rel_path);
+                                delete_file_tree_paths(app, ui, workdir, target, 1);
+                                close_now = true;
+                            }
+                            draw_context_menu_sep(ui);
+                            if (draw_context_menu_item(ui, "fs-reveal", CUI_ICON_FOLDER_OPEN,
+                                                       app_reveal_in_file_manager_label(), false)) {
+                                char full[MCODE_PATH_MAX + 512];
+                                snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                                reveal_in_file_manager(app, ui, full);
+                                close_now = true;
+                            }
+                            if (draw_context_menu_item(ui, "fs-editor", CUI_ICON_CODE,
+                                                       ed_lbl, false)) {
+                                char full[MCODE_PATH_MAX + 512];
+                                snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                                mcode_ui_open_in_editor(app, ui, full, workdir, 0, app->file_ctx_is_dir);
+                                close_now = true;
+                            }
+                            if (draw_context_menu_item(ui, "fs-ext", CUI_ICON_EXTERNAL_LINK,
+                                                       "Open Externally", false)) {
+                                char full[MCODE_PATH_MAX + 512];
+                                snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                                cui_app_open_url(full);
+                                close_now = true;
+                            }
                         }
                     }
                 } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHANGE) {
@@ -2374,7 +2615,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                     draw_context_menu_sep(ui);
                     if (draw_context_menu_item(ui, "term-new", CUI_ICON_PLUS,
                                                "New Terminal Tab",
-                                               app->term_count >= MCODE_MAX_TERM_TABS)) {
+                                               !mcode_ui_can_add_terminal_tab(app, app->file_ctx_label, workdir))) {
                         mcode_ui_add_terminal_tab(app, workdir, app->file_ctx_label);
                         close_now = true;
                     }

@@ -19,6 +19,120 @@ static mcode_term_tab *active_term_tab(mcode_app *app) {
     return &app->terms[app->active_term];
 }
 
+static const char *resolve_project_id_for_cwd(mcode_app *app, const char *cwd) {
+    if (!app) return "";
+    if (cwd && cwd[0]) {
+        mcode_project *cp = mcode_store_find_project_by_path(&app->store, cwd);
+        if (cp) return cp->id;
+    }
+    mcode_thread *sel = mcode_store_selected_thread(&app->store);
+    if (sel && sel->project_id[0]) return sel->project_id;
+    if (app->store.selected_project_id[0]) return app->store.selected_project_id;
+    if (app->store.project_count > 0) return app->store.projects[0].id;
+    return "";
+}
+
+bool mcode_ui_term_tab_matches(const mcode_term_tab *tab, const char *project_id, const char *cwd) {
+    if (!tab) return false;
+    bool want_proj = (project_id && project_id[0] != '\0');
+    bool has_proj = (tab->project_id[0] != '\0');
+    bool want_cwd = (cwd && cwd[0] != '\0');
+    bool has_cwd = (tab->cwd[0] != '\0');
+
+    if (want_proj && has_proj) {
+        if (strcmp(tab->project_id, project_id) != 0) return false;
+        if (want_cwd && has_cwd && strcmp(tab->cwd, cwd) != 0) return false;
+        return true;
+    }
+    if (!want_proj && !has_proj) {
+        if (want_cwd && has_cwd) return strcmp(tab->cwd, cwd) == 0;
+        return true;
+    }
+    if (want_cwd && has_cwd) {
+        return strcmp(tab->cwd, cwd) == 0;
+    }
+    return false;
+}
+
+static int count_scope_tabs(const mcode_app *app, const char *project_id, const char *cwd) {
+    if (!app) return 0;
+    int count = 0;
+    for (int i = 0; i < app->term_count; ++i) {
+        if (mcode_ui_term_tab_matches(&app->terms[i], project_id, cwd)) count++;
+    }
+    return count;
+}
+
+bool mcode_ui_can_add_terminal_tab(const mcode_app *app, const char *project_id, const char *cwd) {
+    if (!app) return false;
+    int scope_count = count_scope_tabs(app, project_id, cwd);
+    if (scope_count >= MCODE_MAX_PROJECT_TERM_TABS) return false;
+    if (app->term_count < MCODE_MAX_TERM_TABS) return true;
+    /* Room exists via LRU eviction as long as at least one tab belongs to another scope. */
+    return scope_count < app->term_count;
+}
+
+static int find_best_tab_for_scope(const mcode_app *app, const char *project_id, const char *cwd) {
+    if (!app) return -1;
+    int best = -1;
+    uint64_t best_seq = 0;
+    for (int i = 0; i < app->term_count; ++i) {
+        const mcode_term_tab *t = &app->terms[i];
+        if (!t->session || !mcode_ui_term_tab_matches(t, project_id, cwd)) continue;
+        if (best < 0 || t->last_active_seq >= best_seq) {
+            best = i;
+            best_seq = t->last_active_seq;
+        }
+    }
+    return best;
+}
+
+static void select_term_tab(mcode_app *app, int idx, bool close_search, bool want_focus) {
+    if (!app || idx < 0 || idx >= app->term_count) return;
+    if (app->active_term >= 0 && app->active_term < app->term_count &&
+        app->active_term != idx && app->terms[app->active_term].session) {
+        cui_vterm_search_clear(app->terms[app->active_term].session);
+    }
+    app->active_term = idx;
+    app->terms[idx].last_active_seq = ++app->term_active_seq;
+    app->term_search_applied[0] = '\0';
+    if (close_search) app->term_search_open = false;
+    if (want_focus) app->term_want_focus = true;
+}
+
+static bool evict_lru_other_scope_tab(mcode_app *app, const char *project_id, const char *cwd) {
+    if (!app || app->term_count <= 0) return false;
+    int victim = -1;
+    int victim_tier = 99;
+    uint64_t victim_seq = UINT64_MAX;
+    for (int i = 0; i < app->term_count; ++i) {
+        const mcode_term_tab *t = &app->terms[i];
+        if (mcode_ui_term_tab_matches(t, project_id, cwd)) continue;
+        int tier = (!t->session || cui_vterm_has_exited(t->session)) ? 0
+                 : (!t->is_custom_cmd ? 1 : 2);
+        if (victim < 0 || tier < victim_tier ||
+            (tier == victim_tier && t->last_active_seq < victim_seq)) {
+            victim = i;
+            victim_tier = tier;
+            victim_seq = t->last_active_seq;
+        }
+    }
+    if (victim < 0) return false;
+    if (app->terms[victim].session) {
+        cui_vterm_destroy(app->terms[victim].session);
+        app->terms[victim].session = NULL;
+    }
+    if (victim + 1 < app->term_count) {
+        memmove(&app->terms[victim], &app->terms[victim + 1],
+                (size_t)(app->term_count - victim - 1) * sizeof app->terms[0]);
+    }
+    app->term_count--;
+    memset(&app->terms[app->term_count], 0, sizeof app->terms[0]);
+    if (victim == app->active_term) app->active_term = -1;
+    else if (victim < app->active_term) app->active_term--;
+    return true;
+}
+
 cui_vterm_session *mcode_ui_active_terminal(mcode_app *app) {
     mcode_term_tab *tab = active_term_tab(app);
     return tab ? tab->session : NULL;
@@ -31,7 +145,11 @@ bool mcode_ui_add_terminal_tab(mcode_app *app, const char *cwd, const char *proj
 bool mcode_ui_add_terminal_tab_cmd(mcode_app *app, const char *cwd, const char *project_id,
                                    const char *label_override,
                                    const char *exe, const char *const *argv) {
-    if (!app || app->term_count >= MCODE_MAX_TERM_TABS) return false;
+    if (!app) return false;
+    if (app->term_count >= MCODE_MAX_TERM_TABS &&
+        !evict_lru_other_scope_tab(app, project_id, cwd)) {
+        return false;
+    }
     cui_vterm_desc desc = make_term_desc(cwd);
     if (exe && exe[0]) desc.shell = exe;
     if (argv && argv[0]) desc.argv = argv;
@@ -66,18 +184,18 @@ bool mcode_ui_add_terminal_tab_cmd(mcode_app *app, const char *cwd, const char *
             snprintf(tab->label, sizeof tab->label, "Terminal %d", app->term_next_num);
         }
     }
-    if (app->active_term >= 0 && app->active_term < idx && app->terms[app->active_term].session) {
-        cui_vterm_search_clear(app->terms[app->active_term].session);
-    }
-    app->active_term = idx;
-    app->term_search_open = false;
-    app->term_search_applied[0] = '\0';
-    app->term_want_focus = true;
+    select_term_tab(app, idx, true, true);
     return true;
 }
 
 void mcode_ui_close_terminal_tab(mcode_app *app, int idx) {
     if (!app || idx < 0 || idx >= app->term_count) return;
+    char closed_proj[MCODE_ID_MAX];
+    char closed_cwd[MCODE_PATH_MAX];
+    snprintf(closed_proj, sizeof closed_proj, "%s", app->terms[idx].project_id);
+    snprintf(closed_cwd, sizeof closed_cwd, "%s", app->terms[idx].cwd);
+    bool was_active = (idx == app->active_term);
+
     if (app->terms[idx].session) {
         cui_vterm_destroy(app->terms[idx].session);
         app->terms[idx].session = NULL;
@@ -94,12 +212,45 @@ void mcode_ui_close_terminal_tab(mcode_app *app, int idx) {
         app->term_search_open = false;
         app->term_search_applied[0] = '\0';
         mcode_ui_mark_dirty(app);
+    } else if (was_active) {
+        int next = find_best_tab_for_scope(app, closed_proj, closed_cwd);
+        if (next >= 0) {
+            app->active_term = next;
+            app->terms[next].last_active_seq = ++app->term_active_seq;
+        } else {
+            app->active_term = -1;
+        }
+        app->term_search_applied[0] = '\0';
+        app->term_want_focus = true;
     } else {
         if (idx < app->active_term) app->active_term--;
         if (app->active_term >= app->term_count) app->active_term = app->term_count - 1;
-        if (app->active_term < 0) app->active_term = 0;
         app->term_search_applied[0] = '\0';
         app->term_want_focus = true;
+    }
+}
+
+void mcode_ui_close_project_terminals(mcode_app *app, const char *project_id) {
+    if (!app || !project_id || !project_id[0]) return;
+    for (int i = app->term_count - 1; i >= 0; --i) {
+        if (strcmp(app->terms[i].project_id, project_id) != 0) continue;
+        if (app->terms[i].session) {
+            cui_vterm_destroy(app->terms[i].session);
+            app->terms[i].session = NULL;
+        }
+        if (i + 1 < app->term_count) {
+            memmove(&app->terms[i], &app->terms[i + 1],
+                    (size_t)(app->term_count - i - 1) * sizeof app->terms[0]);
+        }
+        app->term_count--;
+        memset(&app->terms[app->term_count], 0, sizeof app->terms[0]);
+        if (i == app->active_term) {
+            app->active_term = -1;
+            app->term_search_open = false;
+            app->term_search_applied[0] = '\0';
+        } else if (i < app->active_term) {
+            app->active_term--;
+        }
     }
 }
 
@@ -139,24 +290,41 @@ void mcode_ui_destroy_all_terminals(mcode_app *app) {
     app->active_term = -1;
 }
 
-bool mcode_ui_ensure_terminal(mcode_app *app, const char *cwd) {
+bool mcode_ui_ensure_terminal_for(mcode_app *app, const char *project_id, const char *cwd,
+                                  bool focus_if_switched) {
     if (!app) return false;
-    if (app->term_count > 0 && active_term_tab(app) && active_term_tab(app)->session) {
+    if (app->active_term >= 0 && app->active_term < app->term_count) {
+        mcode_term_tab *cur = &app->terms[app->active_term];
+        if (cur->session && mcode_ui_term_tab_matches(cur, project_id, cwd)) {
+            return true;
+        }
+    }
+    int match = find_best_tab_for_scope(app, project_id, cwd);
+    if (match >= 0) {
+        select_term_tab(app, match, true, focus_if_switched);
         return true;
     }
-    mcode_thread *sel = mcode_store_selected_thread(&app->store);
-    const char *pid = sel ? sel->project_id : app->store.selected_project_id;
-    return mcode_ui_add_terminal_tab(app, cwd, pid);
+    bool prev_want_focus = app->term_want_focus;
+    bool ok = mcode_ui_add_terminal_tab(app, cwd, project_id);
+    /* Passive project/thread switches should not steal focus from the chat composer. */
+    if (!focus_if_switched) app->term_want_focus = prev_want_focus;
+    return ok;
 }
 
-static void restart_active_terminal(mcode_app *app, const char *cwd) {
+bool mcode_ui_ensure_terminal(mcode_app *app, const char *cwd) {
+    if (!app) return false;
+    return mcode_ui_ensure_terminal_for(app, resolve_project_id_for_cwd(app, cwd), cwd, true);
+}
+
+static void restart_active_terminal(mcode_app *app, const char *project_id, const char *cwd) {
     if (!app) return;
     app->term_search_open = false;
     app->term_search_buf[0] = '\0';
     app->term_search_applied[0] = '\0';
-    mcode_term_tab *tab = active_term_tab(app);
-    if (!tab) {
-        mcode_ui_ensure_terminal(app, cwd);
+    mcode_term_tab *tab = (app->active_term >= 0 && app->active_term < app->term_count)
+        ? &app->terms[app->active_term] : NULL;
+    if (!tab || !mcode_ui_term_tab_matches(tab, project_id, cwd)) {
+        mcode_ui_ensure_terminal_for(app, project_id, cwd, true);
         return;
     }
     cui_vterm_desc desc = make_term_desc(cwd);
@@ -221,9 +389,14 @@ void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                     : (proj ? proj->path : NULL);
     const char *proj_id = proj ? proj->id : "";
 
-    mcode_ui_ensure_terminal(app, cwd);
-    mcode_term_tab *cur_tab = active_term_tab(app);
+    mcode_ui_ensure_terminal_for(app, proj_id, cwd, false);
+    mcode_term_tab *cur_tab = (app->active_term >= 0 && app->active_term < app->term_count)
+        ? &app->terms[app->active_term] : NULL;
+    if (cur_tab && !mcode_ui_term_tab_matches(cur_tab, proj_id, cwd)) {
+        cur_tab = NULL;
+    }
     cui_vterm_session *term = cur_tab ? cur_tab->session : NULL;
+    int scope_count = count_scope_tabs(app, proj_id, cwd);
 
     bool exited = term && cui_vterm_has_exited(term);
     int exit_code = term ? cui_vterm_exit_code(term) : 0;
@@ -242,6 +415,7 @@ void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             int select_idx = -1;
             for (int i = 0; i < app->term_count; ++i) {
                 mcode_term_tab *t = &app->terms[i];
+                if (!mcode_ui_term_tab_matches(t, proj_id, cwd)) continue;
                 bool is_act = (i == app->active_term);
                 const char *osc = t->session ? cui_vterm_title(t->session) : NULL;
                 char tab_lbl[64];
@@ -280,7 +454,7 @@ void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                     if (sel_clk && i != app->active_term) {
                         select_idx = i;
                     }
-                    if (app->term_count > 1) {
+                    if (scope_count > 1) {
                         if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM,
                                             .variant = CUI_BUTTON_GHOST, .width = CUI_PX(18),
                                             .tooltip = "Close Terminal Tab")) {
@@ -291,10 +465,7 @@ void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                 cui_pop_id(ui);
             }
             if (select_idx >= 0 && select_idx != app->active_term && close_idx < 0) {
-                if (term) cui_vterm_search_clear(term);
-                app->active_term = select_idx;
-                app->term_search_applied[0] = '\0';
-                app->term_want_focus = true;
+                select_term_tab(app, select_idx, false, true);
                 cur_tab = active_term_tab(app);
                 term = cur_tab ? cur_tab->session : NULL;
                 exited = term && cui_vterm_has_exited(term);
@@ -302,13 +473,17 @@ void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             }
             if (close_idx >= 0) {
                 mcode_ui_close_terminal_tab(app, close_idx);
-                cur_tab = active_term_tab(app);
+                cur_tab = (app->active_term >= 0 && app->active_term < app->term_count)
+                    ? &app->terms[app->active_term] : NULL;
+                if (cur_tab && !mcode_ui_term_tab_matches(cur_tab, proj_id, cwd)) {
+                    cur_tab = NULL;
+                }
                 term = cur_tab ? cur_tab->session : NULL;
                 exited = term && cui_vterm_has_exited(term);
                 exit_code = term ? cui_vterm_exit_code(term) : 0;
             }
 
-            if (app->term_count < MCODE_MAX_TERM_TABS) {
+            if (mcode_ui_can_add_terminal_tab(app, proj_id, cwd)) {
                 if (cui_icon_button(ui, CUI_ICON_PLUS, .size = CUI_SIZE_SM,
                                     .variant = CUI_BUTTON_GHOST,
                                     .tooltip = "New Terminal Tab")) {
@@ -329,7 +504,7 @@ void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                                .size = CUI_SIZE_SM, .icon = CUI_ICON_REFRESH_CW,
                                .tooltip = "Restart shell in this tab")) {
                     const char *rcwd = (cur_tab && cur_tab->cwd[0]) ? cur_tab->cwd : cwd;
-                    restart_active_terminal(app, rcwd);
+                    restart_active_terminal(app, proj_id, rcwd);
                     cur_tab = active_term_tab(app);
                     if (cur_tab) cur_tab->is_custom_cmd = false;
                     term = cur_tab ? cur_tab->session : NULL;
@@ -494,7 +669,7 @@ void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER, .gap = 8) {
                 cui_text(ui, "Integrated terminal failed to start.", .color = CUI_COLOR_TEXT_SECONDARY);
                 if (cui_button(ui, "Retry", .variant = CUI_BUTTON_PRIMARY, .size = CUI_SIZE_SM)) {
-                    restart_active_terminal(app, cwd);
+                    restart_active_terminal(app, proj_id, cwd);
                 }
             }
         }

@@ -1372,36 +1372,28 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
 }
 
 static void draw_fs_modal_dialog(mcode_app *app, cui_ctx *ui) {
-    bool is_delete = (app->fs_modal_kind == MCODE_FS_MODAL_DELETE);
     const char *title = (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FOLDER) ? "New Folder"
                       : (app->fs_modal_kind == MCODE_FS_MODAL_RENAME)     ? "Rename"
-                      : is_delete                                         ? "Delete Item?" : "New File";
-    const char *btn_lbl = (app->fs_modal_kind == MCODE_FS_MODAL_RENAME) ? "Rename"
-                        : is_delete ? "Delete" : "Create";
+                                                                          : "New File";
+    const char *btn_lbl = (app->fs_modal_kind == MCODE_FS_MODAL_RENAME) ? "Rename" : "Create";
 
-    cui_dialog(ui, title, &app->fs_modal_open,
-               .description = is_delete ? app->fs_modal_target : NULL, .width = 430) {
+    cui_dialog(ui, title, &app->fs_modal_open, .width = 430) {
         dlg_handle_escape(ui, &app->fs_modal_open);
         if (app->fs_modal_err[0]) cui_alert(ui, app->fs_modal_err, .tone = CUI_TONE_DANGER);
 
         bool submit = false;
-        if (is_delete) {
-            cui_alert(ui, "This permanently deletes the file or folder from disk.", .tone = CUI_TONE_DANGER);
-        } else {
-            const char *lbl = (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FOLDER) ? "Relative folder path"
-                            : (app->fs_modal_kind == MCODE_FS_MODAL_RENAME)     ? "New relative path"
-                                                                                : "Relative file path";
-            int fl = cui_input(ui, "fs-modal-inp", app->fs_modal_input, sizeof app->fs_modal_input,
-                               .label = lbl, .placeholder = "src/example.c", .width = CUI_FILL);
-            dlg_focus_last(ui, &app->fs_modal_want_focus);
-            if ((fl & CUI_SUBMITTED) && app->fs_modal_input[0]) submit = true;
-        }
+        const char *lbl = (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FOLDER) ? "Relative folder path"
+                        : (app->fs_modal_kind == MCODE_FS_MODAL_RENAME)     ? "New relative path"
+                                                                            : "Relative file path";
+        int fl = cui_input(ui, "fs-modal-inp", app->fs_modal_input, sizeof app->fs_modal_input,
+                           .label = lbl, .placeholder = "src/example.c", .width = CUI_FILL);
+        dlg_focus_last(ui, &app->fs_modal_want_focus);
+        if ((fl & CUI_SUBMITTED) && app->fs_modal_input[0]) submit = true;
 
         cui_dialog_footer(ui) {
             if (cui_button(ui, "Cancel")) app->fs_modal_open = false;
-            bool dis = !is_delete && !app->fs_modal_input[0];
-            cui_button_variant var = is_delete ? CUI_BUTTON_DANGER
-                                   : (dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY);
+            bool dis = !app->fs_modal_input[0];
+            cui_button_variant var = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY;
             if (cui_button(ui, btn_lbl, .variant = var, .disabled = dis)) {
                 submit = true;
             }
@@ -1451,25 +1443,6 @@ static void draw_fs_modal_dialog(mcode_app *app, cui_ctx *ui) {
                             const char *b = strrchr(updated, '/');
                             snprintf(app->tabs[t].title, sizeof app->tabs[t].title, "%s",
                                      b ? b + 1 : updated);
-                        }
-                    }
-                    mcode_ui_refresh_workspace_git(app);
-                }
-            } else if (is_delete) {
-                ok = mcode_file_delete(app->fs_modal_workdir, app->fs_modal_target, err, sizeof err);
-                if (ok) {
-                    size_t tlen = strlen(app->fs_modal_target);
-                    while (tlen > 0 && app->fs_modal_target[tlen - 1] == '/') --tlen;
-                    for (int t = app->tab_count - 1; t >= 0; --t) {
-                        if (app->tabs[t].kind != MCODE_TAB_FILE ||
-                            strcmp(app->tabs[t].workdir, app->fs_modal_workdir) != 0) {
-                            continue;
-                        }
-                        if (strcmp(app->tabs[t].rel_path, app->fs_modal_target) == 0 ||
-                            (tlen > 0 &&
-                             strncmp(app->tabs[t].rel_path, app->fs_modal_target, tlen) == 0 &&
-                             app->tabs[t].rel_path[tlen] == '/')) {
-                            mcode_ui_close_inspector_tab(app, t);
                         }
                     }
                     mcode_ui_refresh_workspace_git(app);

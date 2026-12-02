@@ -1228,7 +1228,19 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
     app->term_want_focus = true;
     mcode_ui_mark_dirty(app);
 
-    if (!mcode_ui_ensure_terminal(app, cwd)) {
+    const char *pid = "";
+    if (cwd && cwd[0]) {
+        mcode_project *cp = mcode_store_find_project_by_path(&app->store, cwd);
+        if (cp) pid = cp->id;
+    }
+    if (!pid[0]) {
+        mcode_thread *sel = mcode_store_selected_thread(&app->store);
+        if (sel && sel->project_id[0]) pid = sel->project_id;
+        else if (app->store.selected_project_id[0]) pid = app->store.selected_project_id;
+        else if (app->store.project_count > 0) pid = app->store.projects[0].id;
+    }
+
+    if (!mcode_ui_ensure_terminal_for(app, pid, cwd, true)) {
         if (ui) app_chrome_notify(app->chrome, ui, "Failed to start integrated terminal.", CUI_TONE_DANGER);
         return;
     }
@@ -1241,20 +1253,20 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
         int live_shell = -1;
         for (int i = 0; i < app->term_count; ++i) {
             if (!app->terms[i].is_custom_cmd && app->terms[i].session &&
-                !cui_vterm_has_exited(app->terms[i].session)) {
+                !cui_vterm_has_exited(app->terms[i].session) &&
+                mcode_ui_term_tab_matches(&app->terms[i], pid, cwd)) {
                 live_shell = i;
                 break;
             }
         }
         if (live_shell >= 0) {
             app->active_term = live_shell;
+            app->terms[live_shell].last_active_seq = ++app->term_active_seq;
         } else if (tab && !tab->is_custom_cmd && term && cui_vterm_has_exited(term)) {
             cui_vterm_desc desc = { .cwd = (cwd && cwd[0]) ? cwd : NULL, .scrollback_lines = 5000 };
             cui_vterm_restart(term, &desc);
             snprintf(tab->cwd, sizeof tab->cwd, "%s", (cwd && cwd[0]) ? cwd : "");
         } else {
-            mcode_thread *sel = mcode_store_selected_thread(&app->store);
-            const char *pid = sel ? sel->project_id : app->store.selected_project_id;
             if (!mcode_ui_add_terminal_tab(app, cwd, pid)) {
                 if (ui) app_chrome_notify(app->chrome, ui,
                                           "Close an existing terminal tab to run this command.",
@@ -1406,6 +1418,7 @@ void mcode_ui_remove_project(mcode_app *app, cui_ctx *ui, const char *project_id
         mcode_store_remove_thread(&app->store, tid);
     }
 
+    mcode_ui_close_project_terminals(app, project_id);
     mcode_store_remove_project(&app->store, project_id);
     if (strcmp(app->actions_project_id, project_id) == 0) {
         app->actions_project_id[0] = '\0';
@@ -4240,8 +4253,10 @@ bool mcode_ui_open_in_editor(mcode_app *app, cui_ctx *ui, const char *target_pat
         char tab_label[64];
         snprintf(tab_label, sizeof tab_label, "nvim \xc2\xb7 %.50s", base);
 
+        mcode_project *ep = (eff_cwd && eff_cwd[0])
+            ? mcode_store_find_project_by_path(&app->store, eff_cwd) : NULL;
         mcode_thread *sel = mcode_store_selected_thread(&app->store);
-        const char *pid = sel ? sel->project_id : app->store.selected_project_id;
+        const char *pid = ep ? ep->id : (sel ? sel->project_id : app->store.selected_project_id);
         if (!mcode_ui_add_terminal_tab_cmd(app, eff_cwd, pid, tab_label, plan.exe, argv)) {
             if (ui) {
                 app_chrome_notify(app->chrome, ui,
@@ -4423,7 +4438,7 @@ void mcode_ui_open_fs_modal(mcode_app *app, mcode_fs_modal_kind kind,
     } else {
         app->fs_modal_input[0] = '\0';
     }
-    app->fs_modal_want_focus = (kind != MCODE_FS_MODAL_DELETE);
+    app->fs_modal_want_focus = true;
     app->fs_modal_open = true;
 }
 

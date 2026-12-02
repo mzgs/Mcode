@@ -172,6 +172,34 @@ static void click_rect_center(ui_harness *h, cui_rect r) {
     step_frame(h);
 }
 
+static void click_rect_center_mods(ui_harness *h, cui_rect r, int mods) {
+    cui_input_key(h->ui, CUI_KEY_NONE, false, mods);
+    cui_input_mouse_move(h->ui, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
+    step_frame(h);
+    cui_input_mouse_button(h->ui, CUI_MOUSE_LEFT, true);
+    step_frame(h);
+    cui_input_mouse_button(h->ui, CUI_MOUSE_LEFT, false);
+    step_frame(h);
+    cui_input_key(h->ui, CUI_KEY_NONE, false, 0);
+    step_frame(h);
+}
+
+static cui_rect file_tree_row_rect(ui_harness *h, const char *rel_path) {
+    cui_push_id(h->ui, rel_path);
+    cui_rect r = cui_get_rect(h->ui, cui_make_id(h->ui, "fs-row"));
+    cui_pop_id(h->ui);
+    return r;
+}
+
+static bool file_exists_in(const char *root, const char *rel) {
+    char p[MCODE_PATH_MAX + 512];
+    snprintf(p, sizeof p, "%s/%s", root, rel);
+    FILE *f = fopen(p, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
 static void right_click_point(ui_harness *h, float x, float y) {
     cui_input_mouse_move(h->ui, x, y);
     step_frame(h);
@@ -657,12 +685,6 @@ int main(int argc, char **argv) {
     press_key(&h, CUI_KEY_ENTER, 0);
     CHECK(!h.mcode.fs_modal_open && h.mcode.active_tab >= 0 &&
           strcmp(h.mcode.tabs[h.mcode.active_tab].rel_path, "src/renamed_via_ui.c") == 0);
-
-    mcode_ui_open_fs_modal(&h.mcode, MCODE_FS_MODAL_DELETE, repo_dir, "src/renamed_via_ui.c");
-    step_frames(&h, 2);
-    CHECK(h.mcode.fs_modal_open);
-    press_key(&h, CUI_KEY_ESCAPE, 0);
-    CHECK(!h.mcode.fs_modal_open);
 
     /* TEST 7: Find in Chat */
     mcode_ui_close_inspector(&h.mcode);
@@ -5227,7 +5249,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* TEST 36: Fork-pending composer indicator + Claude dynamic model picker refresh/spinner */
+    /* TEST 36: No session text above composer + Claude dynamic model picker refresh/spinner */
     {
         mcode_project *p0 = (h.mcode.store.project_count > 0) ? &h.mcode.store.projects[0] : NULL;
         mcode_thread *ft = p0 ? mcode_store_add_thread(&h.mcode.store, p0, "Claude Native Fork",
@@ -5235,6 +5257,8 @@ int main(int argc, char **argv) {
                                                        p0->path, "main") : NULL;
         CHECK(ft != NULL);
         if (ft) {
+            bool prev_claude_avail = h.mcode.cli_status.available[APP_AGENT_CLAUDE];
+            h.mcode.cli_status.available[APP_AGENT_CLAUDE] = true;
             snprintf(ft->session_id, sizeof ft->session_id, "sess_orig_99");
             ft->session_fork_pending = true;
             mcode_turn *t1 = mcode_thread_add_turn(ft, "Summarize repository architecture");
@@ -5248,13 +5272,52 @@ int main(int argc, char **argv) {
             h.mcode.store.show_terminal_panel = false;
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
             step_frames(&h, 3);
+            cui_push_id(h.ui, "thread-transcript");
+            cui_push_id(h.ui, ft->id);
+            float h_fork = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-transcript")).h;
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
             save_screenshot(&h, "68_fork_pending_dark.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
             step_frames(&h, 3);
             save_screenshot(&h, "69_fork_pending_light.png");
 
-            /* Open model picker on Claude thread: refresh icon visible alongside provider rail */
+            /* Session ID must not add a strip above the composer; missing CLI badge still does */
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            ft->session_fork_pending = false;
+            step_frames(&h, 2);
+            cui_push_id(h.ui, "thread-transcript");
+            cui_push_id(h.ui, ft->id);
+            float h_sess = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-transcript")).h;
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+
+            ft->session_id[0] = '\0';
+            step_frames(&h, 2);
+            cui_push_id(h.ui, "thread-transcript");
+            cui_push_id(h.ui, ft->id);
+            float h_empty = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-transcript")).h;
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+
+            h.mcode.cli_status.available[APP_AGENT_CLAUDE] = false;
+            step_frames(&h, 2);
+            cui_push_id(h.ui, "thread-transcript");
+            cui_push_id(h.ui, ft->id);
+            float h_missing = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-transcript")).h;
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+
+            CHECK(h_empty > 100.0f);
+            CHECK(fabsf(h_fork - h_empty) < 0.5f);
+            CHECK(fabsf(h_sess - h_empty) < 0.5f);
+            CHECK(h_missing < h_empty - 10.0f);
+
+            snprintf(ft->session_id, sizeof ft->session_id, "sess_orig_99");
+            ft->session_fork_pending = true;
+            h.mcode.cli_status.available[APP_AGENT_CLAUDE] = prev_claude_avail;
+
+            /* Open model picker on Claude thread: refresh icon visible alongside provider rail */
             step_frames(&h, 2);
             cui_rect mbtn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "model-btn"));
             CHECK(mbtn_r.w > 20.0f && mbtn_r.h > 20.0f);
@@ -5930,6 +5993,418 @@ int main(int argc, char **argv) {
                       t3_work_b.w > 40.0f && t3_txt_b.w > 40.0f);
             }
         }
+    }
+
+    /* Per-project / per-workdir terminal switching & command state preservation */
+    {
+        char proj_b_dir[MCODE_PATH_MAX], proj_c_dir[MCODE_PATH_MAX], proj_a_wt_dir[MCODE_PATH_MAX];
+        snprintf(proj_b_dir, sizeof proj_b_dir, "%s/term_proj_b", tmp_base);
+        snprintf(proj_c_dir, sizeof proj_c_dir, "%s/term_proj_c", tmp_base);
+        snprintf(proj_a_wt_dir, sizeof proj_a_wt_dir, "%s/term_proj_a_wt", tmp_base);
+        make_dir_p(proj_b_dir);
+        make_dir_p(proj_c_dir);
+        make_dir_p(proj_a_wt_dir);
+
+        mcode_ui_destroy_all_terminals(&h.mcode);
+        h.mcode.store.show_sidebar = true;
+        h.mcode.store.show_terminal_panel = false;
+        h.mcode.thread_search[0] = '\0';
+
+        mcode_project *pa = mcode_store_find_project_by_path(&h.mcode.store, repo_dir);
+        CHECK(pa != NULL);
+        char pa_id[MCODE_ID_MAX] = "", pa_path[MCODE_PATH_MAX] = "";
+        if (pa) {
+            snprintf(pa_id, sizeof pa_id, "%s", pa->id);
+            snprintf(pa_path, sizeof pa_path, "%s", pa->path);
+            pa->collapsed = false;
+        }
+        mcode_project *pb = mcode_store_add_project(&h.mcode.store, proj_b_dir, "term-beta");
+        CHECK(pb != NULL);
+        char pb_id[MCODE_ID_MAX] = "", pb_path[MCODE_PATH_MAX] = "";
+        if (pb) {
+            snprintf(pb_id, sizeof pb_id, "%s", pb->id);
+            snprintf(pb_path, sizeof pb_path, "%s", pb->path);
+            pb->collapsed = false;
+        }
+
+        /* Re-resolve pointers after possible realloc */
+        pa = mcode_store_find_project(&h.mcode.store, pa_id);
+        pb = mcode_store_find_project(&h.mcode.store, pb_id);
+        char tid_a1[MCODE_ID_MAX] = "", tid_a2[MCODE_ID_MAX] = "", tid_awt[MCODE_ID_MAX] = "", tid_b1[MCODE_ID_MAX] = "";
+        if (pa && pb) {
+            mcode_thread *ta1 = mcode_store_add_thread(&h.mcode.store, pa, "Alpha Thread 1",
+                                                       APP_AGENT_CLAUDE, "", false, pa_path, "main");
+            if (ta1) { ta1->is_draft = false; snprintf(tid_a1, sizeof tid_a1, "%s", ta1->id); }
+            mcode_thread *ta2 = mcode_store_add_thread(&h.mcode.store, pa, "Alpha Thread 2",
+                                                       APP_AGENT_CLAUDE, "", false, pa_path, "main");
+            if (ta2) { ta2->is_draft = false; snprintf(tid_a2, sizeof tid_a2, "%s", ta2->id); }
+            mcode_thread *tawt = mcode_store_add_thread(&h.mcode.store, pa, "Alpha Worktree",
+                                                        APP_AGENT_CLAUDE, "", false, proj_a_wt_dir, "feat/wt");
+            if (tawt) { tawt->is_draft = false; tawt->is_worktree = true; snprintf(tid_awt, sizeof tid_awt, "%s", tawt->id); }
+            mcode_thread *tb1 = mcode_store_add_thread(&h.mcode.store, pb, "Beta Thread 1",
+                                                       APP_AGENT_CLAUDE, "", false, pb_path, "main");
+            if (tb1) { tb1->is_draft = false; snprintf(tid_b1, sizeof tid_b1, "%s", tb1->id); }
+        }
+
+        /* Promote Project A then Project B so B (1 thread) + A's header both sit at the top of the sidebar */
+        mcode_ui_promote_project(&h.mcode, pa_id);
+        mcode_ui_promote_project(&h.mcode, pb_id);
+        mcode_ui_select_thread(&h.mcode, tid_a1);
+        h.mcode.store.show_terminal_panel = true;
+        step_frames(&h, 4);
+
+        /* 1. Project A gets its own terminal tab; write command output state into it */
+        CHECK(h.mcode.term_count == 1 && h.mcode.active_term == 0);
+        CHECK_STR(h.mcode.terms[0].project_id, pa_id);
+        CHECK_STR(h.mcode.terms[0].cwd, pa_path);
+        int tab_a1_id = h.mcode.terms[0].id;
+        cui_vterm_session *sess_a1 = mcode_ui_active_terminal(&h.mcode);
+        CHECK(sess_a1 != NULL);
+        if (sess_a1) {
+            const char *msg_a = "\r\n$ echo PROJ_A_STATE\r\nPROJ_A_STATE_OK\r\n";
+            cui_vterm_feed(sess_a1, msg_a, strlen(msg_a));
+        }
+        step_frames(&h, 2);
+        cui_push_id_int(h.ui, tab_a1_id);
+        cui_rect tab_a1_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ttab"));
+        cui_pop_id(h.ui);
+        CHECK(tab_a1_r.w > 30.0f && tab_a1_r.h >= 14.0f);
+
+        /* 2. Click Project B's thread row in sidebar -> terminal switches to Project B automatically */
+        cui_push_id(h.ui, pb_id);
+        cui_push_id(h.ui, tid_b1);
+        cui_rect tb1_r = cui_get_rect(h.ui, cui_make_id(h.ui, "trow"));
+        cui_pop_id(h.ui);
+        cui_pop_id(h.ui);
+        CHECK(tb1_r.w > 60.0f && tb1_r.h >= 20.0f);
+        if (tb1_r.w > 60.0f && tb1_r.h >= 20.0f) {
+            click_rect_center(&h, tb1_r);
+            step_frames(&h, 4);
+        }
+        CHECK_STR(h.mcode.store.selected_thread_id, tid_b1);
+        CHECK(h.mcode.term_count == 2);
+        CHECK(h.mcode.active_term >= 0 && h.mcode.active_term < h.mcode.term_count);
+        CHECK_STR(h.mcode.terms[h.mcode.active_term].project_id, pb_id);
+        CHECK_STR(h.mcode.terms[h.mcode.active_term].cwd, pb_path);
+        CHECK(h.mcode.terms[h.mcode.active_term].id != tab_a1_id);
+        /* Passive switch via sidebar click should keep focus on composer, not steal it to terminal */
+        CHECK(!mcode_ui_terminal_is_focused(&h.mcode, h.ui));
+
+        /* Only Project B's tab is shown in the toolbar (starts at the same left slot as A's tab did) */
+        int tab_b1_id = h.mcode.terms[h.mcode.active_term].id;
+        cui_push_id_int(h.ui, tab_b1_id);
+        cui_rect visible_b_tab = cui_get_rect(h.ui, cui_make_id(h.ui, "ttab"));
+        cui_pop_id(h.ui);
+        CHECK(visible_b_tab.w > 30.0f && fabsf(visible_b_tab.x - tab_a1_r.x) < 1.0f);
+
+        cui_vterm_session *sess_b1 = mcode_ui_active_terminal(&h.mcode);
+        CHECK(sess_b1 != NULL && sess_b1 != sess_a1);
+        if (sess_b1) {
+            const char *msg_b = "\r\n$ npm test\r\nPROJ_B_STATE_OK\r\n";
+            cui_vterm_feed(sess_b1, msg_b, strlen(msg_b));
+        }
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 3);
+        save_screenshot(&h, "80_terminal_project_b_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "81_terminal_project_b_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* 3. Click Project A header in sidebar -> restores Project A's existing terminal & command state */
+        cui_push_id(h.ui, pa_id);
+        cui_rect pa_hdr = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+        cui_pop_id(h.ui);
+        CHECK(pa_hdr.w > 80.0f && pa_hdr.h >= 20.0f);
+        if (pa_hdr.w > 80.0f && pa_hdr.h >= 20.0f) {
+            click_rect_center(&h, pa_hdr);
+            step_frames(&h, 4);
+        }
+        CHECK(h.mcode.term_count == 2);
+        CHECK(mcode_ui_active_terminal(&h.mcode) == sess_a1);
+        CHECK(h.mcode.terms[h.mcode.active_term].id == tab_a1_id);
+        {
+            bool found_a_state = false;
+            int rows = sess_a1 ? cui_vterm_rows(sess_a1) : 0;
+            for (int r = 0; r < rows; ++r) {
+                char *line = cui_vterm_get_line_text(sess_a1, r);
+                if (line && strstr(line, "PROJ_A_STATE_OK")) found_a_state = true;
+                free(line);
+            }
+            CHECK(found_a_state);
+        }
+
+        /* 4. Switching to another normal thread in Project A keeps the same terminal tab */
+        mcode_ui_select_thread(&h.mcode, tid_a2);
+        step_frames(&h, 3);
+        CHECK(h.mcode.term_count == 2 && mcode_ui_active_terminal(&h.mcode) == sess_a1);
+
+        /* 5. Multi-tab memory within Project A + switching to Project B & back remembers last-active tab */
+        CHECK(mcode_ui_add_terminal_tab(&h.mcode, pa_path, pa_id));
+        step_frames(&h, 2);
+        CHECK(h.mcode.term_count == 3);
+        int tab_a2_id = h.mcode.terms[h.mcode.active_term].id;
+        cui_vterm_session *sess_a2 = mcode_ui_active_terminal(&h.mcode);
+        CHECK(tab_a2_id != tab_a1_id && sess_a2 != sess_a1);
+
+        mcode_ui_select_thread(&h.mcode, tid_b1);
+        step_frames(&h, 3);
+        CHECK(mcode_ui_active_terminal(&h.mcode) == sess_b1);
+        {
+            bool found_b_state = false;
+            int rows = sess_b1 ? cui_vterm_rows(sess_b1) : 0;
+            for (int r = 0; r < rows; ++r) {
+                char *line = cui_vterm_get_line_text(sess_b1, r);
+                if (line && strstr(line, "PROJ_B_STATE_OK")) found_b_state = true;
+                free(line);
+            }
+            CHECK(found_b_state);
+        }
+
+        mcode_ui_select_thread(&h.mcode, tid_a1);
+        step_frames(&h, 3);
+        CHECK(mcode_ui_active_terminal(&h.mcode) == sess_a2 &&
+              h.mcode.terms[h.mcode.active_term].id == tab_a2_id);
+
+        /* Closing active tab in Project A stays inside Project A (does not jump to Project B) */
+        mcode_ui_close_terminal_tab(&h.mcode, h.mcode.active_term);
+        step_frames(&h, 2);
+        CHECK(h.mcode.term_count == 2 && mcode_ui_active_terminal(&h.mcode) == sess_a1);
+
+        /* 6. Worktree thread in Project A gets its own terminal tab and preserves main repo tab */
+        mcode_ui_select_thread(&h.mcode, tid_awt);
+        step_frames(&h, 3);
+        CHECK(h.mcode.term_count == 3);
+        CHECK_STR(h.mcode.terms[h.mcode.active_term].cwd, proj_a_wt_dir);
+        CHECK(mcode_ui_active_terminal(&h.mcode) != sess_a1);
+        mcode_ui_select_thread(&h.mcode, tid_a1);
+        step_frames(&h, 3);
+        CHECK(mcode_ui_active_terminal(&h.mcode) == sess_a1);
+
+        /* 7. When terminal is hidden, switching projects does NOT eagerly spawn a PTY */
+        h.mcode.store.show_terminal_panel = false;
+        step_frames(&h, 2);
+        mcode_project *pc = mcode_store_add_project(&h.mcode.store, proj_c_dir, "term-gamma");
+        CHECK(pc != NULL);
+        char pc_id[MCODE_ID_MAX] = "";
+        if (pc) {
+            snprintf(pc_id, sizeof pc_id, "%s", pc->id);
+            mcode_ui_quick_new_thread(&h.mcode, h.ui, pc);
+        }
+        step_frames(&h, 3);
+        CHECK(h.mcode.term_count == 3); /* still only A, B, and A-wt */
+
+        /* Opening terminal via Cmd+J while on Project C creates Project C's tab AND focuses it */
+        press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY);
+        step_frames(&h, 3);
+        CHECK(h.mcode.store.show_terminal_panel && h.mcode.term_count == 4);
+        CHECK_STR(h.mcode.terms[h.mcode.active_term].project_id, pc_id);
+        CHECK(mcode_ui_terminal_is_focused(&h.mcode, h.ui));
+
+        /* 8. Removing Project B and Project C cleans up their terminal tabs while keeping Project A's */
+        mcode_ui_remove_project(&h.mcode, h.ui, pb_id);
+        mcode_ui_remove_project(&h.mcode, h.ui, pc_id);
+        mcode_ui_select_thread(&h.mcode, tid_a1);
+        step_frames(&h, 3);
+        CHECK(h.mcode.term_count == 2); /* Project A main + Project A worktree */
+        CHECK(mcode_ui_active_terminal(&h.mcode) == sess_a1);
+
+        h.mcode.store.show_terminal_panel = false;
+        mcode_ui_destroy_all_terminals(&h.mcode);
+        step_frames(&h, 2);
+    }
+
+    /* TEST 35: Right File Tree multi-select (Cmd+Click, Shift+Click) and instant no-confirm Delete */
+    {
+        char ferr[256] = "";
+        CHECK(mcode_file_create(repo_dir, "aa_ms1.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_ms2.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_ms3.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_ms4.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_single.txt", ferr, sizeof ferr));
+
+        /* Select a thread rooted at repo_dir and show the right sidebar with Files expanded */
+        mcode_thread *rt = NULL;
+        for (int i = 0; i < h.mcode.store.thread_count; ++i) {
+            if (strcmp(h.mcode.store.threads[i].workdir, repo_dir) == 0) {
+                rt = &h.mcode.store.threads[i];
+                break;
+            }
+        }
+        CHECK(rt != NULL);
+        if (rt) {
+            mcode_ui_select_thread(&h.mcode, rt->id);
+        }
+        mcode_ui_close_inspector(&h.mcode);
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.files_expanded = true;
+        h.mcode.store.changes_expanded = false;
+        h.mcode.staged_expanded = false;
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        mcode_file_tree_collapse_all(&h.mcode.file_tree);
+        mcode_file_tree_clear_selection(&h.mcode.file_tree);
+        step_frames(&h, 4);
+
+        cui_rect r1 = file_tree_row_rect(&h, "aa_ms1.txt");
+        cui_rect r2 = file_tree_row_rect(&h, "aa_ms2.txt");
+        cui_rect r3 = file_tree_row_rect(&h, "aa_ms3.txt");
+        cui_rect r4 = file_tree_row_rect(&h, "aa_ms4.txt");
+        cui_rect rs = file_tree_row_rect(&h, "aa_single.txt");
+        CHECK(r1.w > 40.0f && r2.w > 40.0f && r3.w > 40.0f && r4.w > 40.0f && rs.w > 40.0f);
+
+        if (r1.w > 40.0f && r2.w > 40.0f && r3.w > 40.0f && r4.w > 40.0f && rs.w > 40.0f) {
+            /* 1. Plain click selects only aa_ms1.txt and previews it */
+            click_rect_center(&h, r1);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 1);
+            CHECK(h.mcode.active_tab >= 0 &&
+                  strcmp(h.mcode.tabs[h.mcode.active_tab].rel_path, "aa_ms1.txt") == 0);
+
+            /* 2. Cmd+Click (Primary+Click) toggles aa_ms3.txt into selection without opening it */
+            click_rect_center_mods(&h, r3, CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 2);
+            CHECK(h.mcode.active_tab >= 0 &&
+                  strcmp(h.mcode.tabs[h.mcode.active_tab].rel_path, "aa_ms1.txt") == 0);
+
+            /* Cmd+Click aa_ms1.txt removes it from selection */
+            click_rect_center_mods(&h, r1, CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 1);
+
+            /* 3. Plain click aa_ms1.txt, then Shift+Click aa_ms3.txt selects contiguous 3 items */
+            click_rect_center(&h, r1);
+            step_frames(&h, 2);
+            click_rect_center_mods(&h, r3, CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 3);
+
+            /* Shift+Click aa_ms4.txt extends from anchor aa_ms1.txt to 4 items */
+            click_rect_center_mods(&h, r4, CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 4);
+
+            /* Clicking empty area inside file tree while holding Cmd keeps selection;
+             * plain left-click on empty area deselects all items (including active tab file). */
+            {
+                cui_rect empty_r = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-files-empty"));
+                cui_rect last_r = file_tree_row_rect(&h, "main.c");
+                CHECK(empty_r.w > 60.0f && empty_r.h > 80.0f);
+                if (empty_r.w > 60.0f && empty_r.h > 80.0f) {
+                    float ey = (last_r.h > 0.0f ? last_r.y + last_r.h : empty_r.y + 180.0f) + 28.0f;
+                    if (ey > empty_r.y + empty_r.h - 24.0f) ey = empty_r.y + empty_r.h - 24.0f;
+                    cui_rect empty_pt = { empty_r.x + empty_r.w * 0.4f - 2.0f, ey - 2.0f, 4.0f, 4.0f };
+                    click_rect_center_mods(&h, empty_pt, CUI_MOD_PRIMARY);
+                    step_frames(&h, 2);
+                    CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 4);
+
+                    click_rect_center(&h, empty_pt);
+                    step_frames(&h, 2);
+                    CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 0);
+                    CHECK(h.mcode.file_tree.anchor_path[0] == '\0');
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+                    save_screenshot(&h, "35_file_tree_deselected_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 2);
+                    save_screenshot(&h, "35_file_tree_deselected_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+
+                    /* Re-select aa_ms1..aa_ms4 for context-menu multi-delete checks */
+                    r1 = file_tree_row_rect(&h, "aa_ms1.txt");
+                    r4 = file_tree_row_rect(&h, "aa_ms4.txt");
+                    click_rect_center(&h, r1);
+                    step_frames(&h, 2);
+                    click_rect_center_mods(&h, r4, CUI_MOD_SHIFT);
+                    step_frames(&h, 2);
+                    CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 4);
+                }
+            }
+
+            /* Capture dark + light screenshots of multi-selected right file tree */
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            save_screenshot(&h, "35_file_tree_multiselect_dark.png");
+
+            /* Right-click an already-selected row preserves all 4 items in context menu */
+            r2 = file_tree_row_rect(&h, "aa_ms2.txt");
+            right_click_point(&h, r2.x + r2.w * 0.4f, r2.y + r2.h * 0.5f);
+            step_frames(&h, 2);
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TREE);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 4);
+            save_screenshot(&h, "35_file_tree_multiselect_ctx_dark.png");
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "35_file_tree_multiselect_ctx_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* 4. Click "Delete 4 Items" -> deletes all 4 immediately with NO confirmation modal */
+            cui_rect del_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-delete"));
+            CHECK(del_r.w > 60.0f && del_r.h >= 18.0f);
+            click_rect_center(&h, del_r);
+            step_frames(&h, 3);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK(!h.mcode.fs_modal_open);
+            CHECK(!file_exists_in(repo_dir, "aa_ms1.txt"));
+            CHECK(!file_exists_in(repo_dir, "aa_ms2.txt"));
+            CHECK(!file_exists_in(repo_dir, "aa_ms3.txt"));
+            CHECK(!file_exists_in(repo_dir, "aa_ms4.txt"));
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 0);
+            /* Open tab for deleted aa_ms1.txt was closed automatically */
+            CHECK(h.mcode.active_tab < 0 ||
+                  strcmp(h.mcode.tabs[h.mcode.active_tab].rel_path, "aa_ms1.txt") != 0);
+
+            /* 5. Single-file right-click -> Delete deletes immediately with NO confirmation modal */
+            rs = file_tree_row_rect(&h, "aa_single.txt");
+            CHECK(rs.w > 40.0f);
+            right_click_point(&h, rs.x + rs.w * 0.4f, rs.y + rs.h * 0.5f);
+            step_frames(&h, 2);
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TREE);
+            del_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-delete"));
+            CHECK(del_r.w > 60.0f && del_r.h >= 18.0f);
+            click_rect_center(&h, del_r);
+            step_frames(&h, 3);
+            CHECK(!h.mcode.file_ctx_open && !h.mcode.fs_modal_open);
+            CHECK(!file_exists_in(repo_dir, "aa_single.txt"));
+
+            /* 6. Keyboard Cmd+Backspace deletes selected items when tree is focused, not when composer is focused */
+            CHECK(mcode_file_create(repo_dir, "aa_kb1.txt", ferr, sizeof ferr));
+            CHECK(mcode_file_create(repo_dir, "aa_kb2.txt", ferr, sizeof ferr));
+            mcode_ui_refresh_workspace_git(&h.mcode);
+            step_frames(&h, 3);
+            cui_rect rk1 = file_tree_row_rect(&h, "aa_kb1.txt");
+            cui_rect rk2 = file_tree_row_rect(&h, "aa_kb2.txt");
+            CHECK(rk1.w > 40.0f && rk2.w > 40.0f);
+            click_rect_center(&h, rk1);
+            step_frames(&h, 2);
+            click_rect_center_mods(&h, rk2, CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 2);
+
+            /* Focus composer first -> Cmd+Backspace must NOT delete tree files */
+            mcode_ui_close_inspector(&h.mcode);
+            mcode_ui_focus_composer(&h.mcode, h.ui);
+            step_frames(&h, 2);
+            press_key(&h, CUI_KEY_BACKSPACE, CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            CHECK(file_exists_in(repo_dir, "aa_kb1.txt") && file_exists_in(repo_dir, "aa_kb2.txt"));
+
+            /* Re-focus tree via Shift+Click and press Cmd+Backspace -> deletes both without confirm */
+            rk2 = file_tree_row_rect(&h, "aa_kb2.txt");
+            click_rect_center_mods(&h, rk2, CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            press_key(&h, CUI_KEY_BACKSPACE, CUI_MOD_PRIMARY);
+            step_frames(&h, 3);
+            CHECK(!h.mcode.fs_modal_open);
+            CHECK(!file_exists_in(repo_dir, "aa_kb1.txt") && !file_exists_in(repo_dir, "aa_kb2.txt"));
+        }
+
+        h.mcode.store.changes_expanded = true;
+        step_frames(&h, 2);
     }
 
     mcode_app_shutdown(&h.mcode);
