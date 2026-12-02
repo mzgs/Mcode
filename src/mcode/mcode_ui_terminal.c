@@ -180,8 +180,8 @@ static void close_term_search(mcode_app *app) {
 static bool on_term_key(void *user, cui_key key, int mods) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return false;
-    if ((mods & CUI_MOD_PRIMARY) && !(mods & (CUI_MOD_ALT | CUI_MOD_SHIFT)) &&
-        key == CUI_KEY_F) {
+    int exact_mods = mods & (CUI_MOD_CTRL | CUI_MOD_ALT | CUI_MOD_SHIFT | CUI_MOD_SUPER);
+    if (exact_mods == CUI_MOD_PRIMARY && key == CUI_KEY_F) {
         app->term_search_open = true;
         app->term_search_want_focus = true;
         return true;
@@ -189,6 +189,24 @@ static bool on_term_key(void *user, cui_key key, int mods) {
     if (app->term_search_open && key == CUI_KEY_ESCAPE) {
         close_term_search(app);
         return true;
+    }
+    /* Intercept toggle_terminal before vterm encodes Ctrl+<key> (e.g. Ctrl+J -> LF on Linux/Windows). */
+    if (!mcode_ui_any_modal_open(app) &&
+        !(app->chrome && (app->chrome->settings_open ||
+                          app->chrome->palette_open ||
+                          app->chrome->app_modal_open))) {
+        cui_key_combo toggle_combo = { CUI_MOD_PRIMARY, CUI_KEY_J };
+        if (app->chrome) {
+            int kb = app_settings_find_keybinding(&app->chrome->settings, "toggle_terminal");
+            if (kb >= 0 && kb < app->chrome->settings.keybinding_count) {
+                toggle_combo = app->chrome->settings.keybindings[kb].combo;
+            }
+        }
+        int want_mods = toggle_combo.mods & (CUI_MOD_CTRL | CUI_MOD_ALT | CUI_MOD_SHIFT | CUI_MOD_SUPER);
+        if (toggle_combo.key != CUI_KEY_NONE && key == toggle_combo.key && exact_mods == want_mods) {
+            mcode_app_action_toggle_terminal(NULL, app);
+            return true;
+        }
     }
     return false;
 }
@@ -457,7 +475,10 @@ void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                                             .theme = &term_theme);
             cui_pop_id(ui);
             app->term_widget_id = cui_last_id(ui);
-            if (app->term_want_focus) {
+            if (!app->store.show_terminal_panel) {
+                cui_set_focus(ui, 0);
+                cui_request_redraw(ui);
+            } else if (app->term_want_focus) {
                 cui_set_focus(ui, app->term_widget_id);
                 app->term_want_focus = false;
             }

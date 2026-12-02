@@ -5586,6 +5586,28 @@ int main(int argc, char **argv) {
             step_frames(&h, 3);
             CHECK(h.mcode.term_search_open);
 
+            /* Ctrl+J / toggle_terminal closes focused terminal (also exercises Linux/Windows Ctrl path on macOS) */
+            h.mcode.term_search_open = false;
+            h.mcode.term_want_focus = true;
+            step_frames(&h, 3);
+            CHECK(mcode_ui_terminal_is_focused(&h.mcode, h.ui));
+            {
+                int kb = app_settings_find_keybinding(&h.chrome.settings, "toggle_terminal");
+                cui_key_combo saved_combo = (kb >= 0) ? h.chrome.settings.keybindings[kb].combo
+                                                      : (cui_key_combo){ CUI_MOD_PRIMARY, CUI_KEY_J };
+                if (kb >= 0) {
+                    h.chrome.settings.keybindings[kb].combo = (cui_key_combo){ CUI_MOD_CTRL, CUI_KEY_J };
+                }
+                press_key(&h, CUI_KEY_J, CUI_MOD_CTRL);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.store.show_terminal_panel);
+                if (kb >= 0) {
+                    h.chrome.settings.keybindings[kb].combo = saved_combo;
+                }
+                h.mcode.store.show_terminal_panel = true;
+                step_frames(&h, 2);
+            }
+
             /* Exited terminal tab displays Restart button cleanly in both themes */
 #ifndef _WIN32
             {

@@ -13,6 +13,12 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#ifdef __APPLE__
+#define MCODE_MOD_LABEL "Cmd"
+#else
+#define MCODE_MOD_LABEL "Ctrl"
+#endif
+
 static bool rect_contains(cui_rect r, cui_vec2 p) {
     return r.w > 0.0f && r.h > 0.0f &&
            p.x >= r.x && p.x <= r.x + r.w &&
@@ -619,11 +625,7 @@ static void draw_right_sidebar_top_header(mcode_app *app, cui_ctx *ui) {
                             .width = CUI_PX(24),
                             .color = CUI_COLOR_TEXT_SECONDARY,
                             .tooltip = "Refresh Changes & Files",
-#ifdef __APPLE__
-                            .shortcut = "Cmd R")) {
-#else
-                            .shortcut = "Ctrl R")) {
-#endif
+                            .shortcut = MCODE_MOD_LABEL " R")) {
             mcode_app_action_refresh_diff(ui, app);
         }
     }
@@ -2829,11 +2831,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         if (cui_icon_button(ui, CUI_ICON_MESSAGE_SQUARE, .size = CUI_SIZE_SM,
                                             .variant = CUI_BUTTON_GHOST,
                                             .tooltip = "Mention File in Chat",
-#ifdef __APPLE__
-                                            .shortcut = "Cmd L")) {
-#else
-                                            .shortcut = "Ctrl L")) {
-#endif
+                                            .shortcut = MCODE_MOD_LABEL " L")) {
                             send_inspector_tab_to_chat(app, ui, cur);
                             cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
                                 ? &app->tabs[app->active_tab] : NULL;
@@ -2842,11 +2840,8 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                     if (cur && cur->kind == MCODE_TAB_DIFF &&
                         cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
                                         .variant = CUI_BUTTON_GHOST,
-#ifdef __APPLE__
-                                        .tooltip = "Refresh Diff", .shortcut = "Cmd R")) {
-#else
-                                        .tooltip = "Refresh Diff", .shortcut = "Ctrl R")) {
-#endif
+                                        .tooltip = "Refresh Diff",
+                                        .shortcut = MCODE_MOD_LABEL " R")) {
                         mcode_app_action_refresh_diff(ui, app);
                     }
                 } else if (cur->kind == MCODE_TAB_FILE) {
@@ -2854,11 +2849,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         if (cui_button(ui, "Save", .variant = cur->dirty ? CUI_BUTTON_PRIMARY : CUI_BUTTON_GHOST,
                                        .size = CUI_SIZE_SM, .icon = CUI_ICON_SAVE,
                                        .disabled = !cur->dirty,
-#ifdef __APPLE__
-                                       .tooltip = "Save File (Cmd+S)")) {
-#else
-                                       .tooltip = "Save File (Ctrl+S)")) {
-#endif
+                                       .tooltip = "Save File (" MCODE_MOD_LABEL "+S)")) {
                             mcode_ui_save_inspector_tab(app, ui, app->active_tab);
                             cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
                                 ? &app->tabs[app->active_tab] : NULL;
@@ -2892,11 +2883,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                                        .variant = has_sel ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST,
                                        .size = CUI_SIZE_SM, .icon = CUI_ICON_MESSAGE_SQUARE,
                                        .tooltip = has_sel ? "Send Selection to Chat" : "Mention File in Chat",
-#ifdef __APPLE__
-                                       .shortcut = "Cmd L")) {
-#else
-                                       .shortcut = "Ctrl L")) {
-#endif
+                                       .shortcut = MCODE_MOD_LABEL " L")) {
                             send_inspector_tab_to_chat(app, ui, cur);
                             cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
                                 ? &app->tabs[app->active_tab] : NULL;
@@ -2930,11 +2917,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                                    .variant = has_sel ? CUI_BUTTON_SECONDARY : CUI_BUTTON_GHOST,
                                    .size = CUI_SIZE_SM, .icon = CUI_ICON_MESSAGE_SQUARE,
                                    .tooltip = has_sel ? "Send Selection to Chat" : "Mention Commit in Chat",
-#ifdef __APPLE__
-                                   .shortcut = "Cmd L")) {
-#else
-                                   .shortcut = "Ctrl L")) {
-#endif
+                                   .shortcut = MCODE_MOD_LABEL " L")) {
                         send_inspector_tab_to_chat(app, ui, cur);
                         cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
                             ? &app->tabs[app->active_tab] : NULL;
