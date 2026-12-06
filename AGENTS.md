@@ -67,6 +67,14 @@ ctest --test-dir build -C Release --output-on-failure
 CTest runs `mcode_tests`, `ui_tests`, `settings_tests`, `updater_tests`, `log_tests`, `window_smoke`, and (on macOS) `run_script_smoke`. The smoke tests need a graphical desktop, save
 `build/window-smoke.png`, and check startup, rendering, and exit.
 
+### Windows line endings
+
+Git may check out Windows fixtures with CRLF (`\r\n`). For text comparisons
+where newline style is irrelevant, accept both LF and CRLF or normalize before
+comparing. Keep byte-exact checks strict and control fixture line endings with
+`.gitattributes`. Use `seed.txt text eol=crlf` in a test fixture to exercise CRLF
+checkouts on any runner.
+
 ### Mandatory verification for new features & UI changes
 
 Never treat a feature as complete based on compilation or backend unit tests alone:

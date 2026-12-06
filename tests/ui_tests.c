@@ -478,7 +478,8 @@ static int mock_test_provider(bool agy) {
             puts("{\"id\":4,\"result\":{}}");
         } else if (strstr(line, agy ? "\"method\":\"session/prompt\"" : "\"method\":\"turn/start\"")) {
             char *seed = read_text_file("seed.txt");
-            bool same_start = seed && strcmp(seed, "Committed baseline\n") == 0;
+            bool same_start = seed && (strcmp(seed, "Committed baseline\n") == 0 ||
+                                       strcmp(seed, "Committed baseline\r\n") == 0);
             free(seed);
             if (!same_start) {
                 fclose(log);
@@ -887,6 +888,9 @@ static void test_provider_comparison(ui_harness *h, const char *tmp_base, const 
     make_dir_p(plain);
     snprintf(file, sizeof file, "%s/seed.txt", plain);
     write_text_file(file, "Committed baseline\n");
+    /* Exercise CRLF checkout regardless of the runner's Git configuration. */
+    snprintf(file, sizeof file, "%s/.gitattributes", plain);
+    write_text_file(file, "seed.txt text eol=crlf\n");
     snprintf(file, sizeof file, "%s/.gitignore", plain);
     write_text_file(file, "ignored.txt\n");
     snprintf(file, sizeof file, "%s/ignored.txt", plain);
