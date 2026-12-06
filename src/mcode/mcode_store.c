@@ -346,6 +346,8 @@ bool mcode_store_remove_thread(mcode_store *store, const char *id) {
     if (victim->in_db) {
         id_list_add(&store->deleted_thread_ids, &store->deleted_thread_count,
                     &store->deleted_thread_cap, id);
+    }
+    if (victim->in_db && !mcode_thread_is_comparison_child(victim)) {
         if (victim->db_state == MCODE_THREAD_SETTLED) {
             if (store->total_settled_threads > 0) store->total_settled_threads--;
         } else {
@@ -838,7 +840,8 @@ static const char *MCODE_STORE_SCHEMA_SQL =
     "  scroll_at_bottom INTEGER NOT NULL DEFAULT 0,"
     "  queued_messages_json TEXT NOT NULL DEFAULT '[]',"
     "  turn_count INTEGER NOT NULL DEFAULT 0,"
-    "  last_turn_failed INTEGER NOT NULL DEFAULT 0"
+    "  last_turn_failed INTEGER NOT NULL DEFAULT 0,"
+    "  comparison_id TEXT NOT NULL DEFAULT ''"
     ");"
     "CREATE INDEX IF NOT EXISTS idx_threads_position ON threads(position);"
     "CREATE INDEX IF NOT EXISTS idx_threads_proj_state_pos ON threads(project_id, state, position DESC);"
@@ -1079,6 +1082,8 @@ static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out
               "ALTER TABLE threads ADD COLUMN fork_last_turn_id TEXT NOT NULL DEFAULT '';" },
             { "threads", "revert_before_turn_id",
               "ALTER TABLE threads ADD COLUMN revert_before_turn_id TEXT NOT NULL DEFAULT '';" },
+            { "threads", "comparison_id",
+              "ALTER TABLE threads ADD COLUMN comparison_id TEXT NOT NULL DEFAULT '';" },
             { "turns", "provider_turn_id",
               "ALTER TABLE turns ADD COLUMN provider_turn_id TEXT NOT NULL DEFAULT '';" },
         };
@@ -1096,8 +1101,18 @@ static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out
                 return NULL;
             }
         }
-        if (!exec_sql(db, "COMMIT;")) {
+        if (!exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_threads_comparison ON threads(comparison_id)"
+                          " WHERE comparison_id != '';") ||
+            !exec_sql(db, "COMMIT;")) {
             (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            sqlite3_close(db);
+            return NULL;
+        }
+    } else {
+        /* Older read-only databases cannot apply the migration. */
+        if (!table_has_column(db, "threads", "comparison_id") &&
+            !exec_sql(db, "CREATE TEMP VIEW threads AS"
+                          " SELECT *, '' AS comparison_id FROM main.threads;")) {
             sqlite3_close(db);
             return NULL;
         }
@@ -1113,7 +1128,9 @@ static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out
     " is_worktree, worktree_base, session_id, state, created_at," \
     " updated_at, scroll_y, scroll_at_bottom, queued_messages_json," \
     " turn_count, last_turn_failed, session_fork_pending," \
-    " fork_last_turn_id, revert_before_turn_id FROM threads"
+    " fork_last_turn_id, revert_before_turn_id, comparison_id FROM threads"
+
+#define SIDEBAR_THREADS " (comparison_id = '' OR comparison_id = id)"
 
 static void unpack_thread_header_stmt(sqlite3_stmt *st, mcode_thread *t) {
     memset(t, 0, sizeof *t);
@@ -1160,6 +1177,7 @@ static void unpack_thread_header_stmt(sqlite3_stmt *st, mcode_thread *t) {
     t->session_fork_pending = (sqlite3_column_int(st, 23) != 0);
     snprintf(t->fork_last_turn_id, sizeof t->fork_last_turn_id, "%s", col_text_or(st, 24, ""));
     snprintf(t->revert_before_turn_id, sizeof t->revert_before_turn_id, "%s", col_text_or(st, 25, ""));
+    snprintf(t->comparison_id, sizeof t->comparison_id, "%s", col_text_or(st, 26, ""));
     t->in_db = true;
     t->turns_loaded = false;
     t->turns_dirty = false;
@@ -1187,6 +1205,41 @@ static mcode_thread *insert_thread_sorted(mcode_store *store, const mcode_thread
     store->threads[lo] = *row;
     store->thread_count++;
     return &store->threads[lo];
+}
+
+bool mcode_store_load_comparison_runs(mcode_store *store, const char *comparison_id) {
+    if (!store->db || !comparison_id[0]) return true;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(store->db, THREAD_HEADER_SELECT_COLS
+                          " WHERE comparison_id = ?1 AND comparison_id != '' ORDER BY position;",
+                          -1, &st, NULL) != SQLITE_OK) return false;
+    if (sqlite3_bind_text(st, 1, comparison_id, -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return false;
+    }
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const char *id = col_text_or(st, 0, "");
+        if (mcode_store_find_thread(store, id) ||
+            id_list_contains(store->deleted_thread_ids, store->deleted_thread_count, id)) continue;
+        mcode_thread row;
+        unpack_thread_header_stmt(st, &row);
+        if (!insert_thread_sorted(store, &row)) {
+            mcode_thread_free(&row);
+            break;
+        }
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+static bool load_visible_comparison_runs(mcode_store *store) {
+    for (int i = 0; i < store->thread_count; ++i) {
+        const mcode_thread *t = &store->threads[i];
+        if (t->comparison_id[0] && !mcode_thread_is_comparison_child(t) &&
+            !mcode_store_load_comparison_runs(store, t->comparison_id)) return false;
+    }
+    return true;
 }
 
 static bool hydrate_thread_turns_from_db(sqlite3 *db, mcode_thread *thread) {
@@ -1326,7 +1379,8 @@ static bool refresh_db_counts(mcode_store *store, sqlite3 *db) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT project_id, state, COUNT(*) FROM threads GROUP BY project_id, state;",
+            "SELECT project_id, state, COUNT(*) FROM threads"
+            " WHERE" SIDEBAR_THREADS " GROUP BY project_id, state;",
             -1, &st, NULL) != SQLITE_OK) {
         return false;
     }
@@ -1381,7 +1435,7 @@ int mcode_store_project_unloaded_open_count(const mcode_store *store, const char
     int loaded_persisted = 0;
     for (int i = 0; i < store->thread_count; ++i) {
         const mcode_thread *t = &store->threads[i];
-        if (t->is_draft || !t->in_db) continue;
+        if (t->is_draft || !t->in_db || mcode_thread_is_comparison_child(t)) continue;
         if (t->db_state == MCODE_THREAD_SETTLED) continue;
         if (strcmp(t->project_id, project_id) == 0) ++loaded_persisted;
     }
@@ -1394,7 +1448,7 @@ int mcode_store_unloaded_settled_count(const mcode_store *store) {
     int loaded_persisted = 0;
     for (int i = 0; i < store->thread_count; ++i) {
         const mcode_thread *t = &store->threads[i];
-        if (t->is_draft || !t->in_db) continue;
+        if (t->is_draft || !t->in_db || mcode_thread_is_comparison_child(t)) continue;
         if (t->db_state == MCODE_THREAD_SETTLED) ++loaded_persisted;
     }
     int rem = store->total_settled_threads - loaded_persisted;
@@ -1411,7 +1465,7 @@ int mcode_store_load_more_project_threads(mcode_store *store, const char *projec
     if (sqlite3_prepare_v2(
             store->db,
             THREAD_HEADER_SELECT_COLS
-            " WHERE project_id = ?1 AND state != 2 AND position < ?2"
+            " WHERE project_id = ?1 AND state != 2 AND position < ?2 AND" SIDEBAR_THREADS
             " ORDER BY position DESC LIMIT ?3;",
             -1, &st, NULL) != SQLITE_OK) {
         return 0;
@@ -1462,7 +1516,7 @@ int mcode_store_load_more_settled_threads(mcode_store *store, int page_size) {
     if (sqlite3_prepare_v2(
             store->db,
             THREAD_HEADER_SELECT_COLS
-            " WHERE state = 2 AND position < ?1"
+            " WHERE state = 2 AND position < ?1 AND" SIDEBAR_THREADS
             " ORDER BY position DESC LIMIT ?2;",
             -1, &st, NULL) != SQLITE_OK) {
         return 0;
@@ -1548,11 +1602,11 @@ int mcode_store_search_threads(mcode_store *store, const char *query,
             sqlite3_stmt *st = NULL;
             if (sqlite3_prepare_v2(
                     store->db,
-                    "SELECT t.id, t.project_id"
+                    "SELECT COALESCE(NULLIF(t.comparison_id, ''), t.id), t.project_id"
                     " FROM thread_fts f"
                     " JOIN threads t ON t.id = f.thread_id"
                     " WHERE thread_fts MATCH ?1"
-                    " ORDER BY t.position DESC"
+                    " GROUP BY 1, 2 ORDER BY MAX(t.position) DESC"
                     " LIMIT ?2;",
                     -1, &st, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(st, 1, mcode_str_cstr(&fts_q), -1, SQLITE_TRANSIENT);
@@ -1578,7 +1632,8 @@ int mcode_store_search_threads(mcode_store *store, const char *query,
     for (int i = store->thread_count - 1; i >= 0 && count < max_out; --i) {
         const mcode_thread *t = &store->threads[i];
         if (t->is_draft) continue;
-        if (id_list_contains(out_ids, count, t->id)) continue;
+        const char *id = t->comparison_id[0] ? t->comparison_id : t->id;
+        if (id_list_contains(out_ids, count, id)) continue;
         const mcode_project *p = find_project_const(store, t->project_id);
         bool matched = contains_icase(t->title, query) ||
                        (t->branch[0] && contains_icase(t->branch, query)) ||
@@ -1601,7 +1656,7 @@ int mcode_store_search_threads(mcode_store *store, const char *query,
             }
         }
         if (matched) {
-            snprintf(out_ids[count++], MCODE_ID_MAX, "%s", t->id);
+            snprintf(out_ids[count++], MCODE_ID_MAX, "%s", id);
         }
     }
     return count;
@@ -1762,6 +1817,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
 
     mcode_store tmp;
     mcode_store_init(&tmp);
+    tmp.db = db;
 
     sqlite3_stmt *st_app = NULL;
     sqlite3_stmt *st_proj = NULL;
@@ -1875,7 +1931,8 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
     if (sqlite3_prepare_v2(
             db,
             THREAD_HEADER_SELECT_COLS
-            " WHERE project_id = ?1 AND state != 2 ORDER BY position DESC LIMIT ?2;",
+            " WHERE project_id = ?1 AND state != 2 AND" SIDEBAR_THREADS
+            " ORDER BY position DESC LIMIT ?2;",
             -1, &st_proj_thr, NULL) != SQLITE_OK) {
         goto cleanup;
     }
@@ -1910,7 +1967,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
     if (sqlite3_prepare_v2(
             db,
             THREAD_HEADER_SELECT_COLS
-            " WHERE state = 2 ORDER BY position DESC LIMIT ?1;",
+            " WHERE state = 2 AND" SIDEBAR_THREADS " ORDER BY position DESC LIMIT ?1;",
             -1, &st_settled, NULL) != SQLITE_OK) {
         goto cleanup;
     }
@@ -1941,7 +1998,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
     if (sqlite3_prepare_v2(
             db,
             THREAD_HEADER_SELECT_COLS
-            " WHERE state != 2 AND project_id NOT IN (SELECT id FROM projects)"
+            " WHERE state != 2 AND project_id NOT IN (SELECT id FROM projects) AND" SIDEBAR_THREADS
             " ORDER BY position DESC LIMIT ?1;",
             -1, &st_orphan, NULL) != SQLITE_OK) {
         goto cleanup;
@@ -1978,9 +2035,13 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
         }
     }
 
+    const mcode_thread *selected = mcode_store_find_thread(&tmp, tmp.selected_thread_id);
+    if (selected && !mcode_store_load_comparison_runs(&tmp, selected->comparison_id)) goto cleanup;
+
     /* Hydrate turns eagerly ONLY for the selected thread so startup is O(1);
      * if opened read-only, hydrate all loaded threads before closing the DB handle. */
     if (readonly) {
+        if (!load_visible_comparison_runs(&tmp)) goto cleanup;
         for (int i = 0; i < tmp.thread_count; ++i) {
             if (!hydrate_thread_turns_from_db(db, &tmp.threads[i])) goto cleanup;
             tmp.threads[i].last_turn_access_seq = ++tmp.turn_access_seq;
@@ -2013,12 +2074,12 @@ cleanup:
             store->db = db;
             snprintf(store->db_path, sizeof store->db_path, "%s", path);
         } else {
+            store->db = NULL;
             sqlite3_close(db);
         }
         store->revision++;
     } else {
         mcode_store_free(&tmp);
-        sqlite3_close(db);
     }
     return ok;
 }
@@ -2045,6 +2106,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         db = store->db;
     } else {
         if (store->db) {
+            if (!load_visible_comparison_runs(store)) return false;
             /* Switching to a different DB file: hydrate any unloaded threads from the old DB
              * first so their turns are not lost in the new DB. */
             for (int i = 0; i < store->thread_count; ++i) {
@@ -2213,10 +2275,10 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             "  is_worktree, worktree_base, session_id, state, created_at,"
             "  updated_at, scroll_y, scroll_at_bottom, queued_messages_json,"
             "  turn_count, last_turn_failed, session_fork_pending,"
-            "  fork_last_turn_id, revert_before_turn_id"
+            "  fork_last_turn_id, revert_before_turn_id, comparison_id"
             ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,"
             "          ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,"
-            "          ?24, ?25, ?26)"
+            "          ?24, ?25, ?26, ?27)"
             " ON CONFLICT(id) DO UPDATE SET"
             "  position=excluded.position,"
             "  project_id=excluded.project_id,"
@@ -2242,7 +2304,8 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             "  last_turn_failed=excluded.last_turn_failed,"
             "  session_fork_pending=excluded.session_fork_pending,"
             "  fork_last_turn_id=excluded.fork_last_turn_id,"
-            "  revert_before_turn_id=excluded.revert_before_turn_id;",
+            "  revert_before_turn_id=excluded.revert_before_turn_id,"
+            "  comparison_id=excluded.comparison_id;",
             -1, &st_thr, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(db, "DELETE FROM turns WHERE thread_id = ?1;",
                            -1, &st_del_turns, NULL) != SQLITE_OK ||
@@ -2311,6 +2374,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         sqlite3_bind_int(st_thr, 24, t->session_fork_pending ? 1 : 0);
         sqlite3_bind_text(st_thr, 25, t->fork_last_turn_id, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st_thr, 26, t->revert_before_turn_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_thr, 27, t->comparison_id, -1, SQLITE_TRANSIENT);
         free(queued_json);
 
         if (sqlite3_step(st_thr) != SQLITE_DONE) {

@@ -90,6 +90,8 @@ bool mcode_store_remove_project(mcode_store *store, const char *id);
 
 mcode_thread *mcode_store_find_thread(mcode_store *store, const char *id);
 mcode_thread *mcode_store_find_or_load_thread(mcode_store *store, const char *id);
+/* Load the comparison's run headers. This can move pointers into store->threads. */
+bool mcode_store_load_comparison_runs(mcode_store *store, const char *comparison_id);
 mcode_thread *mcode_store_selected_thread(mcode_store *store);
 mcode_thread *mcode_store_add_thread(mcode_store *store, const mcode_project *proj,
                                      const char *title, app_agent_kind agent,
@@ -108,7 +110,8 @@ int mcode_store_load_more_settled_threads(mcode_store *store, int page_size);
 
 /* Full-text thread search via SQLite FTS5 (+ unsaved in-memory fallback).
  * Hydrates matching thread headers into store->threads[] (without loading turns)
- * and writes up to `max_out` matching thread IDs into `out_ids`. */
+ * and writes up to `max_out` matching thread IDs into `out_ids`. Matches in
+ * comparison runs use the first run's ID so each comparison appears once. */
 int mcode_store_search_threads(mcode_store *store, const char *query,
                                char (*out_ids)[MCODE_ID_MAX], int max_out);
 

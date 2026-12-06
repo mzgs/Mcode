@@ -4830,6 +4830,7 @@ static bool agy_acp_send_steer_prompt(mcode_agent_run *run, const char *session_
 }
 
 static void agy_acp_finish_turn(mcode_agent_run *run);
+static void agy_acp_send_initial_prompt(mcode_agent_run *run);
 
 static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
     /* 1. Configure permission mode unless running with --dangerously-skip-permissions */
@@ -4854,6 +4855,7 @@ static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
     }
     /* 2. Apply selected model if configured */
     if (run->init_model[0]) {
+        bool sent = false;
         yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
         if (doc) {
             yyjson_mut_val *root = yyjson_mut_obj(doc);
@@ -4865,11 +4867,19 @@ static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
             yyjson_mut_obj_add_strcpy(doc, params, "sessionId", run->active_session_id);
             yyjson_mut_obj_add_strcpy(doc, params, "modelId", run->init_model);
             yyjson_mut_obj_add_val(doc, root, "params", params);
-            send_json_doc(run->proc, doc);
+            sent = send_json_doc(run->proc, doc);
             yyjson_mut_doc_free(doc);
         }
+        if (!sent) {
+            emit_simple(run, EV_ERROR, "Could not select the Antigravity model.");
+            agy_acp_finish_turn(run);
+        }
+        return;
     }
-    /* 3. Send the initial prompt and flush any early buffered live steers */
+    agy_acp_send_initial_prompt(run);
+}
+
+static void agy_acp_send_initial_prompt(mcode_agent_run *run) {
     char sid[MCODE_SESSION_MAX] = "";
     agent_steer_payload *queued = NULL;
     int queued_n = 0;
@@ -4891,6 +4901,11 @@ static void agy_acp_send_configure_and_prompt(mcode_agent_run *run) {
             yyjson_mut_obj_add_val(doc, params, "prompt", prompt_arr);
             yyjson_mut_obj_add_val(doc, root, "params", params);
             mcode_mutex_lock(&run->mu);
+            if (run->stop_requested || run->rpc_prompt_sent) {
+                mcode_mutex_unlock(&run->mu);
+                yyjson_mut_doc_free(doc);
+                return;
+            }
             run->rpc_prompt_sent = true;
             run->agy_open_prompts[0] = 5;
             run->agy_open_prompt_count = 1;
@@ -5058,6 +5073,17 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
             } else {
                 emit_simple(run, EV_ERROR, "Antigravity ACP did not return a session ID.");
                 agy_acp_finish_turn(run);
+            }
+            return;
+        }
+
+        if (rid == 4) {
+            if (err_v) {
+                const char *message = jstr(err_v, "message");
+                emit_simple(run, EV_ERROR, message ? message : "Antigravity could not select the requested model.");
+                agy_acp_finish_turn(run);
+            } else {
+                agy_acp_send_initial_prompt(run);
             }
             return;
         }

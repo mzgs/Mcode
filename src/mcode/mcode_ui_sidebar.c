@@ -59,12 +59,12 @@ static cui_color sidebar_hover_bg(cui_ctx *ui, float strength) {
 
 static bool draw_thread_status_glyph(cui_ctx *ui, const mcode_thread *t,
                                      bool running, bool needs_approval, bool needs_question,
-                                     bool last_failed, bool is_selected) {
+                                     bool last_failed, bool unread) {
     bool needs_attention = needs_approval || needs_question;
     if (!needs_attention && !running && !last_failed &&
         t->state != MCODE_THREAD_SETTLED &&
         t->state != MCODE_THREAD_SNOOZED &&
-        !(t->has_unread && !is_selected)) {
+        !unread) {
         return false;
     }
 
@@ -100,12 +100,34 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
     char tid_copy[MCODE_ID_MAX];
     snprintf(tid_copy, sizeof tid_copy, "%s", t->id);
     const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
+    bool comparison = t->comparison_id[0] != '\0';
     bool is_selected = strcmp(app->store.selected_thread_id, t->id) == 0;
-    bool running = (t->active_run != NULL);
+    mcode_thread *run = t;
+    if (comparison && !is_selected) {
+        mcode_thread *selected = mcode_store_selected_thread(&app->store);
+        if (selected && strcmp(selected->comparison_id, t->id) == 0) {
+            run = selected;
+            is_selected = true;
+        }
+    }
+    const mcode_thread *running = t->active_run ? t : NULL;
     bool needs_approval = mcode_thread_needs_approval(t);
     bool needs_question = mcode_thread_needs_question(t);
-    bool needs_attention = needs_approval || needs_question;
     bool last_failed = mcode_thread_last_failed(t);
+    bool unread = t->has_unread && (!is_selected || t != run);
+    if (comparison) {
+        /* A test's runs are created together and ordered by insertion position. */
+        for (int i = idx + 1; i < app->store.thread_count; ++i) {
+            const mcode_thread *other = &app->store.threads[i];
+            if (strcmp(other->comparison_id, t->id) != 0) break;
+            if (!running && other->active_run) running = other;
+            needs_approval |= mcode_thread_needs_approval(other);
+            needs_question |= mcode_thread_needs_question(other);
+            last_failed |= mcode_thread_last_failed(other);
+            unread |= other->has_unread && (!is_selected || other != run);
+        }
+    }
+    bool needs_attention = needs_approval || needs_question;
     bool muted_state = (t->state == MCODE_THREAD_SNOOZED || t->state == MCODE_THREAD_SETTLED);
 
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
@@ -151,7 +173,7 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
     bool has_glyph = false;
     cui_row(ui, .width = CUI_FILL, .gap = 7, .align = CUI_ALIGN_CENTER) {
         has_glyph = draw_thread_status_glyph(ui, t, running, needs_approval, needs_question,
-                                             last_failed, is_selected);
+                                             last_failed, unread);
 
         cui_color title_color;
         if (is_selected) {
@@ -176,15 +198,15 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
                       .size = CUI_SIZE_SM);
         } else if (running) {
             char elapsed[24];
-            float secs = (float)(mcode_now_mono() - t->run_started_mono);
+            float secs = (float)(mcode_now_mono() - running->run_started_mono);
             mcode_ui_format_elapsed(secs, elapsed, sizeof elapsed);
             cui_text(ui, elapsed, .font = CUI_FONT_MONO, .size = 11.5f,
                      .color = CUI_COLOR_TEXT_SECONDARY, .tabular = true);
         }
 
-        if (t->queued_count > 0) {
+        if (run->queued_count > 0) {
             char qbuf[16];
-            snprintf(qbuf, sizeof qbuf, "+%d", t->queued_count);
+            snprintf(qbuf, sizeof qbuf, "+%d", run->queued_count);
             cui_badge(ui, qbuf, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
         }
 
@@ -193,12 +215,18 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
                          : hov         ? 0.55f
                                        : 0.36f;
         cui_color icon_tint = cui_alpha(cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY), icon_alpha);
-        mcode_ui_draw_provider_icon(app, ui, t->agent, 14.0f, icon_tint);
+        if (comparison) cui_icon(ui, CUI_ICON_LAYERS, 14.0f, icon_tint);
+        else mcode_ui_draw_provider_icon(app, ui, t->agent, 14.0f, icon_tint);
     }
 
     /* Optional second line: cleanly indented under the title text */
     char meta[192] = "";
-    if (show_project_name && p) {
+    if (comparison) {
+        snprintf(meta, sizeof meta, "%s%sMulti-Provider Test%s",
+                 (show_project_name && p) ? p->name : "",
+                 (show_project_name && p) ? " · " : "",
+                 t->state == MCODE_THREAD_SNOOZED ? " · snoozed" : "");
+    } else if (show_project_name && p) {
         snprintf(meta, sizeof meta, "%s%s%s",
                  p->name,
                  (t->is_worktree && t->branch[0]) ? " · worktree" : "",
@@ -224,6 +252,8 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
     cui_card_end(ui);
 
     bool deleted = false;
+    char run_id[MCODE_ID_MAX];
+    snprintf(run_id, sizeof run_id, "%s", run->id);
     cui_context_menu(ui, "tmenu") {
         if (t->state != MCODE_THREAD_ACTIVE) {
             if (cui_menu_item(ui, "Move to Active", .icon = CUI_ICON_INBOX)) {
@@ -243,20 +273,20 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
                 mcode_ui_mark_dirty(app);
             }
         }
-        if (running) {
+        if (run->active_run) {
             if (cui_menu_item(ui, "Stop Turn", .icon = CUI_ICON_SQUARE)) {
-                mcode_ui_stop_thread(app, ui, t);
+                mcode_ui_stop_thread(app, ui, run);
             }
         }
-        if (t->queued_count > 0) {
-            if (!running) {
+        if (run->queued_count > 0) {
+            if (!run->active_run) {
                 if (cui_menu_item(ui, "Send Next Queued", .icon = CUI_ICON_PLAY)) {
-                    mcode_ui_send_next_queued(app, ui, t);
+                    mcode_ui_send_next_queued(app, ui, run);
                 }
             }
             if (cui_menu_item(ui, "Clear Queued Messages", .icon = CUI_ICON_TRASH_2)) {
-                mcode_thread_queue_clear(t);
-                t->queue_paused = false;
+                mcode_thread_queue_clear(run);
+                run->queue_paused = false;
                 mcode_ui_mark_dirty(app);
             }
         }
@@ -264,31 +294,31 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
         if (cui_menu_item(ui, "Rename Thread...", .icon = CUI_ICON_PENCIL)) {
             mcode_ui_open_rename_thread(app, t);
         }
-        if (cui_menu_item(ui, "Fork Thread", .icon = CUI_ICON_COPY)) {
-            mcode_ui_fork_thread(app, ui, tid_copy, -1);
-            t = mcode_store_find_thread(&app->store, tid_copy);
+        if (cui_menu_item(ui, comparison ? "Fork Run" : "Fork Thread", .icon = CUI_ICON_COPY)) {
+            mcode_ui_fork_thread(app, ui, run_id, -1);
+            run = mcode_store_find_thread(&app->store, run_id);
         }
-        if (t && cui_menu_item(ui, "Export as Markdown...", .icon = CUI_ICON_DOWNLOAD)) {
-            mcode_ui_export_thread_markdown(app, ui, t);
+        if (run && cui_menu_item(ui, comparison ? "Export Run as Markdown..." : "Export as Markdown...",
+                                 .icon = CUI_ICON_DOWNLOAD)) {
+            mcode_ui_export_thread_markdown(app, ui, run);
         }
-        if (t && cui_menu_item(ui, app_open_folder_label(), .icon = CUI_ICON_FOLDER_OPEN)) {
-            if (t->workdir[0] && !cui_app_open_url(t->workdir)) {
+        if (run && cui_menu_item(ui, app_open_folder_label(), .icon = CUI_ICON_FOLDER_OPEN)) {
+            if (run->workdir[0] && !cui_app_open_url(run->workdir)) {
                 app_chrome_notify(app->chrome, ui, "Could not open folder.", CUI_TONE_DANGER);
             }
         }
-        if (t && cui_menu_item(ui, "Refresh Diff", .icon = CUI_ICON_REFRESH_CW)) {
-            mcode_ui_refresh_thread_diff(t);
+        if (run && cui_menu_item(ui, "Refresh Diff", .icon = CUI_ICON_REFRESH_CW)) {
+            mcode_ui_refresh_thread_diff(run);
         }
-        if (t && cui_menu_item(ui, "Delete Thread",
+        if (cui_menu_item(ui, comparison ? "Remove Test from Mcode" : "Delete Thread",
                           .icon = CUI_ICON_TRASH_2, .danger = true)) {
             mcode_ui_delete_thread(app, ui, tid_copy);
             deleted = true;
-            t = NULL;
         }
     }
 
     if (clicked && !deleted) {
-        mcode_ui_select_thread(app, tid_copy);
+        mcode_ui_select_thread(app, run_id);
     }
     cui_pop_id(ui);
     return !deleted;
@@ -357,7 +387,8 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
             if (mcode_thread_needs_attention(t)) ++review_count;
         }
         if (strcmp(app->store.selected_thread_id, t->id) == 0) has_selected_thread = true;
-        if (proj_name_matches || thread_matches_query(app, t, p)) ++matching_open_count;
+        if (!mcode_thread_is_comparison_child(t) &&
+            (proj_name_matches || thread_matches_query(app, t, p))) ++matching_open_count;
     }
 
     if (searching && !proj_name_matches && matching_open_count == 0) {
@@ -477,6 +508,9 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                     mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                     if (cur) mcode_ui_open_new_thread_dialog(app, cur);
                 }
+                if (cui_menu_item(ui, "Multi-Provider Test...", .icon = CUI_ICON_LAYERS)) {
+                    mcode_ui_open_provider_test(app, mcode_store_find_project(&app->store, proj_id));
+                }
                 cui_menu_separator(ui);
                 if (cui_menu_item(ui, app_open_folder_label(), .icon = CUI_ICON_FOLDER_OPEN)) {
                     mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
@@ -591,7 +625,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                     int drawn = 0;
                     for (int i = app->store.thread_count - 1; i >= 0; --i) {
                         mcode_thread *t = &app->store.threads[i];
-                        if (t->is_draft) continue;
+                        if (t->is_draft || mcode_thread_is_comparison_child(t)) continue;
                         if (strcmp(t->project_id, proj_id) != 0) continue;
                         if (t->state == MCODE_THREAD_SETTLED) continue;
                         mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
@@ -764,7 +798,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                 /* Orphan threads (defensive fallback if a thread has no project) */
                 for (int i = app->store.thread_count - 1; i >= 0; --i) {
                     mcode_thread *t = &app->store.threads[i];
-                    if (t->is_draft) continue;
+                    if (t->is_draft || mcode_thread_is_comparison_child(t)) continue;
                     if (t->state == MCODE_THREAD_SETTLED) continue;
                     if (mcode_store_find_project(&app->store, t->project_id)) continue;
                     if (!thread_matches_query(app, t, NULL)) continue;
@@ -778,7 +812,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
             int settled_count = 0;
             for (int i = 0; i < app->store.thread_count; ++i) {
                 const mcode_thread *t = &app->store.threads[i];
-                if (t->is_draft) continue;
+                if (t->is_draft || mcode_thread_is_comparison_child(t)) continue;
                 if (t->state != MCODE_THREAD_SETTLED) continue;
                 const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
                 if (thread_matches_query(app, t, p)) ++settled_count;
@@ -834,7 +868,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                             cui_column(ui, .width = CUI_FILL, .gap = 2) {
                                 for (int i = app->store.thread_count - 1; i >= 0; --i) {
                                     mcode_thread *t = &app->store.threads[i];
-                                    if (t->is_draft) continue;
+                                    if (t->is_draft || mcode_thread_is_comparison_child(t)) continue;
                                     if (t->state != MCODE_THREAD_SETTLED) continue;
                                     const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
                                     if (!thread_matches_query(app, t, p)) continue;

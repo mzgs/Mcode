@@ -460,7 +460,490 @@ static void populate_thread_turns(mcode_thread *t, const char *repo_dir) {
     }
 }
 
+static int mock_test_provider(bool agy) {
+    FILE *log = fopen("test-provider.jsonl", "wb");
+    if (!log) return 1;
+    setvbuf(log, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    char line[16384];
+    while (fgets(line, sizeof line, stdin)) {
+        fputs(line, log);
+        if (strstr(line, "\"method\":\"initialize\"")) {
+            puts("{\"id\":1,\"result\":{\"protocolVersion\":1,\"userAgent\":\"mock\"}}");
+        } else if (strstr(line, "\"method\":\"thread/start\"")) {
+            puts("{\"id\":2,\"result\":{\"thread\":{\"id\":\"test-codex\"}}}");
+        } else if (strstr(line, "\"method\":\"session/new\"")) {
+            puts("{\"id\":2,\"result\":{\"sessionId\":\"test-agy\"}}");
+        } else if (strstr(line, "\"method\":\"session/set_model\"")) {
+            puts("{\"id\":4,\"result\":{}}");
+        } else if (strstr(line, agy ? "\"method\":\"session/prompt\"" : "\"method\":\"turn/start\"")) {
+            char *seed = read_text_file("seed.txt");
+            bool same_start = seed && strcmp(seed, "Committed baseline\n") == 0;
+            free(seed);
+            if (!same_start) {
+                fclose(log);
+                return 1;
+            }
+            write_text_file("seed.txt", agy ? "Edited by Antigravity\n" :
+                            strstr(line, "\"effort\":\"high\"") ? "Edited by Codex High\n" : "Edited by Codex Low\n");
+            if (agy) {
+                puts("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"test-agy\",\"update\":"
+                     "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\","
+                     "\"text\":\"Updated seed.txt in the Antigravity test worktree.\"}}}}");
+                puts("{\"id\":5,\"result\":{\"stopReason\":\"end_turn\"}}");
+            } else {
+                puts("{\"id\":3,\"result\":{\"turn\":{\"id\":\"test-turn\"}}}");
+                puts("{\"method\":\"item/agentMessage/delta\",\"params\":"
+                     "{\"delta\":\"Updated seed.txt and checked the diff against the baseline.\"}}");
+                puts("{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"test-turn\",\"status\":\"completed\"}}}");
+            }
+            break;
+        }
+    }
+    fclose(log);
+    return 0;
+}
+
+static cui_rect provider_test_rect(ui_harness *h, int row, const char *label) {
+    cui_push_id_int(h->ui, (int)(cui_make_id(h->ui, "Multi-Provider Test") ^ 0xD1A106u));
+    if (row >= 0) cui_push_id_int(h->ui, h->mcode.provider_test_runs[row].id);
+    cui_rect rect = cui_get_rect(h->ui, cui_make_id(h->ui, label));
+    if (row >= 0) cui_pop_id(h->ui);
+    cui_pop_id(h->ui);
+    CHECK(rect.w > 0 && rect.h > 0);
+    return rect;
+}
+
+static void provider_test_pick(ui_harness *h, int row, const char *control,
+                               const char *query, int index, const char *label) {
+    click_rect_center(h, provider_test_rect(h, row, control));
+    step_frames(h, 3);
+    if (query) type_text(h, query);
+    cui_push_id_int(h->ui, (int)(cui_make_id(h->ui, "Multi-Provider Test") ^ 0xD1A106u));
+    cui_push_id_int(h->ui, h->mcode.provider_test_runs[row].id);
+    cui_push_id_int(h->ui, (int)(cui_make_id(h->ui, control) ^ 0x5E1Eu));
+    cui_push_id_int(h->ui, index);
+    cui_rect choice = cui_get_rect(h->ui, cui_make_id(h->ui, label));
+    for (int i = 0; i < 4; ++i) cui_pop_id(h->ui);
+    CHECK(choice.w > 0 && choice.h > 0);
+    click_rect_center(h, choice);
+    step_frames(h, 2);
+}
+
+static void wait_for_provider_test_setup(ui_harness *h) {
+    click_rect_center(h, provider_test_rect(h, -1, "###run-provider-test"));
+    for (int i = 0; i < 300 && h->mcode.provider_test_setup; ++i) {
+        step_frame(h);
+#ifdef _WIN32
+        Sleep(10);
+#else
+        usleep(10000);
+#endif
+    }
+    CHECK(!h->mcode.provider_test_setup);
+}
+
+static void wait_for_provider_test_runs(ui_harness *h, int first, int count) {
+    for (int i = 0; i < 300; ++i) {
+        step_frame(h);
+        if (h->mcode.store.thread_count != first + count) break;
+        bool running = false;
+        for (int j = 0; j < count; ++j) running |= h->mcode.store.threads[first + j].active_run != NULL;
+        if (!running) break;
+#ifdef _WIN32
+        Sleep(10);
+#else
+        usleep(10000);
+#endif
+    }
+}
+
+static cui_id comparison_tab_id(cui_ctx *ui, const char *comparison_id, int tab) {
+    cui_push_id(ui, comparison_id);
+    uint32_t hash = 2166136261u ^ cui_make_id(ui, "comparison-runs");
+    cui_pop_id(ui);
+    /* CUI tabs hash each item's integer index with the strip ID as the seed. */
+    const unsigned char *bytes = (const unsigned char *)&tab;
+    for (size_t i = 0; i < sizeof tab; ++i) hash = (hash ^ bytes[i]) * 16777619u;
+    hash ^= hash >> 16;
+    hash *= 0x7feb352du;
+    hash ^= hash >> 15;
+    hash *= 0x846ca68bu;
+    hash ^= hash >> 16;
+    return hash ? hash : 1u;
+}
+
+static cui_rect thread_row_rect(cui_ctx *ui, const char *project_id, const char *thread_id) {
+    cui_push_id(ui, project_id);
+    cui_push_id(ui, thread_id);
+    cui_rect rect = cui_get_rect(ui, cui_make_id(ui, "trow"));
+    cui_pop_id(ui);
+    cui_pop_id(ui);
+    return rect;
+}
+
+static void test_provider_comparison(ui_harness *h, const char *tmp_base, const char *exe_arg) {
+    mcode_app *app = &h->mcode;
+    char exe[APP_CLI_PATH_MAX];
+#ifdef _WIN32
+    (void)exe_arg;
+    DWORD exe_len = GetModuleFileNameA(NULL, exe, sizeof exe);
+    CHECK(exe_len > 0 && exe_len < sizeof exe);
+    if (exe_len == 0 || exe_len >= sizeof exe) return;
+#else
+    char *resolved = realpath(exe_arg, NULL);
+    CHECK(resolved && strlen(resolved) < sizeof exe);
+    if (!resolved) return;
+    snprintf(exe, sizeof exe, "%s", resolved);
+    free(resolved);
+#endif
+    snprintf(h->chrome.settings.mcode.codex_bin, sizeof h->chrome.settings.mcode.codex_bin, "%s", exe);
+    snprintf(h->chrome.settings.mcode.agy_bin, sizeof h->chrome.settings.mcode.agy_bin, "%s", exe);
+    h->chrome.settings.mcode.default_agent = APP_AGENT_CODEX;
+    snprintf(h->chrome.settings.mcode.default_codex_model, APP_MODEL_NAME_MAX, "gpt-6.1-sol");
+    mcode_agent_detect_clis(&h->chrome.settings, &app->cli_status);
+    app->models.count[APP_AGENT_CODEX] = 1;
+    app->models.items[APP_AGENT_CODEX][0] = (mcode_model_option){
+        .id = "gpt-6.1-sol", .label = "GPT-6.1 Sol", .efforts = { "low", "medium", "high" }, .effort_count = 3,
+    };
+    app->models.count[APP_AGENT_AGY] = 1;
+    app->models.items[APP_AGENT_AGY][0] = (mcode_model_option){
+        .id = "gemini-4-hydrogen-medium", .label = "Gemini 4 Hydrogen (Medium)",
+    };
+
+    char repo[MCODE_PATH_MAX];
+    snprintf(repo, sizeof repo, "%s/compare-project", tmp_base);
+    make_dir_p(repo);
+    CHECK(run_git(repo, (const char *const[]){ "git", "init", NULL }));
+    CHECK(run_git(repo, (const char *const[]){ "git", "config", "core.autocrlf", "false", NULL }));
+    mcode_project *proj = mcode_store_add_project(&app->store, repo, "Compare Project");
+    CHECK(proj && proj->is_git_repo);
+    if (!proj) return;
+    char project_id[MCODE_ID_MAX];
+    snprintf(project_id, sizeof project_id, "%s", proj->id);
+    mcode_thread *draft = mcode_store_add_thread(&app->store, proj, "New thread", APP_AGENT_CODEX, "", false, repo, NULL);
+    CHECK(draft != NULL);
+    if (!draft) return;
+    draft->is_draft = true;
+    snprintf(draft->composer_draft, sizeof draft->composer_draft, "Keep this unrelated draft");
+    snprintf(app->store.selected_project_id, sizeof app->store.selected_project_id, "%s", project_id);
+    mcode_ui_promote_project(app, project_id);
+    app->store.show_sidebar = true;
+    h->chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+    step_frames(h, 3);
+
+    cui_push_id(h->ui, project_id);
+    cui_rect header = cui_get_rect(h->ui, cui_make_id(h->ui, "phdr"));
+    cui_pop_id(h->ui);
+    right_click_point(h, header.x + 30, header.y + header.h / 2);
+    step_frames(h, 3);
+    cui_push_id(h->ui, project_id);
+    cui_push_id_int(h->ui, (int)(cui_make_id(h->ui, "pmenu") ^ 0xC7Cu));
+    cui_rect entry = cui_get_rect(h->ui, cui_make_id(h->ui, "Multi-Provider Test..."));
+    cui_pop_id(h->ui);
+    cui_pop_id(h->ui);
+    CHECK(entry.w > 0);
+    click_rect_center(h, entry);
+    step_frames(h, 3);
+    CHECK(app->provider_test_open);
+    CHECK_STR(app->provider_test_project_id, project_id);
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    CHECK(app->provider_test_open); /* The first Escape leaves the textarea. */
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    CHECK(!app->provider_test_open);
+
+    press_key(h, CUI_KEY_K, CUI_MOD_PRIMARY);
+    type_text(h, "Multi-Provider Test");
+    press_key(h, CUI_KEY_ENTER, 0);
+    CHECK(app->provider_test_open && !h->chrome.palette_open);
+    const char *task = "Update seed.txt with your result.\nKeep changes in this checkout.";
+    type_text(h, "Update seed.txt with your result.");
+    press_key(h, CUI_KEY_ENTER, 0);
+    type_text(h, "Keep changes in this checkout.");
+    CHECK_STR(app->provider_test_task, task);
+    press_key(h, CUI_KEY_TAB, 0);
+    press_key(h, CUI_KEY_DOWN, 0);
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    CHECK(app->provider_test_open);
+    int first = app->store.thread_count;
+    press_key(h, CUI_KEY_N, CUI_MOD_PRIMARY);
+    CHECK(app->store.thread_count == first);
+
+    provider_test_pick(h, 0, "test-effort", NULL, 3, "High");
+    click_rect_center(h, provider_test_rect(h, -1, "Add Run"));
+    step_frames(h, 2);
+    provider_test_pick(h, 1, "test-effort", NULL, 1, "Low");
+    click_rect_center(h, provider_test_rect(h, -1, "Add Run"));
+    step_frames(h, 2);
+    provider_test_pick(h, 2, "test-provider", NULL, 2, "Antigravity CLI");
+    provider_test_pick(h, 2, "test-model", "Hydrogen", 0, "Gemini 4 Hydrogen (Medium)");
+    click_rect_center(h, provider_test_rect(h, -1, "Add Run"));
+    step_frames(h, 2);
+    click_rect_center(h, provider_test_rect(h, 3, "Remove"));
+    step_frames(h, 2);
+    CHECK(app->provider_test_count == 3);
+    CHECK_STR(app->provider_test_runs[0].effort, "high");
+    CHECK_STR(app->provider_test_runs[1].effort, "low");
+    CHECK_STR(app->provider_test_runs[2].model, "gemini-4-hydrogen-medium");
+    save_screenshot(h, "37_provider_test_dark.png");
+    h->chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+    save_screenshot(h, "37_provider_test_light.png");
+
+    int width = h->width, height = h->height;
+    h->width = 520;
+    h->height = 460;
+    cui_set_viewport(h->ui, (float)h->width, (float)h->height, 1.0f);
+    step_frames(h, 3);
+    cui_rect scroll = provider_test_rect(h, -1, "provider-test-scroll");
+    cui_input_mouse_move(h->ui, scroll.x + scroll.w - 10, scroll.y + scroll.h / 2);
+    step_frame(h);
+    cui_input_scroll(h->ui, 0, -100);
+    step_frames(h, 12);
+    cui_rect add = provider_test_rect(h, -1, "Add Run");
+    cui_rect launch = provider_test_rect(h, -1, "###run-provider-test");
+    CHECK(add.y + add.h <= scroll.y + scroll.h + 1);
+    CHECK(launch.y >= scroll.y + scroll.h && launch.y + launch.h < h->height);
+    press_key(h, CUI_KEY_TAB, CUI_MOD_SHIFT);
+    press_key(h, CUI_KEY_TAB, CUI_MOD_SHIFT);
+    step_frames(h, 12);
+    cui_rect model = provider_test_rect(h, 2, "test-model");
+    CHECK(model.y >= scroll.y && model.y + model.h <= scroll.y + scroll.h);
+    save_screenshot(h, "37_provider_test_compact.png");
+    h->width = width;
+    h->height = height;
+    cui_set_viewport(h->ui, (float)width, (float)height, 1.0f);
+    h->chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+    step_frames(h, 2);
+
+    /* A failed setup keeps the form and starts zero providers. */
+    char blocked[MCODE_PATH_MAX + 32];
+    snprintf(blocked, sizeof blocked, "%s/.mcode-worktrees", repo);
+    write_text_file(blocked, "Blocks creation of worktrees\n");
+    wait_for_provider_test_setup(h);
+    CHECK(app->provider_test_open && app->provider_test_error[0]);
+    CHECK_STR(app->provider_test_task, task);
+    CHECK(app->store.thread_count == first);
+    CHECK(remove(blocked) == 0);
+
+    char seed[MCODE_PATH_MAX];
+    snprintf(seed, sizeof seed, "%s/seed.txt", repo);
+    write_text_file(seed, "Committed baseline\n");
+    CHECK(run_git(repo, (const char *const[]){ "git", "add", "seed.txt", NULL }));
+    CHECK(run_git(repo, (const char *const[]){ "git", "-c", "user.name=Mcode", "-c", "user.email=test@mcode.local",
+                                             "commit", "-m", "Test baseline", NULL }));
+    write_text_file(seed, "Uncommitted project edit\n");
+#ifndef _WIN32
+    char hook[MCODE_PATH_MAX + 32];
+    snprintf(hook, sizeof hook, "%s/.git/hooks/post-checkout", repo);
+    write_text_file(hook, "#!/bin/sh\ncase \"$PWD\" in *-2) exit 1;; esac\n");
+    CHECK(chmod(hook, 0755) == 0);
+    wait_for_provider_test_setup(h);
+    CHECK(app->provider_test_open && strstr(app->provider_test_error, "prepare run 2"));
+    CHECK(app->store.thread_count == first);
+    mcode_git_worktree worktrees[4];
+    CHECK(mcode_git_list_worktrees(repo, worktrees, 4) == 1);
+    CHECK(unlink(hook) == 0);
+#endif
+    app->store.thread_cap = first; /* Force the test's first insertion to grow the thread array. */
+    step_frames(h, 3);
+    wait_for_provider_test_setup(h);
+    wait_for_provider_test_runs(h, first, 3);
+    CHECK(!app->provider_test_open && app->store.thread_count == first + 3);
+    if (app->store.thread_count != first + 3) return;
+    draft = mcode_store_selected_thread(&app->store);
+    CHECK(draft && draft->is_draft);
+    if (draft) CHECK_STR(draft->composer_draft, "Keep this unrelated draft");
+    check_file_contains(repo, "seed.txt", "Uncommitted project edit");
+    CHECK(!file_exists_in(repo, "test-provider.jsonl"));
+    char run_ids[3][MCODE_ID_MAX];
+    const char *comparison_id = run_ids[0];
+    for (int i = 0; i < 3; ++i) {
+        const mcode_thread *t = &app->store.threads[first + i];
+        snprintf(run_ids[i], sizeof run_ids[i], "%s", t->id);
+        CHECK_STR(t->comparison_id, comparison_id);
+        CHECK(t->is_worktree && strcmp(t->workdir, repo) != 0 && t->turn_count == 1);
+        CHECK_STR(t->project_id, project_id);
+        if (i > 0) CHECK(strcmp(t->workdir, app->store.threads[first + i - 1].workdir) != 0);
+        if (t->turn_count == 1) {
+            CHECK_STR(mcode_str_cstr(&t->turns[0].prompt), task);
+            CHECK(!t->turns[0].failed && !t->turns[0].running);
+            if (app->store.threads[first].turn_count > 0) {
+                CHECK_STR(t->turns[0].checkpoint_tree, app->store.threads[first].turns[0].checkpoint_tree);
+            }
+        }
+        check_file_contains(t->workdir, "test-provider.jsonl", "Update seed.txt with your result.");
+        check_file_contains(t->workdir, "test-provider.jsonl", i == 2 ? "\"modelId\":\"gemini-4-hydrogen-medium\"" : "\"model\":\"gpt-6.1-sol\"");
+        if (i < 2) check_file_contains(t->workdir, "test-provider.jsonl", i == 0 ? "\"effort\":\"high\"" : "\"effort\":\"low\"");
+        check_file_contains(t->workdir, "seed.txt", i == 0 ? "Codex High" : i == 1 ? "Codex Low" : "Antigravity");
+    }
+
+    app->store.show_diff_panel = true;
+    app->store.show_terminal_panel = false;
+    app->store.diff_ratio = 0.70f;
+    app->sidebar_commit_msg[0] = '\0';
+    step_frames(h, 3);
+    cui_rect row = thread_row_rect(h->ui, project_id, comparison_id);
+    CHECK(row.w > 0 && row.h > 0);
+    CHECK(thread_row_rect(h->ui, project_id, run_ids[1]).w == 0);
+    CHECK(thread_row_rect(h->ui, project_id, run_ids[2]).w == 0);
+    click_rect_center(h, row);
+    step_frames(h, 2);
+    CHECK_STR(app->store.selected_thread_id, comparison_id);
+
+    cui_id high_tab = comparison_tab_id(h->ui, comparison_id, 0);
+    cui_id low_tab = comparison_tab_id(h->ui, comparison_id, 1);
+    cui_id gemini_tab = comparison_tab_id(h->ui, comparison_id, 2);
+    cui_rect low = cui_get_rect(h->ui, low_tab);
+    CHECK(low.w > 0 && low.h > 0);
+    int nav_count = app->nav_count;
+    click_rect_center(h, low);
+    CHECK_STR(app->store.selected_thread_id, run_ids[1]);
+    const mcode_thread *low_run = mcode_store_find_thread(&app->store, run_ids[1]);
+    CHECK(low_run && strcmp(app->git_workdir, low_run->workdir) == 0);
+    CHECK(app->nav_count == nav_count);
+
+    press_key(h, CUI_KEY_TAB, CUI_MOD_SHIFT);
+    CHECK(cui_is_focused(h->ui, high_tab));
+    press_key(h, CUI_KEY_RIGHT, 0);
+    CHECK(cui_is_focused(h->ui, low_tab));
+    press_key(h, CUI_KEY_RIGHT, 0);
+    CHECK(cui_is_focused(h->ui, gemini_tab));
+    CHECK_STR(app->store.selected_thread_id, run_ids[2]);
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    const mcode_thread *gemini = mcode_store_selected_thread(&app->store);
+    CHECK(gemini && gemini->agent == APP_AGENT_AGY);
+    if (!gemini) return;
+    CHECK_STR(app->git_workdir, gemini->workdir);
+    CHECK_STR(app->file_tree.root_path, gemini->workdir);
+    CHECK_STR(gemini->comparison_id, comparison_id);
+    save_screenshot(h, "37_comparison_thread_dark.png");
+    h->chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+    save_screenshot(h, "37_comparison_thread_light.png");
+    h->chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+
+    mcode_ui_open_file_preview(app, h->ui, gemini->workdir, "seed.txt");
+    step_frames(h, 2);
+    int tab = app->active_tab;
+    CHECK(tab >= 0);
+    if (tab >= 0) {
+        app->tabs[tab].dirty = true;
+        click_rect_center(h, cui_get_rect(h->ui, high_tab));
+        CHECK(app->unsaved_dialog_open);
+        CHECK_STR(app->store.selected_thread_id, run_ids[2]);
+        press_key(h, CUI_KEY_ESCAPE, 0);
+        CHECK(!app->unsaved_dialog_open && app->tabs[tab].dirty);
+        app->tabs[tab].dirty = false;
+        mcode_ui_close_inspector(app);
+    }
+
+    app->store.show_diff_panel = false;
+    h->width = 700;
+    h->height = 560;
+    cui_set_viewport(h->ui, (float)h->width, (float)h->height, 1.0f);
+    step_frames(h, 3);
+    cui_push_id(h->ui, comparison_id);
+    cui_id picker = cui_make_id(h->ui, "comparison-run-picker");
+    cui_pop_id(h->ui);
+    cui_rect picker_rect = cui_get_rect(h->ui, picker);
+    CHECK(picker_rect.w > 0 && picker_rect.x + picker_rect.w < (float)h->width);
+    click_rect_center(h, picker_rect);
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    CHECK_STR(app->store.selected_thread_id, run_ids[2]);
+    click_rect_center(h, picker_rect);
+    press_key(h, CUI_KEY_UP, 0);
+    press_key(h, CUI_KEY_ENTER, 0);
+    CHECK_STR(app->store.selected_thread_id, run_ids[1]);
+    click_rect_center(h, picker_rect);
+    press_key(h, CUI_KEY_DOWN, 0);
+    press_key(h, CUI_KEY_ENTER, 0);
+    CHECK_STR(app->store.selected_thread_id, run_ids[2]);
+    save_screenshot(h, "37_comparison_thread_compact.png");
+    h->width = width;
+    h->height = height;
+    cui_set_viewport(h->ui, (float)width, (float)height, 1.0f);
+    app->store.show_diff_panel = true;
+    step_frames(h, 2);
+
+    CHECK(mcode_store_save(&app->store, app->state_path));
+    mcode_store reloaded;
+    mcode_store_init(&reloaded);
+    CHECK(mcode_store_load(&reloaded, app->state_path));
+    CHECK_STR(reloaded.selected_thread_id, run_ids[2]);
+    for (int i = 0; i < 3; ++i) {
+        mcode_thread *run = mcode_store_find_thread(&reloaded, run_ids[i]);
+        CHECK(run && strcmp(run->comparison_id, comparison_id) == 0);
+        CHECK(run && run->turns_loaded == (i == 2));
+    }
+    char hits[4][MCODE_ID_MAX] = {0};
+    CHECK(mcode_store_search_threads(&reloaded, "Antigravity test worktree", hits, 4) == 1);
+    CHECK_STR(hits[0], comparison_id);
+    CHECK(mcode_store_search_threads(&reloaded, "Update seed.txt with your result", hits, 4) == 1);
+    mcode_store_free(&reloaded);
+
+    /* A plain folder has the same run flow and gets a private baseline for its files. */
+    mcode_ui_select_thread(app, comparison_id);
+    char plain[MCODE_PATH_MAX], file[MCODE_PATH_MAX + 32];
+    snprintf(plain, sizeof plain, "%s/plain project", tmp_base);
+    make_dir_p(plain);
+    snprintf(file, sizeof file, "%s/seed.txt", plain);
+    write_text_file(file, "Committed baseline\n");
+    snprintf(file, sizeof file, "%s/.gitignore", plain);
+    write_text_file(file, "ignored.txt\n");
+    snprintf(file, sizeof file, "%s/ignored.txt", plain);
+    write_text_file(file, "Local file\n");
+    proj = mcode_store_add_project(&app->store, plain, "Plain Folder");
+    CHECK(proj && !proj->is_git_repo);
+    if (!proj) return;
+    mcode_ui_open_provider_test(app, proj);
+    step_frames(h, 3);
+    type_text(h, "Update seed.txt from this plain folder.");
+    provider_test_pick(h, 0, "test-effort", NULL, 3, "High");
+    click_rect_center(h, provider_test_rect(h, -1, "Add Run"));
+    step_frames(h, 2);
+    provider_test_pick(h, 1, "test-effort", NULL, 1, "Low");
+    first = app->store.thread_count;
+    wait_for_provider_test_setup(h);
+    wait_for_provider_test_runs(h, first, 2);
+    CHECK(!app->provider_test_open && app->store.thread_count == first + 2);
+    check_file_contains(plain, "seed.txt", "Committed baseline");
+    CHECK(!file_exists_in(plain, ".git/HEAD"));
+    if (app->store.thread_count != first + 2) return;
+    const mcode_thread *selected = mcode_store_selected_thread(&app->store);
+    CHECK(selected == &app->store.threads[first] && app->git_sync.valid && app->file_tree.is_git_repo);
+    char plain_ids[2][MCODE_ID_MAX], plain_workdirs[2][MCODE_PATH_MAX];
+    for (int i = 0; i < 2; ++i) {
+        const mcode_thread *t = &app->store.threads[first + i];
+        snprintf(plain_ids[i], sizeof plain_ids[i], "%s", t->id);
+        snprintf(plain_workdirs[i], sizeof plain_workdirs[i], "%s", t->workdir);
+        CHECK(t->is_worktree && t->turn_count == 1 && !t->turns[0].failed);
+        CHECK_STR(t->comparison_id, plain_ids[0]);
+        CHECK(!file_exists_in(t->workdir, "ignored.txt"));
+        check_file_contains(t->workdir, "seed.txt", i == 0 ? "Codex High" : "Codex Low");
+    }
+
+    char plain_project_id[MCODE_ID_MAX];
+    snprintf(plain_project_id, sizeof plain_project_id, "%s", app->store.threads[first].project_id);
+    step_frames(h, 3);
+    row = thread_row_rect(h->ui, plain_project_id, plain_ids[0]);
+    right_click_point(h, row.x + row.w / 2, row.y + row.h / 2);
+    step_frames(h, 3);
+    cui_push_id(h->ui, plain_project_id);
+    cui_push_id(h->ui, plain_ids[0]);
+    cui_push_id_int(h->ui, (int)(cui_make_id(h->ui, "tmenu") ^ 0xC7Cu));
+    cui_rect remove_test = cui_get_rect(h->ui, cui_make_id(h->ui, "Remove Test from Mcode"));
+    for (int i = 0; i < 3; ++i) cui_pop_id(h->ui);
+    CHECK(remove_test.w > 0 && remove_test.h > 0);
+    click_rect_center(h, remove_test);
+    CHECK(app->store.thread_count == first);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(!mcode_store_find_thread(&app->store, plain_ids[i]));
+        CHECK(file_exists_in(plain_workdirs[i], "seed.txt"));
+    }
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "app-server") == 0) return mock_test_provider(false);
+    if (argc > 1 && strcmp(argv[1], "acp") == 0) return mock_test_provider(true);
     const char *screenshot_dir = NULL;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--screenshots") == 0 && i + 1 < argc) screenshot_dir = argv[++i];
@@ -6715,6 +7198,8 @@ int main(int argc, char **argv) {
         }
         CHECK(h.chrome.last_notify_seq == copy_notify_seq);
     }
+
+    test_provider_comparison(&h, tmp_base, argv[0]);
 
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);

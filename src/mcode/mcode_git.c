@@ -2698,7 +2698,64 @@ static void sanitize_branch_slug(const char *in, char *out, size_t cap) {
     out[w] = '\0';
 }
 
-bool mcode_git_worktree_add(const char *repo_dir, const char *branch_name,
+static bool read_git_oid(const char *workdir, const char *const *argv, char *oid, size_t cap) {
+    char *out = NULL;
+    int status = -1;
+    bool ok = mcode_proc_run_capture(argv, workdir, false, &status, &out, NULL) && status == 0 && out;
+    if (ok) {
+        trim_trailing(out);
+        size_t len = strlen(out);
+        ok = (len == 40 || len == 64) && len < cap && git_hash_safe(out);
+        if (ok) memcpy(oid, out, len + 1);
+    }
+    free(out);
+    return ok;
+}
+
+bool mcode_git_prepare_test_repo(const char *project_dir, const char *test_id,
+                                 char *repo, size_t repo_cap, char *commit, size_t commit_cap,
+                                 char *err, size_t err_cap) {
+    const char *head[] = { "git", "rev-parse", "--verify", "HEAD^{commit}", NULL };
+    if (read_git_oid(project_dir, head, commit, commit_cap)) {
+        snprintf(repo, repo_cap, "%s", project_dir);
+        return true;
+    }
+
+    char rel[96];
+    snprintf(rel, sizeof rel, ".mcode-worktrees/%s.git", test_id);
+    int n = snprintf(repo, repo_cap, "%s/%s", project_dir, rel);
+    if (n < 0 || (size_t)n >= repo_cap) {
+        snprintf(err, err_cap, "Project path is too long for test worktrees.");
+        return false;
+    }
+    if (!mcode_dir_create(project_dir, rel, err, err_cap)) return false;
+
+    const char *init[] = { "git", "init", "--bare", "--template=", repo, NULL };
+    char git_dir[MCODE_PATH_MAX + 16], work_tree[MCODE_PATH_MAX + 16];
+    snprintf(git_dir, sizeof git_dir, "--git-dir=%s", repo);
+    snprintf(work_tree, sizeof work_tree, "--work-tree=%s", project_dir);
+    const char *add[] = { "git", git_dir, work_tree, "-c", "core.autocrlf=false", "add", "-A",
+                          "--", ".", ":(top,exclude).mcode-worktrees", NULL };
+    char tree[65] = "";
+    const char *write[] = { "git", "write-tree", NULL };
+    const char *snapshot[] = { "git", "-c", "user.name=Mcode", "-c", "user.email=mcode@localhost",
+                               "-c", "commit.gpgsign=false", "commit-tree", tree,
+                               "-m", "Mcode test baseline", NULL };
+    const char *pin[] = { "git", "update-ref", "HEAD", commit, NULL };
+    if (git_run_ok(project_dir, init, NULL, err, err_cap, "Could not initialize test Git snapshot.") &&
+        git_run_ok(project_dir, add, NULL, err, err_cap, "Could not read project files for the test.") &&
+        read_git_oid(repo, write, tree, sizeof tree) && read_git_oid(repo, snapshot, commit, commit_cap) &&
+        git_run_ok(repo, pin, NULL, err, err_cap, "Could not save the test Git snapshot.")) {
+        ensure_git_exclude_entry(project_dir, ".mcode-worktrees/");
+        return true;
+    }
+    if (!err[0]) snprintf(err, err_cap, "Could not create the test Git snapshot.");
+    mcode_file_delete(project_dir, rel, NULL, 0);
+    return false;
+}
+
+bool mcode_git_worktree_add(const char *repo_dir, const char *project_dir,
+                            const char *branch_name, const char *start_commit,
                             char *out_path, size_t out_cap,
                             char *out_branch, size_t branch_cap,
                             char *err, size_t err_cap) {
@@ -2716,6 +2773,10 @@ bool mcode_git_worktree_add(const char *repo_dir, const char *branch_name,
             return false;
         }
     }
+    if (start_commit && (!branch[0] || !git_hash_safe(start_commit))) {
+        if (err && err_cap) snprintf(err, err_cap, "A new branch name and starting commit are required.");
+        return false;
+    }
     if (!branch[0]) {
         char id[MCODE_ID_MAX];
         mcode_gen_id(id, sizeof id, "wt");
@@ -2725,22 +2786,22 @@ bool mcode_git_worktree_add(const char *repo_dir, const char *branch_name,
     sanitize_branch_slug(branch, slug, sizeof slug);
     if (!slug[0]) snprintf(slug, sizeof slug, "worktree");
 
-    ensure_git_exclude_entry(repo_dir, ".mcode-worktrees/");
-
     char base_dir[MCODE_PATH_MAX], wt_path[MCODE_PATH_MAX];
-    int bn = snprintf(base_dir, sizeof base_dir, "%s/.mcode-worktrees", repo_dir);
+    int bn = snprintf(base_dir, sizeof base_dir, "%s/.mcode-worktrees", project_dir ? project_dir : repo_dir);
     if (bn <= 0 || (size_t)bn >= sizeof base_dir) {
         if (err && err_cap) snprintf(err, err_cap, "Repository path is too long.");
         return false;
     }
-    (void)mcode_mkdir_p(base_dir);
-
     int wn = snprintf(wt_path, sizeof wt_path, "%s/%s", base_dir, slug);
     if (wn <= 0 || (size_t)wn >= sizeof wt_path) {
         if (err && err_cap) snprintf(err, err_cap, "Worktree path is too long.");
         return false;
     }
     if (path_exists(wt_path)) {
+        if (start_commit) {
+            if (err && err_cap) snprintf(err, err_cap, "Worktree path already exists.");
+            return false;
+        }
         char id[MCODE_ID_MAX];
         mcode_gen_id(id, sizeof id, "w");
         wn = snprintf(wt_path, sizeof wt_path, "%s/%s-%s", base_dir, slug, id);
@@ -2750,12 +2811,19 @@ bool mcode_git_worktree_add(const char *repo_dir, const char *branch_name,
     char ref_spec[MCODE_BRANCH_MAX + 32];
     snprintf(ref_spec, sizeof ref_spec, "refs/heads/%s", branch);
     const char *argv_check[] = { "git", "show-ref", "--verify", "--quiet", ref_spec, NULL };
-    bool branch_exists = git_run_ok(repo_dir, argv_check, NULL, NULL, 0, NULL);
+    bool branch_exists = !start_commit && git_run_ok(repo_dir, argv_check, NULL, NULL, 0, NULL);
+
+    ensure_git_exclude_entry(repo_dir, ".mcode-worktrees/");
+    (void)mcode_mkdir_p(base_dir);
 
     const char *argv_existing[] = { "git", "worktree", "add", wt_path, branch, NULL };
-    const char *argv_new[] = { "git", "worktree", "add", "-b", branch, wt_path, NULL };
+    const char *argv_new[] = { "git", "worktree", "add", "-b", branch, wt_path, start_commit, NULL };
     if (!git_run_ok(repo_dir, branch_exists ? argv_existing : argv_new, NULL,
                     err, err_cap, "Could not create Git worktree.")) {
+        /* A failed post-checkout hook can leave a registered worktree. */
+        if (start_commit && mcode_git_worktree_remove(repo_dir, wt_path, false, NULL, 0)) {
+            mcode_git_delete_branch(repo_dir, branch, false, NULL, 0);
+        }
         return false;
     }
     if (out_path && out_cap) snprintf(out_path, out_cap, "%s", wt_path);

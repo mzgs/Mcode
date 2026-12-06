@@ -114,7 +114,13 @@ typedef struct {
 } mcode_git_worktree;
 
 int mcode_git_list_worktrees(const char *workdir, mcode_git_worktree *out, int max_count);
-bool mcode_git_worktree_add(const char *repo_dir, const char *branch_name,
+/* Resolve the test baseline, creating a private Git snapshot when the folder has no commit. */
+bool mcode_git_prepare_test_repo(const char *project_dir, const char *test_id,
+                                 char *repo, size_t repo_cap, char *commit, size_t commit_cap,
+                                 char *err, size_t err_cap);
+/* Use project_dir for the run folder when it differs from repo_dir. A start commit requires a new branch. */
+bool mcode_git_worktree_add(const char *repo_dir, const char *project_dir,
+                            const char *branch_name, const char *start_commit,
                             char *out_path, size_t out_cap,
                             char *out_branch, size_t branch_cap,
                             char *err, size_t err_cap);

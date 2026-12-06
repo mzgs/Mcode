@@ -131,6 +131,8 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
                                         bool use_worktree, const char *wt_branch);
 mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_project *proj);
 void mcode_ui_open_new_thread_dialog(mcode_app *app, const mcode_project *proj);
+void mcode_ui_open_provider_test(mcode_app *app, const mcode_project *proj);
+void mcode_ui_start_provider_test(mcode_app *app, cui_ctx *ui, const mcode_project *proj);
 void mcode_ui_save_default_model(mcode_app *app, app_agent_kind agent,
                                  const char *model, const char *effort);
 void mcode_ui_save_default_perm_mode(mcode_app *app, mcode_permission_mode mode);

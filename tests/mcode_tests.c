@@ -992,7 +992,7 @@ static void test_git_workflows(void) {
     free(patch);
 
     char wt_path[MCODE_PATH_MAX] = "", wt_branch[MCODE_BRANCH_MAX] = "";
-    CHECK(mcode_git_worktree_add(repo, "wt/parallel", wt_path, sizeof wt_path,
+    CHECK(mcode_git_worktree_add(repo, NULL, "wt/parallel", NULL, wt_path, sizeof wt_path,
                                  wt_branch, sizeof wt_branch, err, sizeof err));
     CHECK_STR(wt_branch, "wt/parallel");
     mcode_git_worktree wts[8];
@@ -3118,6 +3118,9 @@ static void test_live_claude_codex_agy_session_flows(void) {
             "    *'\"method\":\"session/new\"'*)\n"
             "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy_s1\"}}\\n'\n"
             "      ;;\n"
+            "    *'\"method\":\"session/set_model\"'*)\n"
+            "      printf '{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"message\":\"Unknown model\"}}\\n'\n"
+            "      ;;\n"
             "    *'\"method\":\"session/prompt\"'*)\n"
             "      printf '{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"stopReason\":\"end_turn\"}}\\n'\n"
             "      exit 0\n"
@@ -3129,11 +3132,12 @@ static void test_live_claude_codex_agy_session_flows(void) {
         (void)chmod(mock_agy, 0755);
     }
     snprintf(st.mcode.agy_bin, sizeof st.mcode.agy_bin, "%s", mock_agy);
-    {
+    for (int reject_model = 0; reject_model < 2; ++reject_model) {
         mcode_thread t;
         memset(&t, 0, sizeof t);
         t.agent = APP_AGENT_AGY;
         snprintf(t.workdir, sizeof t.workdir, "%s", tmp_dir);
+        if (reject_model) snprintf(t.model, sizeof t.model, "unknown-model");
 
         char err[128] = "";
         mcode_agent_run *run = mcode_agent_start_ex(&t, &st, NULL, NULL,
@@ -3150,6 +3154,8 @@ static void test_live_claude_codex_agy_session_flows(void) {
         CHECK(strstr(rpc_buf, "\"name\":\"remote.api\"") != NULL);
         CHECK(strstr(rpc_buf, "\"type\":\"http\"") != NULL);
         CHECK_STR(t.session_id, "agy_s1");
+        CHECK((strstr(rpc_buf, "\"method\":\"session/prompt\"") != NULL) == !reject_model);
+        CHECK(t.turn_count == 1 && t.turns[0].failed == (bool)reject_model);
         mcode_thread_free(&t);
     }
 }

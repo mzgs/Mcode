@@ -25,6 +25,8 @@ enum {
     MCODE_MAX_GIT_COMMITS = 40,
     MCODE_MAX_GIT_WORKTREES = 32,
     MCODE_MAX_SEARCH_HITS = 200,
+    /* shortcut: bound one test to eight parallel runs, raise the cap for larger comparisons. */
+    MCODE_MAX_PROVIDER_TEST_RUNS = 8,
 };
 
 typedef struct {
@@ -167,6 +169,16 @@ typedef enum {
 } mcode_unsaved_action;
 
 typedef struct {
+    int id;
+    int agent;
+    char model[APP_MODEL_NAME_MAX];
+    char effort[APP_EFFORT_NAME_MAX];
+    bool custom_model;
+} mcode_provider_test_run;
+
+typedef struct mcode_provider_test_setup mcode_provider_test_setup;
+
+typedef struct {
     app_chrome *chrome;
     mcode_store store;
     char state_path[MCODE_PATH_MAX];
@@ -286,6 +298,18 @@ typedef struct {
     mcode_permission_mode new_thread_perm_mode;
     bool new_thread_use_worktree;
     char new_thread_worktree_branch[MCODE_BRANCH_MAX];
+
+    bool provider_test_open;
+    bool provider_test_focus_task;
+    bool provider_test_showed_error;
+    char provider_test_project_id[MCODE_ID_MAX];
+    char provider_test_task[MCODE_COMPOSER_MAX];
+    char provider_test_error[256];
+    mcode_provider_test_run provider_test_runs[MCODE_MAX_PROVIDER_TEST_RUNS];
+    int provider_test_count;
+    int provider_test_next_id;
+    cui_id provider_test_last_focus;
+    mcode_provider_test_setup *provider_test_setup;
 
     /* Git Tools modal (Branches, Stashes, History, Worktrees) */
     bool git_tools_open;

@@ -1279,11 +1279,11 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
     return mutated;
 }
 
-static void draw_source_control_lists(mcode_app *app, cui_ctx *ui,
-                                      mcode_project *proj, const char *workdir) {
+static void draw_source_control_lists(mcode_app *app, cui_ctx *ui, mcode_project *proj,
+                                      const char *workdir, bool has_git) {
     cui_color bg = right_sidebar_bg(ui);
 
-    if (proj && !proj->is_git_repo) {
+    if (proj && !has_git) {
         cui_column(ui, .width = CUI_FILL, .pad_x = 14, .pad_y = 12, .gap = 8,
                    .align = CUI_ALIGN_START) {
             cui_text(ui, "Not a Git repository.", .size = 13.0f,
@@ -1780,6 +1780,7 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             bool any_changes_expanded = app->store.changes_expanded ||
                                         (staged_count > 0 && app->staged_expanded);
             bool files_open = app->store.files_expanded;
+            bool has_git = !proj || proj->is_git_repo || (thread && thread->is_worktree);
 
             if (any_changes_expanded && files_open) {
                 /* Both sections open: draggable vertical split just like VS Code */
@@ -1788,7 +1789,7 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                           .width = CUI_FILL, .height = CUI_FILL) {
                     /* Upper pane: Commit + Staged/Unstaged Changes */
                     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
-                        if (!proj || proj->is_git_repo) {
+                        if (has_git) {
                             draw_source_control_commit_box(app, ui, thread, proj, workdir);
                         }
                         if (staged_count == 0) {
@@ -1797,7 +1798,7 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                                                      &app->store.changes_expanded, false, true);
                         }
                         proj = proj_id[0] ? mcode_store_find_project(&app->store, proj_id) : NULL;
-                        draw_source_control_lists(app, ui, proj, workdir);
+                        draw_source_control_lists(app, ui, proj, workdir, has_git);
                     }
                     cui_split_next(ui);
                     /* Lower pane: Project Files Tree */
@@ -1809,7 +1810,7 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                 }
             } else if (any_changes_expanded && !files_open) {
                 cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
-                    if (!proj || proj->is_git_repo) {
+                    if (has_git) {
                         draw_source_control_commit_box(app, ui, thread, proj, workdir);
                     }
                     if (staged_count == 0) {
@@ -1818,12 +1819,12 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                                                  &app->store.changes_expanded, false, true);
                     }
                     proj = proj_id[0] ? mcode_store_find_project(&app->store, proj_id) : NULL;
-                    draw_source_control_lists(app, ui, proj, workdir);
+                    draw_source_control_lists(app, ui, proj, workdir, has_git);
                 }
                 cui_separator(ui);
                 draw_files_header(app, ui, proj_name, workdir);
             } else if (!any_changes_expanded && files_open) {
-                if (!proj || proj->is_git_repo) {
+                if (has_git) {
                     draw_source_control_commit_box(app, ui, thread, proj, workdir);
                 }
                 if (staged_count > 0) {
@@ -1840,7 +1841,7 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                     draw_files_tree_body(app, ui, workdir);
                 }
             } else {
-                if (!proj || proj->is_git_repo) {
+                if (has_git) {
                     draw_source_control_commit_box(app, ui, thread, proj, workdir);
                 }
                 if (staged_count > 0) {

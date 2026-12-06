@@ -74,6 +74,7 @@ Keep Claude Code, Codex, and Antigravity CLI working simultaneously across multi
 </p>
 
 - **Isolated Git worktrees per thread** so parallel agents never overwrite each other's changes.
+- **Multi-Provider Test** in the project menu or Command Palette sends one task to multiple provider, model, and reasoning-effort combinations. Switch between runs in one thread. Each run has its own chat and worktree under `<project>/.mcode-worktrees/`. Runs start from the current Git commit or a private snapshot for folders without a commit.
 - **Interactive approvals & questions** right inside the chat — review shell commands, pick from multi-choice options, or type custom guidance.
 - **Live steering & message queuing** to redirect a running agent mid-task or line up follow-up prompts.
 - **Instant attention switching**: jump straight to the next agent waiting for input (`Cmd/Ctrl+Shift+J`) and get optional desktop notifications with sound when tasks finish.

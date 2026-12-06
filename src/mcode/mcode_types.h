@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 enum {
     MCODE_ID_MAX = 64,
@@ -149,7 +150,7 @@ typedef struct {
     char plan_title[160];
 
     /* Optional Git tree hash captured before this turn for file checkpoint/rewind */
-    char checkpoint_tree[64];
+    char checkpoint_tree[65];
     /* Optional provider-assigned turn ID (e.g. Codex turn/started id for native fork/revert) */
     char provider_turn_id[128];
 } mcode_turn;
@@ -302,6 +303,7 @@ struct mcode_title_run;
 typedef struct {
     char id[MCODE_ID_MAX];
     char project_id[MCODE_ID_MAX];
+    char comparison_id[MCODE_ID_MAX]; /* First run's thread ID for a multi-provider test. */
     char title[MCODE_NAME_MAX];
     app_agent_kind agent;
     char model[APP_MODEL_NAME_MAX];
@@ -395,6 +397,10 @@ mcode_block *mcode_turn_add_block(mcode_turn *turn, mcode_block_kind kind);
 mcode_block *mcode_turn_find_tool(mcode_turn *turn, const char *tool_id);
 void mcode_turn_free(mcode_turn *turn);
 void mcode_thread_free(mcode_thread *thread);
+
+static inline bool mcode_thread_is_comparison_child(const mcode_thread *t) {
+    return t && t->comparison_id[0] && strcmp(t->id, t->comparison_id) != 0;
+}
 
 static inline int mcode_thread_turn_count(const mcode_thread *t) {
     if (!t) return 0;

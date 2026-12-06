@@ -583,6 +583,177 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
     }
 }
 
+static bool draw_provider_test_run(mcode_app *app, cui_ctx *ui, mcode_provider_test_run *run,
+                                   bool compact, cui_id *focused) {
+    static const char *const providers[] = { "Claude Code", "Codex", "Antigravity CLI" };
+    static const char *const fallback_efforts[] = { "low", "medium", "high", "xhigh", "max" };
+    bool changed = false;
+    bool remove = false;
+    cui_push_id_int(ui, run->id);
+    cui_box(ui, .dir = compact ? CUI_COLUMN : CUI_ROW,
+            .width = CUI_FILL, .gap = 8, .align = compact ? CUI_ALIGN_STRETCH : CUI_ALIGN_END) {
+        if (cui_select(ui, "test-provider", providers, APP_AGENT_COUNT, &run->agent,
+                       .label = "Provider", .width = compact ? CUI_FILL : CUI_PX(144))) {
+            run->model[0] = run->effort[0] = '\0';
+            run->custom_model = false;
+            changed = true;
+        }
+        app_agent_kind agent = (app_agent_kind)run->agent;
+        int count = app->models.count[agent];
+        const char *models[MCODE_MAX_MODELS_PER_AGENT + 1];
+        int index = -1;
+        for (int i = 0; i < count; ++i) {
+            const mcode_model_option *opt = &app->models.items[agent][i];
+            models[i] = opt->label[0] ? opt->label : opt->id;
+            if (strcmp(opt->id, run->model) == 0) index = i;
+        }
+        models[count] = "Custom model ID...";
+        if (run->custom_model || (index < 0 && run->model[0])) index = count;
+        if (cui_select(ui, "test-model", models, count + 1, &index,
+                       .label = agent == APP_AGENT_AGY ? "Model / effort" : "Model",
+                       .placeholder = "Choose a model", .searchable = true, .width = CUI_FILL)) {
+            run->custom_model = index == count;
+            snprintf(run->model, sizeof run->model, "%s",
+                     run->custom_model ? "" : app->models.items[agent][index].id);
+            run->effort[0] = '\0';
+            changed = true;
+        }
+        if (agent != APP_AGENT_AGY) {
+            const mcode_model_option *opt = mcode_model_find(&app->models, agent, run->model);
+            const char *efforts[MCODE_MAX_EFFORTS_PER_MODEL + 2] = { "" };
+            const char *labels[MCODE_MAX_EFFORTS_PER_MODEL + 2] = { "Default" };
+            int n = 1;
+            if (opt) {
+                for (int i = 0; i < opt->effort_count; ++i) efforts[n++] = opt->efforts[i];
+            } else if (index == count) {
+                for (int i = 0; i < (agent == APP_AGENT_CLAUDE ? 5 : 4); ++i) efforts[n++] = fallback_efforts[i];
+            }
+            int effort = 0;
+            for (int i = 1; i < n; ++i) {
+                if (strcmp(efforts[i], run->effort) == 0) effort = i;
+            }
+            if (effort == 0 && run->effort[0]) {
+                effort = n;
+                efforts[n++] = run->effort;
+            }
+            for (int i = 1; i < n; ++i) labels[i] = mcode_effort_display_label(efforts[i]);
+            if (cui_select(ui, "test-effort", labels, n, &effort,
+                           .label = "Reasoning effort", .width = compact ? CUI_FILL : CUI_PX(132),
+                           .disabled = n == 1)) {
+                snprintf(run->effort, sizeof run->effort, "%s", efforts[effort]);
+                changed = true;
+            }
+        }
+        remove = cui_button(ui, "Remove", .variant = CUI_BUTTON_GHOST,
+                            .disabled = app->provider_test_count == 1);
+        if (cui_is_focused(ui, cui_last_id(ui))) *focused = cui_last_id(ui);
+    }
+    const mcode_model_option *model = mcode_model_find(&app->models, (app_agent_kind)run->agent, run->model);
+    if (run->custom_model || (!model && run->model[0])) {
+        if (cui_input(ui, "test-custom-model", run->model, sizeof run->model,
+                      .label = "Custom model ID", .width = CUI_FILL) & CUI_CHANGED) changed = true;
+    }
+    const char *const fields[] = { "test-provider", "test-model", "test-effort", "test-custom-model" };
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; ++i) {
+        cui_id id = cui_make_id(ui, fields[i]);
+        if (cui_is_focused(ui, id)) *focused = id;
+    }
+    cui_pop_id(ui);
+    if (changed) app->provider_test_error[0] = '\0';
+    return remove;
+}
+
+static void draw_provider_test_dialog(mcode_app *app, cui_ctx *ui) {
+    const mcode_project *proj = mcode_store_find_project(&app->store, app->provider_test_project_id);
+    bool preparing = app->provider_test_setup != NULL;
+    cui_dialog(ui, "Multi-Provider Test", &app->provider_test_open,
+               .description = proj ? proj->name : NULL, .width = 648,
+               .persistent = preparing, .no_close_button = preparing) {
+        if (preparing) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_spinner(ui, 16);
+                cui_secondary(ui, "Preparing Git worktrees…");
+            }
+        } else if (!proj) {
+            cui_secondary(ui, "Open a project folder to run a multi-provider test.");
+        } else {
+            cui_vec2 viewport = cui_viewport_size(ui);
+            bool compact = viewport.x < 580.0f;
+            cui_id focused = 0;
+            int remove = -1;
+            const char *scroll_id = "provider-test-scroll";
+            bool has_error = app->provider_test_error[0] != '\0';
+            bool reveal_error = has_error && !app->provider_test_showed_error;
+            app->provider_test_showed_error = has_error;
+            if (app->provider_test_focus_task || reveal_error) cui_scroll_to(ui, scroll_id, 0);
+            cui_column(ui, .id = scroll_id, .width = CUI_FILL, .scroll_y = true,
+                       .max_height = fmaxf(54.0f, viewport.y - 238.0f)) {
+                cui_column(ui, .id = "provider-test-fields", .width = CUI_FILL, .gap = 12, .pad = 4) {
+                    if (has_error) cui_text(ui, app->provider_test_error, .color = CUI_COLOR_DANGER);
+                    if (app->provider_test_focus_task) {
+                        cui_set_focus(ui, cui_make_id(ui, "test-task"));
+                        app->provider_test_focus_task = false;
+                    }
+                    cui_textarea(ui, "test-task", app->provider_test_task, sizeof app->provider_test_task,
+                                 .label = "Task", .placeholder = "Describe the task each agent should run…",
+                                 .height = viewport.y < 500.0f ? 60 : 102, .width = CUI_FILL);
+                    if (cui_is_focused(ui, cui_last_id(ui))) focused = cui_last_id(ui);
+                    cui_secondary(ui, "Switch between runs in one thread. Each run gets its own worktree from the current Git commit or a snapshot of the project files.");
+                    for (int i = 0; i < app->provider_test_count; ++i) {
+                        if (compact && i > 0) cui_separator(ui);
+                        if (draw_provider_test_run(app, ui, &app->provider_test_runs[i], compact, &focused)) remove = i;
+                    }
+                    if (cui_button(ui, "Add Run", .variant = CUI_BUTTON_OUTLINE, .icon = CUI_ICON_PLUS,
+                                   .disabled = app->provider_test_count >= MCODE_MAX_PROVIDER_TEST_RUNS)) {
+                        int n = app->provider_test_count++;
+                        app->provider_test_runs[n] = app->provider_test_runs[n - 1];
+                        app->provider_test_runs[n].id = ++app->provider_test_next_id;
+                        app->provider_test_error[0] = '\0';
+                        cui_request_redraw(ui);
+                    }
+                    if (cui_is_focused(ui, cui_last_id(ui))) focused = cui_last_id(ui);
+                }
+            }
+            if (remove >= 0) {
+                --app->provider_test_count;
+                memmove(&app->provider_test_runs[remove], &app->provider_test_runs[remove + 1],
+                        (size_t)(app->provider_test_count - remove) * sizeof app->provider_test_runs[0]);
+                app->provider_test_error[0] = '\0';
+                cui_set_focus(ui, cui_make_id(ui, "Add Run"));
+                cui_request_redraw(ui);
+            }
+            if (!reveal_error && focused && focused != app->provider_test_last_focus) {
+                cui_rect field = cui_get_rect(ui, focused);
+                cui_rect view = cui_get_rect(ui, cui_make_id(ui, scroll_id));
+                cui_rect content = cui_get_rect(ui, cui_make_id(ui, "provider-test-fields"));
+                if (view.h > 0 && field.h > 0 &&
+                    (field.y < view.y || field.y + field.h > view.y + view.h)) {
+                    cui_scroll_to(ui, scroll_id, field.y - content.y - 4.0f);
+                    cui_request_redraw(ui);
+                }
+            }
+            app->provider_test_last_focus = focused;
+        }
+
+        if (!preparing) {
+            cui_dialog_footer(ui) {
+                if (cui_button(ui, "Cancel")) app->provider_test_open = false;
+                if (proj) {
+                    char label[48];
+                    snprintf(label, sizeof label, "Run %d Tests###run-provider-test", app->provider_test_count);
+                    bool disabled = app->provider_test_count < 2 || mcode_ui_str_is_blank(app->provider_test_task);
+                    if (cui_button(ui, app->provider_test_count < 2 ? "Run Tests###run-provider-test" : label,
+                                   .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_PLAY,
+                                   .disabled = disabled)) {
+                        mcode_ui_start_provider_test(app, ui, proj);
+                        cui_request_redraw(ui);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
     mcode_thread *t = mcode_store_selected_thread(&app->store);
     const char *title = app->git_dialog_is_pr ? "Push & Create Pull Request" : "Commit Changes";
@@ -1764,6 +1935,7 @@ void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui) {
     draw_rename_project_dialog(app, ui);
     draw_rename_thread_dialog(app, ui);
     draw_new_thread_dialog(app, ui);
+    draw_provider_test_dialog(app, ui);
     draw_git_dialog(app, ui);
     draw_project_actions_dialog(app, ui);
     draw_discard_dialog(app, ui);
