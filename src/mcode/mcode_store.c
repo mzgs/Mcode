@@ -29,10 +29,6 @@
 #endif
 #endif
 
-enum {
-    MCODE_STORE_SCHEMA_VERSION = 2,
-};
-
 static bool contains_icase(const char *haystack, const char *needle) {
     if (!needle || !needle[0]) return true;
     if (!haystack || !haystack[0]) return false;
@@ -729,15 +725,37 @@ static bool exec_sql(sqlite3 *db, const char *sql) {
     return true;
 }
 
-static bool read_user_version(sqlite3 *db, int *out_ver) {
+static bool table_exists(sqlite3 *db, const char *table) {
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &st, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1;",
+            -1, &st, NULL) != SQLITE_OK) {
         return false;
     }
-    bool ok = (sqlite3_step(st) == SQLITE_ROW);
-    if (ok && out_ver) *out_ver = sqlite3_column_int(st, 0);
+    sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
+    bool exists = (sqlite3_step(st) == SQLITE_ROW);
     sqlite3_finalize(st);
-    return ok;
+    return exists;
+}
+
+static bool table_has_column(sqlite3 *db, const char *table, const char *column) {
+    char sql[128];
+    snprintf(sql, sizeof sql, "PRAGMA table_info(%s);", table);
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        return false;
+    }
+    bool found = false;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *name = (const char *)sqlite3_column_text(st, 1);
+        if (name && strcmp(name, column) == 0) {
+            found = true;
+            break;
+        }
+    }
+    sqlite3_finalize(st);
+    return found;
 }
 
 static void path_stat_info(const char *path, bool *out_exists, bool *out_is_dir, int64_t *out_size) {
@@ -1044,43 +1062,41 @@ static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out
         }
     }
 
-    int ver = 0;
-    if (!read_user_version(db, &ver)) {
-        app_log_error("Could not read SQLite schema version from %s", path);
+    bool has_schema = table_exists(db, "app_state");
+    if (!has_schema && (!create_if_needed || readonly)) {
         sqlite3_close(db);
         return NULL;
     }
-    if (ver > MCODE_STORE_SCHEMA_VERSION) {
-        app_log_error("Unsupported Mcode SQLite schema version %d (expected <= %d)",
-                      ver, MCODE_STORE_SCHEMA_VERSION);
-        sqlite3_close(db);
-        return NULL;
-    }
-    if (ver == 0) {
-        if (!create_if_needed || readonly) {
-            sqlite3_close(db);
-            return NULL;
-        }
+    if (!readonly) {
+        static const struct {
+            const char *table;
+            const char *column;
+            const char *alter_sql;
+        } k_cols[] = {
+            { "threads", "session_fork_pending",
+              "ALTER TABLE threads ADD COLUMN session_fork_pending INTEGER NOT NULL DEFAULT 0;" },
+            { "threads", "fork_last_turn_id",
+              "ALTER TABLE threads ADD COLUMN fork_last_turn_id TEXT NOT NULL DEFAULT '';" },
+            { "threads", "revert_before_turn_id",
+              "ALTER TABLE threads ADD COLUMN revert_before_turn_id TEXT NOT NULL DEFAULT '';" },
+            { "turns", "provider_turn_id",
+              "ALTER TABLE turns ADD COLUMN provider_turn_id TEXT NOT NULL DEFAULT '';" },
+        };
         if (!exec_sql(db, "BEGIN IMMEDIATE;") ||
-            !exec_sql(db, MCODE_STORE_SCHEMA_SQL) ||
-            !exec_sql(db, "PRAGMA user_version = 2;") ||
-            !exec_sql(db, "COMMIT;")) {
+            !exec_sql(db, MCODE_STORE_SCHEMA_SQL)) {
             (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
             sqlite3_close(db);
             return NULL;
         }
-    } else if (ver == 1) {
-        if (readonly) {
-            sqlite3_close(db);
-            return NULL;
+        for (size_t i = 0; i < sizeof k_cols / sizeof k_cols[0]; ++i) {
+            if (!table_has_column(db, k_cols[i].table, k_cols[i].column) &&
+                !exec_sql(db, k_cols[i].alter_sql)) {
+                (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+                sqlite3_close(db);
+                return NULL;
+            }
         }
-        if (!exec_sql(db, "BEGIN IMMEDIATE;") ||
-            !exec_sql(db, "ALTER TABLE threads ADD COLUMN session_fork_pending INTEGER NOT NULL DEFAULT 0;") ||
-            !exec_sql(db, "ALTER TABLE threads ADD COLUMN fork_last_turn_id TEXT NOT NULL DEFAULT '';") ||
-            !exec_sql(db, "ALTER TABLE threads ADD COLUMN revert_before_turn_id TEXT NOT NULL DEFAULT '';") ||
-            !exec_sql(db, "ALTER TABLE turns ADD COLUMN provider_turn_id TEXT NOT NULL DEFAULT '';") ||
-            !exec_sql(db, "PRAGMA user_version = 2;") ||
-            !exec_sql(db, "COMMIT;")) {
+        if (!exec_sql(db, "COMMIT;")) {
             (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
             sqlite3_close(db);
             return NULL;

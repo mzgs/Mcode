@@ -2807,6 +2807,41 @@ static void test_native_fork_rewind_store_and_migration(void) {
 
     mcode_store_free(&s2);
     mcode_store_free(&s);
+
+    /* 3. Any user_version (e.g. 99) + extra unknown columns must load, save, and preserve columns */
+    {
+        sqlite3 *fdb = NULL;
+        CHECK(sqlite3_open(v2_path, &fdb) == SQLITE_OK && fdb != NULL);
+        if (fdb) {
+            CHECK(sqlite3_exec(fdb,
+                               "ALTER TABLE threads ADD COLUMN comparison_json TEXT;"
+                               "UPDATE threads SET comparison_json = '{\"kept\":1}';"
+                               "PRAGMA user_version = 99;",
+                               NULL, NULL, NULL) == SQLITE_OK);
+            sqlite3_close(fdb);
+        }
+        mcode_store sf;
+        mcode_store_init(&sf);
+        CHECK(mcode_store_load(&sf, v2_path));
+        mcode_thread *ot = mcode_store_find_or_load_thread(&sf, orig_id);
+        CHECK(ot != NULL);
+        if (ot) snprintf(ot->title, sizeof ot->title, "Updated Future");
+        CHECK(mcode_store_save(&sf, v2_path));
+        mcode_store_free(&sf);
+
+        CHECK(sqlite3_open(v2_path, &fdb) == SQLITE_OK && fdb != NULL);
+        if (fdb) {
+            sqlite3_stmt *st = NULL;
+            CHECK(sqlite3_prepare_v2(fdb, "SELECT title, comparison_json FROM threads WHERE id = ?1;",
+                                     -1, &st, NULL) == SQLITE_OK);
+            sqlite3_bind_text(st, 1, orig_id, -1, SQLITE_STATIC);
+            CHECK(sqlite3_step(st) == SQLITE_ROW);
+            CHECK_STR((const char *)sqlite3_column_text(st, 0), "Updated Future");
+            CHECK_STR((const char *)sqlite3_column_text(st, 1), "{\"kept\":1}");
+            sqlite3_finalize(st);
+            sqlite3_close(fdb);
+        }
+    }
 }
 
 #ifndef _WIN32
