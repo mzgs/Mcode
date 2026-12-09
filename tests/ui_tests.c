@@ -7788,13 +7788,41 @@ int main(int argc, char **argv) {
         h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
         step_frames(&h, 2);
 
-        /* Reveal in Finder is omitted when the file tab is deleted on disk */
+        /* Reveal in Finder is omitted when the file tab is deleted on disk, while Copy Path stays */
         h.mcode.tabs[1].disk_deleted = true;
         step_frames(&h, 2);
         cui_rect menu_deleted_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
         CHECK(menu_deleted_r.h > 40.0f && menu_deleted_r.h + 20.0f < menu_normal_r.h);
         h.mcode.tabs[1].disk_deleted = false;
         step_frames(&h, 2);
+
+        /* Copy Path copies full path to clipboard and closes menu */
+        s_fake_clip_set_buf[0] = '\0';
+        cui_rect copy_path_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tab-copy-path"));
+        CHECK(copy_path_r.w > 80.0f && copy_path_r.h >= 18.0f);
+        click_rect_center(&h, copy_path_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.file_ctx_open);
+        CHECK(strstr(s_fake_clip_set_buf, "src/tab_ctx_b.c") != NULL &&
+              strlen(s_fake_clip_set_buf) > strlen("src/tab_ctx_b.c"));
+
+        /* Copy Relative Path copies relative path to clipboard and closes menu */
+        get_indexed_id(h.ui, target_id, "ws-tab", &t1_r);
+        right_click_point(&h, t1_r.x + t1_r.w * 0.5f, t1_r.y + t1_r.h * 0.5f);
+        step_frames(&h, 2);
+        s_fake_clip_set_buf[0] = '\0';
+        cui_rect copy_rel_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tab-copy-rel"));
+        CHECK(copy_rel_r.w > 80.0f && copy_rel_r.h >= 18.0f);
+        click_rect_center(&h, copy_rel_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.file_ctx_open);
+        CHECK_STR(s_fake_clip_set_buf, "src/tab_ctx_b.c");
+
+        /* Re-open menu for middle-click dismiss test below */
+        get_indexed_id(h.ui, target_id, "ws-tab", &t1_r);
+        right_click_point(&h, t1_r.x + t1_r.w * 0.5f, t1_r.y + t1_r.h * 0.5f);
+        step_frames(&h, 2);
+        CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TAB);
 
         /* Middle-clicking outside open context menu dismisses it without closing tabs */
         int cnt_before_mclick = h.mcode.tab_count;

@@ -2105,6 +2105,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     bool editor_ctx_has_sel = false;
     cui_vterm_session *term_ctx = NULL;
     int tab_ctx_idx = -1;
+    bool tab_ctx_has_path = false;
     bool tab_ctx_can_reveal = false;
     if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR) {
         editor_ctx_tab = find_inspector_tab_by_id(app, app->file_ctx_index);
@@ -2132,10 +2133,11 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
             return;
         }
         const mcode_inspector_tab *t = &app->tabs[tab_ctx_idx];
+        bool is_file_or_diff = (t->kind == MCODE_TAB_FILE || t->kind == MCODE_TAB_DIFF);
         bool deleted = (t->kind == MCODE_TAB_FILE) ? t->disk_deleted
                      : (t->kind == MCODE_TAB_DIFF ? (strcmp(t->diff_status, "D") == 0) : true);
-        tab_ctx_can_reveal = (t->kind == MCODE_TAB_FILE || t->kind == MCODE_TAB_DIFF) &&
-                             !deleted && has_rel;
+        tab_ctx_has_path = is_file_or_diff && has_rel;
+        tab_ctx_can_reveal = tab_ctx_has_path && !deleted;
     }
 
     bool tree_matches_wd = has_workdir && app->file_tree.root_path[0] &&
@@ -2200,8 +2202,8 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
         item_count = 7;
         sep_count = 1;
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_TAB) {
-        item_count = 3 + (tab_ctx_can_reveal ? 1 : 0);
-        sep_count = tab_ctx_can_reveal ? 1 : 0;
+        item_count = 3 + (tab_ctx_can_reveal ? 1 : 0) + (tab_ctx_has_path ? 2 : 0);
+        sep_count = (tab_ctx_can_reveal || tab_ctx_has_path) ? 1 : 0;
     }
 
     float w = context_menu_width();
@@ -2786,14 +2788,29 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         mcode_ui_request_close_all_tabs(app);
                         close_now = true;
                     }
-                    if (tab_ctx_can_reveal) {
+                    if (tab_ctx_can_reveal || tab_ctx_has_path) {
                         draw_context_menu_sep(ui);
-                        if (draw_context_menu_item(ui, "tab-reveal", CUI_ICON_FOLDER_OPEN,
+                        if (tab_ctx_can_reveal &&
+                            draw_context_menu_item(ui, "tab-reveal", CUI_ICON_FOLDER_OPEN,
                                                    app_reveal_in_file_manager_label(), false)) {
                             char full[MCODE_PATH_MAX + 512];
                             join_ctx_path(full, sizeof full, workdir, rel_path);
                             reveal_in_file_manager(app, ui, full);
                             close_now = true;
+                        }
+                        if (tab_ctx_has_path) {
+                            if (draw_context_menu_item(ui, "tab-copy-path", CUI_ICON_COPY,
+                                                       "Copy Path", false)) {
+                                char full[MCODE_PATH_MAX + 512];
+                                join_ctx_path(full, sizeof full, workdir, rel_path);
+                                cui_clipboard_set(ui, full);
+                                close_now = true;
+                            }
+                            if (draw_context_menu_item(ui, "tab-copy-rel", CUI_ICON_COPY,
+                                                       "Copy Relative Path", false)) {
+                                cui_clipboard_set(ui, rel_path);
+                                close_now = true;
+                            }
                         }
                     }
                 }
