@@ -156,6 +156,8 @@ bool mcode_ui_terminal_is_focused(const mcode_app *app, cui_ctx *ui);
 void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, const char *cwd);
 
 void mcode_ui_format_elapsed(float seconds, char *out, size_t cap);
+const char *mcode_ui_format_live_status(const char *status_text, const char *workdir,
+                                        char *out, size_t cap);
 void mcode_ui_format_file_size(int64_t bytes, char *out, size_t cap);
 bool mcode_ui_contains_icase(const char *hay, const char *needle);
 bool mcode_ui_str_is_blank(const char *s);

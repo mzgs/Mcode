@@ -7563,6 +7563,124 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Live running status pill: tool icons replace raw tool prefixes (read_file, run_command, etc.) */
+    {
+        char out[160];
+        const char *ic = NULL;
+
+        ic = mcode_ui_format_live_status("read_file: /repo/src/crypto/aead_gcm.h", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_FILE_TEXT) == 0);
+        CHECK_STR(out, "src/crypto/aead_gcm.h");
+
+        ic = mcode_ui_format_live_status("run_command: rg -n \"sh -lc\" /repo/src/", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_SQUARE_TERMINAL) == 0);
+        CHECK_STR(out, "rg -n \"sh -lc\" src/");
+
+        ic = mcode_ui_format_live_status("edit_file: /repo/src/main.c", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_PENCIL) == 0);
+        CHECK_STR(out, "src/main.c");
+
+        ic = mcode_ui_format_live_status("write_file: /repo/foo.h", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_PENCIL) == 0);
+        CHECK_STR(out, "foo.h");
+
+        ic = mcode_ui_format_live_status("Grep: status_text", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_SEARCH) == 0);
+        CHECK_STR(out, "status_text");
+
+        ic = mcode_ui_format_live_status("search_web: C99 snprintf", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_GLOBE) == 0);
+        CHECK_STR(out, "C99 snprintf");
+
+        ic = mcode_ui_format_live_status("Running: git status", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_SQUARE_TERMINAL) == 0);
+        CHECK_STR(out, "git status");
+
+        ic = mcode_ui_format_live_status("Running read_file...", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_FILE_TEXT) == 0);
+        CHECK_STR(out, "Reading file");
+
+        ic = mcode_ui_format_live_status("Running run_command...", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_SQUARE_TERMINAL) == 0);
+        CHECK_STR(out, "Running command");
+
+        ic = mcode_ui_format_live_status("Running Bash...", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_SQUARE_TERMINAL) == 0);
+        CHECK_STR(out, "Running command");
+
+        ic = mcode_ui_format_live_status("Sub-agent: explore", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_CPU) == 0);
+        CHECK_STR(out, "explore");
+
+        ic = mcode_ui_format_live_status("update_steps: Build and test", "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_ZAP) == 0);
+        CHECK_STR(out, "Build and test");
+
+        ic = mcode_ui_format_live_status("Thinking...", "/repo", out, sizeof out);
+        CHECK(ic == NULL);
+        CHECK_STR(out, "Thinking...");
+
+        ic = mcode_ui_format_live_status("Retrying: rate limited", "/repo", out, sizeof out);
+        CHECK(ic == NULL);
+        CHECK_STR(out, "Retrying: rate limited");
+
+        ic = mcode_ui_format_live_status("", "/repo", out, sizeof out);
+        CHECK(ic == NULL);
+        CHECK_STR(out, "Working");
+
+        ic = mcode_ui_format_live_status(
+            "run_command: rg -n \"sh -lc\" /very/long/path/one/two/three/four/five/six/seven/eight/projects...",
+            "/repo", out, sizeof out);
+        CHECK(ic != NULL && strcmp(ic, CUI_ICON_SQUARE_TERMINAL) == 0);
+        CHECK(strstr(out, "....") == NULL);
+
+        mcode_project *lp = mcode_store_find_project_by_path(&h.mcode.store, repo_dir);
+        if (lp) {
+            mcode_thread *lt = mcode_ui_create_thread(&h.mcode, h.ui, lp, "Live Tool Status",
+                                                      APP_AGENT_AGY, "gemini-3-pro",
+                                                      MCODE_PERM_SUPERVISED);
+            if (lt) {
+                mcode_turn *ltr = mcode_thread_add_turn(lt, "Inspect the crypto header and search usages");
+                if (ltr) {
+                    ltr->running = true;
+                    ltr->started_mono = mcode_now_mono() - 71.0;
+                    mcode_block *b1 = mcode_turn_add_block(ltr, MCODE_BLOCK_TOOL);
+                    if (b1) {
+                        snprintf(b1->tool_name, sizeof b1->tool_name, "read_file");
+                        snprintf(b1->tool_detail, sizeof b1->tool_detail, "%s/src/crypto/aead_gcm.h", lt->workdir);
+                        b1->status = CUI_TASK_DONE;
+                    }
+                    snprintf(lt->status_text, sizeof lt->status_text,
+                             "read_file: %s/src/crypto/aead_gcm.h", lt->workdir);
+                    mcode_ui_select_thread(&h.mcode, lt->id);
+                    h.mcode.active_tab = -1;
+                    h.mcode.store.show_diff_panel = false;
+                    h.mcode.store.show_terminal_panel = false;
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "92_live_status_read_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "93_live_status_read_light.png");
+
+                    snprintf(lt->status_text, sizeof lt->status_text,
+                             "run_command: rg -n \"sh -lc\" %s/src/ %s/tests/", lt->workdir, lt->workdir);
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "94_live_status_cmd_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "95_live_status_cmd_light.png");
+                    ltr->running = false;
+                }
+                char del_lt[MCODE_ID_MAX];
+                snprintf(del_lt, sizeof del_lt, "%s", lt->id);
+                mcode_ui_delete_thread(&h.mcode, h.ui, del_lt);
+                step_frames(&h, 2);
+            }
+        }
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

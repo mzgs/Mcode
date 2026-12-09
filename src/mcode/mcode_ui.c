@@ -4088,16 +4088,24 @@ static void draw_status_attention_pill(mcode_app *app, cui_ctx *ui) {
                                          .font = CUI_FONT_MEDIUM, .size = 12.5f,
                                          .color = CUI_COLOR_FOREGROUND,
                                          .width = CUI_FILL, .nowrap = true);
-                                char meta[192] = "";
-                                const char *st = t->status_text[0] ? t->status_text : "Working";
-                                if (p) {
-                                    snprintf(meta, sizeof meta, "%s · %s", p->name, st);
-                                } else {
-                                    snprintf(meta, sizeof meta, "%s", st);
+                                char st_buf[160] = "";
+                                const char *st_icon = mcode_ui_format_live_status(
+                                    t->status_text, t->workdir, st_buf, sizeof st_buf);
+                                cui_row(ui, .width = CUI_FILL, .gap = 4,
+                                        .align = CUI_ALIGN_CENTER, .clip = true) {
+                                    if (p && p->name[0]) {
+                                        char pfx[96];
+                                        snprintf(pfx, sizeof pfx, "%s ·", p->name);
+                                        cui_text(ui, pfx, .size = 11.0f,
+                                                 .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                                    }
+                                    if (st_icon) {
+                                        cui_icon(ui, st_icon, 11.0f, CUI_COLOR_TEXT_MUTED);
+                                    }
+                                    cui_text(ui, st_buf, .size = 11.0f,
+                                             .color = CUI_COLOR_TEXT_MUTED,
+                                             .width = CUI_FILL, .nowrap = true);
                                 }
-                                cui_text(ui, meta, .size = 11.0f,
-                                         .color = CUI_COLOR_TEXT_MUTED,
-                                         .width = CUI_FILL, .nowrap = true);
                             }
                             char elapsed[24];
                             float secs = (t->run_started_mono > 0.0)

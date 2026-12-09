@@ -31,19 +31,23 @@ static tool_kind classify_tool_name(const char *name) {
         return TOOL_KIND_AGENT;
     if (strcmp(name, "sleep") == 0 || strstr(name, "clock.sleep"))
         return TOOL_KIND_WAIT;
-    if (strstr(name, "bash") || strstr(name, "Bash") || strstr(name, "command") || strstr(name, "shell"))
+    if (strstr(name, "bash") || strstr(name, "Bash") || strstr(name, "command") ||
+        strstr(name, "Command") || strstr(name, "shell") || strstr(name, "Shell") ||
+        strstr(name, "terminal"))
         return TOOL_KIND_CMD;
     if (strstr(name, "Edit") || strstr(name, "Write") || strstr(name, "edit") ||
         strstr(name, "write") || strstr(name, "file_change") || strstr(name, "patch") ||
         strstr(name, "replace"))
         return TOOL_KIND_EDIT;
-    if (strstr(name, "Web") || strstr(name, "web") || strstr(name, "fetch") || strstr(name, "url"))
+    if (strstr(name, "Web") || strstr(name, "web") || strstr(name, "fetch") ||
+        strstr(name, "Fetch") || strstr(name, "url") || strstr(name, "browser"))
         return TOOL_KIND_WEB;
     if (strstr(name, "Read") || strstr(name, "read") || strstr(name, "view"))
         return TOOL_KIND_READ;
     if (strstr(name, "Search") || strstr(name, "Grep") || strstr(name, "Glob") ||
         strstr(name, "search") || strstr(name, "grep") || strstr(name, "glob") ||
-        strstr(name, "find_") || strstr(name, "list_dir"))
+        strstr(name, "find_") || strstr(name, "list_dir") ||
+        strcmp(name, "LS") == 0)
         return TOOL_KIND_SEARCH;
     return TOOL_KIND_OTHER;
 }
@@ -1004,13 +1008,128 @@ static void format_tool_detail(const char *raw, const char *workdir, char *out, 
     }
 
     while (w > 0 && out[w - 1] == ' ') --w;
-    if (cut) {
-        if (w + 3 >= cap) w = (cap > 4) ? cap - 4 : 0;
+    if (cut && cap > 3) {
+        if (w + 3 >= cap) w = cap - 4;
+        while (w > 0 && out[w - 1] == '.') --w;
         out[w++] = '.';
         out[w++] = '.';
         out[w++] = '.';
     }
     out[w] = '\0';
+}
+
+static const char *tool_running_fallback(tool_kind kind, const char *tool_name) {
+    switch (kind) {
+    case TOOL_KIND_CMD:    return "Running command";
+    case TOOL_KIND_EDIT:   return "Editing file";
+    case TOOL_KIND_READ:   return "Reading file";
+    case TOOL_KIND_SEARCH: return "Searching files";
+    case TOOL_KIND_WEB:    return "Fetching web";
+    case TOOL_KIND_IMAGE:
+        return (tool_name && (strstr(tool_name, "view") || strstr(tool_name, "View")))
+            ? "Viewing image" : "Generating image";
+    case TOOL_KIND_AGENT:  return "Running subagent";
+    case TOOL_KIND_WAIT:   return "Waiting";
+    default:               return (tool_name && tool_name[0] && strcmp(tool_name, "tool") != 0)
+                               ? tool_name : "Running tool";
+    }
+}
+
+static bool looks_like_tool_token(const char *s, size_t len) {
+    if (!s || len == 0 || len >= 64) return false;
+    bool has_sep = false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return false;
+        if (c == '_' || c == '.' || c == '/') has_sep = true;
+    }
+    return has_sep || (len == 4 && memcmp(s, "tool", 4) == 0);
+}
+
+const char *mcode_ui_format_live_status(const char *status_text, const char *workdir,
+                                        char *out, size_t cap) {
+    if (!out || cap == 0) return NULL;
+    out[0] = '\0';
+    if (!status_text) {
+        snprintf(out, cap, "Working");
+        return NULL;
+    }
+    const char *s = status_text;
+    while (*s == ' ' || *s == '\t') ++s;
+    if (!s[0]) {
+        snprintf(out, cap, "Working");
+        return NULL;
+    }
+
+    const char *colon = strstr(s, ": ");
+    if (colon && colon > s && (size_t)(colon - s) < 64) {
+        size_t plen = (size_t)(colon - s);
+        char prefix[64];
+        memcpy(prefix, s, plen);
+        prefix[plen] = '\0';
+        const char *rest = colon + 2;
+        while (*rest == ' ' || *rest == '\t') ++rest;
+
+        bool no_space = (strchr(prefix, ' ') == NULL && strchr(prefix, '\t') == NULL);
+        if (no_space && strcmp(prefix, "Retrying") != 0) {
+            tool_kind kind = TOOL_KIND_OTHER;
+            bool matched = false;
+            if (strcmp(prefix, "Running") == 0) {
+                kind = TOOL_KIND_CMD;
+                matched = true;
+            } else if (strcmp(prefix, "Sub-agent") == 0 || strcmp(prefix, "Subagent") == 0) {
+                kind = TOOL_KIND_AGENT;
+                matched = true;
+            } else {
+                kind = classify_tool_name(prefix);
+                if (kind != TOOL_KIND_OTHER || looks_like_tool_token(prefix, plen)) {
+                    matched = true;
+                }
+            }
+            if (matched) {
+                format_tool_detail(rest, workdir, out, cap, 76);
+                if (!out[0]) {
+                    snprintf(out, cap, "%s", tool_running_fallback(kind, prefix));
+                }
+                return tool_icon_for_kind(kind);
+            }
+        }
+    }
+
+    if (strcmp(s, "Running shell command...") == 0) {
+        snprintf(out, cap, "Running command");
+        return tool_icon_for_kind(TOOL_KIND_CMD);
+    }
+    if (strncmp(s, "Running ", 8) == 0) {
+        size_t slen = strlen(s);
+        size_t tlen = slen - 8;
+        if (tlen >= 3 && memcmp(s + slen - 3, "...", 3) == 0) tlen -= 3;
+        while (tlen > 0 && s[8 + tlen - 1] == ' ') --tlen;
+        if (tlen > 0 && tlen < 64) {
+            char tname[64];
+            memcpy(tname, s + 8, tlen);
+            tname[tlen] = '\0';
+            if (strchr(tname, ' ') == NULL && strchr(tname, '\t') == NULL) {
+                tool_kind kind = classify_tool_name(tname);
+                if (kind != TOOL_KIND_OTHER || looks_like_tool_token(tname, tlen)) {
+                    snprintf(out, cap, "%s", tool_running_fallback(kind, tname));
+                    return tool_icon_for_kind(kind);
+                }
+            }
+        }
+    }
+
+    if (strcmp(s, "Generating image...") == 0 || strcmp(s, "Viewing image...") == 0) {
+        snprintf(out, cap, "%s", s);
+        return tool_icon_for_kind(TOOL_KIND_IMAGE);
+    }
+    if (strncmp(s, "Waiting ", 8) == 0 && isdigit((unsigned char)s[8])) {
+        snprintf(out, cap, "%s", s);
+        return tool_icon_for_kind(TOOL_KIND_WAIT);
+    }
+
+    snprintf(out, cap, "%s", s);
+    return NULL;
 }
 
 static void format_tool_row_title(const mcode_block *b, const char *workdir, float secs,
@@ -2070,11 +2189,19 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                 : turn->duration_sec;
             char elapsed[32];
             format_work_duration(live_secs, true, elapsed, sizeof elapsed);
+            char clean_status[160];
+            const char *status_icon = mcode_ui_format_live_status(
+                thread->status_text, thread->workdir, clean_status, sizeof clean_status);
             char status_lbl[192];
-            snprintf(status_lbl, sizeof status_lbl, "%s · %s",
-                     thread->status_text[0] ? thread->status_text : "Working", elapsed);
+            snprintf(status_lbl, sizeof status_lbl, "%s · %s", clean_status, elapsed);
             cui_row(ui, .width = CUI_FILL, .clip = true) {
-                cui_agent_status(ui, status_lbl, .status = CUI_TASK_RUNNING);
+                /* PENDING keeps cui_agent_status's shimmer while displaying the tool icon. */
+                if (status_icon) {
+                    cui_agent_status(ui, status_lbl, .status = CUI_TASK_PENDING,
+                                     .icon = status_icon);
+                } else {
+                    cui_agent_status(ui, status_lbl, .status = CUI_TASK_RUNNING);
+                }
             }
         }
 
