@@ -1168,6 +1168,25 @@ static void draw_unsaved_changes_dialog(mcode_app *app, cui_ctx *ui) {
                 dirty_count = 1;
                 snprintf(desc, sizeof desc, "\"%s\" has unsaved changes.", found->title);
             }
+        } else if (app->unsaved_action == MCODE_UNSAVED_CLOSE_OTHER_TABS) {
+            bool keep_found = false;
+            const char *first_title = NULL;
+            for (int i = 0; i < app->tab_count; ++i) {
+                if (app->tabs[i].id == app->unsaved_tab_id) {
+                    keep_found = true;
+                } else if (app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty) {
+                    if (!first_title) first_title = app->tabs[i].title;
+                    ++dirty_count;
+                }
+            }
+            if (!keep_found || dirty_count == 0) {
+                app->unsaved_dialog_open = false;
+                app->unsaved_action = MCODE_UNSAVED_NONE;
+            } else if (dirty_count == 1) {
+                snprintf(desc, sizeof desc, "\"%s\" has unsaved changes.", first_title);
+            } else {
+                snprintf(desc, sizeof desc, "%d other open files have unsaved changes.", dirty_count);
+            }
         } else {
             const char *first_title = NULL;
             for (int i = 0; i < app->tab_count; ++i) {

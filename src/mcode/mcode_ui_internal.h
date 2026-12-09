@@ -58,6 +58,8 @@ void mcode_ui_reload_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
 void mcode_ui_load_full_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);
 void mcode_ui_sync_open_file_tabs(mcode_app *app, const char *workdir_filter);
 bool mcode_ui_request_close_tab(mcode_app *app, int tab_idx);
+bool mcode_ui_request_close_all_tabs(mcode_app *app);
+bool mcode_ui_request_close_other_tabs(mcode_app *app, int keep_tab_id);
 void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first);
 void mcode_ui_close_inspector_tab(mcode_app *app, int tab_idx);
 void mcode_ui_close_inspector(mcode_app *app);

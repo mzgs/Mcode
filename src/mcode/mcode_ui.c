@@ -620,6 +620,43 @@ bool mcode_ui_request_close_tab(mcode_app *app, int tab_idx) {
     return true;
 }
 
+bool mcode_ui_request_close_all_tabs(mcode_app *app) {
+    if (!app || app->tab_count <= 0) return false;
+    if (has_dirty_inspector_tabs(app)) {
+        app->unsaved_action = MCODE_UNSAVED_CLOSE_ALL_TABS;
+        app->unsaved_tab_id = 0;
+        app->unsaved_nav_idx = -1;
+        app->unsaved_target_id[0] = '\0';
+        app->unsaved_dialog_open = true;
+        return false;
+    }
+    mcode_ui_close_inspector(app);
+    return true;
+}
+
+bool mcode_ui_request_close_other_tabs(mcode_app *app, int keep_tab_id) {
+    if (!app || app->tab_count <= 1 || find_inspector_tab_by_id(app, keep_tab_id) < 0) {
+        return false;
+    }
+    for (int i = 0; i < app->tab_count; ++i) {
+        if (app->tabs[i].id != keep_tab_id &&
+            app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty) {
+            app->unsaved_action = MCODE_UNSAVED_CLOSE_OTHER_TABS;
+            app->unsaved_tab_id = keep_tab_id;
+            app->unsaved_nav_idx = -1;
+            app->unsaved_target_id[0] = '\0';
+            app->unsaved_dialog_open = true;
+            return false;
+        }
+    }
+    for (int i = app->tab_count - 1; i >= 0; --i) {
+        if (app->tabs[i].id != keep_tab_id) {
+            mcode_ui_close_inspector_tab(app, i);
+        }
+    }
+    return true;
+}
+
 void mcode_ui_close_inspector(mcode_app *app) {
     if (!app) return;
     for (int i = 0; i < app->tab_count; ++i) {
@@ -1188,6 +1225,31 @@ void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first
             if (idx < 0) return;
         }
         mcode_ui_close_inspector_tab(app, idx);
+        return;
+    }
+
+    if (act == MCODE_UNSAVED_CLOSE_OTHER_TABS) {
+        if (find_inspector_tab_by_id(app, tab_id) < 0) return;
+        if (save_first) {
+            for (;;) {
+                int dirty_idx = -1;
+                for (int i = 0; i < app->tab_count; ++i) {
+                    if (app->tabs[i].id != tab_id &&
+                        app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty) {
+                        dirty_idx = i;
+                        break;
+                    }
+                }
+                if (dirty_idx < 0) break;
+                if (!mcode_ui_save_inspector_tab(app, ui, dirty_idx)) return;
+            }
+            if (find_inspector_tab_by_id(app, tab_id) < 0) return;
+        }
+        for (int i = app->tab_count - 1; i >= 0; --i) {
+            if (app->tabs[i].id != tab_id) {
+                mcode_ui_close_inspector_tab(app, i);
+            }
+        }
         return;
     }
 

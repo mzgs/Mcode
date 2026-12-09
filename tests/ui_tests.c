@@ -209,6 +209,15 @@ static void right_click_point(ui_harness *h, float x, float y) {
     step_frame(h);
 }
 
+static void middle_click_rect_center(ui_harness *h, cui_rect r) {
+    cui_input_mouse_move(h->ui, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
+    step_frame(h);
+    cui_input_mouse_button(h->ui, CUI_MOUSE_MIDDLE, true);
+    step_frame(h);
+    cui_input_mouse_button(h->ui, CUI_MOUSE_MIDDLE, false);
+    step_frame(h);
+}
+
 static void drag_mouse(ui_harness *h, float x0, float y0, float x1, float y1, int steps) {
     cui_input_mouse_move(h->ui, x0, y0);
     step_frame(h);
@@ -7679,6 +7688,219 @@ int main(int argc, char **argv) {
                 step_frames(&h, 2);
             }
         }
+    }
+
+    /* TEST: Inspector tab middle-click close & right-click context menu (Close, Close Other Tabs, Close All) */
+    {
+        char tab_a_path[MCODE_PATH_MAX + 64], tab_b_path[MCODE_PATH_MAX + 64], tab_c_path[MCODE_PATH_MAX + 64];
+        snprintf(tab_a_path, sizeof tab_a_path, "%s/src/tab_ctx_a.c", repo_dir);
+        snprintf(tab_b_path, sizeof tab_b_path, "%s/src/tab_ctx_b.c", repo_dir);
+        snprintf(tab_c_path, sizeof tab_c_path, "%s/src/tab_ctx_c.c", repo_dir);
+        write_text_file(tab_a_path, "int tab_ctx_a(void) { return 1; }\n");
+        write_text_file(tab_b_path, "int tab_ctx_b(void) { return 2; }\n");
+        write_text_file(tab_c_path, "int tab_ctx_c(void) { return 3; }\n");
+
+        mcode_ui_close_inspector(&h.mcode);
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.show_terminal_panel = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 2);
+
+        /* Open a mix of file tabs and a diff (changes) tab */
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/tab_ctx_a.c");
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/tab_ctx_b.c");
+        CHECK(h.mcode.git_file_count > 0);
+        if (h.mcode.git_file_count > 0) {
+            mcode_ui_open_diff_file(&h.mcode, 0);
+        }
+        step_frames(&h, 3);
+        int initial_tabs = h.mcode.tab_count;
+        CHECK(initial_tabs == 3);
+
+        /* 1. Middle-click closes an inspector tab (diff tab) immediately */
+        if (h.mcode.tab_count >= 2) {
+            int last_idx = h.mcode.tab_count - 1;
+            int last_id = h.mcode.tabs[last_idx].id;
+            CHECK(h.mcode.tabs[last_idx].kind == MCODE_TAB_DIFF);
+            cui_rect tab_r = {0};
+            get_indexed_id(h.ui, last_id, "ws-tab", &tab_r);
+            CHECK(tab_r.w > 20.0f && tab_r.h > 14.0f);
+            middle_click_rect_center(&h, tab_r);
+            step_frames(&h, 2);
+            CHECK(h.mcode.tab_count == initial_tabs - 1);
+            bool still_there = false;
+            for (int i = 0; i < h.mcode.tab_count; ++i) {
+                if (h.mcode.tabs[i].id == last_id) still_there = true;
+            }
+            CHECK(!still_there);
+        }
+
+        /* 2. Middle-clicking the close-icon area on a file tab also closes it */
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/tab_ctx_c.c");
+        step_frames(&h, 2);
+        {
+            int cnt_before = h.mcode.tab_count;
+            int close_id = h.mcode.tabs[cnt_before - 1].id;
+            cui_rect x_r = {0};
+            get_indexed_id(h.ui, close_id, "ws-tab-x", &x_r);
+            CHECK(x_r.w >= 16.0f && x_r.h >= 16.0f);
+            middle_click_rect_center(&h, x_r);
+            step_frames(&h, 2);
+            CHECK(h.mcode.tab_count == cnt_before - 1);
+        }
+
+        /* 3. Re-open 4 tabs (3 files + 1 diff) and test right-click tab context menu */
+        mcode_ui_close_inspector(&h.mcode);
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/tab_ctx_a.c");
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/tab_ctx_b.c");
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/tab_ctx_c.c");
+        if (h.mcode.git_file_count > 0) {
+            mcode_ui_open_diff_file(&h.mcode, 0);
+        }
+        step_frames(&h, 3);
+        CHECK(h.mcode.tab_count == 4);
+        h.mcode.active_tab = h.mcode.tab_count - 1;
+        step_frames(&h, 2);
+
+        /* Right-clicking an inactive tab opens MCODE_FILE_CTX_TAB without switching active_tab */
+        int target_id = h.mcode.tabs[1].id;
+        int prev_active = h.mcode.active_tab;
+        cui_rect t1_r = {0};
+        get_indexed_id(h.ui, target_id, "ws-tab", &t1_r);
+        CHECK(t1_r.w > 20.0f && t1_r.h > 14.0f);
+        right_click_point(&h, t1_r.x + t1_r.w * 0.5f, t1_r.y + t1_r.h * 0.5f);
+        step_frames(&h, 2);
+        CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TAB);
+        CHECK(h.mcode.file_ctx_index == target_id);
+        CHECK(h.mcode.active_tab == prev_active);
+
+        /* Capture dark & light screenshots of the tab context menu */
+        cui_rect reveal_item_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tab-reveal"));
+        cui_rect menu_normal_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+        CHECK(reveal_item_r.w > 80.0f && reveal_item_r.h >= 18.0f);
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+        save_screenshot(&h, "96_tab_ctx_menu_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "97_tab_ctx_menu_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Reveal in Finder is omitted when the file tab is deleted on disk */
+        h.mcode.tabs[1].disk_deleted = true;
+        step_frames(&h, 2);
+        cui_rect menu_deleted_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+        CHECK(menu_deleted_r.h > 40.0f && menu_deleted_r.h + 20.0f < menu_normal_r.h);
+        h.mcode.tabs[1].disk_deleted = false;
+        step_frames(&h, 2);
+
+        /* Middle-clicking outside open context menu dismisses it without closing tabs */
+        int cnt_before_mclick = h.mcode.tab_count;
+        cui_rect t0_r = {0};
+        get_indexed_id(h.ui, h.mcode.tabs[0].id, "ws-tab", &t0_r);
+        middle_click_rect_center(&h, t0_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.file_ctx_open);
+        CHECK(h.mcode.tab_count == cnt_before_mclick);
+
+        /* Context menu "Close" closes the right-clicked inactive tab */
+        get_indexed_id(h.ui, target_id, "ws-tab", &t1_r);
+        right_click_point(&h, t1_r.x + t1_r.w * 0.5f, t1_r.y + t1_r.h * 0.5f);
+        step_frames(&h, 2);
+        CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_TAB);
+        cui_rect close_item_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tab-close"));
+        CHECK(close_item_r.w > 80.0f && close_item_r.h >= 18.0f);
+        click_rect_center(&h, close_item_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.file_ctx_open);
+        CHECK(h.mcode.tab_count == cnt_before_mclick - 1);
+        for (int i = 0; i < h.mcode.tab_count; ++i) {
+            CHECK(h.mcode.tabs[i].id != target_id);
+        }
+
+        /* Context menu "Close Other Tabs" keeps right-clicked tab even if it is dirty,
+         * and prompts only when ANOTHER tab is dirty */
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/tab_ctx_b.c");
+        step_frames(&h, 2);
+        CHECK(h.mcode.tab_count == 4);
+        int keep_id = h.mcode.tabs[0].id;
+        h.mcode.tabs[0].dirty = true;
+        int other_dirty_idx = h.mcode.tab_count - 1;
+        CHECK(h.mcode.tabs[other_dirty_idx].kind == MCODE_TAB_FILE);
+        h.mcode.tabs[other_dirty_idx].dirty = true;
+        step_frames(&h, 2);
+
+        get_indexed_id(h.ui, keep_id, "ws-tab", &t0_r);
+        right_click_point(&h, t0_r.x + t0_r.w * 0.5f, t0_r.y + t0_r.h * 0.5f);
+        step_frames(&h, 2);
+        cui_rect others_item_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tab-close-others"));
+        CHECK(others_item_r.w > 80.0f && others_item_r.h >= 18.0f);
+        click_rect_center(&h, others_item_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.file_ctx_open);
+        CHECK(h.mcode.unsaved_dialog_open &&
+              h.mcode.unsaved_action == MCODE_UNSAVED_CLOSE_OTHER_TABS &&
+              h.mcode.unsaved_tab_id == keep_id);
+        /* Discard other dirty tabs; kept tab stays open AND remains dirty */
+        mcode_ui_finish_unsaved_action(&h.mcode, h.ui, false);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.unsaved_dialog_open);
+        CHECK(h.mcode.tab_count == 1 && h.mcode.tabs[0].id == keep_id && h.mcode.tabs[0].dirty);
+
+        /* With only 1 tab open, "Close Other Tabs" is disabled; middle-click on dirty tab prompts */
+        get_indexed_id(h.ui, keep_id, "ws-tab", &t0_r);
+        right_click_point(&h, t0_r.x + t0_r.w * 0.5f, t0_r.y + t0_r.h * 0.5f);
+        step_frames(&h, 2);
+        others_item_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tab-close-others"));
+        click_rect_center(&h, others_item_r);
+        step_frames(&h, 2);
+        /* Disabled item does not close the menu or tab */
+        CHECK(h.mcode.file_ctx_open && h.mcode.tab_count == 1);
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.file_ctx_open);
+
+        /* Middle-clicking the dirty tab prompts Unsaved Changes; Escape cancels */
+        get_indexed_id(h.ui, keep_id, "ws-tab", &t0_r);
+        middle_click_rect_center(&h, t0_r);
+        step_frames(&h, 2);
+        CHECK(h.mcode.unsaved_dialog_open && h.mcode.unsaved_action == MCODE_UNSAVED_CLOSE_TAB);
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.unsaved_dialog_open && h.mcode.tab_count == 1 && h.mcode.tabs[0].dirty);
+
+        /* Context menu "Close All" prompts when dirty, and discards all tabs on confirmation */
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/tab_ctx_b.c");
+        step_frames(&h, 2);
+        CHECK(h.mcode.tab_count == 2);
+        get_indexed_id(h.ui, h.mcode.tabs[1].id, "ws-tab", &t1_r);
+        right_click_point(&h, t1_r.x + t1_r.w * 0.5f, t1_r.y + t1_r.h * 0.5f);
+        step_frames(&h, 2);
+        cui_rect all_item_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tab-close-all"));
+        CHECK(all_item_r.w > 80.0f && all_item_r.h >= 18.0f);
+        click_rect_center(&h, all_item_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.file_ctx_open);
+        CHECK(h.mcode.unsaved_dialog_open && h.mcode.unsaved_action == MCODE_UNSAVED_CLOSE_ALL_TABS);
+        mcode_ui_finish_unsaved_action(&h.mcode, h.ui, false);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.unsaved_dialog_open && h.mcode.tab_count == 0 && h.mcode.active_tab == -1);
+
+        /* Context menu "Close All" closes all clean tabs immediately without prompt */
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/tab_ctx_a.c");
+        mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/tab_ctx_b.c");
+        step_frames(&h, 2);
+        CHECK(h.mcode.tab_count == 2);
+        get_indexed_id(h.ui, h.mcode.tabs[0].id, "ws-tab", &t0_r);
+        right_click_point(&h, t0_r.x + t0_r.w * 0.5f, t0_r.y + t0_r.h * 0.5f);
+        step_frames(&h, 2);
+        all_item_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tab-close-all"));
+        click_rect_center(&h, all_item_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.file_ctx_open && !h.mcode.unsaved_dialog_open);
+        CHECK(h.mcode.tab_count == 0 && h.mcode.active_tab == -1);
     }
 
     mcode_app_shutdown(&h.mcode);

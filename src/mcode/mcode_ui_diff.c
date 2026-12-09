@@ -2075,7 +2075,8 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
         }
         bool lclick_out = cui_mouse_clicked(ui, CUI_MOUSE_LEFT) && !rect_contains(menu_rect, mp);
         bool rclick_out = cui_mouse_clicked(ui, CUI_MOUSE_RIGHT) && !rect_contains(menu_rect, mp);
-        if (lclick_out || rclick_out) {
+        bool mclick_out = cui_mouse_clicked(ui, CUI_MOUSE_MIDDLE) && !rect_contains(menu_rect, mp);
+        if (lclick_out || rclick_out || mclick_out) {
             app->file_ctx_open = false;
             if (lclick_out && cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
                 app->file_ctx_swallow_left = true;
@@ -2103,6 +2104,8 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     mcode_inspector_tab *editor_ctx_tab = NULL;
     bool editor_ctx_has_sel = false;
     cui_vterm_session *term_ctx = NULL;
+    int tab_ctx_idx = -1;
+    bool tab_ctx_can_reveal = false;
     if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR) {
         editor_ctx_tab = find_inspector_tab_by_id(app, app->file_ctx_index);
         if (!editor_ctx_tab) {
@@ -2117,6 +2120,22 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
             app->file_ctx_open = false;
             return;
         }
+    } else if (app->file_ctx_kind == MCODE_FILE_CTX_TAB) {
+        for (int i = 0; i < app->tab_count; ++i) {
+            if (app->tabs[i].id == app->file_ctx_index) {
+                tab_ctx_idx = i;
+                break;
+            }
+        }
+        if (tab_ctx_idx < 0) {
+            app->file_ctx_open = false;
+            return;
+        }
+        const mcode_inspector_tab *t = &app->tabs[tab_ctx_idx];
+        bool deleted = (t->kind == MCODE_TAB_FILE) ? t->disk_deleted
+                     : (t->kind == MCODE_TAB_DIFF ? (strcmp(t->diff_status, "D") == 0) : true);
+        tab_ctx_can_reveal = (t->kind == MCODE_TAB_FILE || t->kind == MCODE_TAB_DIFF) &&
+                             !deleted && has_rel;
     }
 
     bool tree_matches_wd = has_workdir && app->file_tree.root_path[0] &&
@@ -2180,6 +2199,9 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_TERM) {
         item_count = 7;
         sep_count = 1;
+    } else if (app->file_ctx_kind == MCODE_FILE_CTX_TAB) {
+        item_count = 3 + (tab_ctx_can_reveal ? 1 : 0);
+        sep_count = tab_ctx_can_reveal ? 1 : 0;
     }
 
     float w = context_menu_width();
@@ -2746,6 +2768,34 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         app->term_want_focus = true;
                         close_now = true;
                     }
+                } else if (app->file_ctx_kind == MCODE_FILE_CTX_TAB && tab_ctx_idx >= 0) {
+                    int target_tab_id = app->file_ctx_index;
+                    bool has_other_tabs = (app->tab_count > 1);
+                    if (draw_context_menu_item(ui, "tab-close", CUI_ICON_X,
+                                               "Close", false)) {
+                        mcode_ui_request_close_tab(app, tab_ctx_idx);
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "tab-close-others", CUI_ICON_X,
+                                               "Close Other Tabs", !has_other_tabs)) {
+                        mcode_ui_request_close_other_tabs(app, target_tab_id);
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "tab-close-all", CUI_ICON_CIRCLE_X,
+                                               "Close All", false)) {
+                        mcode_ui_request_close_all_tabs(app);
+                        close_now = true;
+                    }
+                    if (tab_ctx_can_reveal) {
+                        draw_context_menu_sep(ui);
+                        if (draw_context_menu_item(ui, "tab-reveal", CUI_ICON_FOLDER_OPEN,
+                                                   app_reveal_in_file_manager_label(), false)) {
+                            char full[MCODE_PATH_MAX + 512];
+                            join_ctx_path(full, sizeof full, workdir, rel_path);
+                            reveal_in_file_manager(app, ui, full);
+                            close_now = true;
+                        }
+                    }
                 }
             }
         }
@@ -2997,7 +3047,8 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                 .pad_left = 10, .pad_right = 8, .gap = 5, .align = CUI_ALIGN_CENTER) {
             /* Chat tab */
             cui_id ctab_id = cui_make_id(ui, "ws-tab-chat");
-            bool ctab_hov = rect_contains(cui_get_rect(ui, ctab_id), cui_mouse_pos(ui));
+            bool ctab_hov = !app->file_ctx_open &&
+                            rect_contains(cui_get_rect(ui, ctab_id), cui_mouse_pos(ui));
             bool chat_active = (app->active_tab < 0);
             bool chat_clicked = cui_card_begin(ui, &(cui_card_opts){
                 .id = "ws-tab-chat",
@@ -3022,7 +3073,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                      .color = chat_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
                      .nowrap = true);
             cui_card_end(ui);
-            if (chat_clicked) {
+            if (chat_clicked && !app->file_ctx_open && !app->file_ctx_swallow_left) {
                 app->active_tab = -1;
                 mcode_ui_focus_composer(app, ui);
             }
@@ -3037,7 +3088,8 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         bool is_act = (ti == app->active_tab);
                         cui_push_id_int(ui, tab->id ? tab->id : (ti + 1));
                         cui_id tid = cui_make_id(ui, "ws-tab");
-                        bool thov = rect_contains(cui_get_rect(ui, tid), cui_mouse_pos(ui));
+                        bool thov = !app->file_ctx_open &&
+                                    rect_contains(cui_get_rect(ui, tid), cui_mouse_pos(ui));
                         cui_row(ui, .gap = 0, .radius = 6.0f, .align = CUI_ALIGN_CENTER,
                                 .border = is_act ? 1.0f : 0.0f,
                                 .border_color = dark ? cui_color_of(ui, CUI_COLOR_BORDER) : cui_alpha(fg, 0.12f),
@@ -3056,6 +3108,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                                 .radius = 6.0f,
                                 .bg = CUI_RGBA(0x00000001u),
                             });
+                            bool tab_hot = cui_last_hovered(ui);
                             if (tab->kind == MCODE_TAB_COMMIT) {
                                 cui_icon(ui, CUI_ICON_HISTORY, 12.0f, CUI_COLOR_TEXT_SECONDARY);
                             } else {
@@ -3079,13 +3132,30 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                                          .nowrap = true);
                             }
                             cui_card_end(ui);
-                            cui_tooltip(ui, tab->rel_path);
-                            if (tclk) select_tab_idx = ti;
+                            if (!app->file_ctx_open) {
+                                cui_tooltip(ui, tab->rel_path);
+                            }
+                            if (tclk && !app->file_ctx_open && !app->file_ctx_swallow_left) {
+                                select_tab_idx = ti;
+                            }
 
-                            bool xhov = rect_contains(cui_get_rect(ui, cui_make_id(ui, "ws-tab-x")), cui_mouse_pos(ui));
+                            bool xhov = !app->file_ctx_open &&
+                                        rect_contains(cui_get_rect(ui, cui_make_id(ui, "ws-tab-x")), cui_mouse_pos(ui));
                             if (draw_mini_icon_btn(ui, "ws-tab-x", CUI_ICON_X, 20.0f, 11.0f, 4.0f,
-                                                   xhov, cui_alpha(fg, 0.12f), CUI_COLOR_FOREGROUND, "Close Tab")) {
+                                                   xhov, cui_alpha(fg, 0.12f), CUI_COLOR_FOREGROUND,
+                                                   app->file_ctx_open ? NULL : "Close Tab") &&
+                                !app->file_ctx_open && !app->file_ctx_swallow_left) {
                                 close_tab_idx = ti;
+                            }
+                            bool x_hot = cui_last_hovered(ui);
+                            if (!mcode_ui_any_modal_open(app) && (tab_hot || x_hot)) {
+                                if (!app->file_ctx_open && cui_mouse_clicked(ui, CUI_MOUSE_MIDDLE)) {
+                                    close_tab_idx = ti;
+                                } else if (cui_mouse_clicked(ui, CUI_MOUSE_RIGHT)) {
+                                    open_file_context_menu(app, ui, MCODE_FILE_CTX_TAB, tab->id,
+                                                           false, false, tab->staged, false,
+                                                           false, false, tab->workdir, tab->rel_path);
+                                }
                             }
                         }
                         cui_pop_id(ui);
