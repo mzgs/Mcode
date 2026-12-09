@@ -655,6 +655,50 @@ static bool parse_questions_array(yyjson_val *q_arr, bool is_claude, mcode_pendi
     return out->active;
 }
 
+/* Parse Codex `request_user_input_async` questions attached to an `agentMessage` item. */
+static bool parse_async_questions_array(yyjson_val *q_arr, mcode_pending_question *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (!yyjson_is_arr(q_arr)) return false;
+
+    size_t idx, max;
+    yyjson_val *qv;
+    yyjson_arr_foreach(q_arr, idx, max, qv) {
+        if (out->count >= MCODE_MAX_QUESTIONS || !yyjson_is_obj(qv)) continue;
+        const char *title = jstr(qv, "title");
+        if (!title || !title[0]) title = jstr(qv, "question");
+        if (!title || !title[0]) continue;
+
+        mcode_question_item *qi = &out->items[out->count];
+        snprintf(qi->id, sizeof qi->id, "q%d", out->count + 1);
+        snprintf(qi->question, sizeof qi->question, "%s", title);
+        qi->allow_other = true;
+
+        yyjson_val *opts = yyjson_obj_get(qv, "options");
+        if (yyjson_is_arr(opts)) {
+            size_t oi, omax;
+            yyjson_val *ov;
+            yyjson_arr_foreach(opts, oi, omax, ov) {
+                if (qi->option_count >= MCODE_MAX_QUESTION_OPTIONS) break;
+                const char *lbl = yyjson_is_str(ov) ? yyjson_get_str(ov)
+                                                    : (yyjson_is_obj(ov) ? jstr(ov, "label") : NULL);
+                if (!lbl || !lbl[0]) continue;
+                snprintf(qi->options[qi->option_count].label,
+                         sizeof qi->options[qi->option_count].label, "%s", lbl);
+                qi->option_count++;
+            }
+        }
+        /* Codex async question spec: first option is preselected (never auto-submitted). */
+        if (qi->option_count > 0) {
+            qi->selected_mask = 1u;
+        }
+        out->count++;
+    }
+    out->active = (out->count > 0);
+    out->is_async = out->active;
+    return out->active;
+}
+
 static void schema_val_to_str(yyjson_val *v, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
@@ -3387,10 +3431,13 @@ static void codex_rpc_finish_turn(mcode_agent_run *run) {
     mcode_mutex_lock(&run->mu);
     run->rpc_turn_done = true;
     approval_queue_clear_locked(run);
+    bool had_blocking_q = run->question_pending;
     run->question_pending = false;
     mcode_mutex_unlock(&run->mu);
     emit_simple(run, EV_APPROVAL_CLEAR, NULL);
-    emit_simple(run, EV_QUESTION_CLEAR, NULL);
+    if (had_blocking_q) {
+        emit_simple(run, EV_QUESTION_CLEAR, NULL);
+    }
     mcode_proc_stop(run->proc);
 }
 
@@ -4009,6 +4056,18 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
                 run->streamed_text_deltas = false;
                 run->need_text_sep = run->has_emitted_text;
             } else {
+                yyjson_val *q_arr = yyjson_obj_get(item, "questions");
+                if (yyjson_is_arr(q_arr) && yyjson_arr_size(q_arr) > 0) {
+                    mcode_pending_question *pq = calloc(1, sizeof *pq);
+                    if (pq && parse_async_questions_array(q_arr, pq)) {
+                        emit_simple(run, EV_REASONING_DONE, NULL);
+                        emit_question_request_ev(run, pq);
+                        free(pq);
+                        run->streamed_text_deltas = false;
+                        return;
+                    }
+                    free(pq);
+                }
                 const char *txt = jstr(item, "text");
                 if (txt && txt[0] && !run->streamed_text_deltas) {
                     if (run->need_text_sep) {
@@ -6039,7 +6098,10 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
     case EV_DONE: {
         turn->running = false;
         memset(&thread->pending_approval, 0, sizeof thread->pending_approval);
-        memset(&thread->pending_question, 0, sizeof thread->pending_question);
+        /* Keep unanswered async questions across clean turn completion so the user can still answer. */
+        if (!thread->pending_question.is_async || ev->flag || ev->flag_b || thread->stop_requested) {
+            memset(&thread->pending_question, 0, sizeof thread->pending_question);
+        }
         turn->duration_sec = (float)(mcode_now_mono() - turn->started_mono);
         /* Finalize any still-running blocks */
         for (int i = 0; i < turn->block_count; ++i) {
@@ -10512,6 +10574,46 @@ bool mcode_agent_respond_approval(mcode_agent_run *run, mcode_thread *thread,
                  allow ? "Approved — continuing..." : "Denied — continuing...");
     }
     return ok;
+}
+
+bool mcode_question_format_answers(const mcode_pending_question *pq, mcode_str *out) {
+    if (!pq || !out || pq->count <= 0) return false;
+    mcode_str_clear(out);
+    mcode_str ans;
+    mcode_str_init(&ans);
+
+    for (int i = 0; i < pq->count; ++i) {
+        const mcode_question_item *qi = &pq->items[i];
+        mcode_str_clear(&ans);
+        for (int oi = 0; oi < qi->option_count; ++oi) {
+            if (qi->selected_mask & (1u << oi)) {
+                if (ans.len > 0) mcode_str_append_cstr(&ans, ", ");
+                mcode_str_append_cstr(&ans, qi->options[oi].label);
+            }
+        }
+        const char *ot = qi->other_text;
+        while (*ot == ' ' || *ot == '\t' || *ot == '\r' || *ot == '\n') ++ot;
+        if (ot[0]) {
+            size_t olen = strlen(ot);
+            while (olen > 0 && (ot[olen - 1] == ' ' || ot[olen - 1] == '\t' ||
+                                ot[olen - 1] == '\r' || ot[olen - 1] == '\n')) {
+                --olen;
+            }
+            if (olen > 0) {
+                if (ans.len > 0) mcode_str_append_cstr(&ans, ", ");
+                mcode_str_append(&ans, ot, olen);
+            }
+        }
+        if (ans.len == 0) continue;
+        if (out->len > 0) mcode_str_append_cstr(out, "\n\n");
+        if (pq->count > 1 && qi->question[0]) {
+            mcode_str_append_cstr(out, qi->question);
+            mcode_str_append_cstr(out, "\n");
+        }
+        mcode_str_append_cstr(out, mcode_str_cstr(&ans));
+    }
+    mcode_str_free(&ans);
+    return out->len > 0;
 }
 
 bool mcode_agent_respond_question(mcode_agent_run *run, mcode_thread *thread, bool submit) {

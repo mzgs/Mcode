@@ -287,6 +287,7 @@ typedef struct {
 
 typedef struct {
     bool active;
+    bool is_async; /* Non-blocking async question answered via steer or follow-up turn */
     mcode_question_item items[MCODE_MAX_QUESTIONS];
     int count;
 } mcode_pending_question;

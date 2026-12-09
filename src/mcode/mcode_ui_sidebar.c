@@ -418,10 +418,8 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
         if (t->is_draft) continue;
         if (strcmp(t->project_id, proj_id) != 0) continue;
         if (t->state == MCODE_THREAD_SETTLED) continue;
-        if (t->active_run) {
-            ++running_count;
-            if (mcode_thread_needs_attention(t)) ++review_count;
-        }
+        if (t->active_run) ++running_count;
+        if (mcode_thread_needs_attention(t)) ++review_count;
         if (strcmp(app->store.selected_thread_id, t->id) == 0) has_selected_thread = true;
         if (!mcode_thread_is_comparison_child(t) &&
             (proj_name_matches || thread_matches_query(app, t, p))) ++matching_open_count;

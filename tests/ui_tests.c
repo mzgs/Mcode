@@ -7931,6 +7931,275 @@ int main(int argc, char **argv) {
         CHECK(h.mcode.tab_count == 0 && h.mcode.active_tab == -1);
     }
 
+    /* TEST: Codex request_user_input_async question card (live steer + post-turn idle submit & dismiss) */
+    {
+        char codex_cli[MCODE_PATH_MAX];
+        char codex_log[MCODE_PATH_MAX];
+        snprintf(codex_log, sizeof codex_log, "%s/codex_async_q.log", tmp_base);
+        (void)remove(codex_log);
+#ifdef _WIN32
+        snprintf(codex_cli, sizeof codex_cli, "%s/mock-codex-async-q.cmd", tmp_base);
+        write_text_file(codex_cli, "@more >nul\r\n");
+#else
+        snprintf(codex_cli, sizeof codex_cli, "%s/mock-codex-async-q.sh", tmp_base);
+        char script[4096];
+        snprintf(script, sizeof script,
+                 "#!/bin/sh\n"
+                 "if [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.174.0'; exit 0; fi\n"
+                 "while IFS= read -r line; do\n"
+                 "  printf '%%s\\n' \"$line\" >> '%s'\n"
+                 "  case \"$line\" in\n"
+                 "    *'\"method\":\"initialize\"'*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"codex/0.174.0\"}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"method\":\"thread/start\"'*|*'\"method\":\"thread/resume\"'*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"thread\":{\"id\":\"thr_async_q_1\"}}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"method\":\"turn/start\"'*LIVE_ASYNC_Q*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_live_1\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn_live_1\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"id\":\"call_aq_1\",\"delivery\":\"async\",\"text\":\"The server firewall already allows all ports. Do you also want every SSH tunnel accessible publicly?\\\\n- Yes, expose all SSH tunnels\\\\n- Only allow traffic through the firewall\",\"questions\":[{\"title\":\"The server firewall already allows all ports. Do you also want every SSH tunnel accessible publicly?\",\"options\":[\"Yes, expose all SSH tunnels\",\"Only allow traffic through the firewall\"]}]}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"commandExecution\",\"id\":\"cmd_1\",\"command\":\"nft list ruleset\",\"aggregatedOutput\":\"policy accept;\",\"exitCode\":0,\"status\":\"completed\"}}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"method\":\"turn/steer\"'*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":100,\"result\":{\"turnId\":\"turn_live_1\"}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"id\":\"msg_after_steer\",\"text\":\"Got it — keeping SSH tunnels local.\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn_live_1\",\"status\":\"completed\"}}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"method\":\"turn/start\"'*IDLE_ASYNC_Q*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_idle_2\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn_idle_2\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"id\":\"call_aq_2\",\"delivery\":\"async\",\"text\":\"Keep saved iptables rules?\\\\n- Remove saved restriction\\\\n- Keep current rules\",\"questions\":[{\"title\":\"Keep saved iptables rules?\",\"options\":[\"Remove saved restriction\",\"Keep current rules\"]}]}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn_idle_2\",\"status\":\"completed\"}}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"method\":\"turn/start\"'*DISMISS_IDLE_Q*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_idle_4\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn_idle_4\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"id\":\"call_aq_3\",\"delivery\":\"async\",\"text\":\"Dismissable question?\\\\n- Option A\",\"questions\":[{\"title\":\"Dismissable question?\",\"options\":[\"Option A\"]}]}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn_idle_4\",\"status\":\"completed\"}}}\\n'\n"
+                 "      ;;\n"
+                 "    *'\"method\":\"turn/start\"'*)\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"turn\":{\"id\":\"turn_followup\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"turn_followup\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"id\":\"msg_fu\",\"text\":\"Applied your follow-up answer.\"}}}\\n'\n"
+                 "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"turn_followup\",\"status\":\"completed\"}}}\\n'\n"
+                 "      ;;\n"
+                 "  esac\n"
+                 "done\n",
+                 codex_log);
+        write_text_file(codex_cli, script);
+        (void)chmod(codex_cli, 0755);
+#endif
+
+        char prev_codex[sizeof h.chrome.settings.mcode.codex_bin];
+        snprintf(prev_codex, sizeof prev_codex, "%s", h.chrome.settings.mcode.codex_bin);
+        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin,
+                 "%s", codex_cli);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+
+        mcode_project *cp = mcode_store_find_project(&h.mcode.store, h.mcode.store.selected_project_id);
+        if (!cp && h.mcode.store.project_count > 0) cp = &h.mcode.store.projects[0];
+        CHECK(cp != NULL);
+        if (cp) {
+            mcode_thread *tc = mcode_store_add_thread(&h.mcode.store, cp, "Codex Async Question",
+                                                      APP_AGENT_CODEX, "", false, cp->path, "main");
+            CHECK(tc != NULL);
+            if (tc) {
+                char tid_c[MCODE_ID_MAX];
+                snprintf(tid_c, sizeof tid_c, "%s", tc->id);
+                mcode_ui_select_thread(&h.mcode, tid_c);
+                step_frames(&h, 2);
+
+                /* 1. Async question while turn stays running -> live steer submission */
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                mcode_ui_send_prompt_ex(&h.mcode, h.ui, tc, "LIVE_ASYNC_Q", NULL, 0);
+#ifdef _WIN32
+                step_frames(&h, 4);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                if (tc) {
+                    tc->pending_question.active = true;
+                    tc->pending_question.is_async = true;
+                    tc->pending_question.count = 1;
+                    snprintf(tc->pending_question.items[0].id, sizeof tc->pending_question.items[0].id, "q1");
+                    snprintf(tc->pending_question.items[0].question, sizeof tc->pending_question.items[0].question,
+                             "The server firewall already allows all ports. Do you also want every SSH tunnel accessible publicly?");
+                    tc->pending_question.items[0].allow_other = true;
+                    tc->pending_question.items[0].option_count = 2;
+                    snprintf(tc->pending_question.items[0].options[0].label,
+                             sizeof tc->pending_question.items[0].options[0].label,
+                             "Yes, expose all SSH tunnels");
+                    snprintf(tc->pending_question.items[0].options[1].label,
+                             sizeof tc->pending_question.items[0].options[1].label,
+                             "Only allow traffic through the firewall");
+                    tc->pending_question.items[0].selected_mask = 1u;
+                }
+#else
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                    if (tc && tc->pending_question.active && tc->pending_question.is_async &&
+                        tc->turn_count > 0 && tc->turns[0].block_count >= 1) {
+                        break;
+                    }
+                    usleep(10000);
+                }
+#endif
+                step_frames(&h, 4);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                CHECK(tc && tc->pending_question.active && tc->pending_question.is_async);
+                CHECK(tc && tc->pending_question.items[0].selected_mask == 1u);
+                /* Verify no plain-text fallback block duplicated the async question */
+                if (tc && tc->turn_count > 0) {
+                    bool found_fallback_txt = false;
+                    for (int bi = 0; bi < tc->turns[0].block_count; ++bi) {
+                        if (tc->turns[0].blocks[bi].kind == MCODE_BLOCK_TEXT &&
+                            strstr(mcode_str_cstr(&tc->turns[0].blocks[bi].text),
+                                   "expose all SSH tunnels") != NULL) {
+                            found_fallback_txt = true;
+                        }
+                    }
+                    CHECK(!found_fallback_txt);
+                }
+
+                /* Capture dark & light screenshots of Codex async question card */
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 3);
+                save_screenshot(&h, "98_codex_async_question_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "99_codex_async_question_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, tid_c);
+                cui_push_id_int(h.ui, 0);
+                cui_rect aq_card_r = cui_get_rect(h.ui, cui_make_id(h.ui, "question-card"));
+                cui_push_id_int(h.ui, 0);
+                cui_push_id_int(h.ui, 1);
+                cui_rect aq_opt1_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qopt"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_rect aq_submit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Submit Answer"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(aq_card_r.w > 200.0f && aq_card_r.h > 100.0f);
+                CHECK(aq_opt1_r.w > 100.0f && aq_submit_r.w > 60.0f);
+
+                /* Pick option 2 and submit -> live turn/steer while running */
+                click_rect_center(&h, aq_opt1_r);
+                step_frames(&h, 2);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                CHECK(tc && tc->pending_question.items[0].selected_mask == 2u);
+                click_rect_center(&h, aq_submit_r);
+                step_frames(&h, 3);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                CHECK(tc && !tc->pending_question.active);
+
+#ifndef _WIN32
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                    if (tc && !tc->active_run) break;
+                    usleep(10000);
+                }
+                step_frames(&h, 2);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                CHECK(tc && !tc->active_run && tc->turn_count == 1);
+                {
+                    char *txt = read_text_file(codex_log);
+                    CHECK(txt != NULL);
+                    if (txt) {
+                        CHECK(strstr(txt, "\"method\":\"turn/steer\"") != NULL);
+                        CHECK(strstr(txt, "Only allow traffic through the firewall") != NULL);
+                        free(txt);
+                    }
+                }
+
+                /* 2. Async question persists after clean turn completion; answering starts follow-up turn */
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                mcode_ui_send_prompt_ex(&h.mcode, h.ui, tc, "IDLE_ASYNC_Q", NULL, 0);
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                    if (tc && !tc->active_run && tc->turn_count == 2) break;
+                    usleep(10000);
+                }
+                step_frames(&h, 4);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                CHECK(tc && !tc->active_run && tc->turn_count == 2);
+                CHECK(tc && tc->pending_question.active && tc->pending_question.is_async);
+                CHECK(tc && mcode_thread_needs_question(tc));
+
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, tid_c);
+                cui_push_id_int(h.ui, 1);
+                cui_rect idle_card_r = cui_get_rect(h.ui, cui_make_id(h.ui, "question-card"));
+                cui_push_id_int(h.ui, 0);
+                cui_rect idle_other_r = cui_get_rect(h.ui, cui_make_id(h.ui, "q-other"));
+                cui_pop_id(h.ui);
+                cui_rect idle_submit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Submit Answer"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(idle_card_r.w > 200.0f && idle_other_r.w > 100.0f && idle_submit_r.w > 60.0f);
+
+                click_rect_center(&h, idle_other_r);
+                type_text(&h, "Allow port 8006 only");
+                step_frames(&h, 2);
+                click_rect_center(&h, idle_submit_r);
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                    if (tc && !tc->active_run && tc->turn_count == 3) break;
+                    usleep(10000);
+                }
+                step_frames(&h, 2);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                CHECK(tc && !tc->active_run && tc->turn_count == 3 && !tc->pending_question.active);
+                if (tc && tc->turn_count == 3) {
+                    CHECK_STR(mcode_str_cstr(&tc->turns[2].prompt), "Allow port 8006 only");
+                }
+
+                /* 3. Dismissing an idle async question clears it without starting a turn */
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                mcode_ui_send_prompt_ex(&h.mcode, h.ui, tc, "DISMISS_IDLE_Q", NULL, 0);
+                for (int w = 0; w < 150; ++w) {
+                    step_frame(&h);
+                    tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                    if (tc && !tc->active_run && tc->turn_count == 4) break;
+                    usleep(10000);
+                }
+                step_frames(&h, 4);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                CHECK(tc && !tc->active_run && tc->pending_question.active && tc->pending_question.is_async);
+
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, tid_c);
+                cui_push_id_int(h.ui, 3);
+                cui_rect idle_dismiss_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Dismiss"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(idle_dismiss_r.w > 50.0f && idle_dismiss_r.h >= 24.0f);
+                click_rect_center(&h, idle_dismiss_r);
+                step_frames(&h, 3);
+                tc = mcode_store_find_thread(&h.mcode.store, tid_c);
+                CHECK(tc && !tc->active_run && !tc->pending_question.active && tc->turn_count == 4);
+#else
+                if (tc && tc->active_run) {
+                    mcode_agent_destroy(tc->active_run);
+                    tc->active_run = NULL;
+                }
+#endif
+            }
+        }
+        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin,
+                 "%s", prev_codex);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

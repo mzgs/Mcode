@@ -1977,8 +1977,8 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
             }
         }
 
-        if (is_last_turn && turn->running && thread->pending_question.active &&
-            thread->pending_question.count > 0) {
+        if (is_last_turn && (turn->running || thread->pending_question.is_async) &&
+            thread->pending_question.active && thread->pending_question.count > 0) {
             mcode_pending_question *pq = &thread->pending_question;
             bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
             cui_color acc = cui_color_of(ui, app_theme_has_accent(ui) ? CUI_COLOR_ACCENT : CUI_COLOR_INFO);
@@ -2123,13 +2123,25 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
             }
 
             if (submit_now && any_answered) {
-                mcode_agent_respond_question(thread->active_run, thread, true);
+                if (pq->is_async) {
+                    mcode_str ans;
+                    mcode_str_init(&ans);
+                    bool has_ans = mcode_question_format_answers(pq, &ans);
+                    memset(&thread->pending_question, 0, sizeof thread->pending_question);
+                    if (has_ans) {
+                        mcode_ui_steer_message_ex(app, ui, thread, mcode_str_cstr(&ans), NULL, 0);
+                        mutated = true;
+                    }
+                    mcode_str_free(&ans);
+                } else {
+                    mcode_agent_respond_question(thread->active_run, thread, true);
+                }
             } else if (dismiss_now) {
                 mcode_agent_respond_question(thread->active_run, thread, false);
             }
         }
 
-        if (is_last_turn && turn->running && thread->pending_approval.active) {
+        if (!mutated && is_last_turn && turn->running && thread->pending_approval.active) {
             const mcode_pending_approval *pa = &thread->pending_approval;
             bool can_allow_session = pa->can_allow_session;
             cui_column(ui, .width = CUI_FILL, .pad = 14, .gap = 10, .radius = 10,
@@ -2183,7 +2195,7 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
             }
         }
 
-        if (turn->running) {
+        if (!mutated && turn->running) {
             float live_secs = (turn->started_mono > 0.0)
                 ? (float)(mcode_now_mono() - turn->started_mono)
                 : turn->duration_sec;
@@ -2205,7 +2217,7 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
             }
         }
 
-        if (!turn->running) {
+        if (!mutated && !turn->running) {
             cui_row(ui, .width = CUI_FILL, .gap = 10, .align = CUI_ALIGN_CENTER) {
                 int act = cui_response_actions(ui, "resp-act",
                                                .copy_text = last_text,

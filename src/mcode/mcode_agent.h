@@ -277,6 +277,10 @@ bool mcode_agent_respond_approval(mcode_agent_run *run, mcode_thread *thread,
  * Claude AskUserQuestion). Pass submit=false to dismiss cleanly. */
 bool mcode_agent_respond_question(mcode_agent_run *run, mcode_thread *thread, bool submit);
 
+/* Format selected options / custom answers from a pending question as plain text
+ * (used when submitting non-blocking async questions via steer or follow-up turn). */
+bool mcode_question_format_answers(const mcode_pending_question *pq, mcode_str *out);
+
 /* Destroy an agent run (stops and joins background thread if still active). */
 void mcode_agent_destroy(mcode_agent_run *run);
 

@@ -349,6 +349,81 @@ static void test_agent_parsers(void) {
         mcode_thread_free(&thr);
     }
 
+    /* 10c. Codex request_user_input_async (agentMessage with delivery="async" & questions) */
+    {
+        mcode_thread thr;
+        memset(&thr, 0, sizeof thr);
+        snprintf(thr.id, sizeof thr.id, "t_codex_async_q");
+        thr.agent = APP_AGENT_CODEX;
+        mcode_turn *turn = mcode_thread_add_turn(&thr, "open all ports");
+        CHECK(turn != NULL);
+        turn->running = true;
+
+        const char *async_msg =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{"
+            "\"type\":\"agentMessage\",\"id\":\"call_95f444\",\"phase\":\"final_answer\","
+            "\"delivery\":\"async\","
+            "\"text\":\"The server firewall already allows all ports. Do you also want every SSH tunnel accessible publicly?\\n- Yes, expose all SSH tunnels\\n- Only allow traffic through the firewall\","
+            "\"questions\":[{\"title\":\"The server firewall already allows all ports. Do you also want every SSH tunnel accessible publicly?\","
+            "\"options\":[\"Yes, expose all SSH tunnels\",\"Only allow traffic through the firewall\"]}]}}}";
+        mcode_agent_parse_line_for_test(APP_AGENT_CODEX, &thr, turn, async_msg, false);
+        CHECK(thr.pending_question.active);
+        CHECK(thr.pending_question.is_async);
+        CHECK(thr.pending_question.count == 1);
+        CHECK_STR(thr.pending_question.items[0].question,
+                  "The server firewall already allows all ports. Do you also want every SSH tunnel accessible publicly?");
+        CHECK(thr.pending_question.items[0].option_count == 2);
+        CHECK_STR(thr.pending_question.items[0].options[0].label, "Yes, expose all SSH tunnels");
+        CHECK_STR(thr.pending_question.items[0].options[1].label, "Only allow traffic through the firewall");
+        CHECK(thr.pending_question.items[0].selected_mask == 1u);
+        CHECK(thr.pending_question.items[0].allow_other);
+        /* Fallback markdown text must not be duplicated into chat blocks */
+        CHECK(turn->block_count == 0);
+
+        /* Format single-question answer (selected option, then custom text override) */
+        mcode_str fmt;
+        mcode_str_init(&fmt);
+        CHECK(mcode_question_format_answers(&thr.pending_question, &fmt));
+        CHECK_STR(mcode_str_cstr(&fmt), "Yes, expose all SSH tunnels");
+
+        thr.pending_question.items[0].selected_mask = 0;
+        snprintf(thr.pending_question.items[0].other_text,
+                 sizeof thr.pending_question.items[0].other_text, "  Only port 8006  ");
+        CHECK(mcode_question_format_answers(&thr.pending_question, &fmt));
+        CHECK_STR(mcode_str_cstr(&fmt), "Only port 8006");
+
+        /* Clean turn completion must NOT clear unanswered async question */
+        const char *done_line =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\","
+            "\"params\":{\"turn\":{\"id\":\"t1\",\"status\":\"completed\"}}}";
+        mcode_agent_parse_line_for_test(APP_AGENT_CODEX, &thr, turn, done_line, false);
+        CHECK(thr.pending_question.active && thr.pending_question.is_async);
+
+        /* Multi-question async payload (with one free-text-only question) formats Q+A pairs */
+        const char *multi_msg =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"item/completed\",\"params\":{\"item\":{"
+            "\"type\":\"agentMessage\",\"id\":\"call_multi\",\"delivery\":\"async\","
+            "\"text\":\"fallback\","
+            "\"questions\":["
+            "{\"title\":\"Expose SSH tunnels?\",\"options\":[\"Yes\",\"No\"]},"
+            "{\"title\":\"Custom note?\"}"
+            "]}}}";
+        mcode_agent_parse_line_for_test(APP_AGENT_CODEX, &thr, turn, multi_msg, false);
+        CHECK(thr.pending_question.active && thr.pending_question.is_async);
+        CHECK(thr.pending_question.count == 2);
+        CHECK(thr.pending_question.items[0].selected_mask == 1u);
+        CHECK(thr.pending_question.items[1].option_count == 0);
+        CHECK(thr.pending_question.items[1].selected_mask == 0u);
+        CHECK(thr.pending_question.items[1].allow_other);
+        thr.pending_question.items[0].selected_mask = 2u;
+        snprintf(thr.pending_question.items[1].other_text,
+                 sizeof thr.pending_question.items[1].other_text, "Keep port 22 only");
+        CHECK(mcode_question_format_answers(&thr.pending_question, &fmt));
+        CHECK_STR(mcode_str_cstr(&fmt), "Expose SSH tunnels?\nNo\n\nCustom note?\nKeep port 22 only");
+        mcode_str_free(&fmt);
+        mcode_thread_free(&thr);
+    }
+
     {
         mcode_thread thr;
         memset(&thr, 0, sizeof thr);

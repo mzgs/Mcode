@@ -22,7 +22,8 @@ static inline bool mcode_thread_needs_approval(const mcode_thread *t) {
 }
 
 static inline bool mcode_thread_needs_question(const mcode_thread *t) {
-    return t && t->active_run && t->pending_question.active && t->pending_question.count > 0;
+    return t && t->pending_question.active && t->pending_question.count > 0 &&
+           (t->active_run != NULL || t->pending_question.is_async);
 }
 
 static inline bool mcode_thread_needs_attention(const mcode_thread *t) {

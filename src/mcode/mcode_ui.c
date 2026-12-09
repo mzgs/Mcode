@@ -1159,8 +1159,7 @@ void mcode_ui_count_active_runs(const mcode_store *store, int *out_running, int 
     if (store) {
         for (int i = 0; i < store->thread_count; ++i) {
             const mcode_thread *t = &store->threads[i];
-            if (!t->active_run) continue;
-            ++running;
+            if (t->active_run) ++running;
             if (mcode_thread_needs_attention(t)) ++waiting;
         }
     }
@@ -2285,6 +2284,9 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
     if (!thread->active_run) {
         mcode_ui_send_prompt_ex(app, ui, thread, prompt, images, image_count);
         return;
+    }
+    if (thread->pending_question.active && thread->pending_question.is_async) {
+        memset(&thread->pending_question, 0, sizeof thread->pending_question);
     }
 
     mcode_steer_result res = mcode_agent_steer(thread->active_run, thread, &app->commands,
@@ -3789,15 +3791,20 @@ static void draw_status_attention_pill(mcode_app *app, cui_ctx *ui) {
 
     int running = 0;
     int waiting = 0;
+    int working = 0;
     int approvals = 0;
     for (int i = 0; i < app->store.thread_count; ++i) {
         const mcode_thread *t = &app->store.threads[i];
-        if (!t->active_run) continue;
-        ++running;
-        if (mcode_thread_needs_approval(t)) {
+        bool appr = mcode_thread_needs_approval(t);
+        bool ques = !appr && mcode_thread_needs_question(t);
+        if (t->active_run) {
+            ++running;
+            if (!appr && !ques) ++working;
+        }
+        if (appr) {
             ++waiting;
             ++approvals;
-        } else if (mcode_thread_needs_question(t)) {
+        } else if (ques) {
             ++waiting;
         }
     }
@@ -3806,9 +3813,6 @@ static void draw_status_attention_pill(mcode_app *app, cui_ctx *ui) {
     if (running == 0 && waiting == 0 && !open && !app->attention_open_requested) {
         return;
     }
-
-    int working = running - waiting;
-    if (working < 0) working = 0;
 
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
@@ -4206,7 +4210,7 @@ static void draw_status_attention_pill(mcode_app *app, cui_ctx *ui) {
         }
     } else if (dismiss_q_tid[0]) {
         mcode_thread *t = mcode_store_find_thread(&app->store, dismiss_q_tid);
-        if (t && t->active_run) {
+        if (t && (t->active_run || t->pending_question.is_async)) {
             mcode_agent_respond_question(t->active_run, t, false);
             cui_request_redraw(ui);
         }
@@ -4942,6 +4946,7 @@ void mcode_ui_rewind_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     }
 
     mcode_store_truncate_turns(thread, turn_idx);
+    memset(&thread->pending_question, 0, sizeof thread->pending_question);
     snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", saved_prompt);
     mcode_image_list_copy(&thread->composer_images, &saved_imgs);
     mcode_image_list_free(&saved_imgs);
