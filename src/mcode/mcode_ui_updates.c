@@ -234,8 +234,6 @@ void mcode_ui_draw_status_cli_updates(mcode_app *app, cui_ctx *ui) {
         APP_AGENT_CLAUDE, APP_AGENT_CODEX, APP_AGENT_AGY
     };
 
-    cui_vec2 vp = cui_viewport_size(ui);
-    float vw = vp.x > 0.0f ? vp.x : 1280.0f;
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
 
     cui_id btn_id = cui_make_id(ui, "sb-cli-updates");
@@ -298,26 +296,13 @@ void mcode_ui_draw_status_cli_updates(mcode_app *app, cui_ctx *ui) {
     } else if (snap.available_count > 0) {
         cui_icon(ui, CUI_ICON_ARROW_UP, 11.5f, info_col);
 
-        app_agent_kind only_ag = APP_AGENT_CLAUDE;
         for (int oi = 0; oi < APP_AGENT_COUNT; ++oi) {
             app_agent_kind ag = k_order[oi];
             if (!snap.items[ag].installed || !snap.items[ag].update_available) continue;
-            only_ag = ag;
             cui_push_id_int(ui, (int)ag);
             mcode_ui_draw_provider_icon(app, ui, ag, 11.5f, text_col);
             cui_pop_id(ui);
         }
-
-        char lbl[48];
-        if (vw < 780.0f) {
-            snprintf(lbl, sizeof lbl, "Update");
-        } else if (snap.available_count == 1) {
-            snprintf(lbl, sizeof lbl, "Update %s", mcode_agent_short_label(only_ag));
-        } else {
-            snprintf(lbl, sizeof lbl, "Update (%d)", snap.available_count);
-        }
-        cui_text(ui, lbl, .font = CUI_FONT_MEDIUM, .size = text_sz,
-                 .color = text_col, .tabular = true, .nowrap = true);
     } else {
         cui_icon(ui, CUI_ICON_CHECK, 11.5f, cui_color_of(ui, CUI_COLOR_SUCCESS));
         cui_text(ui, "Up to date", .size = text_sz, .color = sec_col, .nowrap = true);

@@ -7205,6 +7205,76 @@ int main(int argc, char **argv) {
 
     test_provider_comparison(&h, tmp_base, argv[0]);
 
+    /* 38. Status bar provider CLI update pill is icon-only (no "Update" text label) */
+    {
+        bool saved_avail[APP_AGENT_COUNT];
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+            saved_avail[i] = h.mcode.cli_status.available[i];
+        }
+        h.mcode.cli_status.available[APP_AGENT_CLAUDE] = true;
+        h.mcode.cli_status.available[APP_AGENT_CODEX] = true;
+
+        mcode_mutex_lock(&h.mcode.cli_updates.mu);
+        mcode_cli_update_info *cl = &h.mcode.cli_updates.items[APP_AGENT_CLAUDE];
+        memset(cl, 0, sizeof *cl);
+        cl->state = MCODE_CLI_UPD_AVAILABLE;
+        cl->installed = true;
+        cl->update_available = true;
+        snprintf(cl->installed_version, sizeof cl->installed_version, "1.0.0");
+        snprintf(cl->latest_version, sizeof cl->latest_version, "1.1.0");
+        snprintf(cl->update_cmd_display, sizeof cl->update_cmd_display, "claude update");
+        mcode_mutex_unlock(&h.mcode.cli_updates.mu);
+
+        step_frames(&h, 3);
+        cui_push_id(h.ui, "mcode-status");
+        cui_rect one_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-cli-updates"));
+        cui_pop_id(h.ui);
+        CHECK(one_r.w > 24.0f && one_r.w < 60.0f);
+        CHECK(one_r.h >= 20.0f && one_r.h <= 24.0f);
+
+        mcode_mutex_lock(&h.mcode.cli_updates.mu);
+        mcode_cli_update_info *cx = &h.mcode.cli_updates.items[APP_AGENT_CODEX];
+        memset(cx, 0, sizeof *cx);
+        cx->state = MCODE_CLI_UPD_AVAILABLE;
+        cx->installed = true;
+        cx->update_available = true;
+        snprintf(cx->installed_version, sizeof cx->installed_version, "0.5.0");
+        snprintf(cx->latest_version, sizeof cx->latest_version, "0.6.0");
+        snprintf(cx->update_cmd_display, sizeof cx->update_cmd_display, "npm i -g @openai/codex");
+        mcode_mutex_unlock(&h.mcode.cli_updates.mu);
+
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 3);
+        cui_push_id(h.ui, "mcode-status");
+        cui_rect two_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-cli-updates"));
+        cui_pop_id(h.ui);
+        CHECK(two_r.w > one_r.w + 8.0f && two_r.w < 80.0f);
+        save_screenshot(&h, "84_cli_updates_pill_dark.png");
+
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "85_cli_updates_pill_light.png");
+
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+        click_rect_center(&h, two_r);
+        step_frames(&h, 3);
+        cui_push_id(h.ui, "mcode-status");
+        CHECK(cui_popover_is_open(h.ui, "mcode-cli-updates-pop"));
+        cui_pop_id(h.ui);
+        save_screenshot(&h, "86_cli_updates_popover_dark.png");
+
+        click_rect_center(&h, two_r);
+        step_frames(&h, 3);
+        cui_push_id(h.ui, "mcode-status");
+        CHECK(!cui_popover_is_open(h.ui, "mcode-cli-updates-pop"));
+        cui_pop_id(h.ui);
+
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+            h.mcode.cli_status.available[i] = saved_avail[i];
+        }
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);
