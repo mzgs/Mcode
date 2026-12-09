@@ -7264,6 +7264,12 @@ int main(int argc, char **argv) {
         cui_pop_id(h.ui);
         save_screenshot(&h, "86_cli_updates_popover_dark.png");
 
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "87_cli_updates_popover_light.png");
+
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
         click_rect_center(&h, two_r);
         step_frames(&h, 3);
         cui_push_id(h.ui, "mcode-status");

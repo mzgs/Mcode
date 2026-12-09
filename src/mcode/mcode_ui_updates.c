@@ -158,8 +158,7 @@ static void draw_cli_updates_popover_body(mcode_app *app, cui_ctx *ui,
             cui_spacer(ui);
             if (snap->available_count >= 2 && snap->updating_count == 0) {
                 if (cui_button(ui, "Update All", .size = CUI_SIZE_SM,
-                               .variant = any_idle_updatable ? CUI_BUTTON_PRIMARY : CUI_BUTTON_SECONDARY,
-                               .icon = CUI_ICON_DOWNLOAD,
+                               .variant = CUI_BUTTON_LINK,
                                .disabled = !any_idle_updatable,
                                .tooltip = any_idle_updatable
                                    ? "Update all idle provider CLIs"
