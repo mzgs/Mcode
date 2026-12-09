@@ -351,18 +351,14 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
     return !deleted;
 }
 
-static bool draw_load_more_row(cui_ctx *ui, const char *id, int remaining) {
-    if (remaining <= 0) return false;
+enum {
+    SIDEBAR_PROJECT_DEFAULT_THREADS = 3,
+};
+
+static bool draw_sidebar_more_row(cui_ctx *ui, const char *id, const char *icon, const char *lbl) {
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_id lid = cui_make_id(ui, id);
     bool lhov = rect_contains(cui_get_rect(ui, lid), cui_mouse_pos(ui));
-    int batch = remaining < MCODE_THREADS_PAGE_SIZE ? remaining : MCODE_THREADS_PAGE_SIZE;
-    char lbl[64];
-    if (remaining > batch) {
-        snprintf(lbl, sizeof lbl, "Load %d more (%d left)", batch, remaining);
-    } else {
-        snprintf(lbl, sizeof lbl, "Load %d more", remaining);
-    }
     bool clk = cui_card_begin(ui, &(cui_card_opts){
         .id = id,
         .dir = CUI_ROW,
@@ -379,7 +375,7 @@ static bool draw_load_more_row(cui_ctx *ui, const char *id, int remaining) {
     });
     cui_box(ui, .width = CUI_PX(14), .height = CUI_PX(14),
             .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-        cui_icon(ui, CUI_ICON_CHEVRON_DOWN, 12.5f,
+        cui_icon(ui, icon, 12.5f,
                  lhov ? CUI_COLOR_TEXT_SECONDARY : CUI_COLOR_TEXT_MUTED);
     }
     cui_text(ui, lbl, .size = 12.5f,
@@ -387,6 +383,18 @@ static bool draw_load_more_row(cui_ctx *ui, const char *id, int remaining) {
              .width = CUI_FILL, .nowrap = true);
     cui_card_end(ui);
     return clk;
+}
+
+static bool draw_load_more_row(cui_ctx *ui, const char *id, int remaining) {
+    if (remaining <= 0) return false;
+    int batch = remaining < MCODE_THREADS_PAGE_SIZE ? remaining : MCODE_THREADS_PAGE_SIZE;
+    char lbl[64];
+    if (remaining > batch) {
+        snprintf(lbl, sizeof lbl, "Load %d more (%d left)", batch, remaining);
+    } else {
+        snprintf(lbl, sizeof lbl, "Load %d more", remaining);
+    }
+    return draw_sidebar_more_row(ui, id, CUI_ICON_CHEVRON_DOWN, lbl);
 }
 
 /* Draws one collapsible project section and its non-settled threads.
@@ -650,7 +658,10 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                     .align = CUI_ALIGN_STRETCH) {
                 cui_box(ui, .width = CUI_PX(1), .bg = rail) {}
                 cui_column(ui, .width = CUI_FILL, .gap = 2) {
+                    mcode_project *cur_p = mcode_store_find_project(&app->store, proj_id);
+                    bool show_all = searching || (cur_p && cur_p->show_all_threads);
                     int drawn = 0;
+                    int hidden_loaded = 0;
                     for (int i = app->store.thread_count - 1; i >= 0; --i) {
                         mcode_thread *t = &app->store.threads[i];
                         if (t->is_draft || mcode_thread_is_comparison_child(t)) continue;
@@ -658,16 +669,50 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                         if (t->state == MCODE_THREAD_SETTLED) continue;
                         mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                         if (!proj_name_matches && !thread_matches_query(app, t, cur)) continue;
+                        if (!show_all && drawn >= SIDEBAR_PROJECT_DEFAULT_THREADS) {
+                            ++hidden_loaded;
+                            continue;
+                        }
                         ++drawn;
                         (void)draw_thread_row(app, ui, i, false);
                         if (i > app->store.thread_count) i = app->store.thread_count;
                     }
                     if (!searching) {
                         int remaining_open = mcode_store_project_unloaded_open_count(&app->store, proj_id);
-                        if (remaining_open > 0 && draw_load_more_row(ui, "load-more-proj", remaining_open)) {
-                            if (mcode_store_load_more_project_threads(&app->store, proj_id,
-                                                                      MCODE_THREADS_PAGE_SIZE) > 0) {
-                                cui_request_redraw(ui);
+                        if (!show_all) {
+                            int more_count = hidden_loaded + remaining_open;
+                            if (more_count > 0) {
+                                char lbl[64];
+                                snprintf(lbl, sizeof lbl, "Show more (%d)", more_count);
+                                if (draw_sidebar_more_row(ui, "show-more-proj",
+                                                          CUI_ICON_CHEVRON_DOWN, lbl)) {
+                                    mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
+                                    if (cur) cur->show_all_threads = true;
+                                    if (hidden_loaded == 0 && remaining_open > 0) {
+                                        (void)mcode_store_load_more_project_threads(
+                                            &app->store, proj_id, MCODE_THREADS_PAGE_SIZE);
+                                    }
+                                    cui_request_redraw(ui);
+                                }
+                            }
+                        } else {
+                            if (remaining_open > 0 &&
+                                draw_load_more_row(ui, "load-more-proj", remaining_open)) {
+                                if (mcode_store_load_more_project_threads(
+                                        &app->store, proj_id, MCODE_THREADS_PAGE_SIZE) > 0) {
+                                    cui_request_redraw(ui);
+                                }
+                            }
+                            if (drawn > SIDEBAR_PROJECT_DEFAULT_THREADS) {
+                                if (draw_sidebar_more_row(ui, "show-less-proj",
+                                                          CUI_ICON_CHEVRON_UP, "Show less")) {
+                                    mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
+                                    if (cur) cur->show_all_threads = false;
+                                    cui_request_redraw(ui);
+                                }
+                            } else if (remaining_open == 0) {
+                                mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
+                                if (cur) cur->show_all_threads = false;
                             }
                         }
                     }

@@ -2331,6 +2331,14 @@ int main(int argc, char **argv) {
             if (cur_p) cur_p->collapsed = false;
             step_frames(&h, 3);
 
+            /* Project starts collapsed to its last 3 threads with a "Show more" toggle */
+            cui_push_id(h.ui, proj_id);
+            cui_rect sm_r = cui_get_rect(h.ui, cui_make_id(h.ui, "show-more-proj"));
+            cui_pop_id(h.ui);
+            CHECK(sm_r.w > 60.0f && sm_r.h >= 20.0f);
+            click_rect_center(&h, sm_r);
+            step_frames(&h, 3);
+
             /* Scroll sidebar to bottom so the "Load more" row is visible & clickable */
             cui_rect sb_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sidebar-threads"));
             CHECK(sb_r.w > 100.0f && sb_r.h > 200.0f);
@@ -7432,6 +7440,125 @@ int main(int argc, char **argv) {
             mcode_ui_remove_project(&h.mcode, h.ui, id_word);
             mcode_ui_remove_project(&h.mcode, h.ui, id_sub);
             mcode_ui_remove_project(&h.mcode, h.ui, id_other);
+            step_frames(&h, 2);
+        }
+    }
+
+    /* Sidebar per-project 3-thread cap + Show more/less + unfiltered-all search test */
+    {
+        char cap_dir[MCODE_PATH_MAX];
+        snprintf(cap_dir, sizeof cap_dir, "%s/cap_proj", tmp_base);
+        make_dir_p(cap_dir);
+        mcode_project *cp = mcode_store_add_project(&h.mcode.store, cap_dir, "CapProj");
+        CHECK(cp != NULL);
+        char cap_pid[MCODE_ID_MAX] = "";
+        if (cp) snprintf(cap_pid, sizeof cap_pid, "%s", cp->id);
+        if (cap_pid[0]) {
+            char tids[5][MCODE_ID_MAX];
+            const char *titles[5] = {
+                "Hidden Needle Alpha",
+                "Hidden Older Beta",
+                "Recent Thread Three",
+                "Recent Thread Four",
+                "Recent Thread Five",
+            };
+            bool ok_add = true;
+            for (int ti = 0; ti < 5; ++ti) {
+                mcode_project *cur = mcode_store_find_project(&h.mcode.store, cap_pid);
+                mcode_thread *t = mcode_store_add_thread(
+                    &h.mcode.store, cur, titles[ti], APP_AGENT_CLAUDE, "", false, NULL, NULL);
+                if (t) snprintf(tids[ti], sizeof tids[ti], "%s", t->id);
+                else ok_add = false;
+            }
+            CHECK(ok_add);
+            if (ok_add) {
+                h.mcode.store.show_sidebar = true;
+                h.mcode.thread_search[0] = '\0';
+                cui_scroll_to(h.ui, "sidebar-threads", 0.0f);
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 3);
+
+                /* Only the last 3 threads (indices 4, 3, 2) are shown initially */
+                cui_rect r4 = thread_row_rect(h.ui, cap_pid, tids[4]);
+                cui_rect r3 = thread_row_rect(h.ui, cap_pid, tids[3]);
+                cui_rect r2 = thread_row_rect(h.ui, cap_pid, tids[2]);
+                CHECK(r4.h > 0.0f && r3.h > 0.0f && r2.h > 0.0f);
+                CHECK(r4.y < r3.y && r3.y < r2.y);
+                CHECK(thread_row_rect(h.ui, cap_pid, tids[1]).h == 0.0f);
+                CHECK(thread_row_rect(h.ui, cap_pid, tids[0]).h == 0.0f);
+
+                cui_push_id(h.ui, cap_pid);
+                cui_rect sm_r = cui_get_rect(h.ui, cui_make_id(h.ui, "show-more-proj"));
+                cui_rect sl_r = cui_get_rect(h.ui, cui_make_id(h.ui, "show-less-proj"));
+                cui_pop_id(h.ui);
+                CHECK(sm_r.w > 60.0f && sm_r.h >= 20.0f && sm_r.y > r2.y);
+                CHECK(sl_r.h == 0.0f);
+
+                save_screenshot(&h, "90_sidebar_show_more_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "91_sidebar_show_more_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Filtering searches ALL threads, including ones hidden behind "Show more" */
+                snprintf(h.mcode.thread_search, sizeof h.mcode.thread_search, "Hidden Needle");
+                step_frames(&h, 3);
+                cui_rect r0_filtered = thread_row_rect(h.ui, cap_pid, tids[0]);
+                CHECK(r0_filtered.h > 0.0f && fabsf(r0_filtered.y - r4.y) < 1.0f);
+                /* Clicking the old "Show more" position while filtering does not expand show_all */
+                click_rect_center(&h, sm_r);
+                step_frames(&h, 2);
+                mcode_project *cp_now = mcode_store_find_project(&h.mcode.store, cap_pid);
+                CHECK(cp_now && !cp_now->show_all_threads);
+
+                /* Clearing filter restores the 3-thread cap (top slot selects tids[4], not tids[0]) */
+                h.mcode.thread_search[0] = '\0';
+                step_frames(&h, 3);
+                click_rect_center(&h, r0_filtered);
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.store.selected_thread_id, tids[4]);
+
+                /* Clicking "Show more" expands to all 5 threads and shows "Show less" */
+                cui_push_id(h.ui, cap_pid);
+                sm_r = cui_get_rect(h.ui, cui_make_id(h.ui, "show-more-proj"));
+                cui_pop_id(h.ui);
+                CHECK(sm_r.w > 60.0f && sm_r.h >= 20.0f);
+                click_rect_center(&h, sm_r);
+                step_frames(&h, 3);
+                cp_now = mcode_store_find_project(&h.mcode.store, cap_pid);
+                CHECK(cp_now && cp_now->show_all_threads);
+                cui_rect r1_exp = thread_row_rect(h.ui, cap_pid, tids[1]);
+                cui_rect r0_exp = thread_row_rect(h.ui, cap_pid, tids[0]);
+                cui_push_id(h.ui, cap_pid);
+                sl_r = cui_get_rect(h.ui, cui_make_id(h.ui, "show-less-proj"));
+                cui_pop_id(h.ui);
+                CHECK(r1_exp.h > 0.0f && r0_exp.h > 0.0f);
+                CHECK(r2.y < r1_exp.y && r1_exp.y < r0_exp.y && r0_exp.y < sl_r.y);
+                CHECK(sl_r.w > 60.0f && sl_r.h >= 20.0f);
+
+                /* Clicking expanded tids[0] selects it */
+                click_rect_center(&h, r0_exp);
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.store.selected_thread_id, tids[0]);
+
+                /* Clicking "Show less" collapses back to the last 3 threads */
+                click_rect_center(&h, sl_r);
+                step_frames(&h, 3);
+                cp_now = mcode_store_find_project(&h.mcode.store, cap_pid);
+                CHECK(cp_now && !cp_now->show_all_threads);
+                cui_push_id(h.ui, cap_pid);
+                sm_r = cui_get_rect(h.ui, cui_make_id(h.ui, "show-more-proj"));
+                cui_pop_id(h.ui);
+                CHECK(sm_r.w > 60.0f && sm_r.h >= 20.0f && sm_r.y > r2.y && sm_r.y < sl_r.y);
+                /* Old tids[0] position no longer hits tids[0] once collapsed */
+                mcode_ui_select_thread(&h.mcode, tids[4]);
+                step_frames(&h, 2);
+                click_rect_center(&h, r0_exp);
+                step_frames(&h, 2);
+                CHECK(strcmp(h.mcode.store.selected_thread_id, tids[0]) != 0);
+            }
+            mcode_ui_remove_project(&h.mcode, h.ui, cap_pid);
             step_frames(&h, 2);
         }
     }

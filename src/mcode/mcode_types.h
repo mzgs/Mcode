@@ -67,10 +67,11 @@ typedef struct {
     char env_vars[2048];
     char mcp_config_path[MCODE_PATH_MAX];
 
-    /* SQLite pagination tracking (not persisted) */
+    /* SQLite pagination & sidebar UI tracking (not persisted) */
     int total_open_threads;
     int64_t open_cursor_pos;
     bool open_cursor_exhausted;
+    bool show_all_threads;
 } mcode_project;
 
 typedef enum {
