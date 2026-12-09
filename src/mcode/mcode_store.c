@@ -1605,12 +1605,20 @@ int mcode_store_search_threads(mcode_store *store, const char *query,
                     "SELECT COALESCE(NULLIF(t.comparison_id, ''), t.id), t.project_id"
                     " FROM thread_fts f"
                     " JOIN threads t ON t.id = f.thread_id"
+                    " LEFT JOIN projects p ON p.id = t.project_id"
                     " WHERE thread_fts MATCH ?1"
-                    " GROUP BY 1, 2 ORDER BY MAX(t.position) DESC"
+                    " GROUP BY 1, 2"
+                    " ORDER BY MAX(CASE"
+                    "   WHEN LOWER(COALESCE(p.name, '')) = LOWER(?3) THEN 3"
+                    "   WHEN INSTR(LOWER(COALESCE(p.name, '')), LOWER(?3)) = 1 THEN 2"
+                    "   WHEN INSTR(LOWER(COALESCE(p.name, '')), LOWER(?3)) > 0 THEN 1"
+                    "   ELSE 0 END) DESC,"
+                    "   MAX(t.position) DESC"
                     " LIMIT ?2;",
                     -1, &st, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(st, 1, mcode_str_cstr(&fts_q), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int(st, 2, max_out);
+                sqlite3_bind_text(st, 3, query, -1, SQLITE_TRANSIENT);
                 while (count < max_out && sqlite3_step(st) == SQLITE_ROW) {
                     const char *tid = col_text_or(st, 0, "");
                     const char *pid = col_text_or(st, 1, "");

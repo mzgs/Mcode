@@ -36,6 +36,33 @@ static void sync_sidebar_search_cache(mcode_app *app) {
     app->thread_search_cached_rev = app->store.revision;
 }
 
+/* Ranks how strongly a project name matches query (higher = shown first):
+ * 4 = exact, 3 = prefix, 2 = word-start substring, 1 = substring, 0 = no match. */
+static int project_name_match_rank(const char *name, const char *query) {
+    if (!name || !name[0] || !query || !query[0]) return 0;
+    size_t nlen = strlen(name);
+    size_t qlen = strlen(query);
+    if (qlen > nlen) return 0;
+
+    int best = 0;
+    for (size_t i = 0; i + qlen <= nlen; ++i) {
+        size_t k = 0;
+        while (k < qlen &&
+               tolower((unsigned char)name[i + k]) == tolower((unsigned char)query[k])) {
+            ++k;
+        }
+        if (k < qlen) continue;
+        if (i == 0 && qlen == nlen) return 4;
+        int rank;
+        if (i == 0) rank = 3;
+        else if (name[i - 1] == ' ' || name[i - 1] == '-' ||
+                 name[i - 1] == '_' || name[i - 1] == '.' || name[i - 1] == '/') rank = 2;
+        else rank = 1;
+        if (rank > best) best = rank;
+    }
+    return best;
+}
+
 static bool thread_matches_query(mcode_app *app, const mcode_thread *t, const mcode_project *p) {
     if (!app->thread_search[0]) return true;
     for (int i = 0; i < app->thread_search_hit_count; ++i) {
@@ -43,7 +70,7 @@ static bool thread_matches_query(mcode_app *app, const mcode_thread *t, const mc
     }
     if (mcode_ui_contains_icase(t->title, app->thread_search)) return true;
     if (t->branch[0] && mcode_ui_contains_icase(t->branch, app->thread_search)) return true;
-    if (p && mcode_ui_contains_icase(p->name, app->thread_search)) return true;
+    if (p && project_name_match_rank(p->name, app->thread_search) > 0) return true;
     return false;
 }
 
@@ -371,7 +398,8 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
     snprintf(proj_id, sizeof proj_id, "%s", p->id);
 
     bool searching = (app->thread_search[0] != '\0');
-    bool proj_name_matches = !searching || mcode_ui_contains_icase(p->name, app->thread_search);
+    bool proj_name_matches = !searching ||
+                             project_name_match_rank(p->name, app->thread_search) > 0;
 
     int matching_open_count = 0;
     int running_count = 0;
@@ -724,14 +752,17 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
         cui_row(ui, .width = CUI_FILL, .pad_x = 10, .gap = 6, .align = CUI_ALIGN_CENTER) {
             cui_color search_bg = mcode_ui_chrome_input_bg(ui);
             cui_color search_bdr = cui_color_of(ui, CUI_COLOR_BORDER);
-            cui_search(ui, "thread-search", app->thread_search, sizeof app->thread_search,
-                       .placeholder = "Filter threads...",
-                       .size = CUI_SIZE_SM,
-                       .font_size = 13.0f,
-                       .width = CUI_FILL,
-                       .bg = search_bg,
-                       .border_color = search_bdr,
-                       .radius = 8.0f);
+            int sf = cui_search(ui, "thread-search", app->thread_search, sizeof app->thread_search,
+                                .placeholder = "Filter projects & threads...",
+                                .size = CUI_SIZE_SM,
+                                .font_size = 13.0f,
+                                .width = CUI_FILL,
+                                .bg = search_bg,
+                                .border_color = search_bdr,
+                                .radius = 8.0f);
+            if (sf & CUI_CHANGED) {
+                cui_scroll_to(ui, "sidebar-threads", 0.0f);
+            }
             sync_sidebar_search_cache(app);
 
             cui_id aid = cui_make_id(ui, "add-project-btn");
@@ -789,9 +820,51 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                 }
                 any_visible = true;
             } else {
-                for (int pi = 0; pi < app->store.project_count; ++pi) {
-                    if (!draw_project_section(app, ui, pi, &any_visible)) {
-                        --pi;
+                /* Snapshot project IDs in display order so mid-frame promotion or
+                 * removal cannot duplicate or skip a section. When filtering, rank
+                 * matching project names above thread-only matches. */
+                int nproj = app->store.project_count;
+                char stack_ids[64][MCODE_ID_MAX];
+                char (*ordered_ids)[MCODE_ID_MAX] = stack_ids;
+                if (nproj > 64) {
+                    ordered_ids = malloc((size_t)nproj * sizeof *ordered_ids);
+                }
+                if (ordered_ids) {
+                    int nout = 0;
+                    if (searching) {
+                        for (int pass = 4; pass >= 0; --pass) {
+                            for (int pi = 0; pi < nproj; ++pi) {
+                                if (project_name_match_rank(app->store.projects[pi].name,
+                                                            app->thread_search) == pass) {
+                                    snprintf(ordered_ids[nout++], MCODE_ID_MAX, "%s",
+                                             app->store.projects[pi].id);
+                                }
+                            }
+                        }
+                    } else {
+                        for (int pi = 0; pi < nproj; ++pi) {
+                            snprintf(ordered_ids[nout++], MCODE_ID_MAX, "%s",
+                                     app->store.projects[pi].id);
+                        }
+                    }
+                    for (int oi = 0; oi < nout; ++oi) {
+                        int pi = -1;
+                        for (int j = 0; j < app->store.project_count; ++j) {
+                            if (strcmp(app->store.projects[j].id, ordered_ids[oi]) == 0) {
+                                pi = j;
+                                break;
+                            }
+                        }
+                        if (pi >= 0) {
+                            (void)draw_project_section(app, ui, pi, &any_visible);
+                        }
+                    }
+                    if (ordered_ids != stack_ids) free(ordered_ids);
+                } else {
+                    for (int pi = 0; pi < app->store.project_count; ++pi) {
+                        if (!draw_project_section(app, ui, pi, &any_visible)) {
+                            --pi;
+                        }
                     }
                 }
 
@@ -866,14 +939,21 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                                 .align = CUI_ALIGN_STRETCH) {
                             cui_box(ui, .width = CUI_PX(1), .bg = rail) {}
                             cui_column(ui, .width = CUI_FILL, .gap = 2) {
-                                for (int i = app->store.thread_count - 1; i >= 0; --i) {
-                                    mcode_thread *t = &app->store.threads[i];
-                                    if (t->is_draft || mcode_thread_is_comparison_child(t)) continue;
-                                    if (t->state != MCODE_THREAD_SETTLED) continue;
-                                    const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
-                                    if (!thread_matches_query(app, t, p)) continue;
-                                    (void)draw_thread_row(app, ui, i, true);
-                                    if (i > app->store.thread_count) i = app->store.thread_count;
+                                for (int pass = searching ? 4 : 0; pass >= 0; --pass) {
+                                    for (int i = app->store.thread_count - 1; i >= 0; --i) {
+                                        mcode_thread *t = &app->store.threads[i];
+                                        if (t->is_draft || mcode_thread_is_comparison_child(t)) continue;
+                                        if (t->state != MCODE_THREAD_SETTLED) continue;
+                                        const mcode_project *p = mcode_store_find_project(&app->store, t->project_id);
+                                        if (!thread_matches_query(app, t, p)) continue;
+                                        if (searching &&
+                                            project_name_match_rank(p ? p->name : NULL,
+                                                                    app->thread_search) != pass) {
+                                            continue;
+                                        }
+                                        (void)draw_thread_row(app, ui, i, true);
+                                        if (i > app->store.thread_count) i = app->store.thread_count;
+                                    }
                                 }
                                 if (!searching) {
                                     int rem_s = mcode_store_unloaded_settled_count(&app->store);
@@ -894,7 +974,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                 cui_column(ui, .width = CUI_FILL, .pad_top = 28, .pad_x = 12, .gap = 8,
                            .align = CUI_ALIGN_CENTER) {
                     cui_icon(ui, CUI_ICON_SEARCH, 18, CUI_COLOR_TEXT_MUTED);
-                    cui_text(ui, "No matching threads", .font = CUI_FONT_MEDIUM, .size = 13.5f,
+                    cui_text(ui, "No matching projects or threads", .font = CUI_FONT_MEDIUM, .size = 13.5f,
                              .color = CUI_COLOR_TEXT_SECONDARY);
                     if (cui_button(ui, "Clear filter", .variant = CUI_BUTTON_GHOST,
                                    .size = CUI_SIZE_SM)) {

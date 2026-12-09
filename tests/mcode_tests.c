@@ -743,6 +743,34 @@ static void test_store_pagination_lazy_fts_and_usage(void) {
     /* Re-hydrating an evicted thread works seamlessly */
     CHECK(mcode_store_ensure_turns_loaded(&s, &s.threads[0]));
     CHECK(s.threads[0].turns_loaded && s.threads[0].turn_count == 1);
+
+    /* 7. Project-name matches rank ahead of thread-only matches in FTS5 results */
+    {
+        mcode_project *p_match = mcode_store_add_project(&s, "/tmp/proj_nebula", "Nebula");
+        char pid_match[MCODE_ID_MAX] = "";
+        if (p_match) snprintf(pid_match, sizeof pid_match, "%s", p_match->id);
+        mcode_project *p_other = mcode_store_add_project(&s, "/tmp/proj_other", "Other");
+        char pid_other[MCODE_ID_MAX] = "";
+        if (p_other) snprintf(pid_other, sizeof pid_other, "%s", p_other->id);
+        CHECK(pid_match[0] && pid_other[0]);
+        mcode_thread *t_proj = mcode_store_add_thread(
+            &s, mcode_store_find_project(&s, pid_match), "General work",
+            APP_AGENT_CLAUDE, "", false, NULL, NULL);
+        mcode_thread *t_body = mcode_store_add_thread(
+            &s, mcode_store_find_project(&s, pid_other), "Discuss nebula integration",
+            APP_AGENT_CLAUDE, "", false, NULL, NULL);
+        CHECK(t_proj && t_body);
+        char tid_proj[MCODE_ID_MAX], tid_body[MCODE_ID_MAX];
+        snprintf(tid_proj, sizeof tid_proj, "%s", t_proj ? t_proj->id : "");
+        snprintf(tid_body, sizeof tid_body, "%s", t_body ? t_body->id : "");
+        CHECK(mcode_store_save(&s, db_path));
+        int pn = mcode_store_search_threads(&s, "nebula", hits, 32);
+        CHECK(pn >= 2);
+        if (pn >= 2) {
+            CHECK(strcmp(hits[0], tid_proj) == 0);
+            CHECK(strcmp(hits[1], tid_body) == 0);
+        }
+    }
     mcode_store_free(&s);
 }
 

@@ -7281,6 +7281,161 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Sidebar filter prioritizes project name matches (exact > prefix > word-start >
+     * substring > thread-only) while still matching threads across projects. */
+    {
+        char d_exact[MCODE_PATH_MAX], d_prefix[MCODE_PATH_MAX], d_word[MCODE_PATH_MAX];
+        char d_sub[MCODE_PATH_MAX], d_other[MCODE_PATH_MAX];
+        snprintf(d_exact,  sizeof d_exact,  "%s/orion_exact",  tmp_base);
+        snprintf(d_prefix, sizeof d_prefix, "%s/orion_prefix", tmp_base);
+        snprintf(d_word,   sizeof d_word,   "%s/orion_word",   tmp_base);
+        snprintf(d_sub,    sizeof d_sub,    "%s/orion_sub",    tmp_base);
+        snprintf(d_other,  sizeof d_other,  "%s/orion_other",  tmp_base);
+        make_dir_p(d_exact);
+        make_dir_p(d_prefix);
+        make_dir_p(d_word);
+        make_dir_p(d_sub);
+        make_dir_p(d_other);
+
+        /* Add in reverse priority order (add_project inserts at index 0), so Alpha sits
+         * above all project-name matches in unfiltered store order. */
+        char id_exact[MCODE_ID_MAX] = "", id_prefix[MCODE_ID_MAX] = "", id_word[MCODE_ID_MAX] = "";
+        char id_sub[MCODE_ID_MAX] = "", id_other[MCODE_ID_MAX] = "";
+        mcode_project *pe = mcode_store_add_project(&h.mcode.store, d_exact,  "Orion");
+        if (pe) snprintf(id_exact,  sizeof id_exact,  "%s", pe->id);
+        mcode_project *pp = mcode_store_add_project(&h.mcode.store, d_prefix, "orion-cli");
+        if (pp) snprintf(id_prefix, sizeof id_prefix, "%s", pp->id);
+        mcode_project *pw = mcode_store_add_project(&h.mcode.store, d_word,   "my-orion");
+        if (pw) snprintf(id_word,   sizeof id_word,   "%s", pw->id);
+        mcode_project *ps = mcode_store_add_project(&h.mcode.store, d_sub,    "chorion");
+        if (ps) snprintf(id_sub,    sizeof id_sub,    "%s", ps->id);
+        mcode_project *po = mcode_store_add_project(&h.mcode.store, d_other,  "Alpha");
+        if (po) {
+            po->collapsed = true;
+            snprintf(id_other,  sizeof id_other,  "%s", po->id);
+        }
+        CHECK(id_exact[0] && id_prefix[0] && id_word[0] && id_sub[0] && id_other[0]);
+        if (id_exact[0] && id_prefix[0] && id_word[0] && id_sub[0] && id_other[0]) {
+            mcode_thread *t_ex = mcode_store_add_thread(
+                &h.mcode.store, mcode_store_find_project(&h.mcode.store, id_exact),
+                "Build pipeline", APP_AGENT_CLAUDE, "", false, NULL, NULL);
+            mcode_thread *t_pr = mcode_store_add_thread(
+                &h.mcode.store, mcode_store_find_project(&h.mcode.store, id_prefix),
+                "Release script", APP_AGENT_CLAUDE, "", false, NULL, NULL);
+            mcode_thread *t_wd = mcode_store_add_thread(
+                &h.mcode.store, mcode_store_find_project(&h.mcode.store, id_word),
+                "Docs cleanup", APP_AGENT_CLAUDE, "", false, NULL, NULL);
+            mcode_thread *t_sb = mcode_store_add_thread(
+                &h.mcode.store, mcode_store_find_project(&h.mcode.store, id_sub),
+                "CI workflow", APP_AGENT_CLAUDE, "", false, NULL, NULL);
+            mcode_thread *t_ot_match = mcode_store_add_thread(
+                &h.mcode.store, mcode_store_find_project(&h.mcode.store, id_other),
+                "Migrate to orion", APP_AGENT_CLAUDE, "", false, NULL, NULL);
+            mcode_thread *t_ot_hide = mcode_store_add_thread(
+                &h.mcode.store, mcode_store_find_project(&h.mcode.store, id_other),
+                "Unrelated task", APP_AGENT_CLAUDE, "", false, NULL, NULL);
+            CHECK(t_ex && t_pr && t_wd && t_sb && t_ot_match && t_ot_hide);
+            char tid_ex[MCODE_ID_MAX], tid_ot_match[MCODE_ID_MAX], tid_ot_hide[MCODE_ID_MAX];
+            snprintf(tid_ex, sizeof tid_ex, "%s", t_ex ? t_ex->id : "");
+            snprintf(tid_ot_match, sizeof tid_ot_match, "%s", t_ot_match ? t_ot_match->id : "");
+            snprintf(tid_ot_hide, sizeof tid_ot_hide, "%s", t_ot_hide ? t_ot_hide->id : "");
+
+            h.mcode.store.show_sidebar = true;
+            h.mcode.thread_search[0] = '\0';
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+
+            /* Unfiltered: Alpha is at top (above Orion) */
+            cui_push_id(h.ui, id_other);
+            cui_rect r_other_unf = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            cui_push_id(h.ui, id_exact);
+            cui_rect r_exact_unf = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            CHECK(r_other_unf.h > 0.0f && r_exact_unf.h > 0.0f && r_other_unf.y < r_exact_unf.y);
+
+            /* Type "orion" into the sidebar search box */
+            cui_rect sr = cui_get_rect(h.ui, cui_make_id(h.ui, "thread-search"));
+            CHECK(sr.w > 80.0f && sr.h > 16.0f);
+            click_rect_center(&h, sr);
+            step_frames(&h, 2);
+            type_text(&h, "orion");
+            step_frames(&h, 3);
+            CHECK_STR(h.mcode.thread_search, "orion");
+
+            cui_push_id(h.ui, id_exact);
+            cui_rect r_exact = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_rect r_exact_add = cui_get_rect(h.ui, cui_make_id(h.ui, "padd"));
+            cui_push_id(h.ui, tid_ex);
+            cui_rect r_ex_thr = cui_get_rect(h.ui, cui_make_id(h.ui, "trow"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+
+            cui_push_id(h.ui, id_prefix);
+            cui_rect r_prefix = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+
+            cui_push_id(h.ui, id_word);
+            cui_rect r_word = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+
+            cui_push_id(h.ui, id_sub);
+            cui_rect r_sub = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+
+            cui_push_id(h.ui, id_other);
+            cui_rect r_other = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_push_id(h.ui, tid_ot_match);
+            cui_rect r_ot_match = cui_get_rect(h.ui, cui_make_id(h.ui, "trow"));
+            cui_pop_id(h.ui);
+            cui_push_id(h.ui, tid_ot_hide);
+            cui_rect r_ot_hide = cui_get_rect(h.ui, cui_make_id(h.ui, "trow"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+
+            CHECK(r_exact.h > 0.0f && r_prefix.h > 0.0f && r_word.h > 0.0f &&
+                  r_sub.h > 0.0f && r_other.h > 0.0f);
+            CHECK(r_exact.y < r_prefix.y);
+            CHECK(r_prefix.y < r_word.y);
+            CHECK(r_word.y < r_sub.y);
+            CHECK(r_sub.y < r_other.y);
+            CHECK(r_ex_thr.h > 0.0f);
+            CHECK(r_ot_match.h > 0.0f);
+            CHECK(r_ot_hide.h == 0.0f);
+
+            save_screenshot(&h, "88_sidebar_filter_priority_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "89_sidebar_filter_priority_light.png");
+
+            /* Clicking "+" on a matched project opens a new draft thread cleanly */
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            click_rect_center(&h, r_exact_add);
+            step_frames(&h, 3);
+            CHECK_STR(h.mcode.store.selected_project_id, id_exact);
+
+            /* Clearing the filter restores normal store order (Alpha back above Orion) */
+            h.mcode.thread_search[0] = '\0';
+            step_frames(&h, 3);
+            cui_push_id(h.ui, id_other);
+            cui_rect r_other_after = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            cui_push_id(h.ui, id_exact);
+            cui_rect r_exact_after = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            CHECK(r_other_after.y < r_exact_after.y);
+
+            /* Clean up temporary test projects & their threads */
+            mcode_ui_remove_project(&h.mcode, h.ui, id_exact);
+            mcode_ui_remove_project(&h.mcode, h.ui, id_prefix);
+            mcode_ui_remove_project(&h.mcode, h.ui, id_word);
+            mcode_ui_remove_project(&h.mcode, h.ui, id_sub);
+            mcode_ui_remove_project(&h.mcode, h.ui, id_other);
+            step_frames(&h, 2);
+        }
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);
