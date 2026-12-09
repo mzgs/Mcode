@@ -49,17 +49,14 @@ endif()
 include(FetchContent)
 FetchContent_Declare(cui
     GIT_REPOSITORY https://github.com/mzgs/Better-C-UI.git
-    GIT_TAG e75e864f0e808e0d9a67d82c1a650433ce60cc97)
+    GIT_TAG 9b59f7e4e5630fbf4c92c8946d28b1a9d2fde479)
 FetchContent_Declare(yyjson
     GIT_REPOSITORY https://github.com/ibireme/yyjson.git
     GIT_TAG 6447536015f3d600f3d65323b10976103b337ca7)
-FetchContent_Declare(libvterm
-    GIT_REPOSITORY https://github.com/neovim/libvterm.git
-    GIT_TAG 934bc2fbf21800ac3458a499df8820ca5fb45fd3)
 FetchContent_Declare(sqlite3
     URL https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
     URL_HASH SHA3_256=92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30)
-FetchContent_MakeAvailable(yyjson libvterm sqlite3)
+FetchContent_MakeAvailable(yyjson sqlite3)
 add_library(sqlite3 STATIC "${sqlite3_SOURCE_DIR}/sqlite3.c")
 target_include_directories(sqlite3 PUBLIC "${sqlite3_SOURCE_DIR}")
 target_compile_definitions(sqlite3 PUBLIC
@@ -78,22 +75,7 @@ if(UNIX AND NOT APPLE)
 else()
     target_link_libraries(sqlite3 PUBLIC Threads::Threads)
 endif()
-add_library(vterm STATIC
-    "${libvterm_SOURCE_DIR}/src/encoding.c"
-    "${libvterm_SOURCE_DIR}/src/keyboard.c"
-    "${libvterm_SOURCE_DIR}/src/mouse.c"
-    "${libvterm_SOURCE_DIR}/src/parser.c"
-    "${libvterm_SOURCE_DIR}/src/pen.c"
-    "${libvterm_SOURCE_DIR}/src/screen.c"
-    "${libvterm_SOURCE_DIR}/src/state.c"
-    "${libvterm_SOURCE_DIR}/src/unicode.c"
-    "${libvterm_SOURCE_DIR}/src/vterm.c")
 include(GNUInstallDirs)
-target_include_directories(vterm
-    PUBLIC "$<BUILD_INTERFACE:${libvterm_SOURCE_DIR}/include>"
-    PRIVATE "${libvterm_SOURCE_DIR}/src")
-install(TARGETS vterm EXPORT cuiVTermTargets ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" EXCLUDE_FROM_ALL)
-add_library(VTerm::VTerm ALIAS vterm)
 set(CUI_VTERM ON CACHE BOOL "" FORCE)
 if(WIN32 AND NOT IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
     # Work around Better-C-UI passing "/" to file(RELATIVE_PATH) on Windows.
