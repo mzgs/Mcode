@@ -8,6 +8,7 @@ enum {
     BUILTIN_OPEN_SETTINGS = 0,
     BUILTIN_APPEARANCE_SETTINGS,
     BUILTIN_KEYBINDINGS,
+    BUILTIN_SKILLS,
     BUILTIN_ABOUT,
     BUILTIN_TOGGLE_FULLSCREEN,
     BUILTIN_OPEN_SETTINGS_FOLDER,
@@ -134,7 +135,7 @@ static void coalesce_groups(const app_palette_builder *builder,
 
 static void populate_palette(app_chrome *chrome, cui_ctx *ui, app_palette_builder *builder) {
     memset(builder, 0, sizeof *builder);
-    int builtin_count = 7 + APP_THEME_COUNT + (app_updater_configured() ? 1 : 0);
+    int builtin_count = BUILTIN_CHECK_UPDATES + APP_THEME_COUNT + (app_updater_configured() ? 1 : 0);
     builder->max_dynamic = APP_MAX_PALETTE_COMMANDS - builtin_count;
 
     /* 1. App-registered actions */
@@ -166,6 +167,8 @@ static void populate_palette(app_chrome *chrome, cui_ctx *ui, app_palette_builde
                      "Navigation", NULL, NULL, NULL, BUILTIN_APPEARANCE_SETTINGS);
     palette_push_raw(builder, "Keybindings", chrome_section_icons[SETTINGS_SECTION_KEYBINDINGS],
                      "Navigation", NULL, NULL, NULL, BUILTIN_KEYBINDINGS);
+    palette_push_raw(builder, "Skills", chrome_section_icons[SETTINGS_SECTION_SKILLS],
+                     "Navigation", NULL, NULL, NULL, BUILTIN_SKILLS);
     palette_push_raw(builder, "About " APP_NAME, chrome_section_icons[SETTINGS_SECTION_ABOUT],
                      "Navigation", NULL, NULL, NULL, BUILTIN_ABOUT);
 
@@ -218,6 +221,10 @@ static void dispatch_builtin(app_chrome *chrome, cui_ctx *ui, int builtin_id) {
         break;
     case BUILTIN_KEYBINDINGS:
         chrome->settings_section = SETTINGS_SECTION_KEYBINDINGS;
+        chrome->settings_open = true;
+        break;
+    case BUILTIN_SKILLS:
+        chrome->settings_section = SETTINGS_SECTION_SKILLS;
         chrome->settings_open = true;
         break;
     case BUILTIN_ABOUT:

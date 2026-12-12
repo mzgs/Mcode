@@ -106,6 +106,7 @@ bool mcode_dir_create(const char *root_path, const char *rel_path,
                       char *err, size_t err_cap);
 bool mcode_file_rename(const char *root_path, const char *old_rel,
                        const char *new_rel, char *err, size_t err_cap);
+bool mcode_file_is_symlink(const char *path);
 bool mcode_file_delete(const char *root_path, const char *rel_path,
                        char *err, size_t err_cap);
 

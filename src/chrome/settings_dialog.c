@@ -118,7 +118,7 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
 
     if (chrome->text_gen_picker) {
         setting_row_begin(ui, "Model", compact, true);
-        if (chrome->text_gen_picker(ui, &chrome->settings, chrome->text_gen_picker_user)) {
+        if (chrome->text_gen_picker(ui, &chrome->settings, chrome->settings_views_user)) {
             changed = true;
         }
         cui_box_end(ui);
@@ -723,9 +723,11 @@ void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui) {
                     }
                 }
                 cui_separator(ui);
-                cui_scroll(ui, .id = "settings-page", .width = CUI_FILL) {
-                    cui_column(ui, .height = chrome->settings_section == SETTINGS_SECTION_KEYBINDINGS ? CUI_FILL : CUI_FIT,
-                               .gap = 12) {
+                cui_column(ui, .id = "settings-page", .width = CUI_FILL, .height = CUI_FILL,
+                           .scroll_y = chrome->settings_section != SETTINGS_SECTION_SKILLS) {
+                    bool fill = chrome->settings_section == SETTINGS_SECTION_KEYBINDINGS ||
+                                chrome->settings_section == SETTINGS_SECTION_SKILLS;
+                    cui_column(ui, .height = fill ? CUI_FILL : CUI_FIT, .gap = 12) {
                         bool changed = false;
                         cui_heading(ui, chrome_section_labels[chrome->settings_section], 4);
                         switch (chrome->settings_section) {
@@ -737,6 +739,9 @@ void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui) {
                             break;
                         case SETTINGS_SECTION_KEYBINDINGS:
                             changed = draw_keybindings_section(chrome, ui);
+                            break;
+                        case SETTINGS_SECTION_SKILLS:
+                            if (chrome->draw_skills) chrome->draw_skills(ui, chrome->settings_views_user);
                             break;
                         default:
                             changed = draw_about_section(chrome, ui);

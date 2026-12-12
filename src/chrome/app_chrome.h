@@ -13,6 +13,7 @@ enum {
     SETTINGS_SECTION_GENERAL = 0,
     SETTINGS_SECTION_APPEARANCE,
     SETTINGS_SECTION_KEYBINDINGS,
+    SETTINGS_SECTION_SKILLS,
     SETTINGS_SECTION_ABOUT,
     SETTINGS_SECTION_COUNT
 };
@@ -106,7 +107,8 @@ typedef struct {
     app_close_guard_fn close_guard;
     void *close_guard_user;
     app_text_gen_picker_fn text_gen_picker;
-    void *text_gen_picker_user;
+    app_action_fn draw_skills;
+    void *settings_views_user;
     bool quit_confirmed;
 
     /* Update checker state */
@@ -183,8 +185,8 @@ void app_chrome_notify(app_chrome *chrome, cui_ctx *ui, const char *message, cui
 bool app_chrome_has_active_toast(const app_chrome *chrome, cui_ctx *ui);
 void app_chrome_set_modal_open(app_chrome *chrome, bool open);
 void app_chrome_set_close_guard(app_chrome *chrome, app_close_guard_fn guard, void *user);
-void app_chrome_set_text_gen_picker(app_chrome *chrome,
-                                    app_text_gen_picker_fn picker, void *user);
+void app_chrome_set_settings_views(app_chrome *chrome, app_text_gen_picker_fn picker,
+                                   app_action_fn draw_skills, void *user);
 bool app_chrome_request_quit(app_chrome *chrome);
 void app_chrome_force_quit(app_chrome *chrome);
 const app_settings *app_chrome_settings(const app_chrome *chrome);

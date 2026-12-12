@@ -587,10 +587,8 @@ static void wait_for_provider_test_runs(ui_harness *h, int first, int count) {
     }
 }
 
-static cui_id comparison_tab_id(cui_ctx *ui, const char *comparison_id, int tab) {
-    cui_push_id(ui, comparison_id);
-    uint32_t hash = 2166136261u ^ cui_make_id(ui, "comparison-runs");
-    cui_pop_id(ui);
+static cui_id tab_item_id(cui_ctx *ui, const char *strip, int tab) {
+    uint32_t hash = 2166136261u ^ cui_make_id(ui, strip);
     /* CUI tabs hash each item's integer index with the strip ID as the seed. */
     const unsigned char *bytes = (const unsigned char *)&tab;
     for (size_t i = 0; i < sizeof tab; ++i) hash = (hash ^ bytes[i]) * 16777619u;
@@ -609,6 +607,189 @@ static cui_rect thread_row_rect(cui_ctx *ui, const char *project_id, const char 
     cui_pop_id(ui);
     cui_pop_id(ui);
     return rect;
+}
+
+static void wait_for_skill_row(ui_harness *h, cui_id row, cui_id first_in_list) {
+    for (int w = 0; w < 100; ++w) {
+        cui_rect r = cui_get_rect(h->ui, row);
+        if (r.h && (!first_in_list || fabsf(r.y - cui_get_rect(h->ui, first_in_list).y) < 1)) return;
+#ifdef _WIN32
+        Sleep(5);
+#else
+        usleep(5000);
+#endif
+        step_frame(h);
+    }
+    CHECK(false && "Skill row did not appear in its expected position");
+}
+
+static void test_settings_skills(ui_harness *h) {
+    h->chrome.settings_section = SETTINGS_SECTION_GENERAL;
+    h->chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+    h->chrome.settings_open = true;
+    step_frames(h, 3);
+    if (h->screenshot_dir) step_frames(h, 270); /* Let earlier Git toasts expire. */
+    cui_push_id_int(h->ui, (int)(cui_make_id(h->ui, "Settings") ^ 0xD1A106u));
+    cui_id nav = cui_make_id(h->ui, "Skills") ^ 0x4A570005u;
+    cui_id filter = cui_make_id(h->ui, "skill-filter");
+    cui_id list = cui_make_id(h->ui, "skill-list");
+    cui_id animate = cui_make_id(h->ui, "/animate");
+    cui_id rust = cui_make_id(h->ui, "/rust-review");
+    cui_id plan = cui_make_id(h->ui, "/plan");
+    cui_id added = cui_make_id(h->ui, "/new-skill");
+    cui_id claude = tab_item_id(h->ui, "skill-source", MCODE_SKILLS_CLAUDE);
+    cui_id codex = tab_item_id(h->ui, "skill-source", MCODE_SKILLS_CODEX);
+    cui_id shared = tab_item_id(h->ui, "skill-source", MCODE_SKILLS_SHARED);
+    cui_id summarize = cui_make_id(h->ui, "/summarize");
+    cui_id translate = cui_make_id(h->ui, "/translate");
+    cui_id proofread = cui_make_id(h->ui, "/proofread");
+    cui_pop_id(h->ui);
+    click_rect_center(h, cui_get_rect(h->ui, nav));
+    step_frames(h, 3);
+    CHECK(h->chrome.settings_section == SETTINGS_SECTION_SKILLS);
+    cui_rect first = cui_get_rect(h->ui, animate);
+    CHECK(first.w > 100 && first.h > 30);
+    CHECK(cui_get_rect(h->ui, rust).y >= first.y + first.h);
+    CHECK(cui_get_rect(h->ui, plan).h == 0);
+    save_screenshot(h, "settings_skills_dark.png");
+    h->chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+    save_screenshot(h, "settings_skills_light.png");
+
+    char home[MCODE_PATH_MAX];
+    make_temp_dir(home, sizeof home, "skills");
+    const char *paths[] = { ".claude/skills/summarize/SKILL.md", ".gemini/skills/translate/SKILL.md",
+                            ".agents/skills/proofread/SKILL.md" };
+    const char *docs[] = { "---\ndescription: Summarize recent changes.\n---\n",
+                           "---\ndescription: Translate project documentation.\n---\n",
+                           "---\ndescription: Proofread release notes.\n---\n" };
+    for (int i = 0; i < 3; ++i)
+        CHECK(mcode_file_write(home, paths[i], docs[i], strlen(docs[i]), NULL, 0));
+    const char *original = getenv("HOME");
+    char *saved = original ? strdup(original) : NULL;
+#ifdef _WIN32
+    CHECK(_putenv_s("HOME", home) == 0);
+#else
+    CHECK(setenv("HOME", home, 1) == 0);
+#endif
+    /* Shared skills remain available as Codex commands, but have a single Settings row. */
+    mcode_provider_cmd *commands = h->mcode.commands.items[APP_AGENT_CODEX];
+    if (h->mcode.commands.count[APP_AGENT_CODEX] > 0) {
+        mcode_provider_cmd saved_cmd = commands[0];
+        strcpy(commands[0].cmd, "/proofread");
+        snprintf(commands[0].skill_path, sizeof commands[0].skill_path, "%s/%s", home, paths[2]);
+        step_frames(h, 3);
+        CHECK(cui_get_rect(h->ui, proofread).h == 0);
+        CHECK_STR(commands[0].cmd, "/proofread");
+        commands[0] = saved_cmd;
+    }
+    click_rect_center(h, cui_get_rect(h->ui, claude));
+    CHECK(h->mcode.skill_tab == MCODE_SKILLS_CLAUDE);
+    wait_for_skill_row(h, summarize, 0);
+    press_key(h, CUI_KEY_TAB, CUI_MOD_SHIFT);
+    CHECK(cui_is_focused(h->ui, codex));
+    press_key(h, CUI_KEY_RIGHT, 0);
+    press_key(h, CUI_KEY_RIGHT, 0);
+    CHECK(h->mcode.skill_tab == MCODE_SKILLS_GEMINI);
+    wait_for_skill_row(h, translate, list);
+    CHECK(cui_get_rect(h->ui, proofread).h == 0);
+    save_screenshot(h, "settings_skills_gemini.png");
+    CHECK(cui_get_rect(h->ui, shared).x < cui_get_rect(h->ui, codex).x);
+    click_rect_center(h, cui_get_rect(h->ui, shared));
+    CHECK(h->mcode.skill_tab == MCODE_SKILLS_SHARED);
+    wait_for_skill_row(h, proofread, list);
+    save_screenshot(h, "settings_skills_shared.png");
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    for (int i = 0; i < 100 && h->mcode.skill_scan; ++i) step_frame(h);
+    CHECK(!h->chrome.settings_open && !h->mcode.skill_scan);
+    CHECK(mcode_file_write(home, ".agents/skills/new-skill/SKILL.md", "Body", 4, NULL, 0));
+    h->chrome.settings_open = true;
+    step_frames(h, 3);
+    wait_for_skill_row(h, added, list);
+    CHECK(h->mcode.skill_tab == MCODE_SKILLS_SHARED);
+    char skill_path[MCODE_PATH_MAX];
+    snprintf(skill_path, sizeof skill_path, "%s/.agents/skills/new-skill/SKILL.md", home);
+    CHECK(mcode_file_write(home, ".agents/skills/new-skill/scripts/tool", "Body", 4, NULL, 0));
+    cui_push_id_int(h->ui, (int)(cui_make_id(h->ui, "Settings") ^ 0xD1A106u));
+    cui_push_id(h->ui, skill_path);
+    cui_id trash = cui_make_id(h->ui, CUI_ICON_TRASH_2);
+    cui_pop_id(h->ui);
+    cui_push_id_int(h->ui, (int)(cui_make_id(h->ui, "Delete skill?") ^ 0xD1A106u));
+    cui_id confirm = cui_make_id(h->ui, "Delete skill");
+    cui_pop_id(h->ui);
+    cui_pop_id(h->ui);
+    CHECK(cui_get_rect(h->ui, trash).w > 0);
+    click_rect_center(h, cui_get_rect(h->ui, trash));
+    step_frames(h, 12);
+    CHECK(h->mcode.skill_delete_open && cui_get_rect(h->ui, confirm).w > 0);
+    save_screenshot(h, "settings_delete_skill_light.png");
+    h->chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+    save_screenshot(h, "settings_delete_skill_dark.png");
+    press_key(h, CUI_KEY_TAB, 0);
+    CHECK(!cui_is_focused(h->ui, filter));
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h->mcode.skill_delete_open && h->chrome.settings_open);
+    CHECK(file_exists_in(home, ".agents/skills/new-skill/SKILL.md"));
+    step_frames(h, 12);
+    click_rect_center(h, cui_get_rect(h->ui, trash));
+    step_frames(h, 12);
+    click_rect_center(h, cui_get_rect(h->ui, confirm));
+    CHECK(!h->mcode.skill_delete_open && h->chrome.settings_open);
+    CHECK(!file_exists_in(home, ".agents/skills/new-skill/SKILL.md"));
+    CHECK(!file_exists_in(home, ".agents/skills/new-skill/scripts/tool"));
+    CHECK(file_exists_in(home, paths[2]));
+    step_frames(h, 12);
+    wait_for_skill_row(h, proofread, list);
+    if (h->screenshot_dir) step_frames(h, 270); /* Let the deletion toast expire before resizing. */
+    h->chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+    click_rect_center(h, cui_get_rect(h->ui, codex));
+    CHECK(h->mcode.skill_tab == MCODE_SKILLS_CODEX);
+#ifdef _WIN32
+    _putenv_s("HOME", saved ? saved : "");
+#else
+    if (saved) setenv("HOME", saved, 1); else unsetenv("HOME");
+#endif
+    free(saved);
+
+    int width = h->width, height = h->height;
+    h->width = 520;
+    h->height = 380;
+    cui_set_viewport(h->ui, (float)h->width, (float)h->height, 1);
+    step_frames(h, 3);
+    cui_rect area = cui_get_rect(h->ui, list);
+    cui_input_mouse_move(h->ui, area.x + 20, area.y + 20);
+    step_frame(h);
+    cui_input_scroll(h->ui, 0, -100);
+    step_frames(h, 12);
+    CHECK(cui_get_rect(h->ui, list).y == area.y);
+    CHECK(cui_get_rect(h->ui, animate).y < area.y);
+    cui_rect last = cui_get_rect(h->ui, rust);
+    CHECK(last.y + last.h <= area.y + area.h + 1);
+    save_screenshot(h, "settings_skills_compact.png");
+    click_rect_center(h, cui_get_rect(h->ui, filter));
+    type_text(h, "SAFETY");
+    step_frames(h, 12);
+    CHECK_STR(h->mcode.skill_filter, "SAFETY");
+    CHECK(fabsf(cui_get_rect(h->ui, rust).y - area.y) < 1);
+    press_key(h, CUI_KEY_TAB, 0);
+    CHECK(!cui_is_focused(h->ui, filter));
+    press_key(h, CUI_KEY_TAB, CUI_MOD_SHIFT);
+    CHECK(cui_is_focused(h->ui, filter));
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    CHECK(h->chrome.settings_open && !cui_is_focused(h->ui, filter));
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h->chrome.settings_open);
+    h->width = width;
+    h->height = height;
+    cui_set_viewport(h->ui, (float)width, (float)height, 1);
+    h->chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+    step_frames(h, 3);
+    h->chrome.settings_section = SETTINGS_SECTION_GENERAL;
+    press_key(h, CUI_KEY_K, CUI_MOD_PRIMARY);
+    type_text(h, "Skills");
+    press_key(h, CUI_KEY_ENTER, 0);
+    CHECK(h->chrome.settings_open && h->chrome.settings_section == SETTINGS_SECTION_SKILLS);
+    press_key(h, CUI_KEY_ESCAPE, 0);
+    CHECK(!h->chrome.settings_open);
 }
 
 static void test_provider_comparison(ui_harness *h, const char *tmp_base, const char *exe_arg) {
@@ -819,9 +1000,11 @@ static void test_provider_comparison(ui_harness *h, const char *tmp_base, const 
     step_frames(h, 2);
     CHECK_STR(app->store.selected_thread_id, comparison_id);
 
-    cui_id high_tab = comparison_tab_id(h->ui, comparison_id, 0);
-    cui_id low_tab = comparison_tab_id(h->ui, comparison_id, 1);
-    cui_id gemini_tab = comparison_tab_id(h->ui, comparison_id, 2);
+    cui_push_id(h->ui, comparison_id);
+    cui_id high_tab = tab_item_id(h->ui, "comparison-runs", 0);
+    cui_id low_tab = tab_item_id(h->ui, "comparison-runs", 1);
+    cui_id gemini_tab = tab_item_id(h->ui, "comparison-runs", 2);
+    cui_pop_id(h->ui);
     cui_rect low = cui_get_rect(h->ui, low_tab);
     CHECK(low.w > 0 && low.h > 0);
     int nav_count = app->nav_count;
@@ -3657,6 +3840,8 @@ int main(int argc, char **argv) {
             h.mcode.store.show_diff_panel = false;
             h.mcode.store.show_terminal_panel = false;
             step_frames(&h, 3);
+
+            test_settings_skills(&h);
 
             /* 1. AGY thread: bare "/" shows AGY's original commands in provider order + sliding window */
             focus_composer_and_type(&h, pt, "/");

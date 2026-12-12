@@ -209,6 +209,11 @@ typedef struct {
     bool cli_updates_manual_check_pending;
     mcode_model_catalog models;
     mcode_command_catalog commands;
+    int skill_tab;
+    struct mcode_skill_scan *skill_scan;
+    char skill_filter[128];
+    bool skill_delete_open;
+    char skill_delete_path[MCODE_PATH_MAX];
     mcode_usage_tracker usage;
     double usage_checked_at;
     int usage_tab;   /* 0 = Limits, 1 = Activity */

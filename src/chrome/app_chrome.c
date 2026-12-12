@@ -12,11 +12,11 @@
 #endif
 
 const char *const chrome_section_labels[SETTINGS_SECTION_COUNT] = {
-    "General", "Appearance", "Keybindings", "About"
+    "General", "Appearance", "Keybindings", "Skills", "About"
 };
 
 const char *const chrome_section_icons[SETTINGS_SECTION_COUNT] = {
-    CUI_ICON_SETTINGS, CUI_ICON_PALETTE, CUI_ICON_KEYBOARD, CUI_ICON_INFO
+    CUI_ICON_SETTINGS, CUI_ICON_PALETTE, CUI_ICON_KEYBOARD, CUI_ICON_SPARKLES, CUI_ICON_INFO
 };
 
 static const app_settings k_default_settings = {
@@ -966,11 +966,12 @@ void app_chrome_set_close_guard(app_chrome *chrome, app_close_guard_fn guard, vo
     chrome->quit_confirmed = false;
 }
 
-void app_chrome_set_text_gen_picker(app_chrome *chrome,
-                                    app_text_gen_picker_fn picker, void *user) {
+void app_chrome_set_settings_views(app_chrome *chrome, app_text_gen_picker_fn picker,
+                                   app_action_fn draw_skills, void *user) {
     if (!chrome) return;
     chrome->text_gen_picker = picker;
-    chrome->text_gen_picker_user = user;
+    chrome->draw_skills = draw_skills;
+    chrome->settings_views_user = user;
 }
 
 bool app_chrome_request_quit(app_chrome *chrome) {

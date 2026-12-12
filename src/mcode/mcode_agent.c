@@ -3,6 +3,7 @@
 #endif
 
 #include "mcode_agent.h"
+#include "mcode_files.h"
 #include "mcode_proc.h"
 #include "mcode_thread.h"
 #include "app_log.h"
@@ -8799,10 +8800,11 @@ static bool normalize_cmd_name(const char *raw, char *out, size_t cap) {
 static void normalize_cmd_text(const char *raw, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
-    if (!raw || !raw[0]) return;
+    if (!raw || !raw[0] || cap < sizeof "…") return;
     size_t w = 0;
     bool in_ws = true;
-    for (const char *p = raw; *p && w + 1 < cap; ++p) {
+    const char *p = raw;
+    for (; *p && w + 1 < cap; ++p) {
         unsigned char c = (unsigned char)*p;
         if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
             if (!in_ws && w + 1 < cap) { out[w++] = ' '; in_ws = true; }
@@ -8811,16 +8813,15 @@ static void normalize_cmd_text(const char *raw, char *out, size_t cap) {
             in_ws = false;
         }
     }
-    while (w > 0 && out[w - 1] == ' ') --w;
-    if (w > 0 && w == cap - 1) {
-        size_t back = w;
-        while (back > 0 && ((unsigned char)out[back - 1] & 0xC0) == 0x80) --back;
-        if (back > 0 && ((unsigned char)out[back - 1] & 0xC0) == 0xC0) {
-            unsigned char lead = (unsigned char)out[back - 1];
-            size_t expect = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : 2;
-            if (w - (back - 1) < expect) w = back - 1;
-        }
+    p += strspn(p, " \t\r\n");
+    if (*p) {
+        w = cap - sizeof "…";
+        while (w && ((unsigned char)out[w] & 0xC0) == 0x80) --w;
+        while (w && out[w - 1] == ' ') --w;
+        memcpy(out + w, "…", sizeof "…");
+        return;
     }
+    while (w > 0 && out[w - 1] == ' ') --w;
     out[w] = '\0';
 }
 
@@ -8838,7 +8839,136 @@ static void cmd_append_unique(mcode_provider_cmd *out, int *count_io, int max_ou
     snprintf(dst->cmd, sizeof dst->cmd, "%s", norm);
     normalize_cmd_text(desc, dst->desc, sizeof dst->desc);
     normalize_cmd_text(hint, dst->arg_hint, sizeof dst->arg_hint);
-    if (skill_path && skill_path[0]) snprintf(dst->skill_path, sizeof dst->skill_path, "%s", skill_path);
+    if (skill_path && strlen(skill_path) < sizeof dst->skill_path) strcpy(dst->skill_path, skill_path);
+}
+
+/* shortcut: read plain, quoted and indented frontmatter values, use a YAML parser if richer metadata is needed. */
+static void read_skill_header(char *text, const char **name, const char **desc) {
+    if (strncmp(text, "\xef\xbb\xbf", 3) == 0) text += 3;
+    if (strncmp(text, "---\n", 4) != 0 && strncmp(text, "---\r\n", 5) != 0) return;
+    char *line = strchr(text, '\n') + 1;
+    char *end = strstr(line, "\n---");
+    if (!end) return;
+    *end = '\0';
+    while (line < end) {
+        char *next = strchr(line, '\n');
+        if (!next) next = end;
+        bool is_name = strncmp(line, "name:", 5) == 0;
+        if (is_name || strncmp(line, "description:", 12) == 0) {
+            char *value = line + (is_name ? 5 : 12);
+            value += strspn(value, " \t");
+            if (next < end && (next[1] == ' ' || next[1] == '\t')) {
+                if (*value == '>' || *value == '|') value = next + 1;
+                while (next < end && (next[1] == ' ' || next[1] == '\t')) {
+                    next = strchr(next + 1, '\n');
+                    if (!next) next = end;
+                }
+            }
+            char *tail = next;
+            while (tail > value && isspace((unsigned char)tail[-1])) --tail;
+            if (tail - value >= 2 && (*value == '"' || *value == '\'') && tail[-1] == *value) {
+                ++value;
+                --tail;
+            }
+            *tail = '\0';
+            if (is_name && *value) *name = value;
+            if (!is_name) *desc = value;
+        }
+        line = next + 1;
+    }
+}
+
+static void append_skill_dir(const char *base, const char *dir, mcode_provider_cmd *out,
+                             int *count, int max_out) {
+    char path[MCODE_PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/%s", base, dir) >= (int)sizeof path) return;
+    mcode_file_tree tree;
+    mcode_file_tree_init(&tree);
+    mcode_file_tree_refresh(&tree, path, false, NULL, 0);
+    for (int i = 0; i < tree.count && *count < max_out; ++i) {
+        const char *folder = tree.nodes[i].name;
+        if (folder[0] == '.') continue;
+        char rel[512], full[MCODE_PATH_MAX];
+        snprintf(rel, sizeof rel, "%s/%s/SKILL.md", dir, folder);
+        if (snprintf(full, sizeof full, "%s/%s", base, rel) >= (int)sizeof full) continue;
+        char *text = NULL;
+        if (!mcode_file_read_preview_ex(base, rel, 16384, &text, NULL, NULL, NULL, NULL)) continue;
+        if (text && *text) {
+            const char *name = folder, *desc = NULL;
+            read_skill_header(text, &name, &desc);
+            cmd_append_unique(out, count, max_out, name, desc, NULL, full);
+        }
+        free(text);
+    }
+    mcode_file_tree_free(&tree);
+}
+
+static const char *const skill_dirs[] = { ".agents/skills", ".codex/skills", ".claude/skills", ".gemini/skills" };
+
+int mcode_agent_list_local_skills(int source, const char *workdir, const char *home,
+                                  mcode_provider_cmd *out, int max_out) {
+    if (!out || max_out <= 0 || source < 0 || source >= MCODE_SKILLS_COUNT) return 0;
+    const char *bases[] = { workdir, home };
+    int count = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (!bases[i] || !bases[i][0]) continue;
+        append_skill_dir(bases[i], skill_dirs[source], out, &count, max_out);
+    }
+    return count;
+}
+
+/* Provider paths are untrusted. Only allow direct children of known skill directories. */
+static const char *skill_base(int source, const char *workdir, const char *path, char *rel) {
+    if (source < 0 || source >= MCODE_SKILLS_COUNT || !path || strlen(path) >= MCODE_PATH_MAX) return NULL;
+    const char *bases[] = { workdir, mcode_home_dir() };
+    for (int i = 0; i < 2; ++i) {
+        const char *base = bases[i];
+        if (!base || !*base) continue;
+        size_t n = strlen(base);
+#ifdef _WIN32
+        if (_strnicmp(path, base, n) || (path[n] != '/' && path[n] != '\\')) continue;
+        strcpy(rel, path + n + 1);
+        for (char *p = rel; *p; ++p) if (*p == '\\') *p = '/';
+#else
+        if (strncmp(path, base, n) || path[n] != '/') continue;
+        strcpy(rel, path + n + 1);
+#endif
+        if (strchr(rel, '\\') || strchr(rel, ':') || !mcode_rel_path_is_safe(rel)) continue;
+        size_t len = strlen(skill_dirs[source]);
+        if (strncmp(rel, skill_dirs[source], len) || rel[len] != '/') continue;
+        const char *name = rel + len + 1;
+        const char *end = strchr(name, '/');
+        if (*name != '.' && end && end[-1] != '.' && end[-1] != ' ' && !strcmp(end, "/SKILL.md"))
+            return base;
+    }
+    return NULL;
+}
+
+bool mcode_agent_is_local_skill(int source, const char *workdir, const char *path) {
+    char rel[MCODE_PATH_MAX];
+    return skill_base(source, workdir, path, rel) != NULL;
+}
+
+bool mcode_agent_delete_skill(int source, const char *workdir, const char *path, char *err, size_t err_cap) {
+    char rel[MCODE_PATH_MAX], full[MCODE_PATH_MAX];
+    const char *base = skill_base(source, workdir, path, rel);
+    if (base && mcode_file_stat(base, rel, NULL, NULL, NULL)) {
+        strcpy(full, path);
+        /* A linked skills directory could redirect deletion elsewhere within the same home. */
+        for (char *p = full + strlen(base) + 1; ; ++p) {
+            if (*p && *p != '/' && *p != '\\') continue;
+            char saved = *p;
+            *p = '\0';
+            if (mcode_file_is_symlink(full)) break;
+            if (!saved) {
+                *strrchr(rel, '/') = '\0';
+                return mcode_file_delete(base, rel, err, err_cap);
+            }
+            *p = saved;
+        }
+    }
+    if (err && err_cap) snprintf(err, err_cap, "Cannot delete a missing, linked or managed skill.");
+    return false;
 }
 
 static int parse_claude_commands_val(yyjson_val *root, mcode_provider_cmd *out, int max_out) {
@@ -9035,7 +9165,7 @@ struct mcode_cmd_fetch {
     char agy_session_id[MCODE_SESSION_MAX];
     double started_mono;
     double agy_session_opened_at;
-    bool sent_stage2, got_commands, timed_out, finished;
+    bool sent_stage2, got_commands, timed_out, finished, discard;
     mcode_provider_cmd *cmds;
     int cmd_count;
 };
@@ -9290,6 +9420,23 @@ void mcode_command_catalog_init(mcode_command_catalog *cat) {
     if (cat) memset(cat, 0, sizeof *cat);
 }
 
+void mcode_command_catalog_forget_skill(mcode_command_catalog *cat, int source, const char *path) {
+    app_agent_kind agent = source == MCODE_SKILLS_CLAUDE ? APP_AGENT_CLAUDE : APP_AGENT_CODEX;
+    if (cat->fetch[agent]) cat->fetch[agent]->discard = true;
+    if (agent == APP_AGENT_CLAUDE) {
+        /* Claude's command list has names but no skill paths. */
+        cat->count[agent] = 0;
+        mcode_command_catalog_invalidate(cat, agent);
+        return;
+    }
+    mcode_provider_cmd *items = cat->items[agent];
+    for (int i = cat->count[agent] - 1; i >= 0; --i) {
+        if (strcmp(items[i].skill_path, path)) continue;
+        --cat->count[agent];
+        memmove(items + i, items + i + 1, (size_t)(cat->count[agent] - i) * sizeof *items);
+    }
+}
+
 void mcode_command_catalog_invalidate(mcode_command_catalog *cat, app_agent_kind agent) {
     if (!cat) return;
     int lo = (agent >= 0 && agent < APP_AGENT_COUNT) ? (int)agent : 0;
@@ -9417,7 +9564,9 @@ bool mcode_command_catalog_poll(mcode_command_catalog *cat, const mcode_cli_stat
         }
 
         cat->loading[i] = false;
-        if (f->got_commands) {
+        if (f->discard) {
+            mcode_command_catalog_invalidate(cat, (app_agent_kind)i);
+        } else if (f->got_commands) {
             mcode_command_catalog_set(cat, (app_agent_kind)i, f->cwd, f->cmds, f->cmd_count);
         } else {
             snprintf(cat->workdir[i], sizeof cat->workdir[i], "%s", f->cwd);

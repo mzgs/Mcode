@@ -87,8 +87,19 @@ typedef struct {
     char cmd[MCODE_CMD_NAME_MAX];      /* leading '/', e.g. "/compact", "/goal", "/code-review" */
     char desc[MCODE_CMD_DESC_MAX];     /* concise single-line description from provider */
     char arg_hint[MCODE_CMD_HINT_MAX]; /* optional argument hint from provider */
-    char skill_path[MCODE_PATH_MAX];   /* Codex SKILL.md path when backed by a Codex skill */
+    char skill_path[MCODE_PATH_MAX];   /* SKILL.md path, empty for ordinary commands */
 } mcode_provider_cmd;
+
+enum {
+    MCODE_SKILLS_SHARED, MCODE_SKILLS_CODEX, MCODE_SKILLS_CLAUDE, MCODE_SKILLS_GEMINI,
+    MCODE_SKILLS_COUNT
+};
+
+int mcode_agent_list_local_skills(int source, const char *workdir, const char *home,
+                                  mcode_provider_cmd *out, int max_out);
+
+bool mcode_agent_is_local_skill(int source, const char *workdir, const char *path);
+bool mcode_agent_delete_skill(int source, const char *workdir, const char *path, char *err, size_t err_cap);
 
 typedef struct mcode_cmd_fetch mcode_cmd_fetch;
 
@@ -116,6 +127,7 @@ void mcode_command_catalog_ensure(mcode_command_catalog *cat, const mcode_cli_st
                                   app_agent_kind agent, const char *workdir);
 void mcode_command_catalog_refresh(mcode_command_catalog *cat, const mcode_cli_status *clis,
                                    app_agent_kind agent, const char *workdir);
+void mcode_command_catalog_forget_skill(mcode_command_catalog *cat, int source, const char *path);
 void mcode_command_catalog_invalidate(mcode_command_catalog *cat, app_agent_kind agent);
 bool mcode_command_catalog_poll(mcode_command_catalog *cat, const mcode_cli_status *clis);
 bool mcode_command_catalog_is_loading(const mcode_command_catalog *cat);

@@ -2503,13 +2503,189 @@ static bool mcode_draw_settings_text_gen_picker(cui_ctx *ui, app_settings *setti
     return mcode_ui_draw_text_gen_picker((mcode_app *)user, ui, settings);
 }
 
+typedef struct mcode_skill_scan {
+    mcode_thread_handle worker;
+    mcode_mutex mutex;
+    bool done, stale;
+    int source, count;
+    char root[MCODE_PATH_MAX], home[MCODE_PATH_MAX];
+    mcode_provider_cmd items[MCODE_MAX_PROVIDER_COMMANDS];
+} mcode_skill_scan;
+
+static void *scan_local_skills(void *arg) {
+    mcode_skill_scan *scan = arg;
+    scan->count = mcode_agent_list_local_skills(scan->source, scan->root, scan->home,
+                                                scan->items, MCODE_MAX_PROVIDER_COMMANDS);
+    mcode_mutex_lock(&scan->mutex);
+    scan->done = true;
+    mcode_mutex_unlock(&scan->mutex);
+    return NULL;
+}
+
+static mcode_skill_scan *start_skill_scan(int source, const char *root) {
+    mcode_skill_scan *scan = calloc(1, sizeof *scan);
+    if (!scan) return NULL;
+    scan->source = source;
+    snprintf(scan->root, sizeof scan->root, "%s", root);
+    const char *home = mcode_home_dir();
+    if (home && strlen(home) < sizeof scan->home) strcpy(scan->home, home);
+    if (mcode_mutex_init(&scan->mutex) == 0) {
+        if (mcode_thread_create(&scan->worker, scan_local_skills, scan)) return scan;
+        mcode_mutex_destroy(&scan->mutex);
+    }
+    free(scan);
+    return NULL;
+}
+
+static bool skill_scan_done(mcode_skill_scan *scan) {
+    mcode_mutex_lock(&scan->mutex);
+    bool done = scan->done;
+    mcode_mutex_unlock(&scan->mutex);
+    return done;
+}
+
+static void free_skill_scan(mcode_app *app) {
+    mcode_skill_scan *scan = app->skill_scan;
+    if (!scan) return;
+    mcode_thread_join(scan->worker);
+    mcode_mutex_destroy(&scan->mutex);
+    free(scan);
+    app->skill_scan = NULL;
+}
+
+static bool draw_skill_list(cui_ctx *ui, mcode_app *app, const char *root) {
+    static const char *const tabs[MCODE_SKILLS_COUNT] = { "Shared", "Codex", "Claude", "Gemini" };
+    cui_column(ui, .width = CUI_FILL, .max_width = 360) {
+        if (cui_tabs(ui, "skill-source", tabs, MCODE_SKILLS_COUNT, &app->skill_tab,
+                     .variant = CUI_TABS_PILL, .full_width = cui_viewport_size(ui).x >= 600, .font_size = 13)) {
+            cui_scroll_to(ui, "skill-list", 0);
+        }
+    }
+
+    if (cui_search(ui, "skill-filter", app->skill_filter, sizeof app->skill_filter,
+                   .placeholder = "Filter skills…", .width = CUI_FILL) & CUI_CHANGED) {
+        cui_scroll_to(ui, "skill-list", 0);
+    }
+    const mcode_provider_cmd *items = NULL;
+    int count = 0;
+    bool loading = false;
+    bool live = app->skill_tab == MCODE_SKILLS_CODEX && app->cli_status.available[APP_AGENT_CODEX];
+    if (live) {
+        mcode_command_catalog *cat = &app->commands;
+        if (app->chrome->settings_open && !app->chrome->env_screenshot_mode)
+            mcode_command_catalog_ensure(cat, &app->cli_status, APP_AGENT_CODEX, root);
+        loading = cat->loading[APP_AGENT_CODEX];
+        if (!loading && !cat->loaded[APP_AGENT_CODEX]) {
+            cui_secondary(ui, "Couldn’t load Codex skills.");
+            return false;
+        }
+        items = cat->items[APP_AGENT_CODEX];
+        count = cat->count[APP_AGENT_CODEX];
+    } else {
+        mcode_skill_scan *scan = app->skill_scan;
+        loading = scan && !skill_scan_done(scan);
+        if (scan && !loading &&
+            (scan->stale || scan->source != app->skill_tab || strcmp(scan->root, root))) {
+            free_skill_scan(app);
+            scan = NULL;
+        }
+        if (!scan) {
+            if (!app->chrome->settings_open) return false;
+            app->skill_scan = start_skill_scan(app->skill_tab, root);
+            if (!app->skill_scan) {
+                cui_secondary(ui, "Couldn’t load skills.");
+                return false;
+            }
+            loading = true;
+        } else if (!loading) {
+            items = scan->items;
+            count = scan->count;
+        }
+    }
+    if (loading) {
+        cui_spinner(ui, 16);
+        cui_request_wakeup(ui, 0.05f);
+        return false;
+    }
+    bool target_visible = false;
+    cui_column(ui, .id = "skill-list", .width = CUI_FILL, .height = CUI_FILL,
+               .scroll_y = true, .pad_right = 14, .gap = 12) {
+        bool found = false;
+        for (int i = 0; i < count; ++i) {
+            const mcode_provider_cmd *skill = &items[i];
+            if (!skill->skill_path[0]) continue;
+            if (live && mcode_agent_is_local_skill(MCODE_SKILLS_SHARED, root, skill->skill_path)) continue;
+            if (!mcode_ui_contains_icase(skill->cmd, app->skill_filter) &&
+                !mcode_ui_contains_icase(skill->desc, app->skill_filter)) continue;
+            if (found) cui_separator(ui);
+            found = true;
+            cui_column(ui, .id = skill->cmd, .width = CUI_FILL, .gap = 4) {
+                cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER) {
+                    cui_text(ui, app->skill_tab == MCODE_SKILLS_GEMINI || app->skill_tab == MCODE_SKILLS_SHARED
+                                 ? skill->cmd + 1 : skill->cmd, .font = CUI_FONT_MEDIUM, .width = CUI_FILL);
+                    if (mcode_agent_is_local_skill(app->skill_tab, root, skill->skill_path)) {
+                        cui_push_id(ui, skill->skill_path);
+                        if (cui_icon_button(ui, CUI_ICON_TRASH_2, .size = CUI_SIZE_SM)) {
+                            strcpy(app->skill_delete_path, skill->skill_path);
+                            app->skill_delete_open = true;
+                        }
+                        cui_tooltip(ui, "Delete skill");
+                        cui_pop_id(ui);
+                        if (!strcmp(app->skill_delete_path, skill->skill_path)) target_visible = true;
+                    }
+                }
+                if (skill->desc[0]) cui_secondary(ui, skill->desc);
+                cui_text(ui, skill->skill_path, .size = 12, .color = CUI_COLOR_TEXT_MUTED,
+                         .nowrap = true, .width = CUI_FILL);
+            }
+        }
+        if (!found) cui_secondary(ui, app->skill_filter[0] ? "No skills match your filter."
+                                      : live ? "No enabled Codex-specific skills found." : "No skills found.");
+    }
+    return target_visible;
+}
+
+static void mcode_draw_settings_skills(cui_ctx *ui, void *user) {
+    mcode_app *app = user;
+    const char *root;
+    resolve_active_project_root(app, &root, NULL);
+    if (!root) root = "";
+    if (!draw_skill_list(ui, app, root) || !app->chrome->settings_open) app->skill_delete_open = false;
+    cui_dialog(ui, "Delete skill?", &app->skill_delete_open, .width = 460) {
+        cui_secondary(ui, "This permanently deletes the skill folder and all its files for every provider that uses it.");
+        char folder[MCODE_PATH_MAX];
+        int folder_len = (int)strlen(app->skill_delete_path) - (int)strlen("/SKILL.md");
+        snprintf(folder, sizeof folder, "%.*s", folder_len, app->skill_delete_path);
+        cui_column(ui, .width = CUI_FILL, .max_height = 100, .scroll_y = true) {
+            cui_text(ui, folder, .width = CUI_FILL, .size = 13);
+        }
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "Cancel")) app->skill_delete_open = false;
+            if (cui_button(ui, "Delete skill", .variant = CUI_BUTTON_DANGER, .icon = CUI_ICON_TRASH_2)
+                && app->skill_delete_open) {
+                char err[256];
+                if (mcode_agent_delete_skill(app->skill_tab, root, app->skill_delete_path, err, sizeof err)) {
+                    mcode_command_catalog_forget_skill(&app->commands, app->skill_tab, app->skill_delete_path);
+                    app_chrome_notify(app->chrome, ui, "Skill deleted.", CUI_TONE_SUCCESS);
+                } else {
+                    app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                }
+                if (app->skill_scan) app->skill_scan->stale = true;
+                app->skill_delete_open = false;
+                cui_request_redraw(ui);
+            }
+        }
+    }
+}
+
 void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     if (!app) return;
     memset(app, 0, sizeof *app);
     app->chrome = chrome;
     if (chrome) {
         app_chrome_set_close_guard(chrome, mcode_on_close_request, app);
-        app_chrome_set_text_gen_picker(chrome, mcode_draw_settings_text_gen_picker, app);
+        app_chrome_set_settings_views(chrome, mcode_draw_settings_text_gen_picker,
+                                      mcode_draw_settings_skills, app);
     }
     mcode_store_init(&app->store);
     mcode_file_tree_init(&app->file_tree);
@@ -2547,6 +2723,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
         mcode_model_catalog_refresh(&app->models, &app->cli_status);
     }
     mcode_command_catalog_init(&app->commands);
+    app->skill_tab = MCODE_SKILLS_CODEX;
     mcode_usage_tracker_init(&app->usage);
     app->usage_tab = 0;
     app->usage_scope = 2; /* All */
@@ -2571,7 +2748,7 @@ void mcode_app_shutdown(mcode_app *app) {
     app_platform_set_keep_awake(false, NULL);
     if (app->chrome) {
         app_chrome_set_close_guard(app->chrome, NULL, NULL);
-        app_chrome_set_text_gen_picker(app->chrome, NULL, NULL);
+        app_chrome_set_settings_views(app->chrome, NULL, NULL, NULL);
     }
 
     /* Flush the native window close immediately so the window vanishes on screen
@@ -2629,6 +2806,7 @@ void mcode_app_shutdown(mcode_app *app) {
     mcode_usage_tracker_free(&app->usage);
     mcode_model_catalog_free(&app->models);
     mcode_command_catalog_free(&app->commands);
+    free_skill_scan(app);
     mcode_cli_updates_free(&app->cli_updates);
 
     /* Reap active agent turns, git ops, and clones sharing a single short grace budget. */
@@ -4450,6 +4628,13 @@ static void sync_keep_awake(const mcode_app *app) {
 
 void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     if (!app || !ui) return;
+    bool skills_open = app->chrome->settings_open && app->chrome->settings_section == SETTINGS_SECTION_SKILLS;
+    if (!skills_open) app->skill_delete_open = false;
+    if (app->skill_scan && !skills_open) {
+        app->skill_scan->stale = true;
+        if (skill_scan_done(app->skill_scan)) free_skill_scan(app);
+        else cui_request_wakeup(ui, 0.05f);
+    }
     mcode_ui_images_begin_frame(app, ui);
     poll_provider_test(app, ui);
     int running_count = 0;

@@ -694,7 +694,7 @@ static bool fs_path_is_within(const char *canon_root, const char *canon_target) 
            (rlen == 1 && canon_root[0] == '/');
 }
 
-static bool fs_is_symlink_or_reparse(const char *path) {
+bool mcode_file_is_symlink(const char *path) {
 #ifdef _WIN32
     wchar_t wpath[MCODE_PATH_MAX + 560];
     if (!win32_u8_to_w(path, wpath, sizeof wpath / sizeof wpath[0])) return false;
@@ -751,13 +751,13 @@ static bool fs_resolve_safe_ex(const char *root_path, const char *rel_path,
             break;
         }
         /* Reject dangling symlink acting as an intermediate directory. */
-        if (fs_is_symlink_or_reparse(probe)) {
+        if (mcode_file_is_symlink(probe)) {
             if (err && err_cap) snprintf(err, err_cap, "Path escapes repository root.");
             return false;
         }
     }
 
-    if (!allow_leaf_symlink && fs_is_symlink_or_reparse(full)) {
+    if (!allow_leaf_symlink && mcode_file_is_symlink(full)) {
         char canon_leaf[MCODE_PATH_MAX + 512];
         if (!fs_canonical_existing(full, canon_leaf, sizeof canon_leaf) ||
             !fs_path_is_within(canon_root, canon_leaf)) {

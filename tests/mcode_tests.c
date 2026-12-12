@@ -1609,6 +1609,53 @@ static void test_provider_commands(void) {
         CHECK_STR(out[1].skill_path, "/tmp/skills/rust/SKILL.md");
     }
 
+    char long_skill[512];
+    snprintf(long_skill, sizeof long_skill,
+             "[{\"name\":\"demo\",\"description\":\"%0*d🎨more\"}]", MCODE_CMD_DESC_MAX - 5, 1);
+    CHECK(mcode_agent_parse_codex_skills_json(long_skill, strlen(long_skill), out, 16) == 1);
+    CHECK_STR(out[0].desc + MCODE_CMD_DESC_MAX - 5, "…");
+
+    char home[MCODE_PATH_MAX], project[MCODE_PATH_MAX];
+    make_temp_dir(home, sizeof home, "skills-home");
+    make_temp_dir(project, sizeof project, "skills-project");
+    const char *local = "---\r\ndescription: >-\r\n  Review the\r\n  project changes\r\nname: 'review'\r\n---\r\nBody";
+    const char *shared = "---\nname: review\ndescription: \"Home version\"\n---\n";
+    CHECK(mcode_file_write(home, ".agents/skills/common/SKILL.md", shared, strlen(shared), NULL, 0));
+    CHECK(mcode_file_write(project, ".gemini/skills/gem/SKILL.md", local, strlen(local), NULL, 0));
+    CHECK(mcode_file_write(project, ".claude/skills/check/SKILL.md", "Body", 4, NULL, 0));
+    CHECK(mcode_file_write(project, ".claude/skills/ignore/README.md", "Body", 4, NULL, 0));
+    CHECK(mcode_agent_list_local_skills(MCODE_SKILLS_CLAUDE, project, home, out, 16) == 1);
+    CHECK_STR(out[0].cmd, "/check");
+    CHECK(mcode_agent_list_local_skills(MCODE_SKILLS_GEMINI, project, home, out, 16) == 1);
+    CHECK_STR(out[0].cmd, "/review");
+    CHECK_STR(out[0].desc, "Review the project changes");
+    CHECK(strstr(out[0].skill_path, ".gemini/skills/gem/SKILL.md") != NULL);
+    CHECK(mcode_agent_list_local_skills(MCODE_SKILLS_CODEX, project, home, out, 16) == 0);
+    CHECK(mcode_agent_list_local_skills(MCODE_SKILLS_SHARED, project, home, out, 16) == 1);
+    CHECK_STR(out[0].desc, "Home version");
+
+    char skill_path[MCODE_PATH_MAX], delete_err[256];
+    CHECK(mcode_agent_is_local_skill(MCODE_SKILLS_SHARED, home, out[0].skill_path));
+    CHECK(!mcode_agent_is_local_skill(MCODE_SKILLS_CODEX, home, out[0].skill_path));
+    CHECK(!mcode_agent_is_local_skill(MCODE_SKILLS_CLAUDE, home, out[0].skill_path));
+    CHECK(!mcode_agent_is_local_skill(MCODE_SKILLS_SHARED, project, out[0].skill_path));
+    const char *blocked[] = { ".codex/skills/.system/tool", ".codex/skills/..",
+                              ".codex/skills/group/tool", ".codex/plugins/tool" };
+    for (int i = 0; i < 4; ++i) {
+        snprintf(skill_path, sizeof skill_path, "%s/%s/SKILL.md", project, blocked[i]);
+        CHECK(!mcode_agent_is_local_skill(MCODE_SKILLS_CODEX, project, skill_path));
+    }
+    snprintf(skill_path, sizeof skill_path, "%s/.claude/skills/ignore/SKILL.md", project);
+    CHECK(!mcode_agent_delete_skill(MCODE_SKILLS_CLAUDE, project, skill_path, delete_err, sizeof delete_err));
+    CHECK(mcode_file_stat(project, ".claude/skills/ignore/README.md", NULL, NULL, NULL));
+#ifndef _WIN32
+    snprintf(skill_path, sizeof skill_path, "%s/.codex", project);
+    CHECK(symlink(".claude", skill_path) == 0);
+    snprintf(skill_path, sizeof skill_path, "%s/.codex/skills/check/SKILL.md", project);
+    CHECK(!mcode_agent_delete_skill(MCODE_SKILLS_CODEX, project, skill_path, delete_err, sizeof delete_err));
+    CHECK(mcode_file_stat(project, ".claude/skills/check/SKILL.md", NULL, NULL, NULL));
+#endif
+
     int n_cx_bi = mcode_agent_codex_builtin_commands(NULL, 0);
     CHECK(n_cx_bi == 8);
     mcode_provider_cmd cx_bi[16];
@@ -1943,6 +1990,10 @@ static void test_provider_commands(void) {
         CHECK(strstr(buf, "\"text\":\"/plan build auth\\n\\n[Custom Instructions]") != NULL);
     }
 
+    mcode_command_catalog_forget_skill(&cat, MCODE_SKILLS_SHARED, "/tmp/animate/SKILL.md");
+    CHECK(cat.count[APP_AGENT_CODEX] == n_cx_bi);
+    mcode_command_catalog_forget_skill(&cat, MCODE_SKILLS_CLAUDE, "/tmp/check/SKILL.md");
+    CHECK(!cat.loaded[APP_AGENT_CLAUDE] && !cat.count[APP_AGENT_CLAUDE]);
     mcode_command_catalog_free(&cat);
 #endif
 }
