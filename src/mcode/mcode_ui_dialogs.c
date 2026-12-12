@@ -1602,41 +1602,9 @@ static void draw_fs_modal_dialog(mcode_app *app, cui_ctx *ui) {
                 ok = mcode_dir_create(app->fs_modal_workdir, app->fs_modal_input, err, sizeof err);
                 if (ok) mcode_ui_refresh_workspace_git(app);
             } else if (app->fs_modal_kind == MCODE_FS_MODAL_RENAME) {
-                ok = mcode_file_rename(app->fs_modal_workdir, app->fs_modal_target,
-                                       app->fs_modal_input, err, sizeof err);
-                if (ok) {
-                    char norm_new[MCODE_PATH_MAX];
-                    snprintf(norm_new, sizeof norm_new, "%s", app->fs_modal_input);
-                    for (char *p = norm_new; *p; ++p) {
-                        if (*p == '\\') *p = '/';
-                    }
-                    size_t tlen = strlen(app->fs_modal_target);
-                    while (tlen > 0 && app->fs_modal_target[tlen - 1] == '/') --tlen;
-                    size_t nlen = strlen(norm_new);
-                    while (nlen > 0 && norm_new[nlen - 1] == '/') norm_new[--nlen] = '\0';
-                    for (int t = 0; t < app->tab_count; ++t) {
-                        if (app->tabs[t].kind != MCODE_TAB_FILE ||
-                            strcmp(app->tabs[t].workdir, app->fs_modal_workdir) != 0) {
-                            continue;
-                        }
-                        if (strcmp(app->tabs[t].rel_path, app->fs_modal_target) == 0) {
-                            snprintf(app->tabs[t].rel_path, sizeof app->tabs[t].rel_path, "%s", norm_new);
-                            const char *b = strrchr(norm_new, '/');
-                            snprintf(app->tabs[t].title, sizeof app->tabs[t].title, "%s",
-                                     b ? b + 1 : norm_new);
-                        } else if (tlen > 0 &&
-                                   strncmp(app->tabs[t].rel_path, app->fs_modal_target, tlen) == 0 &&
-                                   app->tabs[t].rel_path[tlen] == '/') {
-                            char updated[MCODE_PATH_MAX];
-                            snprintf(updated, sizeof updated, "%s%s", norm_new, app->tabs[t].rel_path + tlen);
-                            snprintf(app->tabs[t].rel_path, sizeof app->tabs[t].rel_path, "%s", updated);
-                            const char *b = strrchr(updated, '/');
-                            snprintf(app->tabs[t].title, sizeof app->tabs[t].title, "%s",
-                                     b ? b + 1 : updated);
-                        }
-                    }
-                    mcode_ui_refresh_workspace_git(app);
-                }
+                ok = mcode_ui_rename_path(app, app->fs_modal_workdir, app->fs_modal_target,
+                                          app->fs_modal_input, err, sizeof err);
+                if (ok) mcode_ui_refresh_workspace_git(app);
             }
             if (ok) app->fs_modal_open = false;
             else snprintf(app->fs_modal_err, sizeof app->fs_modal_err, "%s", err[0] ? err : "Operation failed.");

@@ -179,6 +179,17 @@ typedef struct {
     bool custom_model;
 } mcode_provider_test_run;
 
+typedef struct {
+    char workdir[MCODE_PATH_MAX];
+    char source[512];
+    cui_id row;
+    cui_vec2 origin;
+    int click_mods;
+    bool active;
+    bool cancelled;
+    int target; /* Current frame only. -1 is the project root, -2 means no target. */
+} mcode_file_drag;
+
 typedef struct mcode_provider_test_setup mcode_provider_test_setup;
 
 typedef struct {
@@ -407,7 +418,7 @@ typedef struct {
 
     /* Right sidebar (Source Control + Project Files Tree) & Center Multi-Tab Inspector */
     mcode_file_tree file_tree;
-    int file_tree_click_mods;
+    mcode_file_drag file_drag;
     char git_workdir[MCODE_PATH_MAX];
     mcode_diff_file *git_files;
     int git_file_count;

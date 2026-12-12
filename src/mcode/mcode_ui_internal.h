@@ -69,6 +69,8 @@ bool mcode_ui_any_modal_open(const mcode_app *app);
 /* Git tools, File CRUD, Quick Open, Project Search modals */
 void mcode_ui_open_git_tools(mcode_app *app, cui_ctx *ui, int tab_idx);
 void mcode_ui_refresh_git_tools(mcode_app *app);
+bool mcode_ui_rename_path(mcode_app *app, const char *workdir, const char *from,
+                          const char *to, char *err, size_t err_cap);
 void mcode_ui_open_fs_modal(mcode_app *app, mcode_fs_modal_kind kind,
                             const char *workdir, const char *target_rel);
 void mcode_ui_open_quick_open(mcode_app *app, cui_ctx *ui);

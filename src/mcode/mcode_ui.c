@@ -4480,6 +4480,20 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     app_chrome_set_action_enabled(app->chrome, "next_attention",
                                   active_running > 0 || active_waiting > 0);
 
+    /* Cancel before the editor or tree can act on Escape. The pressed card
+     * still owns the mouse until release, so suppress its click as well. */
+    if (app->file_drag.row) {
+        bool escape = cui_key_pressed(ui, CUI_KEY_ESCAPE) && !mcode_ui_any_modal_open(app);
+        if (escape) cui_key_consume(ui, CUI_KEY_ESCAPE);
+        if (escape || !cui_window_focused(ui) || !cui_is_focused(ui, app->file_drag.row) ||
+            !app->store.show_diff_panel || !app->store.files_expanded ||
+            mcode_ui_any_modal_open(app) || app->file_ctx_open ||
+            cui_mouse_clicked(ui, CUI_MOUSE_RIGHT)) {
+            app->file_drag.cancelled = true;
+            app->file_drag.active = false;
+        }
+    }
+
     if (app->file_ctx_open && !app->file_ctx_opened_this_frame &&
         cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
         app->file_ctx_open = false;
@@ -4516,6 +4530,10 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         mcode_ui_draw_file_context_menu(app, ui);
     }
 
+    if (app->file_drag.row && !cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
+        app->file_drag = (mcode_file_drag){0};
+        cui_request_redraw(ui);
+    }
     mcode_ui_draw_dialogs(app, ui);
     sync_keep_awake(app);
 }
@@ -4861,6 +4879,44 @@ void mcode_ui_open_git_tools(mcode_app *app, cui_ctx *ui, int tab_idx) {
     app->new_stash_untracked = true;
     mcode_ui_refresh_git_tools(app);
     app->git_tools_open = true;
+}
+
+bool mcode_ui_rename_path(mcode_app *app, const char *workdir, const char *from,
+                          const char *to, char *err, size_t err_cap) {
+    char dest[512];
+    if (strlen(to) >= sizeof dest) {
+        snprintf(err, err_cap, "Path is too long.");
+        return false;
+    }
+    snprintf(dest, sizeof dest, "%s", to);
+#ifdef _WIN32
+    for (char *p = dest; *p; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+#endif
+    /* Check every affected editor before moving anything, including unsaved children. */
+    size_t len = strlen(from);
+    char updated[MCODE_MAX_INSPECTOR_TABS][512] = {{0}};
+    for (int i = 0; i < app->tab_count; ++i) {
+        mcode_inspector_tab *tab = &app->tabs[i];
+        if (tab->kind != MCODE_TAB_FILE || strcmp(tab->workdir, workdir) != 0 ||
+            strncmp(tab->rel_path, from, len) != 0 ||
+            (tab->rel_path[len] && tab->rel_path[len] != '/')) continue;
+        int n = snprintf(updated[i], sizeof updated[i], "%s%s", dest, tab->rel_path + len);
+        if (n < 0 || (size_t)n >= sizeof updated[i]) {
+            snprintf(err, err_cap, "An open file's new path would be too long.");
+            return false;
+        }
+    }
+    if (!mcode_file_rename(workdir, from, dest, err, err_cap)) return false;
+    for (int i = 0; i < app->tab_count; ++i) {
+        if (!updated[i][0]) continue;
+        mcode_inspector_tab *tab = &app->tabs[i];
+        snprintf(tab->rel_path, sizeof tab->rel_path, "%s", updated[i]);
+        const char *base = strrchr(tab->rel_path, '/');
+        snprintf(tab->title, sizeof tab->title, "%s", base ? base + 1 : tab->rel_path);
+    }
+    return true;
 }
 
 void mcode_ui_open_fs_modal(mcode_app *app, mcode_fs_modal_kind kind,

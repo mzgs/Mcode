@@ -90,7 +90,7 @@ Inspect every change an agent makes, edit files directly, and commit or open pul
 </p>
 
 - **Split & inline code diffs** with syntax highlighting, plus side-by-side **Before / After visual image diffs**.
-- **Multi-tab file viewer & editor** alongside chat (`Cmd/Ctrl+S` to save, `Cmd/Ctrl+W` to close), with a live project file explorer supporting create, rename, and delete.
+- **Multi-tab file viewer & editor** alongside chat (`Cmd/Ctrl+S` to save, `Cmd/Ctrl+W` to close), with a live project file explorer supporting create, rename, move, and delete. Drag files or folders onto a folder to move them, or onto the project header to move them to the root. Press Escape to cancel.
 - **Full Git workflow**: per-file staging & discarding, one-click AI-written commit messages, branch switching, stashes, commit history, merge conflict resolution (`Use Ours` / `Use Theirs`), push/pull/sync, and pull request creation.
 - **Seamless external editor handoff**: open any project, file, or chat line link in **VS Code**, **Cursor**, **Zed**, **Neovim**, or a custom editor (`Cmd/Ctrl+Shift+E`), or send selected code right back to chat (`Cmd/Ctrl+L`).
 

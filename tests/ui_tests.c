@@ -191,6 +191,25 @@ static cui_rect file_tree_row_rect(ui_harness *h, const char *rel_path) {
     return r;
 }
 
+static void drag_tree_row(ui_harness *h, const char *from, cui_rect to) {
+    cui_rect row = file_tree_row_rect(h, from);
+    CHECK(row.w > 40 && row.h > 0 && to.w > 0 && to.h > 0);
+    cui_input_mouse_move(h->ui, row.x + row.w / 2, row.y + row.h / 2);
+    step_frame(h);
+    cui_input_mouse_button(h->ui, CUI_MOUSE_LEFT, true);
+    step_frame(h);
+    cui_input_mouse_move(h->ui, to.x + to.w / 2, to.y + to.h / 2);
+    step_frame(h);
+    CHECK(h->mcode.file_drag.active);
+    CHECK_STR(h->mcode.file_drag.source, from);
+}
+
+static void release_tree_drag(ui_harness *h) {
+    cui_input_mouse_button(h->ui, CUI_MOUSE_LEFT, false);
+    step_frames(h, 3);
+    CHECK(!h->mcode.file_drag.row);
+}
+
 static bool file_exists_in(const char *root, const char *rel) {
     char p[MCODE_PATH_MAX + 512];
     snprintf(p, sizeof p, "%s/%s", root, rel);
@@ -6967,6 +6986,117 @@ int main(int argc, char **argv) {
             CHECK(!file_exists_in(repo_dir, "aa_kb1.txt") && !file_exists_in(repo_dir, "aa_kb2.txt"));
         }
 
+        /* Drag a selection into a collapsed folder, including a selected descendant. */
+        mcode_ui_close_inspector(&h.mcode);
+        CHECK(mcode_dir_create(repo_dir, "aa_box", ferr, sizeof ferr));
+        CHECK(mcode_dir_create(repo_dir, "aa_folder/sub", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_folder/edit.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_move.txt", ferr, sizeof ferr));
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 3);
+        click_rect_center(&h, file_tree_row_rect(&h, "aa_folder"));
+        step_frames(&h, 2);
+        cui_rect folder = file_tree_row_rect(&h, "aa_folder");
+        cui_rect box = file_tree_row_rect(&h, "aa_box");
+        drag_tree_row(&h, "aa_folder", file_tree_row_rect(&h, "aa_folder/sub"));
+        CHECK(h.mcode.file_drag.target < -1);
+        release_tree_drag(&h);
+        CHECK(file_exists_in(repo_dir, "aa_folder/edit.txt"));
+
+        drag_tree_row(&h, "aa_move.txt", box);
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        release_tree_drag(&h);
+        CHECK(file_exists_in(repo_dir, "aa_move.txt") && !file_exists_in(repo_dir, "aa_box/aa_move.txt"));
+        drag_tree_row(&h, "aa_move.txt", box);
+        press_key(&h, CUI_KEY_TAB, 0);
+        release_tree_drag(&h);
+        CHECK(file_exists_in(repo_dir, "aa_move.txt"));
+        drag_tree_row(&h, "aa_move.txt", box);
+        cui_input_focus(h.ui, false);
+        step_frame(&h);
+        cui_input_focus(h.ui, true);
+        step_frames(&h, 2);
+        CHECK(file_exists_in(repo_dir, "aa_move.txt") && !h.mcode.file_drag.row);
+        drag_tree_row(&h, "aa_move.txt", file_tree_row_rect(&h, "aa_folder/edit.txt"));
+        release_tree_drag(&h);
+        CHECK(file_exists_in(repo_dir, "aa_move.txt") && h.mcode.active_tab < 0);
+
+        mcode_ui_open_file_at_line(&h.mcode, h.ui, repo_dir, "aa_folder/edit.txt", 1);
+        step_frames(&h, 3);
+        type_text(&h, "unsaved");
+        CHECK(h.mcode.active_tab >= 0 && h.mcode.tabs[h.mcode.active_tab].dirty);
+        mcode_file_tree_clear_selection(&h.mcode.file_tree);
+        click_rect_center_mods(&h, folder, CUI_MOD_PRIMARY);
+        click_rect_center_mods(&h, file_tree_row_rect(&h, "aa_folder/edit.txt"), CUI_MOD_PRIMARY);
+        click_rect_center_mods(&h, file_tree_row_rect(&h, "aa_move.txt"), CUI_MOD_PRIMARY);
+        CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 3);
+        drag_tree_row(&h, "aa_move.txt", box);
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 2);
+        CHECK(h.mcode.file_drag.target >= 0);
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        save_screenshot(&h, "35_file_tree_move_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        save_screenshot(&h, "35_file_tree_move_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        release_tree_drag(&h);
+        CHECK(!file_exists_in(repo_dir, "aa_move.txt") && file_exists_in(repo_dir, "aa_box/aa_move.txt"));
+        CHECK(!file_exists_in(repo_dir, "aa_folder/edit.txt") && file_exists_in(repo_dir, "aa_box/aa_folder/edit.txt"));
+        CHECK(!file_exists_in(repo_dir, "aa_box/edit.txt"));
+        CHECK(file_tree_row_rect(&h, "aa_box/aa_move.txt").w > 40);
+        CHECK(h.mcode.active_tab >= 0);
+        if (h.mcode.active_tab >= 0) {
+            CHECK_STR(h.mcode.tabs[h.mcode.active_tab].rel_path, "aa_box/aa_folder/edit.txt");
+            CHECK(h.mcode.tabs[h.mcode.active_tab].dirty);
+            CHECK(mcode_ui_save_inspector_tab(&h.mcode, h.ui, h.mcode.active_tab));
+            check_file_contains(repo_dir, "aa_box/aa_folder/edit.txt", "unsaved");
+        }
+
+        /* Both the header and empty space below the rows return items to the root. */
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 0);
+        drag_tree_row(&h, "aa_box/aa_folder", cui_get_rect(h.ui, cui_make_id(h.ui, "exp-proj-hdr")));
+        CHECK(h.mcode.file_drag.target == -1);
+        save_screenshot(&h, "35_file_tree_root_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        save_screenshot(&h, "35_file_tree_root_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        release_tree_drag(&h);
+        check_file_contains(repo_dir, "aa_folder/edit.txt", "unsaved");
+        cui_rect empty = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-files-empty"));
+        cui_rect last = file_tree_row_rect(&h, "main.c");
+        drag_tree_row(&h, "aa_box/aa_move.txt", (cui_rect){empty.x + 30, last.y + last.h + 22, 2, 2});
+        CHECK(h.mcode.file_drag.target == -1);
+        release_tree_drag(&h);
+        CHECK(file_exists_in(repo_dir, "aa_move.txt"));
+
+        /* A name collision leaves both files intact. */
+        char collision[MCODE_PATH_MAX];
+        snprintf(collision, sizeof collision, "%s/aa_box/aa_move.txt", repo_dir);
+        write_text_file(collision, "existing");
+        drag_tree_row(&h, "aa_move.txt", file_tree_row_rect(&h, "aa_box"));
+        release_tree_drag(&h);
+        CHECK(h.chrome.last_notify_tone == CUI_TONE_DANGER);
+        CHECK(file_exists_in(repo_dir, "aa_move.txt"));
+        check_file_contains(repo_dir, "aa_box/aa_move.txt", "existing");
+        /* Drag near the edge of a long tree, then release outside the explorer. */
+        mcode_ui_close_inspector(&h.mcode);
+        click_rect_center(&h, file_tree_row_rect(&h, "src"));
+        step_frames(&h, 3);
+        float top = file_tree_row_rect(&h, "aa_box").y;
+        drag_tree_row(&h, "aa_folder", (cui_rect){empty.x + 30, empty.y + empty.h - 10, 2, 2});
+        step_frames(&h, 10);
+        CHECK(file_tree_row_rect(&h, "aa_box").y < top - 10);
+        cui_input_mouse_move(h.ui, empty.x - 40, empty.y + 30);
+        release_tree_drag(&h);
+        check_file_contains(repo_dir, "aa_folder/edit.txt", "unsaved");
+        mcode_file_tree_collapse_all(&h.mcode.file_tree);
+        cui_scroll_to(h.ui, "exp-files-scroll", 0);
+        CHECK(mcode_file_delete(repo_dir, "aa_box", ferr, sizeof ferr));
+        CHECK(mcode_file_delete(repo_dir, "aa_folder", ferr, sizeof ferr));
+        CHECK(mcode_file_delete(repo_dir, "aa_move.txt", ferr, sizeof ferr));
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 20);
         h.mcode.store.changes_expanded = true;
         step_frames(&h, 2);
     }

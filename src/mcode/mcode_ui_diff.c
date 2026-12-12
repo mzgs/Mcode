@@ -1433,6 +1433,93 @@ static void delete_selected_file_tree_items(mcode_app *app, cui_ctx *ui, const c
     }
 }
 
+static void update_file_drag(mcode_app *app, cui_ctx *ui, const char *workdir) {
+    mcode_file_drag *drag = &app->file_drag;
+    drag->target = -2;
+    if (!drag->row || drag->cancelled) return;
+
+    /* Watcher refreshes can rebuild the tree between press and release. */
+    mcode_file_tree *tree = &app->file_tree;
+    int source = -1;
+    if (strcmp(drag->workdir, workdir) == 0 && strcmp(tree->root_path, workdir) == 0) {
+        for (int i = 0; i < tree->count; ++i) {
+            if (strcmp(tree->nodes[i].rel_path, drag->source) == 0) {
+                source = i;
+                break;
+            }
+        }
+    }
+    if (source < 0 || (drag->active && !tree->nodes[source].selected)) {
+        drag->cancelled = true;
+        drag->active = false;
+        return;
+    }
+    cui_vec2 pos = cui_mouse_pos(ui);
+    float dx = pos.x - drag->origin.x, dy = pos.y - drag->origin.y;
+    if (!drag->active && dx * dx + dy * dy >= 25.0f) {
+        drag->active = true;
+        if (!tree->nodes[source].selected) mcode_file_tree_select_only(tree, source);
+    }
+}
+
+static bool selected_ancestor(const mcode_file_tree *tree, int idx) {
+    for (; idx >= 0; idx = tree->nodes[idx].parent_idx) {
+        if (tree->nodes[idx].selected) return true;
+    }
+    return false;
+}
+
+static bool can_drop_files(const mcode_file_tree *tree, int target) {
+    if (selected_ancestor(tree, target)) return false;
+    for (int i = 0; i < tree->count; ++i) {
+        const mcode_fs_node *node = &tree->nodes[i];
+        if (node->selected && node->parent_idx != target &&
+            !selected_ancestor(tree, node->parent_idx)) return true;
+    }
+    return false;
+}
+
+static void move_selected_files(mcode_app *app, cui_ctx *ui, const char *workdir, int target) {
+    mcode_file_tree *tree = &app->file_tree;
+    const char *dir = target >= 0 ? tree->nodes[target].rel_path : "";
+    int moved = 0, failed = 0;
+    char first_err[256] = "";
+    for (int i = 0; i < tree->count; ++i) {
+        mcode_fs_node *node = &tree->nodes[i];
+        if (!node->selected || node->parent_idx == target ||
+            selected_ancestor(tree, node->parent_idx)) continue;
+
+        char dest[512], err[256] = "";
+        int n = snprintf(dest, sizeof dest, "%s%s%s", dir, dir[0] ? "/" : "", node->name);
+        if (n < 0 || (size_t)n >= sizeof dest) {
+            snprintf(err, sizeof err, "Destination path is too long.");
+        } else if (mcode_ui_rename_path(app, workdir, node->rel_path, dest, err, sizeof err)) {
+            /* Refresh restores selection and expanded folders by relative path. */
+            snprintf(node->rel_path, sizeof node->rel_path, "%s", dest);
+            snprintf(tree->anchor_path, sizeof tree->anchor_path, "%s", dest);
+            ++moved;
+            continue;
+        }
+        if (!failed) snprintf(first_err, sizeof first_err, "%s", err[0] ? err : "Move failed.");
+        ++failed;
+    }
+    if (moved) {
+        if (target >= 0) tree->nodes[target].expanded = true;
+        mcode_ui_refresh_workspace_git(app);
+        if (tree->anchor_path[0]) {
+            cui_push_id(ui, tree->anchor_path);
+            cui_set_focus(ui, cui_make_id(ui, "fs-row"));
+            cui_pop_id(ui);
+        }
+    }
+    if (failed) {
+        char msg[320];
+        if (moved) snprintf(msg, sizeof msg, "Moved %d, failed to move %d. %s", moved, failed, first_err);
+        else snprintf(msg, sizeof msg, "%s", first_err);
+        app_chrome_notify(app->chrome, ui, msg, moved ? CUI_TONE_WARNING : CUI_TONE_DANGER);
+    }
+}
+
 static void draw_files_header(mcode_app *app, cui_ctx *ui, const char *project_name,
                               const char *workdir) {
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
@@ -1450,7 +1537,9 @@ static void draw_files_header(mcode_app *app, cui_ctx *ui, const char *project_n
     bool nd_hov = rect_contains(cui_get_rect(ui, ndid), mp);
     bool col_hov = rect_contains(cui_get_rect(ui, cid), mp);
     bool ref_hov = rect_contains(cui_get_rect(ui, rid), mp);
-    bool any_hov = hdr_hov || nf_hov || nd_hov || col_hov || ref_hov;
+    bool dragging = app->file_drag.active;
+    bool root_ok = dragging && can_drop_files(&app->file_tree, -1);
+    bool any_hov = !dragging && (hdr_hov || nf_hov || nd_hov || col_hov || ref_hov);
 
     cui_row(ui, .width = CUI_FILL, .pad_left = 6, .pad_right = 8, .pad_top = 2, .pad_bottom = 2,
             .gap = 2, .align = CUI_ALIGN_CENTER) {
@@ -1465,15 +1554,19 @@ static void draw_files_header(mcode_app *app, cui_ctx *ui, const char *project_n
             .hoverable = true,
             .border = -1.0f,
             .radius = 5.0f,
-            .bg = hdr_hov ? right_hover_bg(ui, dark ? 0.06f : 0.045f)
+            .bg = root_ok && hdr_hov ? cui_mix(right_sidebar_bg(ui), cui_color_of(ui, CUI_COLOR_INFO), 0.24f)
+                : hdr_hov ? right_hover_bg(ui, dark ? 0.06f : 0.045f)
                           : CUI_RGBA(0x00000001u),
         });
+        if (root_ok && cui_last_hovered(ui)) app->file_drag.target = -1;
         cui_icon(ui, app->store.files_expanded ? CUI_ICON_CHEVRON_DOWN : CUI_ICON_CHEVRON_RIGHT,
                  12.0f, cui_alpha(fg, hdr_hov ? 0.78f : 0.55f));
         cui_text(ui, (project_name && project_name[0]) ? project_name : "Files",
                  .font = CUI_FONT_MEDIUM, .size = 13.0f,
                  .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL, .nowrap = true);
-        if (sel_count > 1 && !any_hov) {
+        if (root_ok) {
+            cui_text(ui, "Move to root", .size = 11.5f, .color = CUI_COLOR_TEXT_SECONDARY, .nowrap = true);
+        } else if (sel_count > 1 && !any_hov) {
             char sel_lbl[32];
             snprintf(sel_lbl, sizeof sel_lbl, "%d selected", sel_count);
             cui_text(ui, sel_lbl, .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
@@ -1543,9 +1636,8 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
         cui_id row_id = cui_make_id(ui, "fs-row");
         bool hov = rect_contains(cui_get_rect(ui, row_id), cui_mouse_pos(ui));
 
-        if (hov && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
-            app->file_tree_click_mods = cui_key_mods(ui);
-        }
+        mcode_file_drag *drag = &app->file_drag;
+        bool drop = drag->active && hov && node.is_dir && can_drop_files(&app->file_tree, idx);
 
         cui_color sel_tint = app_theme_has_accent(ui)
             ? cui_color_of(ui, CUI_COLOR_ACCENT)
@@ -1555,6 +1647,8 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
                       hov ? (dark ? 0.27f : 0.19f) : (dark ? 0.21f : 0.14f))
             : (hov ? right_hover_bg(ui, dark ? 0.065f : 0.045f)
                    : CUI_RGBA(0x00000001u));
+
+        if (drop) row_bg = cui_mix(right_sidebar_bg(ui), sel_tint, dark ? 0.38f : 0.26f);
 
         bool clicked = cui_card_begin(ui, &(cui_card_opts){
             .id = "fs-row",
@@ -1569,6 +1663,16 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
             .radius = 5.0f,
             .bg = row_bg,
         });
+        /* CUI keeps the source pressed. Use the topmost clipped hit for the destination. */
+        bool hit = cui_last_hovered(ui);
+        if (drop && hit) drag->target = idx;
+        if (hit && cui_mouse_clicked(ui, CUI_MOUSE_LEFT) && cui_is_focused(ui, row_id) &&
+            !app->file_ctx_open && !app->file_ctx_swallow_left && !mcode_ui_any_modal_open(app)) {
+            *drag = (mcode_file_drag){.row = row_id, .origin = cui_mouse_pos(ui),
+                                      .click_mods = cui_key_mods(ui), .target = -2};
+            snprintf(drag->source, sizeof drag->source, "%s", node.rel_path);
+            snprintf(drag->workdir, sizeof drag->workdir, "%s", workdir);
+        }
         if (tree_focused && cui_is_focused(ui, row_id)) {
             *tree_focused = true;
         }
@@ -1619,7 +1723,10 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
                  .width = CUI_FILL,
                  .nowrap = true);
 
-        if (!node.is_dir && node.git_status != 0 && !node.git_ignored) {
+        if (drop && hit) {
+            cui_text(ui, "Move here", .font = CUI_FONT_MEDIUM, .size = 11.5f,
+                     .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+        } else if (!node.is_dir && node.git_status != 0 && !node.git_ignored) {
             char st[2] = { node.git_status, '\0' };
             cui_text(ui, st, .font = CUI_FONT_MEDIUM, .size = 11.5f,
                      .color = color_for_git_status_char(ui, node.git_status),
@@ -1632,7 +1739,7 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
         cui_card_end(ui);
 
         bool rclick = cui_last_hovered(ui) && cui_mouse_clicked(ui, CUI_MOUSE_RIGHT);
-        if (!app->file_ctx_open) {
+        if (!app->file_ctx_open && !drag->row) {
             cui_tooltip(ui, node.rel_path);
         }
         if (rclick) {
@@ -1644,9 +1751,10 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
                                    false, false, workdir, node.rel_path);
         }
 
-        if (clicked && !app->file_ctx_open && !app->file_ctx_swallow_left) {
-            int mods = cui_key_mods(ui) | app->file_tree_click_mods;
-            app->file_tree_click_mods = 0;
+        if (clicked && !drag->active && !drag->cancelled &&
+            (!drag->row || cui_mouse_released(ui, CUI_MOUSE_LEFT)) &&
+            !app->file_ctx_open && !app->file_ctx_swallow_left) {
+            int mods = cui_key_mods(ui) | drag->click_mods;
             bool mod_toggle = (mods & CUI_MOD_PRIMARY) != 0;
             bool mod_range = (mods & CUI_MOD_SHIFT) != 0;
             if (mod_range) {
@@ -1680,9 +1788,6 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
 
 static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdir) {
     cui_color bg = right_sidebar_bg(ui);
-    if (!cui_mouse_down(ui, CUI_MOUSE_LEFT) && !cui_mouse_released(ui, CUI_MOUSE_LEFT)) {
-        app->file_tree_click_mods = 0;
-    }
     if (app->file_tree.first_root < 0) {
         cui_column(ui, .width = CUI_FILL, .pad_x = 16, .pad_y = 10) {
             cui_text(ui, "Empty folder", .size = 13.0f, .color = CUI_COLOR_TEXT_MUTED);
@@ -1690,19 +1795,39 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
         return;
     }
 
+    const float bottom_pad = 28;
     bool tree_focused = false;
     bool empty_clicked = false;
     cui_box(ui, .dir = CUI_STACK, .width = CUI_FILL, .height = CUI_FILL) {
         /* Hit-tested backdrop behind the scroll area: rows, scrollbar, and overlays sit above it. */
         cui_canvas_state empty_bg = cui_canvas_ex(ui, "exp-files-empty", CUI_FILL, CUI_FILL,
                                                   NULL, NULL, 0, NULL);
+        if (app->file_drag.active && !empty_bg.covered) {
+            cui_rect list = cui_get_rect(ui, cui_make_id(ui, "exp-files-list"));
+            cui_vec2 mp = cui_mouse_pos(ui);
+            if (cui_last_hovered(ui) && mp.y >= list.y + list.h - bottom_pad &&
+                can_drop_files(&app->file_tree, -1)) {
+                app->file_drag.target = -1;
+            }
+            if (rect_contains(empty_bg.rect, mp) && cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
+                float offset = empty_bg.rect.y - list.y;
+                if (mp.y < empty_bg.rect.y + 16)
+                    cui_scroll_to(ui, "exp-files-scroll", offset - 22);
+                else if (mp.y > empty_bg.rect.y + empty_bg.rect.h - 16)
+                    cui_scroll_to(ui, "exp-files-scroll", offset + 22);
+            }
+        }
+        if (empty_bg.covered) {
+            app->file_drag.active = false;
+            if (app->file_drag.row) app->file_drag.cancelled = true;
+        }
         if (empty_bg.hovered && !empty_bg.covered && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
             empty_clicked = true;
         }
         cui_scroll(ui, .id = "exp-files-scroll", .width = CUI_FILL, .height = CUI_FILL,
                    .gap = 0, .fade_edges = true, .fade_color = bg) {
-            cui_column(ui, .width = CUI_FILL, .pad_left = 4, .pad_right = 10,
-                       .pad_top = 2, .pad_bottom = 28, .gap = 1) {
+            cui_column(ui, .id = "exp-files-list", .width = CUI_FILL, .pad_left = 4, .pad_right = 10,
+                       .pad_top = 2, .pad_bottom = bottom_pad, .gap = 1) {
                 draw_file_tree_nodes(app, ui, workdir, app->file_tree.first_root, 0,
                                      &tree_focused);
             }
@@ -1715,7 +1840,16 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
         mcode_file_tree_clear_selection(&app->file_tree);
     }
 
-    if (tree_focused && !mcode_ui_any_modal_open(app) && !app->file_ctx_open &&
+    if (app->file_drag.active) {
+        int target = app->file_drag.target;
+        cui_set_cursor(ui, target >= -1 ? CUI_CURSOR_MOVE : CUI_CURSOR_NOT_ALLOWED);
+        /* Only mutate the tree once the recursive traversal and scroll have ended. */
+        if (target >= -1 && cui_mouse_released(ui, CUI_MOUSE_LEFT)) {
+            move_selected_files(app, ui, workdir, target);
+        }
+    }
+
+    if (tree_focused && !app->file_drag.row && !mcode_ui_any_modal_open(app) && !app->file_ctx_open &&
         !cui_wants_keyboard(ui)) {
         int cur_sel = mcode_file_tree_selected_count(&app->file_tree);
         if (cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_A)) {
@@ -1773,6 +1907,7 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                 mcode_ui_refresh_workspace_git(app);
             }
 
+            update_file_drag(app, ui, workdir);
             draw_right_sidebar_top_header(app, ui);
 
             int staged_count = 0, unstaged_count = 0;
