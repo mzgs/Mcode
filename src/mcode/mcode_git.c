@@ -8,6 +8,7 @@
 #include "mcode_thread.h"
 #include "app_log.h"
 #include "settings.h"
+#include <yyjson.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -3115,4 +3116,302 @@ bool mcode_git_restore_tree(const char *workdir, const char *tree_hash,
     }
     free(out);
     return ok;
+}
+
+static void gh_copy_single_line(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t j = 0;
+    bool prev_space = true;
+    for (size_t i = 0; src[i] && j + 1 < cap; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!prev_space) {
+                dst[j++] = ' ';
+                prev_space = true;
+            }
+        } else if (c >= 0x20) {
+            dst[j++] = (char)c;
+            prev_space = false;
+        }
+    }
+    while (j > 0 && dst[j - 1] == ' ') --j;
+    dst[j] = '\0';
+}
+
+bool mcode_github_parse_user_json(const char *json, size_t len,
+                                  char *login_out, size_t login_cap) {
+    if (login_out && login_cap) login_out[0] = '\0';
+    if (!json || len == 0 || !login_out || login_cap == 0) return false;
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return false;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool ok = false;
+    if (yyjson_is_obj(root)) {
+        yyjson_val *v = yyjson_obj_get(root, "login");
+        if (yyjson_is_str(v)) {
+            const char *s = yyjson_get_str(v);
+            if (s && s[0]) {
+                gh_copy_single_line(s, login_out, login_cap);
+                ok = login_out[0] != '\0';
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+int mcode_github_parse_repos_json(const char *json, size_t len,
+                                  mcode_github_repo *out, int max_count) {
+    if (!json || len == 0 || !out || max_count <= 0) return 0;
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return 0;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    int count = 0;
+    if (yyjson_is_arr(root)) {
+        size_t idx, max;
+        yyjson_val *item;
+        yyjson_arr_foreach(root, idx, max, item) {
+            if (count >= max_count) break;
+            if (!yyjson_is_obj(item)) continue;
+            yyjson_val *v_name = yyjson_obj_get(item, "name");
+            yyjson_val *v_full = yyjson_obj_get(item, "full_name");
+            if (!yyjson_is_str(v_name) || !yyjson_is_str(v_full)) continue;
+            const char *name = yyjson_get_str(v_name);
+            const char *full_name = yyjson_get_str(v_full);
+            if (!name || !name[0] || !full_name || !full_name[0]) continue;
+
+            mcode_github_repo *r = &out[count];
+            memset(r, 0, sizeof *r);
+            gh_copy_single_line(name, r->name, sizeof r->name);
+            gh_copy_single_line(full_name, r->full_name, sizeof r->full_name);
+
+            yyjson_val *v_desc = yyjson_obj_get(item, "description");
+            if (yyjson_is_str(v_desc)) {
+                gh_copy_single_line(yyjson_get_str(v_desc), r->description, sizeof r->description);
+            }
+            yyjson_val *v_clone = yyjson_obj_get(item, "clone_url");
+            if (yyjson_is_str(v_clone)) {
+                gh_copy_single_line(yyjson_get_str(v_clone), r->clone_url, sizeof r->clone_url);
+            }
+            yyjson_val *v_ssh = yyjson_obj_get(item, "ssh_url");
+            if (yyjson_is_str(v_ssh)) {
+                gh_copy_single_line(yyjson_get_str(v_ssh), r->ssh_url, sizeof r->ssh_url);
+            }
+            yyjson_val *v_lang = yyjson_obj_get(item, "language");
+            if (yyjson_is_str(v_lang)) {
+                gh_copy_single_line(yyjson_get_str(v_lang), r->language, sizeof r->language);
+            }
+            yyjson_val *v_pushed = yyjson_obj_get(item, "pushed_at");
+            if (yyjson_is_str(v_pushed)) {
+                gh_copy_single_line(yyjson_get_str(v_pushed), r->pushed_at, sizeof r->pushed_at);
+            }
+            yyjson_val *v_stars = yyjson_obj_get(item, "stargazers_count");
+            if (yyjson_is_int(v_stars)) r->stars = (int)yyjson_get_int(v_stars);
+            yyjson_val *v_priv = yyjson_obj_get(item, "private");
+            if (yyjson_is_bool(v_priv)) r->is_private = yyjson_get_bool(v_priv);
+            yyjson_val *v_fork = yyjson_obj_get(item, "fork");
+            if (yyjson_is_bool(v_fork)) r->is_fork = yyjson_get_bool(v_fork);
+            yyjson_val *v_arch = yyjson_obj_get(item, "archived");
+            if (yyjson_is_bool(v_arch)) r->is_archived = yyjson_get_bool(v_arch);
+            ++count;
+        }
+    }
+    yyjson_doc_free(doc);
+    return count;
+}
+
+static bool gh_is_code_char(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static bool gh_line_has_code_word(const char *line, size_t len) {
+    if (len < 4) return false;
+    for (size_t i = 0; i + 4 <= len; ++i) {
+        if (tolower((unsigned char)line[i]) == 'c' &&
+            tolower((unsigned char)line[i + 1]) == 'o' &&
+            tolower((unsigned char)line[i + 2]) == 'd' &&
+            tolower((unsigned char)line[i + 3]) == 'e') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mcode_github_parse_device_login(const char *text,
+                                     char *code_out, size_t code_cap,
+                                     char *url_out, size_t url_cap) {
+    if (!text || !text[0]) return false;
+    bool found = false;
+
+    const char *p = text;
+    while (*p) {
+        const char *eol = p;
+        while (*eol && *eol != '\n' && *eol != '\r') ++eol;
+        size_t llen = (size_t)(eol - p);
+
+        if (code_out && code_cap > 9 && llen >= 9 && gh_line_has_code_word(p, llen)) {
+            for (size_t i = 0; i + 9 <= llen; ++i) {
+                if (p[i + 4] != '-') continue;
+                bool ok = true;
+                for (size_t k = 0; k < 4; ++k) {
+                    if (!gh_is_code_char((unsigned char)p[i + k]) ||
+                        !gh_is_code_char((unsigned char)p[i + 5 + k])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+                if (i > 0 && isalnum((unsigned char)p[i - 1])) continue;
+                if (i + 9 < llen && isalnum((unsigned char)p[i + 9])) continue;
+                memcpy(code_out, p + i, 9);
+                code_out[9] = '\0';
+                found = true;
+                break;
+            }
+        }
+
+        if (url_out && url_cap > 1) {
+            const char *cur = p;
+            while (cur < eol) {
+                const char *h = strstr(cur, "https://");
+                if (!h || h >= eol) break;
+                const char *uend = h;
+                while (uend < eol && !isspace((unsigned char)*uend) &&
+                       *uend != ')' && *uend != ']' && *uend != '"' && *uend != '\'') {
+                    ++uend;
+                }
+                while (uend > h && (uend[-1] == '.' || uend[-1] == ',')) --uend;
+                size_t ulen = (size_t)(uend - h);
+                if (ulen < url_cap && ulen < 256) {
+                    char tmp[256];
+                    memcpy(tmp, h, ulen);
+                    tmp[ulen] = '\0';
+                    if (strstr(tmp, "/login/device") != NULL) {
+                        snprintf(url_out, url_cap, "%s", tmp);
+                        found = true;
+                        break;
+                    }
+                }
+                cur = uend;
+            }
+        }
+
+        p = eol;
+        while (*p == '\r' || *p == '\n') ++p;
+    }
+
+    return found;
+}
+
+bool mcode_github_extract_owner_repo(const char *remote_url, char *out, size_t cap) {
+    if (out && cap) out[0] = '\0';
+    if (!remote_url || !remote_url[0] || !out || cap == 0) return false;
+
+    while (*remote_url && isspace((unsigned char)*remote_url)) ++remote_url;
+    size_t len = strlen(remote_url);
+    while (len > 0 && isspace((unsigned char)remote_url[len - 1])) --len;
+    if (len == 0 || len >= 512) return false;
+
+    char buf[512];
+    memcpy(buf, remote_url, len);
+    buf[len] = '\0';
+
+    const char *rest = NULL;
+    if (strncmp(buf, "https://", 8) == 0 || strncmp(buf, "http://", 7) == 0 ||
+        strncmp(buf, "ssh://", 6) == 0) {
+        const char *host = strstr(buf, "://") + 3;
+        const char *slash = strchr(host, '/');
+        if (!slash) return false;
+        const char *at = strchr(host, '@');
+        if (at && at < slash) host = at + 1;
+        size_t hlen = (size_t)(slash - host);
+        if (hlen != 10) return false;
+        const char *gh = "github.com";
+        for (size_t i = 0; i < 10; ++i) {
+            if (tolower((unsigned char)host[i]) != gh[i]) return false;
+        }
+        rest = slash + 1;
+    } else if (strncmp(buf, "git@", 4) == 0) {
+        const char *host = buf + 4;
+        const char *colon = strchr(host, ':');
+        if (!colon) return false;
+        size_t hlen = (size_t)(colon - host);
+        if (hlen != 10) return false;
+        const char *gh = "github.com";
+        for (size_t i = 0; i < 10; ++i) {
+            if (tolower((unsigned char)host[i]) != gh[i]) return false;
+        }
+        rest = colon + 1;
+    } else {
+        return false;
+    }
+
+    size_t rlen = strlen(rest);
+    while (rlen > 0 && rest[rlen - 1] == '/') --rlen;
+    if (rlen >= 4 &&
+        tolower((unsigned char)rest[rlen - 4]) == '.' &&
+        tolower((unsigned char)rest[rlen - 3]) == 'g' &&
+        tolower((unsigned char)rest[rlen - 2]) == 'i' &&
+        tolower((unsigned char)rest[rlen - 1]) == 't') {
+        rlen -= 4;
+    }
+    while (rlen > 0 && rest[rlen - 1] == '/') --rlen;
+    if (rlen == 0 || rlen >= cap) return false;
+
+    const char *sep = memchr(rest, '/', rlen);
+    if (!sep || sep == rest || sep == rest + rlen - 1) return false;
+    if (memchr(sep + 1, '/', (size_t)((rest + rlen) - (sep + 1))) != NULL) return false;
+
+    for (size_t i = 0; i < rlen; ++i) {
+        out[i] = (char)tolower((unsigned char)rest[i]);
+    }
+    out[rlen] = '\0';
+    return true;
+}
+
+void mcode_github_detect_install_plan(mcode_github_install_plan *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+#if defined(__APPLE__)
+    if (mcode_find_executable("brew", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "brew install gh");
+        out->can_run_direct = true;
+    } else if (mcode_find_executable("port", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "sudo port install gh");
+        out->needs_terminal = true;
+    } else {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "brew install gh");
+    }
+#elif defined(_WIN32)
+    if (mcode_find_executable("winget", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "winget install --id GitHub.cli");
+        out->can_run_direct = true;
+    } else if (mcode_find_executable("scoop", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "scoop install gh");
+        out->can_run_direct = true;
+    } else if (mcode_find_executable("choco", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "choco install gh -y");
+        out->needs_terminal = true;
+    } else {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "winget install --id GitHub.cli");
+    }
+#else
+    if (mcode_find_executable("brew", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "brew install gh");
+        out->can_run_direct = true;
+    } else if (mcode_find_executable("apt-get", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "sudo apt install gh");
+        out->needs_terminal = true;
+    } else if (mcode_find_executable("dnf", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "sudo dnf install gh");
+        out->needs_terminal = true;
+    } else if (mcode_find_executable("pacman", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "sudo pacman -S gh");
+        out->needs_terminal = true;
+    } else {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "sudo apt install gh");
+    }
+#endif
 }

@@ -1436,12 +1436,19 @@ void mcode_ui_open_project_dialog(mcode_app *app, mcode_project_dialog_mode mode
     app->clone_folder[0] = '\0';
     app->clone_folder_edited = false;
     app->discovered_filter[0] = '\0';
+    app->gh_filter[0] = '\0';
+    app->gh_cloning_repo[0] = '\0';
 
     mcode_ui_set_project_dialog_parent(app, mode);
     if (mode == MCODE_PROJ_DIALOG_OPEN) {
         mcode_ui_refresh_discovered_repos(app);
+    } else if (mode == MCODE_PROJ_DIALOG_GITHUB && app->gh_state == MCODE_GH_IDLE &&
+               !(app->chrome && app->chrome->env_screenshot_mode)) {
+        mcode_ui_github_refresh(app);
     }
-    app->project_dialog_want_focus = (mode == MCODE_PROJ_DIALOG_CREATE);
+    app->project_dialog_want_focus =
+        (mode == MCODE_PROJ_DIALOG_CREATE) ||
+        (mode == MCODE_PROJ_DIALOG_GITHUB && app->gh_state == MCODE_GH_READY);
     app->project_dialog_open = true;
 }
 
@@ -1732,6 +1739,437 @@ bool mcode_ui_start_clone(mcode_app *app, cui_ctx *ui, const char *url,
 void mcode_ui_cancel_clone(mcode_app *app) {
     if (!app || !app->clone_proc) return;
     mcode_proc_stop(app->clone_proc);
+}
+
+enum {
+    MCODE_MAX_GITHUB_REPOS = 100,
+    MCODE_GH_STDOUT_CAP = 4 * 1024 * 1024,
+    MCODE_GH_STDERR_CAP = 16 * 1024,
+};
+
+static void gh_extract_error_line(const char *src, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!src || !src[0]) return;
+    const char *p = src;
+    while (*p) {
+        while (*p == '\r' || *p == '\n') ++p;
+        if (!*p) break;
+        const char *eol = p;
+        while (*eol && *eol != '\r' && *eol != '\n') ++eol;
+        const char *a = p;
+        const char *b = eol;
+        while (a < b && isspace((unsigned char)*a)) ++a;
+        while (b > a && isspace((unsigned char)b[-1])) --b;
+        if (b > a) {
+            size_t n = (size_t)(b - a);
+            if (n >= cap) n = cap - 1;
+            memcpy(out, a, n);
+            out[n] = '\0';
+            return;
+        }
+        p = eol;
+    }
+}
+
+static void on_gh_bytes(const char *data, size_t len, bool is_stderr, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app || !data || len == 0) return;
+
+    mcode_mutex_lock(&app->gh_mu);
+    mcode_str *dst = is_stderr ? &app->gh_stderr : &app->gh_stdout;
+    size_t cap = is_stderr ? MCODE_GH_STDERR_CAP : MCODE_GH_STDOUT_CAP;
+    if (dst->len < cap) {
+        size_t take = len;
+        if (dst->len + take > cap) take = cap - dst->len;
+        mcode_str_append(dst, data, take);
+    }
+    if (app->gh_op == MCODE_GH_OP_LOGIN) {
+        mcode_github_parse_device_login(mcode_str_cstr(&app->gh_stderr),
+                                        app->gh_login_code, sizeof app->gh_login_code,
+                                        app->gh_login_url, sizeof app->gh_login_url);
+        mcode_github_parse_device_login(mcode_str_cstr(&app->gh_stdout),
+                                        app->gh_login_code, sizeof app->gh_login_code,
+                                        app->gh_login_url, sizeof app->gh_login_url);
+    } else if (app->gh_op == MCODE_GH_OP_INSTALL_CLI) {
+        size_t seg_start = 0;
+        for (size_t i = 0; i <= len; ++i) {
+            if (i == len || data[i] == '\r' || data[i] == '\n') {
+                size_t a = seg_start;
+                size_t b = i;
+                while (a < b && isspace((unsigned char)data[a])) ++a;
+                while (b > a && isspace((unsigned char)data[b - 1])) --b;
+                if (b > a) {
+                    size_t n = b - a;
+                    if (n >= sizeof app->gh_install_status) n = sizeof app->gh_install_status - 1;
+                    memcpy(app->gh_install_status, data + a, n);
+                    app->gh_install_status[n] = '\0';
+                }
+                seg_start = i + 1;
+            }
+        }
+    }
+    mcode_mutex_unlock(&app->gh_mu);
+}
+
+static void on_gh_exit(int exit_code, bool killed, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app) return;
+    mcode_mutex_lock(&app->gh_mu);
+    app->gh_finished = true;
+    app->gh_killed = killed;
+    app->gh_exit_code = exit_code;
+    mcode_mutex_unlock(&app->gh_mu);
+}
+
+static void gh_stop_proc(mcode_app *app) {
+    if (!app || !app->gh_proc) return;
+    mcode_proc_stop(app->gh_proc);
+    mcode_proc_destroy(app->gh_proc);
+    app->gh_proc = NULL;
+    mcode_mutex_lock(&app->gh_mu);
+    app->gh_op = MCODE_GH_OP_NONE;
+    app->gh_finished = false;
+    app->gh_killed = false;
+    app->gh_exit_code = 0;
+    mcode_mutex_unlock(&app->gh_mu);
+}
+
+static bool gh_spawn_op(mcode_app *app, mcode_github_op_kind op,
+                        const char *const *argv, const char *const *env) {
+    if (!app || !argv || !argv[0]) return false;
+    gh_stop_proc(app);
+
+    mcode_mutex_lock(&app->gh_mu);
+    mcode_str_clear(&app->gh_stdout);
+    mcode_str_clear(&app->gh_stderr);
+    app->gh_op = op;
+    app->gh_finished = false;
+    app->gh_killed = false;
+    app->gh_exit_code = 0;
+    mcode_mutex_unlock(&app->gh_mu);
+
+    app->gh_proc = mcode_proc_spawn(&(mcode_proc_desc){
+        .argv = argv,
+        .cwd = NULL,
+        .env = env,
+        .merge_stderr = false,
+        .on_bytes = on_gh_bytes,
+        .on_exit = on_gh_exit,
+        .user = app,
+    });
+    if (!app->gh_proc) {
+        mcode_mutex_lock(&app->gh_mu);
+        app->gh_op = MCODE_GH_OP_NONE;
+        mcode_mutex_unlock(&app->gh_mu);
+        return false;
+    }
+    return true;
+}
+
+void mcode_ui_github_refresh(mcode_app *app) {
+    if (!app) return;
+    char gh_bin[512] = "";
+    if (!mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
+        gh_stop_proc(app);
+        mcode_github_detect_install_plan(&app->gh_install_plan);
+        app->gh_state = MCODE_GH_NO_CLI;
+        app->gh_err[0] = '\0';
+        return;
+    }
+    app->gh_state = MCODE_GH_LOADING;
+    app->gh_err[0] = '\0';
+    app->project_dialog_err[0] = '\0';
+    const char *argv[] = { gh_bin, "api", "user", NULL };
+    const char *env[] = { "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1", NULL };
+    if (!gh_spawn_op(app, MCODE_GH_OP_CHECK_USER, argv, env)) {
+        app->gh_state = MCODE_GH_ERROR;
+        snprintf(app->gh_err, sizeof app->gh_err, "Could not start GitHub CLI.");
+    }
+}
+
+bool mcode_ui_github_start_install(mcode_app *app, cui_ctx *ui) {
+    if (!app) return false;
+    mcode_github_detect_install_plan(&app->gh_install_plan);
+    const mcode_github_install_plan *plan = &app->gh_install_plan;
+    app->project_dialog_err[0] = '\0';
+
+    if (plan->needs_terminal && plan->cmd_display[0]) {
+        mcode_ui_run_terminal_cmd(app, ui, plan->cmd_display, mcode_home_dir());
+        app->project_dialog_open = false;
+        return true;
+    }
+    if (!plan->can_run_direct || !plan->exe_path[0]) {
+        if (!cui_app_open_url("https://cli.github.com")) {
+            snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                     "Install GitHub CLI manually from https://cli.github.com.");
+        }
+        return false;
+    }
+
+    const char *argv[10] = { NULL };
+    const char *env[4] = { NULL };
+#ifdef _WIN32
+    if (strstr(plan->cmd_display, "winget") != NULL) {
+        argv[0] = plan->exe_path;
+        argv[1] = "install";
+        argv[2] = "--id";
+        argv[3] = "GitHub.cli";
+        argv[4] = "-e";
+        argv[5] = "--accept-source-agreements";
+        argv[6] = "--accept-package-agreements";
+        argv[7] = NULL;
+    } else {
+        argv[0] = plan->exe_path;
+        argv[1] = "install";
+        argv[2] = "gh";
+        argv[3] = NULL;
+    }
+#else
+    argv[0] = plan->exe_path;
+    argv[1] = "install";
+    argv[2] = "gh";
+    argv[3] = NULL;
+    env[0] = "HOMEBREW_NO_AUTO_UPDATE=1";
+    env[1] = NULL;
+#endif
+
+    mcode_mutex_lock(&app->gh_mu);
+    snprintf(app->gh_install_status, sizeof app->gh_install_status,
+             "Running %s...", plan->cmd_display);
+    mcode_mutex_unlock(&app->gh_mu);
+    app->gh_state = MCODE_GH_INSTALLING_CLI;
+
+    if (!gh_spawn_op(app, MCODE_GH_OP_INSTALL_CLI, argv, env[0] ? env : NULL)) {
+        app->gh_state = MCODE_GH_NO_CLI;
+        snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                 "Could not start `%s`.", plan->cmd_display);
+        return false;
+    }
+    return true;
+}
+
+void mcode_ui_github_cancel_install(mcode_app *app) {
+    if (!app) return;
+    if (app->gh_proc && app->gh_op == MCODE_GH_OP_INSTALL_CLI) {
+        mcode_proc_stop(app->gh_proc);
+    }
+    if (app->gh_state == MCODE_GH_INSTALLING_CLI) {
+        app->gh_state = MCODE_GH_NO_CLI;
+    }
+}
+
+bool mcode_ui_github_start_login(mcode_app *app) {
+    if (!app) return false;
+    char gh_bin[512] = "";
+    if (!mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
+        gh_stop_proc(app);
+        mcode_github_detect_install_plan(&app->gh_install_plan);
+        app->gh_state = MCODE_GH_NO_CLI;
+        app->gh_err[0] = '\0';
+        return false;
+    }
+    mcode_mutex_lock(&app->gh_mu);
+    app->gh_login_code[0] = '\0';
+    app->gh_login_url[0] = '\0';
+    mcode_mutex_unlock(&app->gh_mu);
+    app->gh_login_copied_at = 0.0;
+    app->gh_err[0] = '\0';
+    app->project_dialog_err[0] = '\0';
+    app->gh_state = MCODE_GH_LOGGING_IN;
+
+    const char *argv[] = {
+        gh_bin, "auth", "login",
+        "--hostname", "github.com",
+        "--git-protocol", "https",
+        "--web",
+        NULL
+    };
+    const char *env[] = { "GH_NO_UPDATE_NOTIFIER=1", NULL };
+    if (!gh_spawn_op(app, MCODE_GH_OP_LOGIN, argv, env)) {
+        app->gh_state = MCODE_GH_LOGGED_OUT;
+        snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                 "Could not start GitHub sign-in.");
+        return false;
+    }
+    return true;
+}
+
+void mcode_ui_github_cancel_login(mcode_app *app) {
+    if (!app) return;
+    if (app->gh_proc && app->gh_op == MCODE_GH_OP_LOGIN) {
+        mcode_proc_stop(app->gh_proc);
+    }
+    mcode_mutex_lock(&app->gh_mu);
+    app->gh_login_code[0] = '\0';
+    app->gh_login_url[0] = '\0';
+    mcode_mutex_unlock(&app->gh_mu);
+    if (app->gh_state == MCODE_GH_LOGGING_IN) {
+        app->gh_state = MCODE_GH_LOGGED_OUT;
+    }
+}
+
+bool mcode_ui_github_logout(mcode_app *app) {
+    if (!app) return false;
+    char gh_bin[512] = "";
+    if (!mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
+        app->gh_state = MCODE_GH_NO_CLI;
+        return false;
+    }
+    app->gh_state = MCODE_GH_LOADING;
+    app->gh_err[0] = '\0';
+    app->project_dialog_err[0] = '\0';
+    const char *env[] = { "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1", NULL };
+    bool started = false;
+    if (app->gh_username[0] && app->gh_username[0] != '-') {
+        const char *argv[] = {
+            gh_bin, "auth", "logout",
+            "--hostname", "github.com",
+            "--user", app->gh_username,
+            NULL
+        };
+        started = gh_spawn_op(app, MCODE_GH_OP_LOGOUT, argv, env);
+    } else {
+        const char *argv[] = {
+            gh_bin, "auth", "logout",
+            "--hostname", "github.com",
+            NULL
+        };
+        started = gh_spawn_op(app, MCODE_GH_OP_LOGOUT, argv, env);
+    }
+    if (!started) {
+        app->gh_state = MCODE_GH_READY;
+        snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                 "Could not start GitHub sign-out.");
+    }
+    return started;
+}
+
+bool mcode_ui_start_github_clone(mcode_app *app, cui_ctx *ui,
+                                 const mcode_github_repo *repo,
+                                 const char *parent_dir) {
+    if (!app || !repo || app->clone_proc) return false;
+    app->project_dialog_err[0] = '\0';
+
+    char clean_parent[MCODE_PATH_MAX];
+    char clean_folder[MCODE_NAME_MAX];
+    char clean_full[192];
+    char clean_url[384];
+    trim_copy_arg(parent_dir, clean_parent, sizeof clean_parent);
+    trim_copy_arg(repo->name, clean_folder, sizeof clean_folder);
+    trim_copy_arg(repo->full_name, clean_full, sizeof clean_full);
+    trim_copy_arg(repo->clone_url, clean_url, sizeof clean_url);
+
+    if (!clean_parent[0]) {
+        snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                 "Choose a destination folder.");
+        return false;
+    }
+    if (!clean_folder[0] || strcmp(clean_folder, ".") == 0 ||
+        strcmp(clean_folder, "..") == 0 || strchr(clean_folder, '/') || strchr(clean_folder, '\\')) {
+        snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                 "Invalid repository folder name.");
+        return false;
+    }
+    if (!clean_full[0] || clean_full[0] == '-' || (clean_url[0] && clean_url[0] == '-')) {
+        snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                 "Invalid GitHub repository identifier.");
+        return false;
+    }
+
+    char base[MCODE_PATH_MAX];
+    if (clean_parent[0] == '~' &&
+        (clean_parent[1] == '/' || clean_parent[1] == '\\' || clean_parent[1] == '\0')) {
+        const char *home = mcode_home_dir();
+        if (!home || !home[0]) {
+            snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                     "Could not resolve home directory.");
+            return false;
+        }
+        snprintf(base, sizeof base, "%s%s", home, clean_parent + 1);
+    } else {
+        snprintf(base, sizeof base, "%s", clean_parent);
+    }
+    size_t blen = strlen(base);
+    while (blen > 1 && (base[blen - 1] == '/' || base[blen - 1] == '\\')) base[--blen] = '\0';
+
+    char dest[MCODE_PATH_MAX];
+    int n = snprintf(dest, sizeof dest, "%s/%s", base, clean_folder);
+    if (n <= 0 || (size_t)n >= sizeof dest) {
+        snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                 "Destination path is too long.");
+        return false;
+    }
+
+    struct stat st;
+    if (stat(dest, &st) == 0) {
+        /* If the destination already contains a clone of this exact GitHub repo, open it directly. */
+        bool is_repo = false;
+        char branch[MCODE_BRANCH_MAX] = "";
+        char remote[512] = "";
+        char existing_slug[192] = "";
+        char target_slug[192] = "";
+        for (size_t i = 0; clean_full[i] && i + 1 < sizeof target_slug; ++i) {
+            target_slug[i] = (char)tolower((unsigned char)clean_full[i]);
+            target_slug[i + 1] = '\0';
+        }
+        if (mcode_git_inspect_repo(dest, &is_repo, branch, sizeof branch, remote, sizeof remote) &&
+            is_repo &&
+            mcode_github_extract_owner_repo(remote, existing_slug, sizeof existing_slug) &&
+            strcmp(existing_slug, target_slug) == 0) {
+            mcode_ui_add_project_and_open(app, ui, dest, NULL);
+            app->project_dialog_open = false;
+            return true;
+        }
+        snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                 "Folder already exists: %s (choose another location or use Open Folder).",
+                 clean_folder);
+        return false;
+    }
+
+    mcode_mutex_lock(&app->clone_mu);
+    snprintf(app->clone_dest, sizeof app->clone_dest, "%s", dest);
+    snprintf(app->clone_status, sizeof app->clone_status, "Cloning %s...", clean_full);
+    app->clone_last_error[0] = '\0';
+    app->clone_finished = false;
+    app->clone_killed = false;
+    app->clone_exit_code = 0;
+    mcode_mutex_unlock(&app->clone_mu);
+    snprintf(app->gh_cloning_repo, sizeof app->gh_cloning_repo, "%s", clean_full);
+
+    char gh_bin[512] = "";
+    const char *env[] = { "GH_NO_UPDATE_NOTIFIER=1", NULL };
+    if (mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
+        const char *argv[] = {
+            gh_bin, "repo", "clone", clean_full, dest, "--", "--progress", NULL
+        };
+        app->clone_proc = mcode_proc_spawn(&(mcode_proc_desc){
+            .argv = argv,
+            .cwd = NULL,
+            .env = env,
+            .merge_stderr = true,
+            .on_bytes = on_clone_bytes,
+            .on_exit = on_clone_exit,
+            .user = app,
+        });
+    } else if (clean_url[0]) {
+        const char *argv[] = { "git", "clone", "--progress", "--", clean_url, dest, NULL };
+        app->clone_proc = mcode_proc_spawn(&(mcode_proc_desc){
+            .argv = argv,
+            .cwd = NULL,
+            .merge_stderr = true,
+            .on_bytes = on_clone_bytes,
+            .on_exit = on_clone_exit,
+            .user = app,
+        });
+    }
+    if (!app->clone_proc) {
+        app->gh_cloning_repo[0] = '\0';
+        snprintf(app->project_dialog_err, sizeof app->project_dialog_err,
+                 "Could not start cloning %s.", clean_full);
+        return false;
+    }
+    return true;
 }
 
 static bool model_supports_effort(const mcode_model_catalog *cat, app_agent_kind agent,
@@ -2697,6 +3135,9 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     app->last_focus_refresh_at = mcode_now_mono();
     app->last_fs_refresh_at = app->last_focus_refresh_at;
     mcode_mutex_init(&app->clone_mu);
+    mcode_mutex_init(&app->gh_mu);
+    mcode_str_init(&app->gh_stdout);
+    mcode_str_init(&app->gh_stderr);
     mcode_mutex_init(&app->fs_watch_mu);
 
     char dir[MCODE_PATH_MAX] = "";
@@ -2766,6 +3207,9 @@ void mcode_app_shutdown(mcode_app *app) {
     if (app->clone_proc) {
         mcode_proc_stop(app->clone_proc);
     }
+    if (app->gh_proc) {
+        mcode_proc_stop(app->gh_proc);
+    }
     if (app->git_op) {
         mcode_git_op_stop(app->git_op);
     }
@@ -2817,6 +3261,12 @@ void mcode_app_shutdown(mcode_app *app) {
         mcode_proc_destroy_timeout(app->clone_proc, rem > 0 ? rem : 0);
         app->clone_proc = NULL;
     }
+    if (app->gh_proc) {
+        int elapsed = (int)((mcode_now_mono() - shutdown_start) * 1000.0);
+        int rem = SHUTDOWN_GRACE_MS - elapsed;
+        mcode_proc_destroy_timeout(app->gh_proc, rem > 0 ? rem : 0);
+        app->gh_proc = NULL;
+    }
     if (app->git_op) {
         int elapsed = (int)((mcode_now_mono() - shutdown_start) * 1000.0);
         int rem = SHUTDOWN_GRACE_MS - elapsed;
@@ -2848,6 +3298,13 @@ void mcode_app_shutdown(mcode_app *app) {
     app->git_files = NULL;
     app->git_file_count = 0;
     mcode_mutex_destroy(&app->clone_mu);
+    free(app->gh_repos);
+    app->gh_repos = NULL;
+    app->gh_repo_count = 0;
+    app->gh_repo_cap = 0;
+    mcode_str_free(&app->gh_stdout);
+    mcode_str_free(&app->gh_stderr);
+    mcode_mutex_destroy(&app->gh_mu);
     mcode_mutex_destroy(&app->fs_watch_mu);
 }
 
@@ -3203,6 +3660,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
         if (cfin) {
             mcode_proc_destroy(app->clone_proc);
             app->clone_proc = NULL;
+            app->gh_cloning_repo[0] = '\0';
             clone_active = false;
             any_finished = true;
             if (!ckilled && ccode == 0) {
@@ -3212,6 +3670,152 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
             } else if (!ckilled) {
                 snprintf(app->project_dialog_err, sizeof app->project_dialog_err, "%s",
                          cerr[0] ? cerr : "git clone failed.");
+            }
+        }
+    }
+
+    /* Poll async GitHub CLI operation (auth check, repo list, login, logout) */
+    bool gh_active = (app->gh_proc != NULL);
+    if (gh_active) {
+        mcode_mutex_lock(&app->gh_mu);
+        bool gfin = app->gh_finished;
+        bool gkilled = app->gh_killed;
+        int gcode = app->gh_exit_code;
+        mcode_github_op_kind gop = app->gh_op;
+        app->gh_finished = false;
+        mcode_mutex_unlock(&app->gh_mu);
+
+        if (gfin) {
+            mcode_proc_destroy(app->gh_proc);
+            app->gh_proc = NULL;
+            mcode_mutex_lock(&app->gh_mu);
+            app->gh_op = MCODE_GH_OP_NONE;
+            mcode_mutex_unlock(&app->gh_mu);
+            gh_active = false;
+            any_finished = true;
+
+            const char *out_s = mcode_str_cstr(&app->gh_stdout);
+            size_t out_len = app->gh_stdout.len;
+            const char *err_s = mcode_str_cstr(&app->gh_stderr);
+
+            if (gop == MCODE_GH_OP_CHECK_USER) {
+                if (!gkilled && gcode == 0 &&
+                    mcode_github_parse_user_json(out_s, out_len,
+                                                 app->gh_username, sizeof app->gh_username)) {
+                    char gh_bin[512] = "";
+                    if (mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
+                        const char *argv[] = {
+                            gh_bin, "api",
+                            "user/repos?sort=pushed&direction=desc&per_page=100"
+                            "&affiliation=owner,collaborator,organization_member",
+                            NULL
+                        };
+                        const char *env[] = {
+                            "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1", NULL
+                        };
+                        if (gh_spawn_op(app, MCODE_GH_OP_FETCH_REPOS, argv, env)) {
+                            gh_active = true;
+                        } else {
+                            app->gh_state = MCODE_GH_ERROR;
+                            snprintf(app->gh_err, sizeof app->gh_err,
+                                     "Could not fetch GitHub repositories.");
+                        }
+                    } else {
+                        app->gh_state = MCODE_GH_NO_CLI;
+                    }
+                } else if (!gkilled) {
+                    bool not_logged = (gcode == 4) ||
+                                      mcode_ui_contains_icase(err_s, "gh auth login") ||
+                                      mcode_ui_contains_icase(err_s, "not logged") ||
+                                      mcode_ui_contains_icase(err_s, "bad credentials") ||
+                                      mcode_ui_contains_icase(err_s, "401");
+                    if (not_logged) {
+                        app->gh_state = MCODE_GH_LOGGED_OUT;
+                        app->gh_username[0] = '\0';
+                        app->gh_repo_count = 0;
+                        app->gh_err[0] = '\0';
+                    } else {
+                        app->gh_state = MCODE_GH_ERROR;
+                        gh_extract_error_line(err_s, app->gh_err, sizeof app->gh_err);
+                        if (!app->gh_err[0]) {
+                            snprintf(app->gh_err, sizeof app->gh_err,
+                                     "Could not connect to GitHub.");
+                        }
+                    }
+                }
+            } else if (gop == MCODE_GH_OP_FETCH_REPOS) {
+                if (!gkilled && gcode == 0) {
+                    if (!app->gh_repos) {
+                        app->gh_repos = calloc(MCODE_MAX_GITHUB_REPOS, sizeof *app->gh_repos);
+                        app->gh_repo_cap = app->gh_repos ? MCODE_MAX_GITHUB_REPOS : 0;
+                    }
+                    app->gh_repo_count = app->gh_repos
+                        ? mcode_github_parse_repos_json(out_s, out_len,
+                                                        app->gh_repos, app->gh_repo_cap)
+                        : 0;
+                    app->gh_state = MCODE_GH_READY;
+                    app->gh_err[0] = '\0';
+                    if (app->project_dialog_open &&
+                        app->project_dialog_mode == MCODE_PROJ_DIALOG_GITHUB) {
+                        app->project_dialog_want_focus = true;
+                    }
+                } else if (!gkilled) {
+                    app->gh_state = MCODE_GH_ERROR;
+                    gh_extract_error_line(err_s, app->gh_err, sizeof app->gh_err);
+                    if (!app->gh_err[0]) {
+                        snprintf(app->gh_err, sizeof app->gh_err,
+                                 "Could not load GitHub repositories.");
+                    }
+                }
+            } else if (gop == MCODE_GH_OP_LOGIN) {
+                mcode_mutex_lock(&app->gh_mu);
+                app->gh_login_code[0] = '\0';
+                app->gh_login_url[0] = '\0';
+                mcode_mutex_unlock(&app->gh_mu);
+                if (!gkilled && gcode == 0) {
+                    if (ui) app_chrome_notify(app->chrome, ui, "Signed in to GitHub.", CUI_TONE_SUCCESS);
+                    mcode_ui_github_refresh(app);
+                    gh_active = (app->gh_proc != NULL);
+                } else if (!gkilled) {
+                    app->gh_state = MCODE_GH_LOGGED_OUT;
+                    char emsg[256] = "";
+                    gh_extract_error_line(err_s, emsg, sizeof emsg);
+                    if (!emsg[0]) gh_extract_error_line(out_s, emsg, sizeof emsg);
+                    snprintf(app->project_dialog_err, sizeof app->project_dialog_err, "%s",
+                             emsg[0] ? emsg : "GitHub sign-in did not complete.");
+                } else {
+                    app->gh_state = MCODE_GH_LOGGED_OUT;
+                }
+            } else if (gop == MCODE_GH_OP_LOGOUT) {
+                app->gh_username[0] = '\0';
+                app->gh_repo_count = 0;
+                app->gh_filter[0] = '\0';
+                app->gh_state = MCODE_GH_LOGGED_OUT;
+                if (!gkilled && gcode == 0) {
+                    if (ui) app_chrome_notify(app->chrome, ui, "Signed out of GitHub.", CUI_TONE_INFO);
+                } else if (!gkilled) {
+                    char emsg[256] = "";
+                    gh_extract_error_line(err_s, emsg, sizeof emsg);
+                    if (emsg[0]) {
+                        snprintf(app->project_dialog_err, sizeof app->project_dialog_err, "%s", emsg);
+                    }
+                }
+            } else if (gop == MCODE_GH_OP_INSTALL_CLI) {
+                if (!gkilled && gcode == 0) {
+                    if (ui) app_chrome_notify(app->chrome, ui, "GitHub CLI installed.", CUI_TONE_SUCCESS);
+                    mcode_ui_github_refresh(app);
+                    gh_active = (app->gh_proc != NULL);
+                } else if (!gkilled) {
+                    mcode_github_detect_install_plan(&app->gh_install_plan);
+                    app->gh_state = MCODE_GH_NO_CLI;
+                    char emsg[256] = "";
+                    gh_extract_error_line(err_s, emsg, sizeof emsg);
+                    if (!emsg[0]) gh_extract_error_line(out_s, emsg, sizeof emsg);
+                    snprintf(app->project_dialog_err, sizeof app->project_dialog_err, "%s",
+                             emsg[0] ? emsg : "GitHub CLI installation failed.");
+                } else {
+                    app->gh_state = MCODE_GH_NO_CLI;
+                }
             }
         }
     }
@@ -3326,7 +3930,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
 
     if (term_dirty || images_updated) {
         cui_request_redraw(ui);
-    } else if (running > 0 || clone_active || commit_gen_running || git_op_running ||
+    } else if (running > 0 || clone_active || gh_active || commit_gen_running || git_op_running ||
                term_visible_running || images_loading) {
         cui_request_wakeup(ui, 0.033f);
     } else if (title_running > 0 || app->models.loading_agy || app->models.loading_claude ||

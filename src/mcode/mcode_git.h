@@ -220,4 +220,45 @@ bool mcode_git_build_pr_url(const char *remote_url, const char *base_branch,
                             const char *head_branch, const char *title,
                             char *url_out, size_t url_cap);
 
+typedef struct {
+    char name[MCODE_NAME_MAX];
+    char full_name[192];
+    char description[256];
+    char clone_url[384];
+    char ssh_url[384];
+    char language[48];
+    char pushed_at[32];
+    int stars;
+    bool is_private;
+    bool is_fork;
+    bool is_archived;
+} mcode_github_repo;
+
+/* Parse `gh api user` JSON and extract the GitHub username ("login"). */
+bool mcode_github_parse_user_json(const char *json, size_t len,
+                                  char *login_out, size_t login_cap);
+
+/* Parse `gh api user/repos` JSON array into up to `max_count` entries. Returns count parsed. */
+int mcode_github_parse_repos_json(const char *json, size_t len,
+                                  mcode_github_repo *out, int max_count);
+
+/* Extract one-time device code (XXXX-XXXX) and login/device URL from `gh auth login --web` output.
+ * Writes to code_out / url_out only when found; returns true if either was found. */
+bool mcode_github_parse_device_login(const char *text,
+                                     char *code_out, size_t code_cap,
+                                     char *url_out, size_t url_cap);
+
+/* Extract canonical lowercase "owner/repo" from a GitHub HTTPS or SSH remote URL. */
+bool mcode_github_extract_owner_repo(const char *remote_url, char *out, size_t cap);
+
+typedef struct {
+    char cmd_display[128];
+    char exe_path[512];
+    bool can_run_direct;
+    bool needs_terminal;
+} mcode_github_install_plan;
+
+/* Detect the platform-appropriate command to install GitHub CLI (`gh`). */
+void mcode_github_detect_install_plan(mcode_github_install_plan *out);
+
 #endif

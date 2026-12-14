@@ -3903,6 +3903,86 @@ static void test_audit_bugfix_regressions(void) {
 #endif
 }
 
+static void test_github_helpers(void) {
+    char login[64] = "";
+    const char *user_json = "{\"login\":\"OctoCat\",\"id\":1,\"name\":null}";
+    CHECK(mcode_github_parse_user_json(user_json, strlen(user_json), login, sizeof login));
+    CHECK_STR(login, "OctoCat");
+    CHECK(!mcode_github_parse_user_json("{\"login\":null}", 14, login, sizeof login));
+    CHECK(!mcode_github_parse_user_json("not json", 8, login, sizeof login));
+
+    const char *repos_json =
+        "["
+        "{\"name\":\"mcode\",\"full_name\":\"mzgs/mcode\","
+        " \"description\":\"Line 1\\n\\tLine 2  \","
+        " \"clone_url\":\"https://github.com/mzgs/mcode.git\","
+        " \"ssh_url\":\"git@github.com:mzgs/mcode.git\","
+        " \"language\":\"C\",\"pushed_at\":\"2026-12-14T07:53:23Z\","
+        " \"stargazers_count\":42,\"private\":false,\"fork\":false,\"archived\":false},"
+        "{\"name\":\"secret-app\",\"full_name\":\"acme/secret-app\","
+        " \"description\":null,\"language\":null,"
+        " \"clone_url\":\"https://github.com/acme/secret-app.git\","
+        " \"private\":true,\"fork\":true,\"archived\":true},"
+        "{\"name\":\"\",\"full_name\":\"bad/empty\"}"
+        "]";
+    mcode_github_repo repos[4];
+    int n = mcode_github_parse_repos_json(repos_json, strlen(repos_json), repos, 4);
+    CHECK(n == 2);
+    CHECK_STR(repos[0].name, "mcode");
+    CHECK_STR(repos[0].full_name, "mzgs/mcode");
+    CHECK_STR(repos[0].description, "Line 1 Line 2");
+    CHECK_STR(repos[0].language, "C");
+    CHECK(repos[0].stars == 42 && !repos[0].is_private && !repos[0].is_archived);
+    CHECK_STR(repos[1].name, "secret-app");
+    CHECK_STR(repos[1].full_name, "acme/secret-app");
+    CHECK_STR(repos[1].description, "");
+    CHECK_STR(repos[1].language, "");
+    CHECK(repos[1].is_private && repos[1].is_fork && repos[1].is_archived);
+    CHECK(mcode_github_parse_repos_json(repos_json, strlen(repos_json), repos, 1) == 1);
+
+    char code[32] = "";
+    char url[256] = "";
+    const char *new_fmt =
+        "! One-time code (24BA-038F) copied to clipboard\n"
+        "Open this URL to continue in your web browser: https://github.com/login/device\n";
+    CHECK(mcode_github_parse_device_login(new_fmt, code, sizeof code, url, sizeof url));
+    CHECK_STR(code, "24BA-038F");
+    CHECK_STR(url, "https://github.com/login/device");
+
+    code[0] = '\0';
+    url[0] = '\0';
+    const char *old_fmt =
+        "! First copy your one-time code: A1B2-C3D4\n"
+        "Press Enter to open https://github.com/login/device in your browser...\n";
+    CHECK(mcode_github_parse_device_login(old_fmt, code, sizeof code, url, sizeof url));
+    CHECK_STR(code, "A1B2-C3D4");
+    CHECK_STR(url, "https://github.com/login/device");
+
+    code[0] = '\0';
+    url[0] = '\0';
+    CHECK(!mcode_github_parse_device_login("Version 2026-1214 ready\n",
+                                           code, sizeof code, url, sizeof url));
+    CHECK(code[0] == '\0' && url[0] == '\0');
+
+    char slug[192] = "";
+    CHECK(mcode_github_extract_owner_repo("https://github.com/Mzgs/Mcode.git", slug, sizeof slug));
+    CHECK_STR(slug, "mzgs/mcode");
+    CHECK(mcode_github_extract_owner_repo("https://github.com/Mzgs/Mcode/", slug, sizeof slug));
+    CHECK_STR(slug, "mzgs/mcode");
+    CHECK(mcode_github_extract_owner_repo("git@github.com:Acme/Secret-App.git", slug, sizeof slug));
+    CHECK_STR(slug, "acme/secret-app");
+    CHECK(mcode_github_extract_owner_repo("ssh://git@github.com/Acme/Secret-App.git", slug, sizeof slug));
+    CHECK_STR(slug, "acme/secret-app");
+    CHECK(!mcode_github_extract_owner_repo("https://gitlab.com/acme/repo.git", slug, sizeof slug));
+    CHECK(!mcode_github_extract_owner_repo("https://github.com/only-owner", slug, sizeof slug));
+    CHECK(!mcode_github_extract_owner_repo("https://github.com/a/b/extra", slug, sizeof slug));
+
+    mcode_github_install_plan plan;
+    mcode_github_detect_install_plan(&plan);
+    CHECK(plan.cmd_display[0] != '\0');
+    CHECK(strstr(plan.cmd_display, "gh") != NULL || strstr(plan.cmd_display, "GitHub.cli") != NULL);
+}
+
 int main(void) {
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
@@ -3921,6 +4001,7 @@ int main(void) {
     test_provider_commands();
     test_git_workflows();
     test_git_sync_op_messages();
+    test_github_helpers();
     test_default_projects_dir();
     test_proc_kill_and_capture();
     test_external_editor_and_detached_launch();

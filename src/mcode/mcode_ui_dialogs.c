@@ -53,28 +53,391 @@ static void try_create_project(mcode_app *app, cui_ctx *ui) {
     app->project_dialog_open = false;
 }
 
+static const mcode_project *find_project_by_github_slug(const mcode_app *app,
+                                                        const char *full_name) {
+    if (!app || !full_name || !full_name[0]) return NULL;
+    char target[192] = "";
+    for (size_t i = 0; full_name[i] && i + 1 < sizeof target; ++i) {
+        target[i] = (char)tolower((unsigned char)full_name[i]);
+        target[i + 1] = '\0';
+    }
+    for (int i = 0; i < app->store.project_count; ++i) {
+        const mcode_project *p = &app->store.projects[i];
+        char slug[192] = "";
+        if (p->remote_url[0] &&
+            mcode_github_extract_owner_repo(p->remote_url, slug, sizeof slug) &&
+            strcmp(slug, target) == 0) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static void draw_project_dialog_github(mcode_app *app, cui_ctx *ui, bool cloning) {
+    if (app->gh_state == MCODE_GH_IDLE || app->gh_state == MCODE_GH_LOADING) {
+        const char *label = app->gh_op == MCODE_GH_OP_LOGOUT      ? "Signing out of GitHub..."
+                          : app->gh_op == MCODE_GH_OP_FETCH_REPOS ? "Loading GitHub repositories..."
+                                                                  : "Checking GitHub account...";
+        cui_box(ui, .pad_y = 28, .width = CUI_FILL, .align = CUI_ALIGN_CENTER) {
+            cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_spinner(ui, 15);
+                cui_text(ui, label, .size = 13, .color = CUI_COLOR_TEXT_SECONDARY);
+            }
+        }
+        return;
+    }
+
+    if (app->gh_state == MCODE_GH_NO_CLI) {
+        if (!app->gh_install_plan.cmd_display[0]) {
+            mcode_github_detect_install_plan(&app->gh_install_plan);
+        }
+        const mcode_github_install_plan *plan = &app->gh_install_plan;
+
+        cui_card(ui, .width = CUI_FILL, .pad = 16, .gap = 10, .muted = true, .radius = 8) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 16, CUI_COLOR_WARNING);
+                cui_text(ui, "GitHub CLI (gh) not found", .font = CUI_FONT_MEDIUM, .size = 13.5f);
+            }
+            cui_text(ui, "Install the GitHub CLI to sign in and browse your GitHub repositories directly in Mcode.",
+                     .size = 12.5f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
+            if (plan->cmd_display[0]) {
+                cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    cui_box(ui, .width = CUI_FILL, .pad_x = 10, .pad_y = 6,
+                            .bg = CUI_COLOR_SURFACE,
+                            .border = 1, .border_color = CUI_COLOR_BORDER,
+                            .radius = 6) {
+                        cui_text(ui, plan->cmd_display, .font = CUI_FONT_MONO, .size = 12,
+                                 .width = CUI_FILL, .nowrap = true);
+                    }
+                    bool copied = app->gh_install_copied_at > 0.0 &&
+                                  (mcode_now_mono() - app->gh_install_copied_at) < 2.0;
+                    if (cui_button(ui, copied ? "Copied##gh-copy-install" : "Copy##gh-copy-install",
+                                   .size = CUI_SIZE_SM, .variant = CUI_BUTTON_OUTLINE,
+                                   .icon = copied ? CUI_ICON_CHECK : CUI_ICON_COPY)) {
+                        cui_clipboard_set(ui, plan->cmd_display);
+                        app->gh_install_copied_at = mcode_now_mono();
+                    }
+                }
+            }
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                if (plan->can_run_direct) {
+                    if (cui_button(ui, "Install gh", .variant = CUI_BUTTON_PRIMARY,
+                                   .icon = CUI_ICON_DOWNLOAD)) {
+                        mcode_ui_github_start_install(app, ui);
+                    }
+                } else if (plan->needs_terminal) {
+                    if (cui_button(ui, "Install in Terminal", .variant = CUI_BUTTON_PRIMARY,
+                                   .icon = CUI_ICON_SQUARE_TERMINAL)) {
+                        mcode_ui_github_start_install(app, ui);
+                    }
+                } else {
+                    if (cui_button(ui, "Install GitHub CLI", .variant = CUI_BUTTON_PRIMARY,
+                                   .icon = CUI_ICON_EXTERNAL_LINK)) {
+                        cui_app_open_url("https://cli.github.com");
+                    }
+                }
+                if (cui_button(ui, "Check Again", .variant = CUI_BUTTON_OUTLINE,
+                               .icon = CUI_ICON_REFRESH_CW)) {
+                    mcode_ui_github_refresh(app);
+                }
+                if (plan->can_run_direct || plan->needs_terminal) {
+                    cui_spacer(ui);
+                    if (cui_button(ui, "cli.github.com", .variant = CUI_BUTTON_GHOST,
+                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_EXTERNAL_LINK)) {
+                        cui_app_open_url("https://cli.github.com");
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (app->gh_state == MCODE_GH_INSTALLING_CLI) {
+        char status[256] = "";
+        mcode_mutex_lock(&app->gh_mu);
+        snprintf(status, sizeof status, "%s",
+                 app->gh_install_status[0] ? app->gh_install_status : "Installing GitHub CLI...");
+        mcode_mutex_unlock(&app->gh_mu);
+
+        cui_card(ui, .width = CUI_FILL, .pad = 16, .gap = 10, .muted = true, .radius = 8) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_spinner(ui, 15);
+                cui_text(ui, "Installing GitHub CLI...", .font = CUI_FONT_MEDIUM, .size = 13.5f);
+            }
+            cui_text(ui, status, .font = CUI_FONT_MONO, .size = 12,
+                     .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL, .nowrap = true);
+        }
+        return;
+    }
+
+    if (app->gh_state == MCODE_GH_LOGGED_OUT) {
+        cui_card(ui, .width = CUI_FILL, .pad = 16, .gap = 10, .muted = true, .radius = 8) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_icon(ui, CUI_ICON_GIT_BRANCH, 16, CUI_COLOR_ACCENT);
+                cui_text(ui, "Sign in to GitHub", .font = CUI_FONT_MEDIUM, .size = 14);
+            }
+            cui_text(ui, "Connect your GitHub account in the browser to list and clone your repositories, including private repos.",
+                     .size = 12.5f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
+            if (cui_button(ui, "Sign in with GitHub", .variant = CUI_BUTTON_PRIMARY,
+                           .icon = CUI_ICON_LOG_IN, .full_width = true)) {
+                mcode_ui_github_start_login(app);
+            }
+        }
+        return;
+    }
+
+    if (app->gh_state == MCODE_GH_LOGGING_IN) {
+        char login_code[32] = "";
+        char login_url[256] = "";
+        mcode_mutex_lock(&app->gh_mu);
+        snprintf(login_code, sizeof login_code, "%s", app->gh_login_code);
+        snprintf(login_url, sizeof login_url, "%s", app->gh_login_url);
+        mcode_mutex_unlock(&app->gh_mu);
+
+        cui_card(ui, .width = CUI_FILL, .pad = 16, .gap = 10, .muted = true, .radius = 8) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_spinner(ui, 15);
+                cui_text(ui, "Waiting for GitHub authorization...",
+                         .font = CUI_FONT_MEDIUM, .size = 13.5f);
+            }
+            if (login_code[0]) {
+                cui_text(ui, "Enter this one-time code in your browser to finish signing in:",
+                         .size = 12.5f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_box(ui, .pad_x = 12, .pad_y = 6,
+                            .bg = CUI_COLOR_SURFACE,
+                            .border = 1, .border_color = CUI_COLOR_BORDER,
+                            .radius = 6) {
+                        cui_text(ui, login_code, .font = CUI_FONT_MONO, .size = 16);
+                    }
+                    bool recently_copied = app->gh_login_copied_at > 0.0 &&
+                                           (mcode_now_mono() - app->gh_login_copied_at) < 2.0;
+                    if (cui_button(ui, recently_copied ? "Copied##gh-copy-code" : "Copy Code##gh-copy-code",
+                                   .variant = CUI_BUTTON_OUTLINE,
+                                   .icon = recently_copied ? CUI_ICON_CHECK : CUI_ICON_COPY,
+                                   .size = CUI_SIZE_SM)) {
+                        cui_clipboard_set(ui, login_code);
+                        app->gh_login_copied_at = mcode_now_mono();
+                    }
+                    if (cui_button(ui, "Open Browser", .variant = CUI_BUTTON_PRIMARY,
+                                   .icon = CUI_ICON_EXTERNAL_LINK, .size = CUI_SIZE_SM)) {
+                        cui_app_open_url(login_url[0] ? login_url : "https://github.com/login/device");
+                    }
+                }
+            } else {
+                cui_text(ui, "Requesting one-time device code from GitHub...",
+                         .size = 12.5f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
+            }
+        }
+        return;
+    }
+
+    if (app->gh_state == MCODE_GH_ERROR) {
+        cui_alert(ui, app->gh_err[0] ? app->gh_err : "Could not load GitHub repositories.",
+                  .tone = CUI_TONE_DANGER);
+        cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+            if (cui_button(ui, "Retry", .variant = CUI_BUTTON_PRIMARY,
+                           .icon = CUI_ICON_REFRESH_CW)) {
+                mcode_ui_github_refresh(app);
+            }
+            if (app->gh_username[0]) {
+                if (cui_button(ui, "Sign Out", .variant = CUI_BUTTON_OUTLINE,
+                               .icon = CUI_ICON_LOG_OUT)) {
+                    mcode_ui_github_logout(app);
+                }
+            }
+        }
+        return;
+    }
+
+    /* MCODE_GH_READY */
+    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+        cui_icon(ui, CUI_ICON_CIRCLE_USER, 15, CUI_COLOR_TEXT_SECONDARY);
+        char acct[128];
+        snprintf(acct, sizeof acct, "@%s", app->gh_username[0] ? app->gh_username : "github");
+        cui_text(ui, acct, .font = CUI_FONT_MEDIUM, .size = 13);
+        if (app->gh_repo_count > 0) {
+            char cnt[16];
+            snprintf(cnt, sizeof cnt, "%d", app->gh_repo_count);
+            cui_badge(ui, cnt, .size = CUI_SIZE_SM);
+        }
+        cui_spacer(ui);
+        if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
+                            .variant = CUI_BUTTON_GHOST, .disabled = cloning,
+                            .tooltip = "Refresh GitHub repositories")) {
+            mcode_ui_github_refresh(app);
+        }
+        if (cui_button(ui, "Sign out", .size = CUI_SIZE_SM, .variant = CUI_BUTTON_GHOST,
+                       .icon = CUI_ICON_LOG_OUT, .disabled = cloning,
+                       .tooltip = "Sign out of GitHub")) {
+            mcode_ui_github_logout(app);
+        }
+    }
+
+    cui_search(ui, "gh-repo-filter", app->gh_filter, sizeof app->gh_filter,
+               .placeholder = "Search GitHub repositories...",
+               .size = CUI_SIZE_SM, .width = CUI_FILL, .disabled = cloning);
+    dlg_focus_last(ui, &app->project_dialog_want_focus);
+
+    if (app->gh_repo_count == 0) {
+        cui_box(ui, .pad_y = 18, .width = CUI_FILL) {
+            cui_muted(ui, "No repositories found on this GitHub account.");
+        }
+    } else {
+        float list_h = app->gh_repo_count <= 4 ? (float)app->gh_repo_count * 52.0f + 8.0f : 224.0f;
+        cui_scroll(ui, .id = "gh-repo-list", .width = CUI_FILL,
+                   .height = CUI_PX(list_h), .gap = 4) {
+            int shown = 0;
+            for (int i = 0; i < app->gh_repo_count; ++i) {
+                const mcode_github_repo *r = &app->gh_repos[i];
+                if (app->gh_filter[0] &&
+                    !mcode_ui_contains_icase(r->full_name, app->gh_filter) &&
+                    !mcode_ui_contains_icase(r->description, app->gh_filter) &&
+                    !mcode_ui_contains_icase(r->language, app->gh_filter)) {
+                    continue;
+                }
+                ++shown;
+                const mcode_project *existing = find_project_by_github_slug(app, r->full_name);
+                bool cloning_this = cloning && strcmp(app->gh_cloning_repo, r->full_name) == 0;
+
+                cui_push_id_int(ui, i);
+                bool clicked = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "ghrepo",
+                    .dir = CUI_ROW,
+                    .align = CUI_ALIGN_CENTER,
+                    .width = CUI_FILL,
+                    .pad_x = 10,
+                    .pad_y = 7,
+                    .gap = 8,
+                    .hoverable = !cloning,
+                    .muted = true,
+                    .radius = 7,
+                });
+                cui_icon(ui, r->is_private ? CUI_ICON_LOCK : CUI_ICON_GIT_BRANCH, 14,
+                         CUI_COLOR_TEXT_SECONDARY);
+                cui_column(ui, .width = CUI_FILL, .gap = 2) {
+                    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                        cui_text(ui, r->full_name, .font = CUI_FONT_MEDIUM, .size = 13,
+                                 .nowrap = true);
+                        if (r->is_private) {
+                            cui_badge(ui, "Private", .size = CUI_SIZE_SM);
+                        }
+                        if (r->is_archived) {
+                            cui_badge(ui, "Archived", .size = CUI_SIZE_SM);
+                        }
+                        if (r->language[0]) {
+                            cui_text(ui, r->language, .size = 11,
+                                     .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                        }
+                    }
+                    if (r->description[0]) {
+                        cui_text(ui, r->description, .size = 11.5f,
+                                 .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL,
+                                 .nowrap = true);
+                    }
+                }
+                if (existing) {
+                    cui_badge(ui, "Open", .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+                } else if (cloning_this) {
+                    cui_spinner(ui, 13);
+                } else {
+                    cui_icon(ui, CUI_ICON_DOWNLOAD, 14, CUI_COLOR_ACCENT);
+                }
+                cui_card_end(ui);
+                cui_pop_id(ui);
+
+                if (clicked && !cloning) {
+                    if (existing) {
+                        char ppath[MCODE_PATH_MAX];
+                        char pname[MCODE_NAME_MAX];
+                        snprintf(ppath, sizeof ppath, "%s", existing->path);
+                        snprintf(pname, sizeof pname, "%s", existing->name);
+                        mcode_ui_add_project_and_open(app, ui, ppath, pname);
+                        app->project_dialog_open = false;
+                    } else {
+                        mcode_ui_start_github_clone(app, ui, r, app->new_proj_parent);
+                    }
+                    break;
+                }
+            }
+            if (shown == 0) {
+                cui_box(ui, .pad = 8) {
+                    cui_muted(ui, "No repositories match your search.");
+                }
+            }
+        }
+    }
+
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_END) {
+        int lf = cui_input(ui, "gh-clone-parent", app->new_proj_parent,
+                           sizeof app->new_proj_parent,
+                           .label = "Clone into",
+                           .placeholder = "~/.mcode/projects",
+                           .size = CUI_SIZE_SM,
+                           .disabled = cloning,
+                           .width = CUI_FILL);
+        if (lf & CUI_CHANGED) app->project_dialog_err[0] = '\0';
+        if (cui_button(ui, "Browse...", .variant = CUI_BUTTON_OUTLINE, .size = CUI_SIZE_SM,
+                       .icon = CUI_ICON_FOLDER_OPEN, .disabled = cloning)) {
+            char dir[MCODE_PATH_MAX] = "";
+            if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+                    .kind = CUI_FILE_FOLDER,
+                    .title = "Choose Parent Folder",
+                }, dir, sizeof dir)) {
+                snprintf(app->new_proj_parent, sizeof app->new_proj_parent, "%s", dir);
+                app->project_dialog_err[0] = '\0';
+            }
+        }
+    }
+
+    if (cloning) {
+        char status[256] = "";
+        mcode_mutex_lock(&app->clone_mu);
+        snprintf(status, sizeof status, "%s",
+                 app->clone_status[0] ? app->clone_status : "Cloning repository...");
+        mcode_mutex_unlock(&app->clone_mu);
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+            cui_spinner(ui, 14);
+            cui_text(ui, status, .font = CUI_FONT_MONO, .size = 12,
+                     .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL, .nowrap = true);
+        }
+    }
+}
+
 static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
     bool was_open = app->project_dialog_open;
     bool cloning = (app->clone_proc != NULL);
 
     cui_dialog(ui, "Add Project", &app->project_dialog_open,
-               .description = "Open an existing folder, create a new project, or clone from Git.",
-               .width = 520) {
+               .description = "Open a local folder, create a new project, clone a URL, or browse GitHub.",
+               .width = 560) {
         dlg_handle_escape(ui, &app->project_dialog_open);
-        static const char *const mode_labels[3] = {
-            "Open Folder", "New Project", "Clone URL"
+        static const char *const mode_labels[4] = {
+            "Open Folder", "New Project", "Clone URL", "GitHub"
         };
-        static const char *const mode_icons[3] = {
-            CUI_ICON_FOLDER_OPEN, CUI_ICON_PLUS, CUI_ICON_DOWNLOAD
+        static const char *const mode_icons[4] = {
+            CUI_ICON_FOLDER_OPEN, CUI_ICON_PLUS, CUI_ICON_DOWNLOAD, CUI_ICON_GIT_BRANCH
         };
         int seg_mode = app->project_dialog_mode;
-        if (cui_segmented(ui, "proj-dialog-mode", mode_labels, 3, &seg_mode,
+        if (cui_segmented(ui, "proj-dialog-mode", mode_labels, 4, &seg_mode,
                           .icons = mode_icons, .full_width = true)) {
             if (!cloning && seg_mode != app->project_dialog_mode) {
+                if (app->gh_state == MCODE_GH_LOGGING_IN) {
+                    mcode_ui_github_cancel_login(app);
+                } else if (app->gh_state == MCODE_GH_INSTALLING_CLI) {
+                    mcode_ui_github_cancel_install(app);
+                }
                 app->project_dialog_mode = seg_mode;
                 app->project_dialog_err[0] = '\0';
                 if (app->project_dialog_mode == MCODE_PROJ_DIALOG_OPEN) {
                     mcode_ui_refresh_discovered_repos(app);
+                } else if (app->project_dialog_mode == MCODE_PROJ_DIALOG_GITHUB) {
+                    mcode_ui_set_project_dialog_parent(app, MCODE_PROJ_DIALOG_GITHUB);
+                    if (app->gh_state == MCODE_GH_IDLE &&
+                        !(app->chrome && app->chrome->env_screenshot_mode)) {
+                        mcode_ui_github_refresh(app);
+                    }
+                    app->project_dialog_want_focus = (app->gh_state == MCODE_GH_READY);
                 } else {
                     mcode_ui_set_project_dialog_parent(
                         app, (mcode_project_dialog_mode)app->project_dialog_mode);
@@ -227,7 +590,7 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
             if ((nf & CUI_SUBMITTED) && app->new_proj_name[0] && app->new_proj_parent[0]) {
                 try_create_project(app, ui);
             }
-        } else {
+        } else if (app->project_dialog_mode == MCODE_PROJ_DIALOG_CLONE) {
             int uf = cui_input(ui, "clone-url", app->clone_url, sizeof app->clone_url,
                                .label = "Git repository URL",
                                .placeholder = "https://github.com/owner/repo.git",
@@ -298,6 +661,8 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
                 mcode_ui_start_clone(app, ui, app->clone_url, app->new_proj_parent,
                                      app->clone_folder);
             }
+        } else {
+            draw_project_dialog_github(app, ui, cloning);
         }
 
         if (app->project_dialog_err[0]) {
@@ -310,8 +675,20 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
                                .icon = CUI_ICON_SQUARE)) {
                     mcode_ui_cancel_clone(app);
                 }
+            } else if (app->project_dialog_mode == MCODE_PROJ_DIALOG_GITHUB &&
+                       app->gh_state == MCODE_GH_LOGGING_IN) {
+                if (cui_button(ui, "Cancel Sign-in", .variant = CUI_BUTTON_OUTLINE)) {
+                    mcode_ui_github_cancel_login(app);
+                }
+            } else if (app->project_dialog_mode == MCODE_PROJ_DIALOG_GITHUB &&
+                       app->gh_state == MCODE_GH_INSTALLING_CLI) {
+                if (cui_button(ui, "Cancel Install", .variant = CUI_BUTTON_OUTLINE)) {
+                    mcode_ui_github_cancel_install(app);
+                }
             } else {
-                if (cui_button(ui, app->project_dialog_mode == MCODE_PROJ_DIALOG_OPEN ? "Close" : "Cancel")) {
+                bool is_close = (app->project_dialog_mode == MCODE_PROJ_DIALOG_OPEN ||
+                                 app->project_dialog_mode == MCODE_PROJ_DIALOG_GITHUB);
+                if (cui_button(ui, is_close ? "Close" : "Cancel")) {
                     app->project_dialog_open = false;
                 }
             }
@@ -337,9 +714,11 @@ static void draw_project_dialog(mcode_app *app, cui_ctx *ui) {
         }
     }
 
-    /* If dialog was dismissed via Esc/backdrop while cloning, stop clone cleanly */
-    if (was_open && !app->project_dialog_open && app->clone_proc) {
-        mcode_ui_cancel_clone(app);
+    /* If dialog was dismissed via Esc/backdrop while cloning, signing in, or installing gh, stop cleanly */
+    if (was_open && !app->project_dialog_open) {
+        if (app->clone_proc) mcode_ui_cancel_clone(app);
+        if (app->gh_proc && app->gh_op == MCODE_GH_OP_LOGIN) mcode_ui_github_cancel_login(app);
+        if (app->gh_proc && app->gh_op == MCODE_GH_OP_INSTALL_CLI) mcode_ui_github_cancel_install(app);
     }
 }
 

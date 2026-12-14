@@ -3269,8 +3269,8 @@ int main(int argc, char **argv) {
         cui_pop_id(h.ui);
         CHECK(seg_r.w > 120.0f && seg_r.h > 16.0f);
         if (seg_r.w > 120.0f && seg_r.h > 16.0f) {
-            cui_rect new_seg = { seg_r.x + seg_r.w / 3.0f, seg_r.y, seg_r.w / 3.0f, seg_r.h };
-            cui_rect clone_seg = { seg_r.x + seg_r.w * 2.0f / 3.0f, seg_r.y, seg_r.w / 3.0f, seg_r.h };
+            cui_rect new_seg = { seg_r.x + seg_r.w / 4.0f, seg_r.y, seg_r.w / 4.0f, seg_r.h };
+            cui_rect clone_seg = { seg_r.x + seg_r.w * 2.0f / 4.0f, seg_r.y, seg_r.w / 4.0f, seg_r.h };
             click_rect_center(&h, new_seg);
             step_frames(&h, 2);
             CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
@@ -3289,16 +3289,205 @@ int main(int argc, char **argv) {
             cui_push_id_int(h.ui, (int)dlg_id);
             seg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "proj-dialog-mode"));
             cui_pop_id(h.ui);
-            clone_seg = (cui_rect){ seg_r.x + seg_r.w * 2.0f / 3.0f, seg_r.y, seg_r.w / 3.0f, seg_r.h };
+            clone_seg = (cui_rect){ seg_r.x + seg_r.w * 2.0f / 4.0f, seg_r.y, seg_r.w / 4.0f, seg_r.h };
             click_rect_center(&h, clone_seg);
             step_frames(&h, 2);
             CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CLONE);
             CHECK_STR(h.mcode.new_proj_parent, dev_dir);
 
+            /* GitHub tab: click 4th segment, exercise logged-out, device-login, and repo list states */
             cui_push_id_int(h.ui, (int)dlg_id);
             seg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "proj-dialog-mode"));
             cui_pop_id(h.ui);
-            new_seg = (cui_rect){ seg_r.x + seg_r.w / 3.0f, seg_r.y, seg_r.w / 3.0f, seg_r.h };
+            cui_rect gh_seg = { seg_r.x + seg_r.w * 3.0f / 4.0f, seg_r.y, seg_r.w / 4.0f, seg_r.h };
+            h.mcode.gh_state = MCODE_GH_LOGGED_OUT;
+            click_rect_center(&h, gh_seg);
+            step_frames(&h, 2);
+            CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_GITHUB);
+            CHECK_STR(h.mcode.new_proj_parent, dev_dir);
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            save_screenshot(&h, "100_github_tab_logged_out_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "101_github_tab_logged_out_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Missing gh CLI state: shows install command + Copy + Install gh button */
+            h.mcode.gh_state = MCODE_GH_NO_CLI;
+            memset(&h.mcode.gh_install_plan, 0, sizeof h.mcode.gh_install_plan);
+            snprintf(h.mcode.gh_install_plan.cmd_display,
+                     sizeof h.mcode.gh_install_plan.cmd_display, "brew install gh");
+            h.mcode.gh_install_plan.can_run_direct = true;
+            h.mcode.gh_install_copied_at = 0.0;
+            step_frames(&h, 2);
+            save_screenshot(&h, "106_github_tab_no_cli_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "107_github_tab_no_cli_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            cui_push_id_int(h.ui, (int)dlg_id);
+            cui_rect copy_inst_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Copy##gh-copy-install"));
+            cui_rect install_gh_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Install gh"));
+            cui_pop_id(h.ui);
+            CHECK(copy_inst_r.w > 40.0f && install_gh_r.w > 60.0f);
+            if (copy_inst_r.w > 40.0f) {
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, copy_inst_r);
+                step_frames(&h, 2);
+                CHECK_STR(s_fake_clip_set_buf, "brew install gh");
+            }
+
+            /* Installing gh CLI state: shows spinner + status + Cancel Install button */
+            h.mcode.gh_state = MCODE_GH_INSTALLING_CLI;
+            mcode_mutex_lock(&h.mcode.gh_mu);
+            snprintf(h.mcode.gh_install_status, sizeof h.mcode.gh_install_status,
+                     "Running brew install gh...");
+            mcode_mutex_unlock(&h.mcode.gh_mu);
+            step_frames(&h, 2);
+            cui_push_id_int(h.ui, (int)dlg_id);
+            cui_rect cancel_inst_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Cancel Install"));
+            cui_pop_id(h.ui);
+            CHECK(cancel_inst_r.w > 60.0f);
+            if (cancel_inst_r.w > 60.0f) {
+                click_rect_center(&h, cancel_inst_r);
+                step_frames(&h, 2);
+                CHECK(h.mcode.gh_state == MCODE_GH_NO_CLI);
+            }
+
+            /* Device login waiting state: copy one-time code to clipboard & cancel sign-in */
+            h.mcode.gh_state = MCODE_GH_LOGGING_IN;
+            mcode_mutex_lock(&h.mcode.gh_mu);
+            snprintf(h.mcode.gh_login_code, sizeof h.mcode.gh_login_code, "24BA-038F");
+            snprintf(h.mcode.gh_login_url, sizeof h.mcode.gh_login_url, "https://github.com/login/device");
+            mcode_mutex_unlock(&h.mcode.gh_mu);
+            h.mcode.gh_login_copied_at = 0.0;
+            step_frames(&h, 2);
+            save_screenshot(&h, "102_github_tab_login_code_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "103_github_tab_login_code_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            cui_push_id_int(h.ui, (int)dlg_id);
+            cui_rect copy_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Copy Code##gh-copy-code"));
+            cui_rect cancel_signin_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Cancel Sign-in"));
+            cui_pop_id(h.ui);
+            CHECK(copy_r.w > 40.0f && cancel_signin_r.w > 60.0f);
+            if (copy_r.w > 40.0f) {
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, copy_r);
+                step_frames(&h, 2);
+                CHECK_STR(s_fake_clip_set_buf, "24BA-038F");
+            }
+            if (cancel_signin_r.w > 60.0f) {
+                click_rect_center(&h, cancel_signin_r);
+                step_frames(&h, 2);
+                CHECK(h.mcode.gh_state == MCODE_GH_LOGGED_OUT);
+            }
+
+            /* Ready state: populated GitHub repos, search filter, and clicking an already-added repo */
+            if (!h.mcode.gh_repos) {
+                h.mcode.gh_repos = calloc(8, sizeof *h.mcode.gh_repos);
+                h.mcode.gh_repo_cap = h.mcode.gh_repos ? 8 : 0;
+            }
+            CHECK(h.mcode.gh_repos != NULL);
+            if (h.mcode.gh_repos) {
+                const char *sample_repos =
+                    "["
+                    "{\"name\":\"mcode\",\"full_name\":\"mzgs/mcode\","
+                    " \"description\":\"Native C99 coding workbench for AI agents.\","
+                    " \"clone_url\":\"https://github.com/mzgs/mcode.git\","
+                    " \"language\":\"C\",\"private\":false,\"archived\":false},"
+                    "{\"name\":\"private-infra\",\"full_name\":\"acme/private-infra\","
+                    " \"description\":\"Internal deployment scripts and Terraform modules.\","
+                    " \"clone_url\":\"https://github.com/acme/private-infra.git\","
+                    " \"language\":\"HCL\",\"private\":true,\"archived\":false},"
+                    "{\"name\":\"legacy-cli\",\"full_name\":\"mzgs/legacy-cli\","
+                    " \"description\":\"Archived command line prototype.\","
+                    " \"clone_url\":\"https://github.com/mzgs/legacy-cli.git\","
+                    " \"language\":\"Go\",\"private\":false,\"archived\":true}"
+                    "]";
+                h.mcode.gh_repo_count = mcode_github_parse_repos_json(
+                    sample_repos, strlen(sample_repos), h.mcode.gh_repos, h.mcode.gh_repo_cap);
+                CHECK(h.mcode.gh_repo_count == 3);
+                snprintf(h.mcode.gh_username, sizeof h.mcode.gh_username, "mzgs");
+                h.mcode.gh_state = MCODE_GH_READY;
+                h.mcode.gh_filter[0] = '\0';
+                h.mcode.project_dialog_want_focus = true;
+
+                /* Attach a matching GitHub remote_url to an existing project so "Open" badge renders */
+                char saved_remote[512] = "";
+                if (h.mcode.store.project_count > 0) {
+                    snprintf(saved_remote, sizeof saved_remote, "%s",
+                             h.mcode.store.projects[0].remote_url);
+                    snprintf(h.mcode.store.projects[0].remote_url,
+                             sizeof h.mcode.store.projects[0].remote_url,
+                             "https://github.com/mzgs/mcode.git");
+                }
+
+                step_frames(&h, 3);
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+                save_screenshot(&h, "104_github_tab_repos_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 2);
+                save_screenshot(&h, "105_github_tab_repos_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Search bar auto-focuses and filters GitHub repos */
+                cui_push_id_int(h.ui, (int)dlg_id);
+                cui_id gh_search_id = cui_make_id(h.ui, "gh-repo-filter");
+                cui_pop_id(h.ui);
+                CHECK(cui_is_focused(h.ui, gh_search_id));
+                type_text(&h, "private");
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.gh_filter, "private");
+
+                /* Clone validation rejects invalid folder names without spawning */
+                mcode_github_repo bad_repo = {0};
+                snprintf(bad_repo.name, sizeof bad_repo.name, "../escape");
+                snprintf(bad_repo.full_name, sizeof bad_repo.full_name, "mzgs/escape");
+                CHECK(!mcode_ui_start_github_clone(&h.mcode, h.ui, &bad_repo, dev_dir));
+                CHECK(h.mcode.project_dialog_err[0] != '\0');
+                h.mcode.project_dialog_err[0] = '\0';
+
+                /* Clicking an already-added GitHub repo opens it and closes the dialog */
+                h.mcode.gh_filter[0] = '\0';
+                step_frames(&h, 2);
+                cui_push_id_int(h.ui, (int)dlg_id);
+                cui_push_id_int(h.ui, 0);
+                cui_rect first_repo_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ghrepo"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(first_repo_r.w > 120.0f && first_repo_r.h > 20.0f);
+                if (first_repo_r.w > 120.0f && first_repo_r.h > 20.0f) {
+                    click_rect_center(&h, first_repo_r);
+                    step_frames(&h, 2);
+                    CHECK(!h.mcode.project_dialog_open);
+                }
+
+                if (h.mcode.store.project_count > 0) {
+                    snprintf(h.mcode.store.projects[0].remote_url,
+                             sizeof h.mcode.store.projects[0].remote_url,
+                             "%s", saved_remote);
+                }
+
+                /* Re-open dialog in Clone mode to continue verifying New Project switch */
+                mcode_ui_open_project_dialog(&h.mcode, MCODE_PROJ_DIALOG_CLONE);
+                step_frames(&h, 2);
+            }
+
+            cui_push_id_int(h.ui, (int)dlg_id);
+            seg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "proj-dialog-mode"));
+            cui_pop_id(h.ui);
+            new_seg = (cui_rect){ seg_r.x + seg_r.w / 4.0f, seg_r.y, seg_r.w / 4.0f, seg_r.h };
             click_rect_center(&h, new_seg);
             step_frames(&h, 2);
             CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
