@@ -291,14 +291,16 @@ static float context_menu_row_height(cui_ctx *ui) {
     return (float)(int)(13.0f * scale * 1.45f + 0.5f) + 10.0f;
 }
 
-static bool draw_context_menu_item(cui_ctx *ui, const char *id, const char *icon,
-                                   const char *label, bool disabled) {
+static bool draw_context_menu_item_ex(cui_ctx *ui, const char *id, const char *icon,
+                                      const char *label, bool disabled, bool danger) {
     cui_id cid = cui_make_id(ui, id);
     bool hov = !disabled && rect_contains(cui_get_rect(ui, cid), cui_mouse_pos(ui));
-    cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
-    cui_color bg = hov ? cui_alpha(fg, 0.08f) : CUI_RGBA(0x00000001u);
-    cui_color txt = disabled ? CUI_COLOR_TEXT_MUTED : CUI_COLOR_FOREGROUND;
-    cui_color ic = disabled ? CUI_COLOR_TEXT_MUTED : CUI_COLOR_TEXT_SECONDARY;
+    cui_color accent = cui_color_of(ui, danger ? CUI_COLOR_DANGER : CUI_COLOR_FOREGROUND);
+    cui_color bg = hov ? cui_alpha(accent, danger ? 0.10f : 0.08f) : CUI_RGBA(0x00000001u);
+    cui_color txt = disabled ? CUI_COLOR_TEXT_MUTED
+                             : (danger ? CUI_COLOR_DANGER : CUI_COLOR_FOREGROUND);
+    cui_color ic = disabled ? CUI_COLOR_TEXT_MUTED
+                            : (danger ? CUI_COLOR_DANGER : CUI_COLOR_TEXT_SECONDARY);
 
     bool clicked = cui_card_begin(ui, &(cui_card_opts){
         .id = id,
@@ -320,6 +322,11 @@ static bool draw_context_menu_item(cui_ctx *ui, const char *id, const char *icon
     cui_text(ui, label, .size = 13.0f, .color = txt, .width = CUI_FILL, .nowrap = true);
     cui_card_end(ui);
     return clicked && !disabled;
+}
+
+static bool draw_context_menu_item(cui_ctx *ui, const char *id, const char *icon,
+                                   const char *label, bool disabled) {
+    return draw_context_menu_item_ex(ui, id, icon, label, disabled, false);
 }
 
 static void draw_context_menu_sep(cui_ctx *ui) {
@@ -2504,8 +2511,8 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         {
                             char del_lbl[48];
                             snprintf(del_lbl, sizeof del_lbl, "Delete %d Items", tree_sel_count);
-                            if (draw_context_menu_item(ui, "fs-delete", CUI_ICON_TRASH_2,
-                                                       del_lbl, false)) {
+                            if (draw_context_menu_item_ex(ui, "fs-delete", CUI_ICON_TRASH_2,
+                                                          del_lbl, false, true)) {
                                 delete_selected_file_tree_items(app, ui, workdir, rel_path);
                                 close_now = true;
                             }
@@ -2569,8 +2576,8 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 mcode_ui_open_fs_modal(app, MCODE_FS_MODAL_RENAME, workdir, rel_path);
                                 close_now = true;
                             }
-                            if (draw_context_menu_item(ui, "fs-delete", CUI_ICON_TRASH_2,
-                                                       "Delete", false)) {
+                            if (draw_context_menu_item_ex(ui, "fs-delete", CUI_ICON_TRASH_2,
+                                                          "Delete", false, true)) {
                                 char target[1][512];
                                 snprintf(target[0], sizeof target[0], "%s", rel_path);
                                 delete_file_tree_paths(app, ui, workdir, target, 1);

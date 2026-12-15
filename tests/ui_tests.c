@@ -364,6 +364,25 @@ static float rect_max_contrast(ui_harness *h, cui_rect r) {
     return best;
 }
 
+static bool rect_has_red_pixels(ui_harness *h, cui_rect r) {
+    const cui_draw_data *dd = cui_get_draw_data(h->ui);
+    if (!dd || r.w < 8.0f || r.h < 8.0f) return false;
+    cui_sw_render(h->sw, dd, h->pixels, h->width, h->height, h->width * 4, CUI_SW_RGBA);
+    int x0 = (int)floorf(r.x) + 2, y0 = (int)floorf(r.y) + 2;
+    int x1 = (int)ceilf(r.x + r.w) - 2, y1 = (int)ceilf(r.y + r.h) - 2;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > h->width) x1 = h->width;
+    if (y1 > h->height) y1 = h->height;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const uint8_t *px = h->pixels + ((size_t)y * (size_t)h->width + (size_t)x) * 4u;
+            if ((int)px[0] > (int)px[1] + 35 && (int)px[0] > (int)px[2] + 35) return true;
+        }
+    }
+    return false;
+}
+
 static void setup_test_repo(const char *repo_dir) {
     char p[MCODE_PATH_MAX];
     static const char *const k_dirs[] = { "src", "src/platform", "docs", "assets" };
@@ -7519,10 +7538,14 @@ int main(int argc, char **argv) {
             CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 4);
             CHECK(ms_menu_f1.h > 0.0f && fabsf(ms_menu_f1.h - ms_menu_r.h) < 0.5f &&
                   fabsf(ms_menu_f1.y - ms_menu_r.y) < 0.5f);
+            CHECK(rect_has_red_pixels(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "fs-delete"))));
+            CHECK(!rect_has_red_pixels(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-path"))));
             save_screenshot(&h, "35_file_tree_multiselect_ctx_dark.png");
 
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
             step_frames(&h, 2);
+            CHECK(rect_has_red_pixels(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "fs-delete"))));
+            CHECK(!rect_has_red_pixels(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-path"))));
             save_screenshot(&h, "35_file_tree_multiselect_ctx_light.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
             step_frames(&h, 2);
@@ -7760,9 +7783,13 @@ int main(int argc, char **argv) {
 
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
             step_frames(&h, 2);
+            CHECK(rect_has_red_pixels(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "fs-delete"))));
+            CHECK(!rect_has_red_pixels(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-path"))));
             save_screenshot(&h, "36_file_tree_ctx_dark.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
             step_frames(&h, 2);
+            CHECK(rect_has_red_pixels(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "fs-delete"))));
+            CHECK(!rect_has_red_pixels(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-path"))));
             save_screenshot(&h, "36_file_tree_ctx_light.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
             step_frames(&h, 2);
