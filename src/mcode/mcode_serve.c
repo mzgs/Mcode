@@ -59,8 +59,10 @@ struct mcode_serve {
     mcode_cli_status cli_status;
     mcode_cli_updates cli_updates;
     int8_t cli_auth[APP_AGENT_COUNT]; /* -1 unknown, 0 signed out, 1 signed in */
+    uint64_t auth_state_gen;
     bool auth_check_running;
     bool auth_check_done;
+    uint64_t auth_check_result_gen;
     int8_t auth_check_results[APP_AGENT_COUNT];
     mcode_thread_handle auth_check_thread;
     bool auth_check_thread_joinable;
@@ -257,6 +259,7 @@ static int8_t probe_codex_auth(const mcode_serve *s) {
 
 typedef struct {
     mcode_serve *srv;
+    uint64_t start_gen;
     bool has_claude;
     bool has_agy;
     char claude_bin[APP_CLI_PATH_MAX];
@@ -316,6 +319,7 @@ static void *auth_check_thread_fn(void *arg) {
 
     mcode_mutex_lock(&s->mu);
     memcpy(s->auth_check_results, res, sizeof res);
+    s->auth_check_result_gen = a->start_gen;
     s->auth_check_done = true;
     mcode_mutex_unlock(&s->mu);
     free(a);
@@ -337,6 +341,7 @@ static void serve_start_auth_check(mcode_serve *s, bool force) {
     auth_check_arg *a = (auth_check_arg *)calloc(1, sizeof *a);
     if (!a) return;
     a->srv = s;
+    a->start_gen = s->auth_state_gen;
     a->has_claude = s->cli_status.available[APP_AGENT_CLAUDE];
     a->has_agy = s->cli_status.available[APP_AGENT_AGY];
     snprintf(a->claude_bin, sizeof a->claude_bin, "%s", s->cli_status.resolved_path[APP_AGENT_CLAUDE]);
@@ -653,6 +658,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
                         serve_send_error(s, from, req_id, "Failed to write ~/.codex/auth.json on remote host.");
                     } else {
                         s->cli_auth[APP_AGENT_CODEX] = 1;
+                        s->auth_state_gen++;
                         char msg[160];
                         snprintf(msg, sizeof msg, "Synced Codex auth.json to %s.", s->worker_name);
                         serve_send_notice(s, from, "success", msg);
@@ -690,6 +696,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
                                  kerr[0] ? kerr : "Failed to import Antigravity credential on remote host.");
             } else {
                 s->cli_auth[APP_AGENT_AGY] = 1;
+                s->auth_state_gen++;
                 char msg[160];
                 snprintf(msg, sizeof msg, "Synced Antigravity auth to %s.", s->worker_name);
                 serve_send_notice(s, from, "success", msg);
@@ -709,6 +716,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             const char *spath = s->opts.settings_path[0] ? s->opts.settings_path : NULL;
             (void)app_settings_save(&s->settings, spath);
             s->cli_auth[APP_AGENT_CLAUDE] = 1;
+            s->auth_state_gen++;
             char msg[160];
             snprintf(msg, sizeof msg, "Saved Claude token (%s) on %s.", var_name, s->worker_name);
             serve_send_notice(s, from, "success", msg);
@@ -1178,16 +1186,18 @@ static void *serve_work_thread_fn(void *arg) {
         }
 
         bool auth_ready = false;
+        uint64_t auth_gen = 0;
         int8_t auth_res[APP_AGENT_COUNT] = {0};
         mcode_mutex_lock(&s->mu);
         if (s->auth_check_done) {
             memcpy(auth_res, s->auth_check_results, sizeof auth_res);
+            auth_gen = s->auth_check_result_gen;
             s->auth_check_done = false;
             s->auth_check_running = false;
             auth_ready = true;
         }
         mcode_mutex_unlock(&s->mu);
-        if (auth_ready) {
+        if (auth_ready && auth_gen == s->auth_state_gen) {
             bool auth_changed = memcmp(s->cli_auth, auth_res, sizeof auth_res) != 0;
             memcpy(s->cli_auth, auth_res, sizeof auth_res);
             if (auth_changed) serve_send_state(s, "*", NULL);
@@ -1226,7 +1236,10 @@ static void *serve_work_thread_fn(void *arg) {
                 snprintf(req_to, sizeof req_to, "%s", s->login_requester);
                 serve_stop_login_proc(s);
                 bool ok = (exit_code == 0);
-                if (ok) s->cli_auth[ag] = 1;
+                if (ok) {
+                    s->cli_auth[ag] = 1;
+                    s->auth_state_gen++;
+                }
                 serve_start_auth_check(s, true);
                 yyjson_mut_doc *ddoc = yyjson_mut_doc_new(NULL);
                 yyjson_mut_val *droot = yyjson_mut_obj(ddoc);
