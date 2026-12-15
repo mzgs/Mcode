@@ -4586,12 +4586,101 @@ static void test_remote_relay_serve_and_client(void) {
     }
     CHECK(got_reply);
 
-    /* Reconnect catch-up: force client disconnect/reconnect and verify thread returns from worker DB */
+    /* Remote draft -> create_thread_and_start: thread is created & turn runs only on send */
+    {
+        mcode_project *rp = &cl_store.projects[0];
+        mcode_thread *draft = mcode_store_add_thread(&cl_store, rp, "New thread",
+                                                     APP_AGENT_CLAUDE, "", true,
+                                                     rp->path, rp->default_branch);
+        CHECK(draft != NULL);
+        if (draft) {
+            draft->is_draft = true;
+            snprintf(draft->remote_worker_id, sizeof draft->remote_worker_id, "%s", rp->remote_worker_id);
+            snprintf(draft->remote_worker_name, sizeof draft->remote_worker_name, "%s", rp->remote_worker_name);
+            draft->remote_thread_id[0] = '\0';
+            draft->remote_hydrated = true;
+
+            char draft_id[MCODE_ID_MAX];
+            snprintf(draft_id, sizeof draft_id, "%s", draft->id);
+
+            CHECK(mcode_remote_create_thread_and_start(rc, rp, draft, "Draft first message"));
+            char new_sel[MCODE_ID_MAX] = "";
+            bool draft_got_reply = false;
+            for (int i = 0; i < 200; ++i) {
+                char sbuf[MCODE_ID_MAX] = "";
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, sbuf, sizeof sbuf);
+                if (sbuf[0]) {
+                    snprintf(new_sel, sizeof new_sel, "%s", sbuf);
+                    /* Simulate UI selecting the real thread and discarding the local draft */
+                    mcode_store_remove_thread(&cl_store, draft_id);
+                    snprintf(cl_store.selected_thread_id, sizeof cl_store.selected_thread_id,
+                             "%s", new_sel);
+                }
+                if (new_sel[0]) {
+                    const mcode_thread *nt = mcode_store_find_thread(&cl_store, new_sel);
+                    if (nt && nt->turn_count > 0 && !nt->remote_running) {
+                        for (int bi = 0; bi < nt->turns[0].block_count; ++bi) {
+                            if (strstr(mcode_str_cstr(&nt->turns[0].blocks[bi].text),
+                                       "Hello from remote Windows worker!")) {
+                                draft_got_reply = true;
+                            }
+                        }
+                        if (draft_got_reply) break;
+                    }
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(new_sel[0] != '\0');
+            CHECK(draft_got_reply);
+            const mcode_thread *nt = mcode_store_find_thread(&cl_store, new_sel);
+            CHECK(nt != NULL);
+            if (nt) {
+                CHECK(!nt->is_draft);
+                CHECK(strcmp(nt->title, "Draft first message") == 0);
+            }
+            CHECK(cl_store.thread_count == 2);
+        }
+
+        /* Error recovery: a failed create_thread_and_start resets the draft and restores prompt */
+        mcode_project bogus_proj = *rp;
+        snprintf(bogus_proj.remote_project_id, sizeof bogus_proj.remote_project_id, "missing-proj");
+        mcode_thread *err_draft = mcode_store_add_thread(&cl_store, rp, "New thread",
+                                                         APP_AGENT_CLAUDE, "", true,
+                                                         rp->path, rp->default_branch);
+        CHECK(err_draft != NULL);
+        if (err_draft) {
+            err_draft->is_draft = true;
+            err_draft->remote_running = true;
+            snprintf(err_draft->remote_worker_id, sizeof err_draft->remote_worker_id, "%s", rp->remote_worker_id);
+            err_draft->remote_thread_id[0] = '\0';
+            err_draft->remote_hydrated = true;
+            char err_did[MCODE_ID_MAX];
+            snprintf(err_did, sizeof err_did, "%s", err_draft->id);
+
+            CHECK(mcode_remote_create_thread_and_start(rc, &bogus_proj, err_draft, "Keep my prompt"));
+            char rem_err[192] = "";
+            for (int i = 0; i < 120 && !rem_err[0]; ++i) {
+                (void)mcode_remote_poll(rc, &cl_store, rem_err, sizeof rem_err, NULL, 0);
+                remote_test_sleep_ms(25);
+            }
+            CHECK(rem_err[0] != '\0');
+            mcode_thread *ed = mcode_store_find_thread(&cl_store, err_did);
+            CHECK(ed != NULL);
+            if (ed) {
+                CHECK(!ed->remote_running);
+                CHECK(strcmp(ed->composer_draft, "Keep my prompt") == 0);
+            }
+            mcode_store_remove_thread(&cl_store, err_did);
+            CHECK(cl_store.thread_count == 2);
+        }
+    }
+
+    /* Reconnect catch-up: force client disconnect/reconnect and verify threads return from worker DB */
     mcode_remote_reconnect(rc);
     bool reconnected = false;
     for (int i = 0; i < 200; ++i) {
         (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
-        if (mcode_remote_worker_count(rc) == 1 && cl_store.thread_count == 1) {
+        if (mcode_remote_worker_count(rc) == 1 && cl_store.thread_count == 2) {
             reconnected = true;
             break;
         }

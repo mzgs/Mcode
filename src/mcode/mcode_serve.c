@@ -805,6 +805,8 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
         const char *pid = jstr_or(root, "project_id", "");
         const char *title = jstr_or(root, "title", "New thread");
         const char *model = jstr_or(root, "model", "");
+        const char *effort = jstr_or(root, "reasoning_effort", "");
+        const char *prompt = jstr_or(root, "prompt", "");
         yyjson_val *av = yyjson_obj_get(root, "agent");
         app_agent_kind agent = (yyjson_is_int(av) && yyjson_get_int(av) >= 0 &&
                                 yyjson_get_int(av) < APP_AGENT_COUNT)
@@ -826,10 +828,24 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
                 serve_send_error(s, from, req_id, "Could not create thread.");
             } else {
                 t->perm_mode = pm;
-                s->store_dirty = true;
-                serve_save_store(s, true);
-                serve_send_state(s, "*", NULL);
-                serve_send_thread_snapshot(s, t, from, req_id);
+                if (effort[0]) {
+                    snprintf(t->reasoning_effort, sizeof t->reasoning_effort, "%s", effort);
+                }
+                if (prompt[0]) {
+                    char err[256] = "";
+                    if (!serve_start_turn(s, t, prompt, false, err, sizeof err)) {
+                        mcode_store_remove_thread(&s->store, t->id);
+                        serve_send_error(s, from, req_id, err[0] ? err : "Could not start agent turn.");
+                    } else {
+                        serve_send_thread_snapshot(s, t, "*", req_id);
+                        serve_send_state(s, "*", NULL);
+                    }
+                } else {
+                    s->store_dirty = true;
+                    serve_save_store(s, true);
+                    serve_send_state(s, "*", NULL);
+                    serve_send_thread_snapshot(s, t, from, req_id);
+                }
             }
         }
     } else if (strcmp(type, "thread.get") == 0) {

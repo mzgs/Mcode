@@ -935,7 +935,7 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
             }
 
             mcode_project *sel_p = &app->store.projects[app->new_thread_project_idx];
-            if (sel_p->is_git_repo) {
+            if (sel_p->is_git_repo && !mcode_project_is_remote(sel_p)) {
                 cui_switch(ui, "Isolate in Git worktree", &app->new_thread_use_worktree,
                            .description = "Create a separate Git worktree & branch so parallel agents don't collide");
                 if (app->new_thread_use_worktree) {

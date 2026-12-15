@@ -605,7 +605,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                 mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                 if (cur) {
                     cur->collapsed = !cur->collapsed;
-                    mcode_ui_mark_dirty(app);
+                    if (!mcode_project_is_remote(cur)) mcode_ui_mark_dirty(app);
                     cui_request_redraw(ui);
                 }
             }
@@ -620,7 +620,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                     cur = mcode_store_find_project(&app->store, proj_id);
                     if (cur) {
                         cur->collapsed = next_collapsed;
-                        mcode_ui_mark_dirty(app);
+                        if (!mcode_project_is_remote(cur)) mcode_ui_mark_dirty(app);
                     }
                 }
             }

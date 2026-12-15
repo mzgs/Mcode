@@ -84,6 +84,10 @@ bool mcode_remote_create_thread(mcode_remote_client *rc, const char *worker_id,
                                 const char *remote_project_id, const char *title,
                                 app_agent_kind agent, const char *model,
                                 mcode_permission_mode perm_mode);
+bool mcode_remote_create_thread_and_start(mcode_remote_client *rc,
+                                          const mcode_project *proj,
+                                          const mcode_thread *draft,
+                                          const char *prompt);
 bool mcode_remote_fetch_thread(mcode_remote_client *rc, const char *worker_id,
                                const char *remote_thread_id);
 bool mcode_remote_delete_thread(mcode_remote_client *rc, const char *worker_id,

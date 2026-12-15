@@ -1152,7 +1152,8 @@ static void select_thread(mcode_app *app, const char *thread_id, bool focus_comp
         return;
     }
     snprintf(app->store.selected_thread_id, sizeof app->store.selected_thread_id, "%s", t->id);
-    if (mcode_thread_is_remote(t) && !t->remote_hydrated && !t->remote_hydrating) {
+    if (mcode_thread_is_remote(t) && !t->is_draft && t->remote_thread_id[0] &&
+        !t->remote_hydrated && !t->remote_hydrating) {
         t->remote_hydrating = true;
         (void)mcode_remote_fetch_thread(app->remote, t->remote_worker_id, t->remote_thread_id);
     }
@@ -2261,19 +2262,7 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
                                         const char *model, mcode_permission_mode perm_mode,
                                         bool use_worktree, const char *wt_branch) {
     if (!app || !proj) return NULL;
-    if (mcode_project_is_remote(proj)) {
-        const app_settings *s = app_chrome_settings(app->chrome);
-        const char *final_title = (title && title[0]) ? title : "New thread";
-        const char *final_model = (model && model[0]) ? model : mcode_agent_default_model(s, agent);
-        if (perm_mode < 0 || perm_mode >= APP_PERM_COUNT) perm_mode = MCODE_PERM_ACCEPT_EDITS;
-        proj->collapsed = false;
-        if (!mcode_remote_create_thread(app->remote, proj->remote_worker_id,
-                                        proj->remote_project_id, final_title,
-                                        agent, final_model, perm_mode)) {
-            if (ui) app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
-        }
-        return NULL;
-    }
+    bool is_remote = mcode_project_is_remote(proj);
     const app_settings *s = app_chrome_settings(app->chrome);
     const char *final_title = (title && title[0]) ? title : "New thread";
     const char *final_model = (model && model[0]) ? model : mcode_agent_default_model(s, agent);
@@ -2288,7 +2277,7 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
     snprintf(branch, sizeof branch, "%s", proj->default_branch);
     bool created_wt = false;
 
-    if (use_worktree && proj->is_git_repo) {
+    if (!is_remote && use_worktree && proj->is_git_repo) {
         char wt_path[MCODE_PATH_MAX] = "";
         char wt_br[MCODE_BRANCH_MAX] = "";
         char err[256] = "";
@@ -2306,9 +2295,9 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
         }
     }
 
-    /* Keep new threads as unsent drafts until the first message is sent so
-     * opening a new thread never saves empty threads (except worktree threads
-     * which own a created worktree). */
+    /* Keep new threads (local and remote) as unsent drafts until the first
+     * message is sent so opening or clicking a project never saves empty
+     * threads (except local worktree threads which own a created worktree). */
     mcode_thread *t = mcode_store_add_thread(&app->store, proj, final_title,
                                              agent, final_model,
                                              perm_mode == MCODE_PERM_FULL_ACCESS,
@@ -2321,6 +2310,13 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
             : ((agent >= 0 && agent < APP_AGENT_COUNT) ? app->models.cli_default_model[agent] : "");
         if (model_supports_effort(&app->models, agent, eff_model, def_effort)) {
             snprintf(t->reasoning_effort, sizeof t->reasoning_effort, "%s", def_effort);
+        }
+        if (is_remote) {
+            snprintf(t->workdir, sizeof t->workdir, "%s", proj->path);
+            snprintf(t->remote_worker_id, sizeof t->remote_worker_id, "%s", proj->remote_worker_id);
+            snprintf(t->remote_worker_name, sizeof t->remote_worker_name, "%s", proj->remote_worker_name);
+            t->remote_thread_id[0] = '\0';
+            t->remote_hydrated = true;
         }
         t->is_draft = !created_wt;
         t->is_worktree = created_wt;
@@ -2450,7 +2446,18 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
         if (has_imgs && ui) {
             app_chrome_notify(app->chrome, ui, "Attached images are skipped on remote threads in V1.", CUI_TONE_WARNING);
         }
-        if (!mcode_remote_start_turn(app->remote, thread, prompt)) {
+        if (thread->is_draft || !thread->remote_thread_id[0]) {
+            mcode_project *proj = mcode_store_find_project(&app->store, thread->project_id);
+            if (!proj || !mcode_project_is_remote(proj)) {
+                if (ui) app_chrome_notify(app->chrome, ui, "Remote project is no longer available.", CUI_TONE_DANGER);
+                return false;
+            }
+            if (!mcode_remote_create_thread_and_start(app->remote, proj, thread, prompt)) {
+                if (ui) app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+                return false;
+            }
+            proj->collapsed = false;
+        } else if (!mcode_remote_start_turn(app->remote, thread, prompt)) {
             if (ui) app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
             return false;
         }
@@ -2786,6 +2793,10 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
         return;
     }
     if (mcode_thread_is_remote(thread)) {
+        if (thread->is_draft || !thread->remote_thread_id[0]) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Waiting for remote thread to start...", CUI_TONE_INFO);
+            return;
+        }
         if (!mcode_remote_steer_turn(app->remote, thread, prompt)) {
             if (ui) app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
             return;
@@ -2913,6 +2924,7 @@ void mcode_ui_cancel_pending_steer(mcode_app *app, mcode_thread *thread) {
 void mcode_ui_stop_thread(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     if (!thread || !mcode_thread_is_running(thread)) return;
     if (mcode_thread_is_remote(thread)) {
+        if (thread->is_draft || !thread->remote_thread_id[0]) return;
         thread->stop_requested = true;
         (void)mcode_remote_stop_turn(app->remote, thread);
         snprintf(thread->status_text, sizeof thread->status_text, "Stopping...");
@@ -2963,6 +2975,10 @@ void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id) 
     mcode_thread *t = mcode_store_find_thread(&app->store, thread_id);
     if (!t) return;
     if (mcode_thread_is_remote(t)) {
+        if (t->is_draft || !t->remote_thread_id[0]) {
+            mcode_store_remove_thread(&app->store, t->id);
+            return;
+        }
         char wid[MCODE_ID_MAX], rtid[MCODE_ID_MAX];
         snprintf(wid, sizeof wid, "%s", t->remote_worker_id);
         snprintf(rtid, sizeof rtid, "%s", t->remote_thread_id);

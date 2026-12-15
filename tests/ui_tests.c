@@ -9262,7 +9262,93 @@ int main(int argc, char **argv) {
             CHECK(rem_pi >= 0);
             if (rem_pi >= 0) {
                 char rpid[MCODE_ID_MAX];
+                char rem_local_pid[MCODE_ID_MAX];
                 snprintf(rpid, sizeof rpid, "%s", h.mcode.store.projects[rem_pi].remote_project_id);
+                snprintf(rem_local_pid, sizeof rem_local_pid, "%s", h.mcode.store.projects[rem_pi].id);
+
+                /* Clicking a remote project in the sidebar (or its "+" button) must open
+                 * an unsent draft without creating or saving a remote thread until a message is sent. */
+                cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                step_frames(&h, 4);
+                cui_push_id(h.ui, "win-pc");
+                cui_push_id(h.ui, rem_local_pid);
+                cui_rect r_phdr = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                cui_rect r_padd = cui_get_rect(h.ui, cui_make_id(h.ui, "padd"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(r_phdr.w > 40.0f && r_phdr.h >= 20.0f);
+                CHECK(r_padd.w >= 20.0f && r_padd.h >= 20.0f);
+                if (r_phdr.w > 40.0f && r_phdr.h >= 20.0f) {
+                    click_rect_center(&h, r_phdr);
+                    for (int i = 0; i < 8; ++i) {
+                        step_frames(&h, 1);
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
+                    }
+                    mcode_thread *dsel = mcode_store_selected_thread(&h.mcode.store);
+                    CHECK(dsel != NULL);
+                    if (dsel) {
+                        CHECK(mcode_thread_is_remote(dsel));
+                        CHECK(dsel->is_draft);
+                        CHECK(dsel->remote_thread_id[0] == '\0');
+                    }
+                    /* Click project header again and click "+" — still no real remote thread created */
+                    cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                    step_frames(&h, 2);
+                    cui_push_id(h.ui, "win-pc");
+                    cui_push_id(h.ui, rem_local_pid);
+                    r_phdr = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    click_rect_center(&h, r_phdr);
+                    step_frames(&h, 3);
+                    cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                    step_frames(&h, 2);
+                    cui_push_id(h.ui, "win-pc");
+                    cui_push_id(h.ui, rem_local_pid);
+                    r_padd = cui_get_rect(h.ui, cui_make_id(h.ui, "padd"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    click_rect_center(&h, r_padd);
+                    for (int i = 0; i < 8; ++i) {
+                        step_frames(&h, 1);
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
+                    }
+                    CHECK(!h.mcode.remote_proj_modal_open);
+                    int real_rem_threads = 0;
+                    int draft_rem_threads = 0;
+                    for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+                        const mcode_thread *tt = &h.mcode.store.threads[ti];
+                        if (!mcode_thread_is_remote(tt)) continue;
+                        if (tt->is_draft) ++draft_rem_threads;
+                        else ++real_rem_threads;
+                    }
+                    CHECK(draft_rem_threads == 1);
+                    CHECK(real_rem_threads == 0);
+
+                    /* Selecting a local thread discards the unsent remote draft cleanly */
+                    for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+                        if (!mcode_thread_is_remote(&h.mcode.store.threads[ti]) &&
+                            !h.mcode.store.threads[ti].is_draft) {
+                            mcode_ui_select_thread(&h.mcode, h.mcode.store.threads[ti].id);
+                            break;
+                        }
+                    }
+                    step_frames(&h, 2);
+                    int any_rem_after_leave = 0;
+                    for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+                        if (mcode_thread_is_remote(&h.mcode.store.threads[ti])) ++any_rem_after_leave;
+                    }
+                    CHECK(any_rem_after_leave == 0);
+                }
+
                 CHECK(mcode_remote_create_thread(h.mcode.remote, "win-pc", rpid,
                                                  "Build Windows Target", APP_AGENT_CODEX, "",
                                                  MCODE_PERM_ACCEPT_EDITS));

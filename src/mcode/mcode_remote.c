@@ -57,6 +57,8 @@ struct mcode_remote_client {
     int worker_count;
     uint64_t req_seq;
     char pending_select_req[32];
+    char pending_draft_id[MCODE_ID_MAX];
+    char *pending_prompt;
     mcode_remote_auth_prompt auth_prompt;
     bool has_notice;
     char notice_msg[256];
@@ -284,6 +286,8 @@ void mcode_remote_destroy(mcode_remote_client *rc) {
         m = next;
     }
     mcode_mutex_destroy(&rc->mu);
+    free(rc->pending_prompt);
+    rc->pending_prompt = NULL;
     memset(rc->auth_key, 0, sizeof rc->auth_key);
     free(rc);
 }
@@ -496,6 +500,10 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
         const char *req_id = jstr_or(root, "req_id", "");
 
         if (strcmp(type, "_disconnected") == 0) {
+            rc->pending_select_req[0] = '\0';
+            rc->pending_draft_id[0] = '\0';
+            free(rc->pending_prompt);
+            rc->pending_prompt = NULL;
             if (rc->worker_count > 0) {
                 remove_worker_mirrors(store, NULL);
                 rc->worker_count = 0;
@@ -649,10 +657,15 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                             mcode_remote_fetch_thread(rc, w->id, mt->remote_thread_id);
                         }
                     }
-                    /* Prune threads no longer on worker */
+                    /* Prune threads no longer on worker (keep unsent local remote drafts while their project exists) */
                     for (int ti = store->thread_count - 1; ti >= 0; --ti) {
                         const mcode_thread *t = &store->threads[ti];
                         if (!mcode_thread_is_remote(t) || strcmp(t->remote_worker_id, w->id) != 0) continue;
+                        if (t->is_draft) {
+                            if (mcode_store_find_project(store, t->project_id)) continue;
+                            mcode_store_remove_thread(store, t->id);
+                            continue;
+                        }
                         bool found = false;
                         yyjson_arr_foreach(thrs, i, max, tv) {
                             if (strcmp(jstr_or(tv, "id", ""), t->remote_thread_id) == 0) {
@@ -672,10 +685,24 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             if (yyjson_is_obj(tobj)) {
                 mcode_thread *mt = upsert_remote_thread(store, tobj, from, wname, true);
                 if (mt && req_id[0] && strcmp(req_id, rc->pending_select_req) == 0) {
-                    if (select_thread_out && select_thread_cap) {
+                    /* Fallback for older workers that ignore `prompt` on `thread.create`. */
+                    if (rc->pending_prompt && rc->pending_prompt[0] &&
+                        mt->turn_count == 0 && !mt->remote_running) {
+                        if (mcode_remote_start_turn(rc, mt, rc->pending_prompt)) {
+                            mt->remote_running = true;
+                            snprintf(mt->status_text, sizeof mt->status_text, "Starting on %s...",
+                                     mt->remote_worker_name[0] ? mt->remote_worker_name : "remote host");
+                        }
+                    }
+                    bool should_select = !rc->pending_draft_id[0] ||
+                                         strcmp(store->selected_thread_id, rc->pending_draft_id) == 0;
+                    if (should_select && select_thread_out && select_thread_cap) {
                         snprintf(select_thread_out, select_thread_cap, "%s", mt->id);
                     }
                     rc->pending_select_req[0] = '\0';
+                    rc->pending_draft_id[0] = '\0';
+                    free(rc->pending_prompt);
+                    rc->pending_prompt = NULL;
                 }
                 changed = true;
             }
@@ -728,6 +755,23 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
         } else if (strcmp(type, "error") == 0) {
             const char *msg = jstr_or(root, "message", "Remote request failed.");
             if (err_out && err_cap) snprintf(err_out, err_cap, "%s", msg);
+            if (req_id[0] && strcmp(req_id, rc->pending_select_req) == 0) {
+                if (rc->pending_draft_id[0]) {
+                    mcode_thread *dt = mcode_store_find_thread(store, rc->pending_draft_id);
+                    if (dt && dt->is_draft) {
+                        dt->remote_running = false;
+                        dt->status_text[0] = '\0';
+                        if (rc->pending_prompt && rc->pending_prompt[0] && !dt->composer_draft[0]) {
+                            snprintf(dt->composer_draft, sizeof dt->composer_draft, "%s",
+                                     rc->pending_prompt);
+                        }
+                    }
+                }
+                rc->pending_select_req[0] = '\0';
+                rc->pending_draft_id[0] = '\0';
+                free(rc->pending_prompt);
+                rc->pending_prompt = NULL;
+            }
             changed = true;
         }
 
@@ -770,14 +814,14 @@ bool mcode_remote_create_thread(mcode_remote_client *rc, const char *worker_id,
                                 app_agent_kind agent, const char *model,
                                 mcode_permission_mode perm_mode) {
     if (!rc || !worker_id || !remote_project_id) return false;
-    snprintf(rc->pending_select_req, sizeof rc->pending_select_req, "ct-%llu",
-             (unsigned long long)++rc->req_seq);
+    char req[sizeof rc->pending_select_req];
+    snprintf(req, sizeof req, "ct-%llu", (unsigned long long)++rc->req_seq);
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "type", "thread.create");
     yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
-    yyjson_mut_obj_add_strcpy(doc, root, "req_id", rc->pending_select_req);
+    yyjson_mut_obj_add_strcpy(doc, root, "req_id", req);
     yyjson_mut_obj_add_strcpy(doc, root, "project_id", remote_project_id);
     if (title && title[0]) yyjson_mut_obj_add_strcpy(doc, root, "title", title);
     yyjson_mut_obj_add_int(doc, root, "agent", (int)agent);
@@ -785,12 +829,52 @@ bool mcode_remote_create_thread(mcode_remote_client *rc, const char *worker_id,
     yyjson_mut_obj_add_int(doc, root, "perm_mode", (int)perm_mode);
     bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
+    if (ok) {
+        snprintf(rc->pending_select_req, sizeof rc->pending_select_req, "%s", req);
+        rc->pending_draft_id[0] = '\0';
+        free(rc->pending_prompt);
+        rc->pending_prompt = NULL;
+    }
+    return ok;
+}
+
+bool mcode_remote_create_thread_and_start(mcode_remote_client *rc,
+                                          const mcode_project *proj,
+                                          const mcode_thread *draft,
+                                          const char *prompt) {
+    if (!rc || !proj || !mcode_project_is_remote(proj) || !proj->remote_project_id[0] ||
+        !draft || !prompt || !prompt[0]) return false;
+    char req[sizeof rc->pending_select_req];
+    snprintf(req, sizeof req, "ct-%llu", (unsigned long long)++rc->req_seq);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "thread.create");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", proj->remote_worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "req_id", req);
+    yyjson_mut_obj_add_strcpy(doc, root, "project_id", proj->remote_project_id);
+    if (draft->title[0]) yyjson_mut_obj_add_strcpy(doc, root, "title", draft->title);
+    yyjson_mut_obj_add_int(doc, root, "agent", (int)draft->agent);
+    if (draft->model[0]) yyjson_mut_obj_add_strcpy(doc, root, "model", draft->model);
+    if (draft->reasoning_effort[0]) {
+        yyjson_mut_obj_add_strcpy(doc, root, "reasoning_effort", draft->reasoning_effort);
+    }
+    yyjson_mut_obj_add_int(doc, root, "perm_mode", (int)draft->perm_mode);
+    yyjson_mut_obj_add_strcpy(doc, root, "prompt", prompt);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    if (ok) {
+        snprintf(rc->pending_select_req, sizeof rc->pending_select_req, "%s", req);
+        snprintf(rc->pending_draft_id, sizeof rc->pending_draft_id, "%s", draft->id);
+        free(rc->pending_prompt);
+        rc->pending_prompt = strdup(prompt);
+    }
     return ok;
 }
 
 bool mcode_remote_fetch_thread(mcode_remote_client *rc, const char *worker_id,
                                const char *remote_thread_id) {
-    if (!rc || !worker_id || !remote_thread_id) return false;
+    if (!rc || !worker_id || !worker_id[0] || !remote_thread_id || !remote_thread_id[0]) return false;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -804,7 +888,7 @@ bool mcode_remote_fetch_thread(mcode_remote_client *rc, const char *worker_id,
 
 bool mcode_remote_delete_thread(mcode_remote_client *rc, const char *worker_id,
                                 const char *remote_thread_id) {
-    if (!rc || !worker_id || !remote_thread_id) return false;
+    if (!rc || !worker_id || !worker_id[0] || !remote_thread_id || !remote_thread_id[0]) return false;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -818,7 +902,8 @@ bool mcode_remote_delete_thread(mcode_remote_client *rc, const char *worker_id,
 
 bool mcode_remote_start_turn(mcode_remote_client *rc, const mcode_thread *thread,
                              const char *prompt) {
-    if (!rc || !thread || !mcode_thread_is_remote(thread) || !prompt || !prompt[0]) return false;
+    if (!rc || !thread || !mcode_thread_is_remote(thread) || !thread->remote_thread_id[0] ||
+        !prompt || !prompt[0]) return false;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -837,7 +922,8 @@ bool mcode_remote_start_turn(mcode_remote_client *rc, const mcode_thread *thread
 
 bool mcode_remote_steer_turn(mcode_remote_client *rc, const mcode_thread *thread,
                              const char *prompt) {
-    if (!rc || !thread || !mcode_thread_is_remote(thread) || !prompt || !prompt[0]) return false;
+    if (!rc || !thread || !mcode_thread_is_remote(thread) || !thread->remote_thread_id[0] ||
+        !prompt || !prompt[0]) return false;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -851,7 +937,7 @@ bool mcode_remote_steer_turn(mcode_remote_client *rc, const mcode_thread *thread
 }
 
 bool mcode_remote_stop_turn(mcode_remote_client *rc, const mcode_thread *thread) {
-    if (!rc || !thread || !mcode_thread_is_remote(thread)) return false;
+    if (!rc || !thread || !mcode_thread_is_remote(thread) || !thread->remote_thread_id[0]) return false;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -865,7 +951,7 @@ bool mcode_remote_stop_turn(mcode_remote_client *rc, const mcode_thread *thread)
 
 bool mcode_remote_approve(mcode_remote_client *rc, const mcode_thread *thread,
                           mcode_approval_decision decision) {
-    if (!rc || !thread || !mcode_thread_is_remote(thread)) return false;
+    if (!rc || !thread || !mcode_thread_is_remote(thread) || !thread->remote_thread_id[0]) return false;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -879,7 +965,7 @@ bool mcode_remote_approve(mcode_remote_client *rc, const mcode_thread *thread,
 }
 
 bool mcode_remote_question(mcode_remote_client *rc, const mcode_thread *thread, bool submit) {
-    if (!rc || !thread || !mcode_thread_is_remote(thread)) return false;
+    if (!rc || !thread || !mcode_thread_is_remote(thread) || !thread->remote_thread_id[0]) return false;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
