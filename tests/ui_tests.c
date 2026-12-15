@@ -9266,6 +9266,51 @@ int main(int argc, char **argv) {
                 snprintf(rpid, sizeof rpid, "%s", h.mcode.store.projects[rem_pi].remote_project_id);
                 snprintf(rem_local_pid, sizeof rem_local_pid, "%s", h.mcode.store.projects[rem_pi].id);
 
+                /* Rename remote project via the Rename Project dialog and verify it survives reconnect */
+                mcode_ui_open_rename_project(&h.mcode, &h.mcode.store.projects[rem_pi]);
+                step_frames(&h, 3);
+                CHECK(h.mcode.rename_project_open);
+                snprintf(h.mcode.rename_project_buf, sizeof h.mcode.rename_project_buf, "WinApp Renamed");
+                step_frames(&h, 1);
+                cui_id ren_proj_dlg_id = cui_make_id(h.ui, "Rename Project") ^ 0xD1A106u;
+                cui_push_id_int(h.ui, (int)ren_proj_dlg_id);
+                cui_rect r_save = cui_get_rect(h.ui, cui_make_id(h.ui, "Save"));
+                cui_pop_id(h.ui);
+                CHECK(r_save.w > 20.0f && r_save.h > 16.0f);
+                if (r_save.w > 20.0f && r_save.h > 16.0f) {
+                    click_rect_center(&h, r_save);
+                    step_frames(&h, 2);
+                }
+                CHECK(!h.mcode.rename_project_open);
+                for (int i = 0; i < 20; ++i) {
+                    step_frames(&h, 1);
+#ifdef _WIN32
+                    Sleep(20);
+#else
+                    usleep(20000);
+#endif
+                }
+                mcode_remote_reconnect(h.mcode.remote);
+                bool saw_disconnect = false;
+                bool rename_persisted = false;
+                for (int i = 0; i < 200; ++i) {
+                    step_frames(&h, 1);
+                    mcode_project *rp_check = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                    if (!rp_check) {
+                        saw_disconnect = true;
+                    } else if (saw_disconnect && strcmp(rp_check->name, "WinApp Renamed") == 0) {
+                        rename_persisted = true;
+                        break;
+                    }
+#ifdef _WIN32
+                    Sleep(20);
+#else
+                    usleep(20000);
+#endif
+                }
+                CHECK(saw_disconnect);
+                CHECK(rename_persisted);
+
                 /* Clicking a remote project in the sidebar (or its "+" button) must open
                  * an unsent draft without creating or saving a remote thread until a message is sent. */
                 cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);

@@ -732,29 +732,53 @@ static void draw_rename_project_dialog(mcode_app *app, cui_ctx *ui) {
     cui_dialog(ui, "Rename Project", &app->rename_project_open,
                .description = "Updates the display name in Mcode without renaming the folder on disk.",
                .width = 400) {
+        dlg_handle_escape(ui, &app->rename_project_open);
         int f = cui_input(ui, "rename-proj-input", app->rename_project_buf,
                           sizeof app->rename_project_buf,
                           .label = "Display name",
                           .width = CUI_FILL);
-        bool save = (f & CUI_SUBMITTED) && app->rename_project_buf[0];
+        bool blank = mcode_ui_str_is_blank(app->rename_project_buf);
+        bool save = (f & CUI_SUBMITTED) && !blank;
 
         cui_dialog_footer(ui) {
             if (cui_button(ui, "Cancel")) {
                 app->rename_project_open = false;
             }
-            bool dis = !app->rename_project_buf[0];
             if (cui_button(ui, "Save",
-                           .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
-                           .disabled = dis)) {
+                           .variant = blank ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                           .disabled = blank)) {
                 save = true;
             }
         }
 
         if (save) {
-            snprintf(proj->name, sizeof proj->name, "%s", app->rename_project_buf);
-            mcode_ui_promote_project(app, app->rename_project_id);
-            mcode_ui_mark_dirty(app);
-            app->rename_project_open = false;
+            const char *s = app->rename_project_buf;
+            while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+            size_t len = strlen(s);
+            while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                               s[len - 1] == '\r' || s[len - 1] == '\n')) {
+                --len;
+            }
+            if (len > 0) {
+                char trimmed[MCODE_NAME_MAX];
+                snprintf(trimmed, sizeof trimmed, "%.*s", (int)len, s);
+                if (mcode_project_is_remote(proj)) {
+                    if (mcode_remote_rename_project(app->remote, proj->remote_worker_id,
+                                                    proj->remote_project_id, trimmed)) {
+                        snprintf(proj->name, sizeof proj->name, "%s", trimmed);
+                        app->store.revision++;
+                        app->rename_project_open = false;
+                    } else {
+                        app_chrome_notify(app->chrome, ui, "Remote relay is not connected.",
+                                          CUI_TONE_DANGER);
+                    }
+                } else {
+                    snprintf(proj->name, sizeof proj->name, "%s", trimmed);
+                    mcode_ui_promote_project(app, app->rename_project_id);
+                    mcode_ui_mark_dirty(app);
+                    app->rename_project_open = false;
+                }
+            }
         }
     }
 }

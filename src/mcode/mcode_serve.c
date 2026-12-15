@@ -801,6 +801,27 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             serve_save_store(s, true);
             serve_send_state(s, "*", req_id);
         }
+    } else if (strcmp(type, "project.rename") == 0) {
+        const char *pid = jstr_or(root, "project_id", "");
+        const char *name = jstr_or(root, "name", "");
+        while (*name == ' ' || *name == '\t' || *name == '\r' || *name == '\n') ++name;
+        size_t nlen = strlen(name);
+        while (nlen > 0 && (name[nlen - 1] == ' ' || name[nlen - 1] == '\t' ||
+                            name[nlen - 1] == '\r' || name[nlen - 1] == '\n')) {
+            --nlen;
+        }
+        mcode_project *p = pid[0] ? mcode_store_find_project(&s->store, pid) : NULL;
+        if (!p) {
+            serve_send_error(s, from, req_id, "Project not found on remote host.");
+        } else if (nlen == 0) {
+            serve_send_error(s, from, req_id, "Project name cannot be empty.");
+        } else {
+            snprintf(p->name, sizeof p->name, "%.*s", (int)nlen, name);
+            s->store.revision++;
+            s->store_dirty = true;
+            serve_save_store(s, true);
+            serve_send_state(s, "*", req_id);
+        }
     } else if (strcmp(type, "thread.create") == 0) {
         const char *pid = jstr_or(root, "project_id", "");
         const char *title = jstr_or(root, "title", "New thread");

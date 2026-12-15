@@ -4540,6 +4540,44 @@ static void test_remote_relay_serve_and_client(void) {
     CHECK(mcode_project_is_remote(&cl_store.projects[0]));
     CHECK(strcmp(cl_store.projects[0].name, "WinRepo") == 0);
 
+    /* Windows backslash paths must derive leaf folder name rather than storing full path */
+    {
+        mcode_store win_store;
+        mcode_store_init(&win_store);
+        mcode_project *wp1 = mcode_store_add_project(&win_store, "C:\\Users\\dev\\MyWinApp", "");
+        CHECK(wp1 != NULL);
+        if (wp1) CHECK_STR(wp1->name, "MyWinApp");
+        mcode_project *wp2 = mcode_store_add_project(&win_store, "C:\\Users\\dev\\TrailingSlash\\", NULL);
+        CHECK(wp2 != NULL);
+        if (wp2) CHECK_STR(wp2->name, "TrailingSlash");
+        mcode_store_free(&win_store);
+    }
+
+    /* Rename remote project and verify it persists in the worker DB and survives reconnect */
+    CHECK(mcode_remote_rename_project(rc, "win-pc", cl_store.projects[0].remote_project_id,
+                                      "  Renamed WinRepo  "));
+    bool renamed_ok = false;
+    for (int i = 0; i < 120; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        if (cl_store.project_count == 1 &&
+            strcmp(cl_store.projects[0].name, "Renamed WinRepo") == 0) {
+            renamed_ok = true;
+            break;
+        }
+        remote_test_sleep_ms(25);
+    }
+    CHECK(renamed_ok);
+    {
+        mcode_store verify_wk;
+        mcode_store_init(&verify_wk);
+        CHECK(mcode_store_load(&verify_wk, wk_db));
+        CHECK(verify_wk.project_count == 1);
+        if (verify_wk.project_count == 1) {
+            CHECK_STR(verify_wk.projects[0].name, "Renamed WinRepo");
+        }
+        mcode_store_free(&verify_wk);
+    }
+
     /* Local store save must NOT persist remote mirrors */
     CHECK(mcode_store_save(&cl_store, cl_db));
     {
@@ -4675,18 +4713,21 @@ static void test_remote_relay_serve_and_client(void) {
         }
     }
 
-    /* Reconnect catch-up: force client disconnect/reconnect and verify threads return from worker DB */
+    /* Reconnect catch-up: force client disconnect/reconnect and verify projects & threads return from worker DB */
     mcode_remote_reconnect(rc);
     bool reconnected = false;
     for (int i = 0; i < 200; ++i) {
         (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
-        if (mcode_remote_worker_count(rc) == 1 && cl_store.thread_count == 2) {
+        if (mcode_remote_worker_count(rc) == 1 && cl_store.project_count == 1 && cl_store.thread_count == 2) {
             reconnected = true;
             break;
         }
         remote_test_sleep_ms(25);
     }
     CHECK(reconnected);
+    if (cl_store.project_count == 1) {
+        CHECK_STR(cl_store.projects[0].name, "Renamed WinRepo");
+    }
 #endif
 
     mcode_remote_destroy(rc);

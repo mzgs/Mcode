@@ -133,10 +133,10 @@ static void derive_folder_name(const char *path, char *out, size_t cap) {
         return;
     }
     size_t len = strlen(path);
-    while (len > 1 && path[len - 1] == '/') --len;
+    while (len > 1 && (path[len - 1] == '/' || path[len - 1] == '\\')) --len;
     const char *slash = NULL;
     for (size_t i = len; i > 0; --i) {
-        if (path[i - 1] == '/') { slash = path + i; break; }
+        if (path[i - 1] == '/' || path[i - 1] == '\\') { slash = path + i; break; }
     }
     if (!slash) slash = path;
     size_t n = (size_t)((path + len) - slash);
