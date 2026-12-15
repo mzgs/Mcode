@@ -9,6 +9,7 @@ enum {
     BUILTIN_APPEARANCE_SETTINGS,
     BUILTIN_KEYBINDINGS,
     BUILTIN_SKILLS,
+    BUILTIN_REMOTE,
     BUILTIN_ABOUT,
     BUILTIN_TOGGLE_FULLSCREEN,
     BUILTIN_OPEN_SETTINGS_FOLDER,
@@ -169,6 +170,8 @@ static void populate_palette(app_chrome *chrome, cui_ctx *ui, app_palette_builde
                      "Navigation", NULL, NULL, NULL, BUILTIN_KEYBINDINGS);
     palette_push_raw(builder, "Skills", chrome_section_icons[SETTINGS_SECTION_SKILLS],
                      "Navigation", NULL, NULL, NULL, BUILTIN_SKILLS);
+    palette_push_raw(builder, "Remote Machines", chrome_section_icons[SETTINGS_SECTION_REMOTE],
+                     "Navigation", NULL, NULL, NULL, BUILTIN_REMOTE);
     palette_push_raw(builder, "About " APP_NAME, chrome_section_icons[SETTINGS_SECTION_ABOUT],
                      "Navigation", NULL, NULL, NULL, BUILTIN_ABOUT);
 
@@ -225,6 +228,10 @@ static void dispatch_builtin(app_chrome *chrome, cui_ctx *ui, int builtin_id) {
         break;
     case BUILTIN_SKILLS:
         chrome->settings_section = SETTINGS_SECTION_SKILLS;
+        chrome->settings_open = true;
+        break;
+    case BUILTIN_REMOTE:
+        chrome->settings_section = SETTINGS_SECTION_REMOTE;
         chrome->settings_open = true;
         break;
     case BUILTIN_ABOUT:

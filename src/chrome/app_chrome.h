@@ -14,6 +14,7 @@ enum {
     SETTINGS_SECTION_APPEARANCE,
     SETTINGS_SECTION_KEYBINDINGS,
     SETTINGS_SECTION_SKILLS,
+    SETTINGS_SECTION_REMOTE,
     SETTINGS_SECTION_ABOUT,
     SETTINGS_SECTION_COUNT
 };
@@ -109,6 +110,7 @@ typedef struct {
     void *close_guard_user;
     app_text_gen_picker_fn text_gen_picker;
     app_action_fn draw_skills;
+    app_action_fn draw_remote;
     app_cli_install_action_fn cli_install_action;
     void *settings_views_user;
     bool quit_confirmed;
@@ -189,6 +191,7 @@ void app_chrome_set_modal_open(app_chrome *chrome, bool open);
 void app_chrome_set_close_guard(app_chrome *chrome, app_close_guard_fn guard, void *user);
 void app_chrome_set_settings_views(app_chrome *chrome, app_text_gen_picker_fn picker,
                                    app_action_fn draw_skills, void *user);
+void app_chrome_set_remote_view(app_chrome *chrome, app_action_fn draw_remote, void *user);
 void app_chrome_set_cli_install_action(app_chrome *chrome,
                                        app_cli_install_action_fn fn, void *user);
 bool app_chrome_request_quit(app_chrome *chrome);

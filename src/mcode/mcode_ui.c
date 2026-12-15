@@ -88,7 +88,7 @@ void mcode_ui_draw_provider_icon(mcode_app *app, cui_ctx *ui, app_agent_kind age
 }
 
 void mcode_ui_refresh_thread_diff(mcode_thread *thread) {
-    if (!thread || !thread->workdir[0]) return;
+    if (!thread || !thread->workdir[0] || mcode_thread_is_remote(thread)) return;
     char prev_path[512] = "";
     if (thread->selected_diff_file >= 0 && thread->selected_diff_file < thread->diff_file_count) {
         snprintf(prev_path, sizeof prev_path, "%s", thread->diff_files[thread->selected_diff_file].path);
@@ -129,7 +129,16 @@ static void resolve_active_project_root(mcode_app *app, const char **out_root,
         p = mcode_store_find_project(&app->store, app->store.selected_project_id);
     }
     if (!p && app->store.project_count > 0) {
-        p = &app->store.projects[0];
+        for (int i = 0; i < app->store.project_count; ++i) {
+            if (!mcode_project_is_remote(&app->store.projects[i])) {
+                p = &app->store.projects[i];
+                break;
+            }
+        }
+    }
+
+    if ((t && mcode_thread_is_remote(t)) || (p && mcode_project_is_remote(p))) {
+        return;
     }
 
     const char *root = (t && t->workdir[0]) ? t->workdir
@@ -1143,10 +1152,14 @@ static void select_thread(mcode_app *app, const char *thread_id, bool focus_comp
         return;
     }
     snprintf(app->store.selected_thread_id, sizeof app->store.selected_thread_id, "%s", t->id);
+    if (mcode_thread_is_remote(t) && !t->remote_hydrated && !t->remote_hydrating) {
+        t->remote_hydrating = true;
+        (void)mcode_remote_fetch_thread(app->remote, t->remote_worker_id, t->remote_thread_id);
+    }
     if (mcode_thread_needs_attention(t)) t->scroll_to_bottom_frames = 3;
     mcode_ui_close_inspector(app);
     mcode_ui_refresh_workspace_git(app);
-    if (!t->is_draft) mcode_ui_mark_dirty(app);
+    if (!t->is_draft && !mcode_thread_is_remote(t)) mcode_ui_mark_dirty(app);
 }
 
 void mcode_ui_select_thread(mcode_app *app, const char *thread_id) {
@@ -1159,7 +1172,7 @@ void mcode_ui_count_active_runs(const mcode_store *store, int *out_running, int 
     if (store) {
         for (int i = 0; i < store->thread_count; ++i) {
             const mcode_thread *t = &store->threads[i];
-            if (t->active_run) ++running;
+            if (mcode_thread_is_running(t)) ++running;
             if (mcode_thread_needs_attention(t)) ++waiting;
         }
     }
@@ -1185,7 +1198,7 @@ int mcode_ui_find_next_attention_thread(const mcode_store *store, const char *cu
     for (int pass = 0; pass < 2; ++pass) {
         if (cur_idx >= 0 && on_inspector_tab) {
             const mcode_thread *ct = &store->threads[cur_idx];
-            bool match = (pass == 0) ? mcode_thread_needs_attention(ct) : (ct->active_run != NULL);
+            bool match = (pass == 0) ? mcode_thread_needs_attention(ct) : mcode_thread_is_running(ct);
             if (match) return cur_idx;
         }
         int start = (cur_idx >= 0) ? cur_idx + 1 : 0;
@@ -1193,12 +1206,12 @@ int mcode_ui_find_next_attention_thread(const mcode_store *store, const char *cu
             int idx = (start + off) % store->thread_count;
             if (idx == cur_idx) continue;
             const mcode_thread *t = &store->threads[idx];
-            bool match = (pass == 0) ? mcode_thread_needs_attention(t) : (t->active_run != NULL);
+            bool match = (pass == 0) ? mcode_thread_needs_attention(t) : mcode_thread_is_running(t);
             if (match) return idx;
         }
         if (cur_idx >= 0) {
             const mcode_thread *ct = &store->threads[cur_idx];
-            bool match = (pass == 0) ? mcode_thread_needs_attention(ct) : (ct->active_run != NULL);
+            bool match = (pass == 0) ? mcode_thread_needs_attention(ct) : mcode_thread_is_running(ct);
             if (match) return cur_idx;
         }
     }
@@ -1493,6 +1506,21 @@ void mcode_ui_remove_project(mcode_app *app, cui_ctx *ui, const char *project_id
     if (!app || !project_id || !project_id[0]) return;
     mcode_project *p = mcode_store_find_project(&app->store, project_id);
     if (!p) return;
+
+    if (mcode_project_is_remote(p)) {
+        char wid[MCODE_ID_MAX], rpid[MCODE_ID_MAX], rname[MCODE_NAME_MAX];
+        snprintf(wid, sizeof wid, "%s", p->remote_worker_id);
+        snprintf(rpid, sizeof rpid, "%s", p->remote_project_id);
+        snprintf(rname, sizeof rname, "%s", p->name);
+        if (mcode_remote_remove_project(app->remote, wid, rpid)) {
+            char msg[240];
+            snprintf(msg, sizeof msg, "Removed remote project %s.", rname);
+            if (ui) app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+        } else if (ui) {
+            app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+        }
+        return;
+    }
 
     char name[MCODE_NAME_MAX];
     snprintf(name, sizeof name, "%s", p->name);
@@ -2233,6 +2261,19 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
                                         const char *model, mcode_permission_mode perm_mode,
                                         bool use_worktree, const char *wt_branch) {
     if (!app || !proj) return NULL;
+    if (mcode_project_is_remote(proj)) {
+        const app_settings *s = app_chrome_settings(app->chrome);
+        const char *final_title = (title && title[0]) ? title : "New thread";
+        const char *final_model = (model && model[0]) ? model : mcode_agent_default_model(s, agent);
+        if (perm_mode < 0 || perm_mode >= APP_PERM_COUNT) perm_mode = MCODE_PERM_ACCEPT_EDITS;
+        proj->collapsed = false;
+        if (!mcode_remote_create_thread(app->remote, proj->remote_worker_id,
+                                        proj->remote_project_id, final_title,
+                                        agent, final_model, perm_mode)) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+        }
+        return NULL;
+    }
     const app_settings *s = app_chrome_settings(app->chrome);
     const char *final_title = (title && title[0]) ? title : "New thread";
     const char *final_model = (model && model[0]) ? model : mcode_agent_default_model(s, agent);
@@ -2398,8 +2439,29 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     bool blank_text = mcode_ui_str_is_blank(prompt);
     bool has_imgs = (images && image_count > 0);
     if (!app || !thread || (blank_text && !has_imgs)) return false;
-    if (thread->active_run) return false;
+    if (mcode_thread_is_running(thread)) return false;
     if (!prompt) prompt = "";
+
+    if (mcode_thread_is_remote(thread)) {
+        if (blank_text) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Image-only remote prompts are not supported yet.", CUI_TONE_WARNING);
+            return false;
+        }
+        if (has_imgs && ui) {
+            app_chrome_notify(app->chrome, ui, "Attached images are skipped on remote threads in V1.", CUI_TONE_WARNING);
+        }
+        if (!mcode_remote_start_turn(app->remote, thread, prompt)) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+            return false;
+        }
+        thread->remote_running = true;
+        thread->has_unread = false;
+        thread->stop_requested = false;
+        snprintf(thread->status_text, sizeof thread->status_text, "Starting on %s...",
+                 thread->remote_worker_name[0] ? thread->remote_worker_name : "remote host");
+        thread->scroll_to_bottom_frames = 3;
+        return true;
+    }
     (void)mcode_store_ensure_turns_loaded(&app->store, thread);
 
     bool should_auto_title = (!thread->comparison_id[0] && thread->turn_count == 0 &&
@@ -2719,8 +2781,17 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
     bool has_imgs = (images && image_count > 0);
     if (!app || !thread || (blank_text && !has_imgs)) return;
     if (!prompt) prompt = "";
-    if (!thread->active_run) {
+    if (!mcode_thread_is_running(thread)) {
         mcode_ui_send_prompt_ex(app, ui, thread, prompt, images, image_count);
+        return;
+    }
+    if (mcode_thread_is_remote(thread)) {
+        if (!mcode_remote_steer_turn(app->remote, thread, prompt)) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+            return;
+        }
+        snprintf(thread->status_text, sizeof thread->status_text, "Steering...");
+        thread->scroll_to_bottom_frames = 2;
         return;
     }
     if (thread->pending_question.active && thread->pending_question.is_async) {
@@ -2840,7 +2911,14 @@ void mcode_ui_cancel_pending_steer(mcode_app *app, mcode_thread *thread) {
 }
 
 void mcode_ui_stop_thread(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
-    if (!thread || !thread->active_run) return;
+    if (!thread || !mcode_thread_is_running(thread)) return;
+    if (mcode_thread_is_remote(thread)) {
+        thread->stop_requested = true;
+        (void)mcode_remote_stop_turn(app->remote, thread);
+        snprintf(thread->status_text, sizeof thread->status_text, "Stopping...");
+        if (ui) app_chrome_notify(app->chrome, ui, "Stopping remote agent turn...", CUI_TONE_INFO);
+        return;
+    }
     thread->stop_requested = true;
     if (thread->steer_pending) {
         if (thread->pending_steer.len > 0 || thread->pending_steer_images.count > 0) {
@@ -2884,6 +2962,17 @@ void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id) 
     if (!app || !thread_id) return;
     mcode_thread *t = mcode_store_find_thread(&app->store, thread_id);
     if (!t) return;
+    if (mcode_thread_is_remote(t)) {
+        char wid[MCODE_ID_MAX], rtid[MCODE_ID_MAX];
+        snprintf(wid, sizeof wid, "%s", t->remote_worker_id);
+        snprintf(rtid, sizeof rtid, "%s", t->remote_thread_id);
+        if (mcode_remote_delete_thread(app->remote, wid, rtid)) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Remote thread deleted.", CUI_TONE_INFO);
+        } else if (ui) {
+            app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+        }
+        return;
+    }
     char comparison_id[MCODE_ID_MAX];
     snprintf(comparison_id, sizeof comparison_id, "%s", t->comparison_id);
     const mcode_thread *selected = mcode_store_selected_thread(&app->store);
@@ -3132,6 +3221,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
         app_chrome_set_close_guard(chrome, mcode_on_close_request, app);
         app_chrome_set_settings_views(chrome, mcode_draw_settings_text_gen_picker,
                                       mcode_draw_settings_skills, app);
+        app_chrome_set_remote_view(chrome, mcode_ui_draw_remote_settings, app);
         app_chrome_set_cli_install_action(chrome, mcode_draw_settings_cli_install_action, app);
     }
     mcode_store_init(&app->store);
@@ -3186,6 +3276,14 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     if (app->store.project_count == 0) {
         mcode_ui_refresh_discovered_repos(app);
     }
+    app->remote = mcode_remote_create();
+    if (chrome && !(chrome->env_screenshot_mode)) {
+        const app_settings *rs = app_chrome_settings(chrome);
+        if (rs) {
+            mcode_remote_configure(app->remote, rs->mcode.remote_enabled,
+                                   rs->mcode.remote_relay_url, rs->mcode.remote_relay_key);
+        }
+    }
 }
 
 void mcode_app_shutdown(mcode_app *app) {
@@ -3199,7 +3297,12 @@ void mcode_app_shutdown(mcode_app *app) {
     if (app->chrome) {
         app_chrome_set_close_guard(app->chrome, NULL, NULL);
         app_chrome_set_settings_views(app->chrome, NULL, NULL, NULL);
+        app_chrome_set_remote_view(app->chrome, NULL, NULL);
         app_chrome_set_cli_install_action(app->chrome, NULL, NULL);
+    }
+    if (app->remote) {
+        mcode_remote_destroy(app->remote);
+        app->remote = NULL;
     }
 
     /* Flush the native window close immediately so the window vanishes on screen
@@ -5002,19 +5105,29 @@ static void draw_status_attention_pill(mcode_app *app, cui_ctx *ui) {
     }
     if (approve_tid[0]) {
         mcode_thread *t = mcode_store_find_thread(&app->store, approve_tid);
-        if (t && t->active_run) {
-            mcode_agent_respond_approval(t->active_run, t, approve_dec);
+        if (t && mcode_thread_is_running(t)) {
+            if (mcode_thread_is_remote(t)) {
+                (void)mcode_remote_approve(app->remote, t, approve_dec);
+                t->pending_approval.active = false;
+            } else {
+                mcode_agent_respond_approval(t->active_run, t, approve_dec);
+            }
             cui_request_redraw(ui);
         }
     } else if (dismiss_q_tid[0]) {
         mcode_thread *t = mcode_store_find_thread(&app->store, dismiss_q_tid);
-        if (t && (t->active_run || t->pending_question.is_async)) {
-            mcode_agent_respond_question(t->active_run, t, false);
+        if (t && (mcode_thread_is_running(t) || t->pending_question.is_async)) {
+            if (mcode_thread_is_remote(t)) {
+                (void)mcode_remote_question(app->remote, t, false);
+                memset(&t->pending_question, 0, sizeof t->pending_question);
+            } else {
+                mcode_agent_respond_question(t->active_run, t, false);
+            }
             cui_request_redraw(ui);
         }
     } else if (stop_tid[0]) {
         mcode_thread *t = mcode_store_find_thread(&app->store, stop_tid);
-        if (t && t->active_run) {
+        if (t && mcode_thread_is_running(t)) {
             mcode_ui_stop_thread(app, ui, t);
         }
     } else if (jump_next) {
@@ -5230,6 +5343,7 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
            app->fs_modal_open ||
            app->quick_open_open ||
            app->project_search_open ||
+           app->remote_proj_modal_open ||
            (app->chrome && (app->chrome->settings_open || app->chrome->palette_open));
 }
 
@@ -5259,6 +5373,30 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     poll_provider_test(app, ui);
     int running_count = 0;
     poll_background_work(app, ui, &running_count);
+    if (app->remote) {
+        const app_settings *rs = app->chrome ? app_chrome_settings(app->chrome) : NULL;
+        if (rs && !(app->chrome && app->chrome->env_screenshot_mode)) {
+            mcode_remote_configure(app->remote, rs->mcode.remote_enabled,
+                                   rs->mcode.remote_relay_url, rs->mcode.remote_relay_key);
+        }
+        char rem_err[192] = "";
+        char rem_sel[MCODE_ID_MAX] = "";
+        if (mcode_remote_poll(app->remote, &app->store, rem_err, sizeof rem_err,
+                              rem_sel, sizeof rem_sel)) {
+            cui_request_redraw(ui);
+        }
+        if (rem_err[0]) {
+            app_chrome_notify(app->chrome, ui, rem_err, CUI_TONE_DANGER);
+        }
+        if (rem_sel[0]) {
+            mcode_ui_select_thread(app, rem_sel);
+            cui_request_redraw(ui);
+        }
+        mcode_remote_status rst = mcode_remote_get_status(app->remote, NULL, 0);
+        if (rst == MCODE_REMOTE_CONNECTING || rst == MCODE_REMOTE_CONNECTED) {
+            cui_request_wakeup(ui, 0.08f);
+        }
+    }
     mcode_ui_keep_thread_scrolls_alive(app, ui);
 
     mcode_thread *thread = mcode_store_selected_thread(&app->store);
@@ -5340,6 +5478,7 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         cui_request_redraw(ui);
     }
     mcode_ui_draw_dialogs(app, ui);
+    mcode_ui_draw_remote_project_modal(app, ui);
     sync_keep_awake(app);
 }
 

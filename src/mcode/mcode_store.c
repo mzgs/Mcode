@@ -269,8 +269,10 @@ bool mcode_store_remove_project(mcode_store *store, const char *id) {
     }
     if (idx < 0) return false;
     bool was_selected = (strcmp(store->selected_project_id, id) == 0);
-    id_list_add(&store->deleted_project_ids, &store->deleted_project_count,
-                &store->deleted_project_cap, id);
+    if (!mcode_project_is_remote(&store->projects[idx])) {
+        id_list_add(&store->deleted_project_ids, &store->deleted_project_count,
+                    &store->deleted_project_cap, id);
+    }
     if (idx + 1 < store->project_count) {
         memmove(&store->projects[idx], &store->projects[idx + 1],
                 (size_t)(store->project_count - idx - 1) * sizeof store->projects[0]);
@@ -2138,13 +2140,22 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         snprintf(store->db_path, sizeof store->db_path, "%s", path);
     }
 
+    const char *saved_sel_proj = store->selected_project_id;
+    const mcode_project *sel_p = mcode_store_find_project(store, saved_sel_proj);
+    if (sel_p && mcode_project_is_remote(sel_p)) saved_sel_proj = "";
+
     const char *saved_sel_id = store->selected_thread_id;
     for (int i = 0; i < store->thread_count; ++i) {
         if (strcmp(store->threads[i].id, store->selected_thread_id) == 0) {
+            if (mcode_thread_is_remote(&store->threads[i])) {
+                saved_sel_id = "";
+                break;
+            }
             if (store->threads[i].is_draft) {
                 saved_sel_id = "";
                 for (int j = store->thread_count - 1; j >= 0; --j) {
                     if (!store->threads[j].is_draft &&
+                        !mcode_thread_is_remote(&store->threads[j]) &&
                         strcmp(store->threads[j].project_id, store->threads[i].project_id) == 0) {
                         saved_sel_id = store->threads[j].id;
                         break;
@@ -2197,7 +2208,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         app_log_error("SQLite prepare save app_state failed: %s", sqlite3_errmsg(db));
         goto cleanup;
     }
-    sqlite3_bind_text(st_app, 1, store->selected_project_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st_app, 1, saved_sel_proj, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st_app, 2, saved_sel_id, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st_app, 3, store->default_project_dir, -1, SQLITE_TRANSIENT);
     sqlite3_bind_double(st_app, 4, (double)store->sidebar_ratio);
@@ -2266,15 +2277,17 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         app_log_error("SQLite prepare save projects failed: %s", sqlite3_errmsg(db));
         goto cleanup;
     }
+    int local_proj_pos = 0;
     for (int i = 0; i < store->project_count; ++i) {
         const mcode_project *p = &store->projects[i];
+        if (mcode_project_is_remote(p)) continue;
         char *actions_json = serialize_actions_json_str(p);
         if (!actions_json) goto cleanup;
 
         sqlite3_reset(st_proj);
         sqlite3_clear_bindings(st_proj);
         sqlite3_bind_text(st_proj, 1, p->id, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(st_proj, 2, i);
+        sqlite3_bind_int(st_proj, 2, local_proj_pos++);
         sqlite3_bind_text(st_proj, 3, p->name, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st_proj, 4, p->path, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st_proj, 5, p->default_branch, -1, SQLITE_TRANSIENT);
@@ -2354,7 +2367,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
 
     for (int i = 0; i < store->thread_count; ++i) {
         mcode_thread *t = &store->threads[i];
-        if (t->is_draft) continue;
+        if (t->is_draft || mcode_thread_is_remote(t)) continue;
         if (id_list_contains(store->deleted_project_ids, store->deleted_project_count,
                              t->project_id)) {
             continue;
@@ -2474,7 +2487,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
 
     for (int i = 0; i < store->thread_count; ++i) {
         mcode_thread *t = &store->threads[i];
-        if (t->is_draft) continue;
+        if (t->is_draft || mcode_thread_is_remote(t)) continue;
         if (id_list_contains(store->deleted_project_ids, store->deleted_project_count,
                              t->project_id)) {
             continue;

@@ -2168,11 +2168,19 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                         mutated = true;
                     }
                     mcode_str_free(&ans);
+                } else if (mcode_thread_is_remote(thread)) {
+                    (void)mcode_remote_question(app->remote, thread, true);
+                    memset(&thread->pending_question, 0, sizeof thread->pending_question);
                 } else {
                     mcode_agent_respond_question(thread->active_run, thread, true);
                 }
             } else if (dismiss_now) {
-                mcode_agent_respond_question(thread->active_run, thread, false);
+                if (mcode_thread_is_remote(thread)) {
+                    (void)mcode_remote_question(app->remote, thread, false);
+                    memset(&thread->pending_question, 0, sizeof thread->pending_question);
+                } else {
+                    mcode_agent_respond_question(thread->active_run, thread, false);
+                }
             }
         }
 
@@ -2211,20 +2219,35 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                 cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
                     if (cui_button(ui, "Approve", .variant = CUI_BUTTON_PRIMARY,
                                    .size = CUI_SIZE_SM, .icon = CUI_ICON_CHECK)) {
-                        mcode_agent_respond_approval(thread->active_run, thread,
-                                                     MCODE_APPROVAL_ALLOW_ONCE);
+                        if (mcode_thread_is_remote(thread)) {
+                            (void)mcode_remote_approve(app->remote, thread, MCODE_APPROVAL_ALLOW_ONCE);
+                            thread->pending_approval.active = false;
+                        } else {
+                            mcode_agent_respond_approval(thread->active_run, thread,
+                                                         MCODE_APPROVAL_ALLOW_ONCE);
+                        }
                     }
                     if (can_allow_session) {
                         if (cui_button(ui, "Allow for session", .variant = CUI_BUTTON_SECONDARY,
                                        .size = CUI_SIZE_SM, .icon = CUI_ICON_CHECK)) {
-                            mcode_agent_respond_approval(thread->active_run, thread,
-                                                         MCODE_APPROVAL_ALLOW_SESSION);
+                            if (mcode_thread_is_remote(thread)) {
+                                (void)mcode_remote_approve(app->remote, thread, MCODE_APPROVAL_ALLOW_SESSION);
+                                thread->pending_approval.active = false;
+                            } else {
+                                mcode_agent_respond_approval(thread->active_run, thread,
+                                                             MCODE_APPROVAL_ALLOW_SESSION);
+                            }
                         }
                     }
                     if (cui_button(ui, "Deny", .variant = CUI_BUTTON_OUTLINE,
                                    .size = CUI_SIZE_SM, .icon = CUI_ICON_X)) {
-                        mcode_agent_respond_approval(thread->active_run, thread,
-                                                     MCODE_APPROVAL_DENY);
+                        if (mcode_thread_is_remote(thread)) {
+                            (void)mcode_remote_approve(app->remote, thread, MCODE_APPROVAL_DENY);
+                            thread->pending_approval.active = false;
+                        } else {
+                            mcode_agent_respond_approval(thread->active_run, thread,
+                                                         MCODE_APPROVAL_DENY);
+                        }
                     }
                 }
             }
@@ -2257,7 +2280,7 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                 int act = cui_response_actions(ui, "resp-act",
                                                .copy_text = last_text,
                                                .vote = &turn->vote,
-                                               .no_regenerate = !is_last_turn || (thread->active_run != NULL),
+                                               .no_regenerate = !is_last_turn || mcode_thread_is_running(thread),
                                                .no_share = true);
                 if (act & CUI_RESPONSE_REGENERATE) {
                     char *retry_prompt = strdup(mcode_str_cstr(&turn->prompt));
@@ -2273,7 +2296,7 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
                     mcode_image_list_free(&retry_imgs);
                     mutated = true;
                 }
-                if (!mutated && !thread->active_run) {
+                if (!mutated && !mcode_thread_is_running(thread) && !mcode_thread_is_remote(thread)) {
                     if (cui_icon_button(ui, CUI_ICON_GIT_BRANCH, .size = CUI_SIZE_SM,
                                         .variant = CUI_BUTTON_GHOST, .width = CUI_PX(24),
                                         .tooltip = "Fork thread from this turn")) {
@@ -4553,7 +4576,7 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
             char cmd_copy[MCODE_CMD_NAME_MAX];
             snprintf(cmd_copy, sizeof cmd_copy, "%s", pcmds[cidx].cmd);
             if (clicked || accept_enter) {
-                bool busy = (thread->active_run != NULL);
+                bool busy = mcode_thread_is_running(thread);
                 const app_settings *settings = app_chrome_settings(app->chrome);
                 bool steer_def = (settings && settings->mcode.busy_submit_mode == APP_BUSY_SUBMIT_STEER);
                 mcode_image_list imgs;
@@ -4615,7 +4638,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         cui_popover_close(ui, "perm-mode-pop");
     }
 
-    bool busy = (thread->active_run != NULL);
+    bool busy = mcode_thread_is_running(thread);
     const app_settings *settings = app_chrome_settings(app->chrome);
     bool steer_default = (settings && settings->mcode.busy_submit_mode == APP_BUSY_SUBMIT_STEER);
     bool draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
@@ -4631,7 +4654,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
 
     draw_message_queue_dock(app, ui, thread, busy, composer_fid);
     /* Refresh blank/busy status in case queue dock actions mutated draft or started a turn */
-    busy = (thread->active_run != NULL);
+    busy = mcode_thread_is_running(thread);
     draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
 
     chat_ref_image text_draft_imgs[MCODE_MAX_PROMPT_IMAGES];
@@ -4713,7 +4736,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
             composer_fid = composer_id ^ 0xF1E1Du;
             cui_set_focus(ui, composer_fid);
         }
-        busy = (thread->active_run != NULL);
+        busy = mcode_thread_is_running(thread);
         draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
         composer_focused = cui_is_focused(ui, composer_fid);
     }
@@ -5006,6 +5029,25 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     }
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 0) {
+        if (mcode_thread_is_remote(thread)) {
+            cui_row(ui, .width = CUI_FILL, .pad_x = 14, .pad_y = 6, .gap = 8,
+                    .bg = CUI_COLOR_SURFACE_MUTED, .align = CUI_ALIGN_CENTER) {
+                cui_box(ui, .width = CUI_PX(7), .height = CUI_PX(7), .radius = 3.5f,
+                        .bg = CUI_COLOR_SUCCESS) {}
+                cui_icon(ui, CUI_ICON_MONITOR, 13.0f, CUI_COLOR_TEXT_SECONDARY);
+                cui_text(ui, thread->remote_worker_name[0] ? thread->remote_worker_name : "Remote",
+                         .font = CUI_FONT_MEDIUM, .size = 12.0f);
+                if (thread->workdir[0]) {
+                    cui_text(ui, thread->workdir, .font = CUI_FONT_MONO, .size = 11.5f,
+                             .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL, .nowrap = true);
+                } else {
+                    cui_spacer(ui);
+                }
+                cui_badge(ui, "Remote", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+            }
+            cui_separator(ui);
+        }
+
         if (thread->turn_count == 0) {
             app->last_chat_scroll_thread_id[0] = '\0';
             app->chat_find_scroll_pending = false;

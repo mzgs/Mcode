@@ -2,8 +2,10 @@
 #include <cui/cui.h>
 #include <string.h>
 #include "app_chrome.h"
+#include "mcode_serve.h"
 #include "mcode_ui.h"
 #include "platform.h"
+#include <stdio.h>
 
 typedef struct {
     app_chrome chrome;
@@ -18,6 +20,30 @@ static void frame(cui_ctx *ui, void *user) {
 }
 
 int main(int argc, char **argv) {
+    mcode_serve_opts serve_opts;
+    bool serve_help = false;
+    char serve_err[256] = "";
+    if (mcode_serve_parse_cli(argc, argv, &serve_opts, &serve_help, serve_err, sizeof serve_err)) {
+        if (serve_help) {
+            fprintf(stderr,
+                    "Usage: mcode --serve --relay <host:port> --key <auth-key> [options]\n"
+                    "  --relay <host:port>  Mcode Relay server address (or MCODE_RELAY_URL)\n"
+                    "  --key <auth-key>     Relay auth key (or MCODE_RELAY_KEY)\n"
+                    "  --key-file <path>    Read relay auth key from a file\n"
+                    "  --name <label>       Display name for this machine (default: hostname)\n"
+                    "  --id <worker-id>     Stable worker ID (default: derived from name)\n"
+                    "  --settings <path>    Custom settings.json path\n"
+                    "  --db <path>          Custom mcode.db path\n"
+                    "  --quiet              Reduce log output\n");
+            return 0;
+        }
+        if (serve_err[0]) {
+            fprintf(stderr, "%s\n", serve_err);
+            return 2;
+        }
+        return mcode_serve_run(&serve_opts);
+    }
+
     static app_state app;
     static app_action_desc actions[] = {
         {

@@ -18,12 +18,12 @@ void mcode_ui_focus_composer(mcode_app *app, cui_ctx *ui);
 void mcode_ui_select_thread(mcode_app *app, const char *thread_id);
 
 static inline bool mcode_thread_needs_approval(const mcode_thread *t) {
-    return t && t->active_run && t->pending_approval.active;
+    return t && mcode_thread_is_running(t) && t->pending_approval.active;
 }
 
 static inline bool mcode_thread_needs_question(const mcode_thread *t) {
     return t && t->pending_question.active && t->pending_question.count > 0 &&
-           (t->active_run != NULL || t->pending_question.is_async);
+           (mcode_thread_is_running(t) || t->pending_question.is_async);
 }
 
 static inline bool mcode_thread_needs_attention(const mcode_thread *t) {
@@ -248,6 +248,11 @@ void mcode_ui_draw_cli_install_button(mcode_app *app, cui_ctx *ui, app_agent_kin
 void mcode_ui_draw_composer_usage_ring(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
                                        cui_placement hover_placement);
 bool mcode_ui_draw_text_gen_picker(mcode_app *app, cui_ctx *ui, app_settings *settings);
+
+/* Remote machines settings view & Add Remote Project modal */
+void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user);
+void mcode_ui_open_remote_project_modal(mcode_app *app, const char *worker_id);
+void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui);
 
 #endif

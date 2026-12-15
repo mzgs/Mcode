@@ -61,6 +61,35 @@ Mcode works with the AI coding agents you already have installed and signed into
 
 Install at least one CLI and launch Mcode — it automatically detects available agents, or you can point to custom paths anytime in **Settings**.
 
+### Remote Machines (Self-Hosted Relay)
+
+Control AI coding agents on another computer across different networks (for example, run Codex on your Windows PC and manage it from your Mac) without VPN setup.
+
+**1. Install the relay server on any Linux VPS (one command):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mzgs/Mcode/main/install-relay.sh | sudo sh
+```
+
+This installs the headless `mcode-relay` service (`systemd`, port `7420`), generates a 256-bit auth key (`/etc/mcode-relay/relay.key`), and prints your Relay Address and Auth Key. All traffic is authenticated and ChaCha20-Poly1305 encrypted using that key.
+
+**2. Auto-install Mcode & register the background worker on the machine you want to control:**
+
+- **Windows (PowerShell — no admin required, auto-starts at logon via Scheduled Task):**
+  ```powershell
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/mzgs/Mcode/main/install-worker.ps1))) -Relay <vps-ip>:7420 -Key <auth-key> -Name win-pc
+  ```
+- **macOS & Linux (auto-starts via LaunchAgent / systemd user service):**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/mzgs/Mcode/main/install-worker.sh | sh -s -- --relay <vps-ip>:7420 --key <auth-key> --name dev-box
+  ```
+
+Both installers automatically download Mcode, store the auth key in a private user-only file (`~/.mcode/worker.key`), start the headless worker immediately, and re-start it automatically on reboot/logon. Pass `-Uninstall` (Windows) or `--uninstall` (macOS/Linux) anytime to remove the background service.
+
+**3. Connect from Mcode on your Mac / laptop:**
+
+Open **Settings → Remote**, enable **Connect to remote relay**, and paste the **Relay server** and **Auth key**. Your remote machine appears in the sidebar so you can add remote folders, start/steer/stop Codex/Claude/Antigravity sessions, and respond to approvals and questions — even if your laptop sleeps and reconnects later.
+
 ---
 
 ## Features

@@ -9,10 +9,15 @@
 
 #include "mcode_agent.h"
 #include "mcode_cli_updates.h"
+#include "mcode_crypto.h"
 #include "mcode_editor.h"
 #include "mcode_files.h"
 #include "mcode_git.h"
+#include "mcode_net.h"
 #include "mcode_proc.h"
+#include "mcode_relay.h"
+#include "mcode_remote.h"
+#include "mcode_serve.h"
 #include "mcode_store.h"
 #include "mcode_ui_internal.h"
 #include "platform.h"
@@ -4158,7 +4163,274 @@ static void test_store_concurrent_project_save(void) {
     mcode_store_free(&after_del);
 }
 
+static void test_remote_crypto_and_net(void) {
+    /* 1. SHA-256("abc") FIPS 180-4 test vector */
+    {
+        uint8_t digest[32];
+        mcode_sha256("abc", 3, digest);
+        static const uint8_t want[32] = {
+            0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+            0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+        };
+        CHECK(memcmp(digest, want, 32) == 0);
+    }
+
+    /* 2. HMAC-SHA256 RFC 4231 Test Case 2 */
+    {
+        uint8_t mac[32];
+        mcode_hmac_sha256("Jefe", 4, "what do ya want for nothing?", 28, mac);
+        static const uint8_t want[32] = {
+            0x5b,0xdc,0xc1,0x46,0xbf,0x60,0x75,0x4e,0x6a,0x04,0x24,0x26,0x08,0x95,0x75,0xc7,
+            0x5a,0x00,0x3f,0x08,0x9d,0x27,0x39,0x83,0x9d,0xec,0x58,0xb9,0x64,0xec,0x38,0x43
+        };
+        CHECK(memcmp(mac, want, 32) == 0);
+    }
+
+    /* 3. ChaCha20-Poly1305 RFC 7539 Section 2.8.2 test vector + tamper checks */
+    {
+        static const uint8_t key[32] = {
+            0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+            0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f
+        };
+        static const uint8_t nonce[12] = {
+            0x07,0x00,0x00,0x00,0x40,0x41,0x42,0x43,0x44,0x45,0x46,0x47
+        };
+        static const uint8_t aad[12] = {
+            0x50,0x51,0x52,0x53,0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7
+        };
+        static const char plain[] =
+            "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        size_t plen = sizeof(plain) - 1;
+        uint8_t cipher[256], out[256], tag[16];
+        mcode_aead_encrypt(key, nonce, aad, sizeof aad, plain, plen, cipher, tag);
+        static const uint8_t want_tag[16] = {
+            0x1a,0xe1,0x0b,0x59,0x4f,0x09,0xe2,0x6a,0x7e,0x90,0x2e,0xcb,0xd0,0x60,0x06,0x91
+        };
+        CHECK(memcmp(tag, want_tag, 16) == 0);
+        CHECK(mcode_aead_decrypt(key, nonce, aad, sizeof aad, cipher, plen, tag, out));
+        CHECK(memcmp(out, plain, plen) == 0);
+
+        /* Tampering ciphertext, tag, or AAD must fail authentication */
+        cipher[0] ^= 0x01;
+        CHECK(!mcode_aead_decrypt(key, nonce, aad, sizeof aad, cipher, plen, tag, out));
+        cipher[0] ^= 0x01;
+        tag[15] ^= 0x80;
+        CHECK(!mcode_aead_decrypt(key, nonce, aad, sizeof aad, cipher, plen, tag, out));
+        tag[15] ^= 0x80;
+        uint8_t bad_aad[12];
+        memcpy(bad_aad, aad, sizeof aad);
+        bad_aad[0] ^= 0x01;
+        CHECK(!mcode_aead_decrypt(key, nonce, bad_aad, sizeof bad_aad, cipher, plen, tag, out));
+    }
+
+    /* 4. Relay key generation + address parsing */
+    {
+        char k1[80], k2[80];
+        CHECK(mcode_relay_gen_key(k1, sizeof k1));
+        CHECK(mcode_relay_gen_key(k2, sizeof k2));
+        CHECK(strncmp(k1, "mcr_", 4) == 0 && strlen(k1) == MCODE_RELAY_KEY_STR_LEN);
+        CHECK(strcmp(k1, k2) != 0);
+
+        char host[128];
+        int port = 0;
+        CHECK(mcode_net_parse_addr("92.6.163.21:7420", host, sizeof host, &port));
+        CHECK(strcmp(host, "92.6.163.21") == 0 && port == 7420);
+        CHECK(mcode_net_parse_addr("92.6.163.21", host, sizeof host, &port));
+        CHECK(strcmp(host, "92.6.163.21") == 0 && port == MCODE_RELAY_DEFAULT_PORT);
+        CHECK(mcode_net_parse_addr("mcode://[::1]:8443/", host, sizeof host, &port));
+        CHECK(strcmp(host, "::1") == 0 && port == 8443);
+        CHECK(!mcode_net_parse_addr("bad:99999", host, sizeof host, &port));
+    }
+}
+
+static void remote_test_sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    usleep((useconds_t)ms * 1000u);
+#endif
+}
+
+static void test_remote_relay_serve_and_client(void) {
+    char key[80];
+    CHECK(mcode_relay_gen_key(key, sizeof key));
+
+    int relay_port = 0;
+    char err[256] = "";
+    mcode_relay *relay = mcode_relay_start("127.0.0.1", 0, key, false, &relay_port, err, sizeof err);
+    CHECK(relay != NULL && relay_port > 0);
+    if (!relay) return;
+
+    /* Wrong key must be rejected during handshake */
+    {
+        mcode_sock bad_fd = mcode_net_connect("127.0.0.1", relay_port, 3000, err, sizeof err);
+        CHECK(bad_fd != MCODE_SOCK_INVALID);
+        mcode_conn bad_conn;
+        CHECK(!mcode_conn_handshake_client(bad_fd, "mcr_wrong_key", 2000, &bad_conn, err, sizeof err));
+    }
+
+    char tmp[MCODE_PATH_MAX];
+    make_temp_dir(tmp, sizeof tmp, "remote_e2e");
+
+    char wk_dir[MCODE_PATH_MAX], wk_db[MCODE_PATH_MAX], wk_cfg[MCODE_PATH_MAX];
+    char cl_db[MCODE_PATH_MAX], proj_dir[MCODE_PATH_MAX];
+    snprintf(wk_dir, sizeof wk_dir, "%s/worker", tmp);
+    snprintf(wk_db, sizeof wk_db, "%s/worker.db", tmp);
+    snprintf(wk_cfg, sizeof wk_cfg, "%s/worker-settings.json", tmp);
+    snprintf(cl_db, sizeof cl_db, "%s/client.db", tmp);
+    snprintf(proj_dir, sizeof proj_dir, "%s/sample-repo", tmp);
+    CHECK(mcode_mkdir_p(wk_dir));
+    CHECK(mcode_mkdir_p(proj_dir));
+
+#ifndef _WIN32
+    /* Create a lightweight mock claude CLI that emits a valid stream-json turn */
+    char mock_cli[MCODE_PATH_MAX];
+    snprintf(mock_cli, sizeof mock_cli, "%s/mock_claude.sh", tmp);
+    {
+        FILE *f = fopen(mock_cli, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fputs("#!/bin/sh\n"
+                  "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-rem-1\"}'\n"
+                  "echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello from remote Windows worker!\"}]}}'\n"
+                  "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":0.01}'\n",
+                  f);
+            fclose(f);
+            chmod(mock_cli, 0755);
+        }
+    }
+    {
+        app_settings ws;
+        memset(&ws, 0, sizeof ws);
+        ws.mcode.default_agent = APP_AGENT_CLAUDE;
+        snprintf(ws.mcode.claude_bin, sizeof ws.mcode.claude_bin, "%s", mock_cli);
+        snprintf(ws.mcode.codex_bin, sizeof ws.mcode.codex_bin, "codex");
+        snprintf(ws.mcode.agy_bin, sizeof ws.mcode.agy_bin, "agy");
+        CHECK(app_settings_save(&ws, wk_cfg));
+    }
+#endif
+
+    /* Test --key-file loading in mcode_serve_start */
+    char key_file[MCODE_PATH_MAX];
+    snprintf(key_file, sizeof key_file, "%s/worker.key", tmp);
+    {
+        FILE *kf = fopen(key_file, "wb");
+        CHECK(kf != NULL);
+        if (kf) {
+            fprintf(kf, "%s\n", key);
+            fclose(kf);
+        }
+    }
+
+    mcode_serve_opts sopts;
+    memset(&sopts, 0, sizeof sopts);
+    snprintf(sopts.relay_addr, sizeof sopts.relay_addr, "127.0.0.1:%d", relay_port);
+    snprintf(sopts.key_file, sizeof sopts.key_file, "%s", key_file);
+    snprintf(sopts.worker_name, sizeof sopts.worker_name, "win-pc");
+    snprintf(sopts.worker_id, sizeof sopts.worker_id, "win-pc");
+    snprintf(sopts.settings_path, sizeof sopts.settings_path, "%s", wk_cfg);
+    snprintf(sopts.db_path, sizeof sopts.db_path, "%s", wk_db);
+    sopts.verbose = false;
+
+    mcode_serve *srv = mcode_serve_start(&sopts, err, sizeof err);
+    CHECK(srv != NULL);
+
+    mcode_remote_client *rc = mcode_remote_create();
+    CHECK(rc != NULL);
+    mcode_remote_configure(rc, true, sopts.relay_addr, key);
+
+    mcode_store cl_store;
+    mcode_store_init(&cl_store);
+
+    /* Wait up to 4s for worker + client to connect and sync */
+    for (int i = 0; i < 160 && mcode_remote_worker_count(rc) == 0; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        remote_test_sleep_ms(25);
+    }
+    CHECK(mcode_serve_is_connected(srv));
+    CHECK(mcode_remote_worker_count(rc) == 1);
+    const mcode_remote_worker *w = mcode_remote_worker_at(rc, 0);
+    CHECK(w != NULL && strcmp(w->name, "win-pc") == 0);
+
+    /* Add remote project and verify mirror appears without polluting local client DB */
+    CHECK(mcode_remote_add_project(rc, "win-pc", proj_dir, "WinRepo"));
+    for (int i = 0; i < 120 && cl_store.project_count == 0; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        remote_test_sleep_ms(25);
+    }
+    CHECK(cl_store.project_count == 1);
+    CHECK(mcode_project_is_remote(&cl_store.projects[0]));
+    CHECK(strcmp(cl_store.projects[0].name, "WinRepo") == 0);
+
+    /* Local store save must NOT persist remote mirrors */
+    CHECK(mcode_store_save(&cl_store, cl_db));
+    {
+        mcode_store verify_local;
+        mcode_store_init(&verify_local);
+        CHECK(mcode_store_load(&verify_local, cl_db));
+        CHECK(verify_local.project_count == 0);
+        CHECK(verify_local.thread_count == 0);
+        mcode_store_free(&verify_local);
+    }
+
+    /* Create remote thread */
+    char rem_pid[MCODE_ID_MAX];
+    snprintf(rem_pid, sizeof rem_pid, "%s", cl_store.projects[0].remote_project_id);
+    CHECK(mcode_remote_create_thread(rc, "win-pc", rem_pid, "Remote Codex Test",
+                                     APP_AGENT_CLAUDE, "", MCODE_PERM_FULL_ACCESS));
+    char sel_tid[MCODE_ID_MAX] = "";
+    for (int i = 0; i < 120 && cl_store.thread_count == 0; ++i) {
+        char sbuf[MCODE_ID_MAX] = "";
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, sbuf, sizeof sbuf);
+        if (sbuf[0]) snprintf(sel_tid, sizeof sel_tid, "%s", sbuf);
+        remote_test_sleep_ms(25);
+    }
+    CHECK(cl_store.thread_count == 1);
+    CHECK(mcode_thread_is_remote(&cl_store.threads[0]));
+
+#ifndef _WIN32
+    /* Start a real remote turn and verify streaming output arrives and completes */
+    CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Say hello"));
+    bool got_reply = false;
+    for (int i = 0; i < 200; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        if (cl_store.thread_count > 0 && cl_store.threads[0].turn_count > 0 &&
+            !cl_store.threads[0].remote_running) {
+            const mcode_turn *tr = &cl_store.threads[0].turns[0];
+            for (int bi = 0; bi < tr->block_count; ++bi) {
+                if (strstr(mcode_str_cstr(&tr->blocks[bi].text), "Hello from remote Windows worker!")) {
+                    got_reply = true;
+                }
+            }
+            if (got_reply) break;
+        }
+        remote_test_sleep_ms(25);
+    }
+    CHECK(got_reply);
+
+    /* Reconnect catch-up: force client disconnect/reconnect and verify thread returns from worker DB */
+    mcode_remote_reconnect(rc);
+    bool reconnected = false;
+    for (int i = 0; i < 200; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        if (mcode_remote_worker_count(rc) == 1 && cl_store.thread_count == 1) {
+            reconnected = true;
+            break;
+        }
+        remote_test_sleep_ms(25);
+    }
+    CHECK(reconnected);
+#endif
+
+    mcode_remote_destroy(rc);
+    mcode_store_free(&cl_store);
+    mcode_serve_stop(srv);
+    mcode_relay_stop(relay);
+}
+
 int main(void) {
+    test_remote_crypto_and_net();
+    test_remote_relay_serve_and_client();
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
     test_prior_context_after_fork_and_rewind();

@@ -137,7 +137,7 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
             is_selected = true;
         }
     }
-    const mcode_thread *running = t->active_run ? t : NULL;
+    const mcode_thread *running = mcode_thread_is_running(t) ? t : NULL;
     bool needs_approval = mcode_thread_needs_approval(t);
     bool needs_question = mcode_thread_needs_question(t);
     bool last_failed = mcode_thread_last_failed(t);
@@ -147,7 +147,7 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
         for (int i = idx + 1; i < app->store.thread_count; ++i) {
             const mcode_thread *other = &app->store.threads[i];
             if (strcmp(other->comparison_id, t->id) != 0) break;
-            if (!running && other->active_run) running = other;
+            if (!running && mcode_thread_is_running(other)) running = other;
             needs_approval |= mcode_thread_needs_approval(other);
             needs_question |= mcode_thread_needs_question(other);
             last_failed |= mcode_thread_last_failed(other);
@@ -300,13 +300,13 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
                 mcode_ui_mark_dirty(app);
             }
         }
-        if (run->active_run) {
+        if (mcode_thread_is_running(run)) {
             if (cui_menu_item(ui, "Stop Turn", .icon = CUI_ICON_SQUARE)) {
                 mcode_ui_stop_thread(app, ui, run);
             }
         }
         if (run->queued_count > 0) {
-            if (!run->active_run) {
+            if (!mcode_thread_is_running(run)) {
                 if (cui_menu_item(ui, "Send Next Queued", .icon = CUI_ICON_PLAY)) {
                     mcode_ui_send_next_queued(app, ui, run);
                 }
@@ -418,7 +418,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
         if (t->is_draft) continue;
         if (strcmp(t->project_id, proj_id) != 0) continue;
         if (t->state == MCODE_THREAD_SETTLED) continue;
-        if (t->active_run) ++running_count;
+        if (mcode_thread_is_running(t)) ++running_count;
         if (mcode_thread_needs_attention(t)) ++review_count;
         if (strcmp(app->store.selected_thread_id, t->id) == 0) has_selected_thread = true;
         if (!mcode_thread_is_comparison_child(t) &&
@@ -847,7 +847,13 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
             bool searching = (app->thread_search[0] != '\0');
             bool any_visible = false;
 
-            if (app->store.project_count == 0) {
+            int local_proj_count = 0;
+            for (int pi = 0; pi < app->store.project_count; ++pi) {
+                if (!mcode_project_is_remote(&app->store.projects[pi])) ++local_proj_count;
+            }
+            int remote_wcount = mcode_remote_worker_count(app->remote);
+
+            if (local_proj_count == 0 && remote_wcount == 0) {
                 cui_column(ui, .width = CUI_FILL, .pad_top = 36, .pad_bottom = 16,
                            .pad_x = 12, .gap = 8, .align = CUI_ALIGN_CENTER) {
                     cui_box(ui, .width = CUI_PX(36), .height = CUI_PX(36), .radius = 10,
@@ -890,6 +896,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                     if (searching) {
                         for (int pass = 4; pass >= 0; --pass) {
                             for (int pi = 0; pi < nproj; ++pi) {
+                                if (mcode_project_is_remote(&app->store.projects[pi])) continue;
                                 if (project_name_match_rank(app->store.projects[pi].name,
                                                             app->thread_search) == pass) {
                                     snprintf(ordered_ids[nout++], MCODE_ID_MAX, "%s",
@@ -899,6 +906,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                         }
                     } else {
                         for (int pi = 0; pi < nproj; ++pi) {
+                            if (mcode_project_is_remote(&app->store.projects[pi])) continue;
                             snprintf(ordered_ids[nout++], MCODE_ID_MAX, "%s",
                                      app->store.projects[pi].id);
                         }
@@ -934,6 +942,88 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                     any_visible = true;
                     (void)draw_thread_row(app, ui, i, true);
                     if (i > app->store.thread_count) i = app->store.thread_count;
+                }
+            }
+
+            /* Remote Machines section */
+            const app_settings *rset = app->chrome ? app_chrome_settings(app->chrome) : NULL;
+            bool show_remote = (remote_wcount > 0) || (rset && rset->mcode.remote_enabled);
+            if (show_remote) {
+                cui_column(ui, .width = CUI_FILL, .pad_top = 4, .gap = 4) {
+                    cui_box(ui, .width = CUI_FILL, .height = CUI_PX(1),
+                            .bg = cui_alpha(fg, dark ? 0.08f : 0.07f)) {}
+                    cui_row(ui, .width = CUI_FILL, .pad_x = 6, .pad_top = 2, .gap = 6,
+                            .align = CUI_ALIGN_CENTER) {
+                        cui_icon(ui, CUI_ICON_GLOBE, 12.0f, CUI_COLOR_TEXT_MUTED);
+                        cui_text(ui, "REMOTE", .font = CUI_FONT_MEDIUM, .size = 11.0f,
+                                 .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL, .nowrap = true);
+                        if (cui_icon_button(ui, CUI_ICON_SETTINGS, .size = CUI_SIZE_SM,
+                                            .variant = CUI_BUTTON_GHOST,
+                                            .tooltip = "Remote Relay Settings")) {
+                            app->chrome->settings_section = SETTINGS_SECTION_REMOTE;
+                            app->chrome->settings_open = true;
+                        }
+                    }
+                    if (remote_wcount == 0) {
+                        char rerr[128] = "";
+                        mcode_remote_status rst = mcode_remote_get_status(app->remote, rerr, sizeof rerr);
+                        const char *msg = rst == MCODE_REMOTE_CONNECTED ? "No workers online"
+                                        : rst == MCODE_REMOTE_CONNECTING ? "Connecting to relay..."
+                                        : (rerr[0] ? rerr : "Disconnected");
+                        cui_row(ui, .width = CUI_FILL, .pad_x = 8, .pad_y = 2, .gap = 6,
+                                .align = CUI_ALIGN_CENTER) {
+                            cui_box(ui, .width = CUI_PX(6), .height = CUI_PX(6), .radius = 3.0f,
+                                    .bg = rst == MCODE_REMOTE_CONNECTED ? CUI_COLOR_SUCCESS
+                                        : rst == MCODE_REMOTE_ERROR ? CUI_COLOR_DANGER
+                                                                    : CUI_COLOR_WARNING) {}
+                            cui_text(ui, msg, .size = 12.0f, .color = CUI_COLOR_TEXT_MUTED,
+                                     .width = CUI_FILL, .nowrap = true);
+                        }
+                    } else {
+                        any_visible = true;
+                        for (int wi = 0; wi < remote_wcount; ++wi) {
+                            const mcode_remote_worker *w = mcode_remote_worker_at(app->remote, wi);
+                            if (!w) continue;
+                            char wid_copy[MCODE_ID_MAX];
+                            snprintf(wid_copy, sizeof wid_copy, "%s", w->id);
+                            cui_push_id(ui, wid_copy);
+                            cui_row(ui, .width = CUI_FILL, .pad_x = 6, .pad_y = 3, .gap = 6,
+                                    .align = CUI_ALIGN_CENTER) {
+                                cui_box(ui, .width = CUI_PX(7), .height = CUI_PX(7), .radius = 3.5f,
+                                        .bg = CUI_COLOR_SUCCESS) {}
+                                cui_icon(ui, CUI_ICON_MONITOR, 12.5f, CUI_COLOR_TEXT_SECONDARY);
+                                cui_text(ui, w->name, .font = CUI_FONT_MEDIUM, .size = 12.5f,
+                                         .color = CUI_COLOR_TEXT_SECONDARY,
+                                         .width = CUI_FILL, .nowrap = true);
+                                if (w->os[0]) {
+                                    cui_text(ui, w->os, .size = 10.5f,
+                                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                                }
+                                if (cui_icon_button(ui, CUI_ICON_PLUS, .size = CUI_SIZE_SM,
+                                                    .variant = CUI_BUTTON_GHOST,
+                                                    .tooltip = "Add project on remote machine")) {
+                                    mcode_ui_open_remote_project_modal(app, wid_copy);
+                                }
+                            }
+                            int w_projs = 0;
+                            for (int pi = 0; pi < app->store.project_count; ++pi) {
+                                if (!mcode_project_is_remote(&app->store.projects[pi])) continue;
+                                if (strcmp(app->store.projects[pi].remote_worker_id, wid_copy) != 0) continue;
+                                ++w_projs;
+                                if (!draw_project_section(app, ui, pi, &any_visible)) {
+                                    --pi;
+                                }
+                            }
+                            if (w_projs == 0 && !searching) {
+                                cui_row(ui, .width = CUI_FILL, .pad_left = 20, .pad_y = 2) {
+                                    cui_text(ui, "Click + to add a remote folder",
+                                             .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                             .nowrap = true);
+                                }
+                            }
+                            cui_pop_id(ui);
+                        }
+                    }
                 }
             }
 

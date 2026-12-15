@@ -705,6 +705,26 @@ bool app_settings_load(app_settings *settings, const char *override) {
             memcpy(loaded.mcode.external_editor_cmd, text, len + 1);
             applied = true;
         }
+        yyjson_val *rem_en = yyjson_obj_get(mcode, "remote_enabled");
+        if (yyjson_is_bool(rem_en)) {
+            loaded.mcode.remote_enabled = yyjson_get_bool(rem_en);
+            applied = true;
+        }
+        text = json_cstr(yyjson_obj_get(mcode, "remote_relay_url"), &len);
+        if (text && len < sizeof loaded.mcode.remote_relay_url) {
+            memcpy(loaded.mcode.remote_relay_url, text, len + 1);
+            applied = true;
+        }
+        text = json_cstr(yyjson_obj_get(mcode, "remote_relay_key"), &len);
+        if (text && len < sizeof loaded.mcode.remote_relay_key) {
+            memcpy(loaded.mcode.remote_relay_key, text, len + 1);
+            applied = true;
+        }
+        text = json_cstr(yyjson_obj_get(mcode, "remote_worker_name"), &len);
+        if (text && len < sizeof loaded.mcode.remote_worker_name) {
+            memcpy(loaded.mcode.remote_worker_name, text, len + 1);
+            applied = true;
+        }
     }
 
     yyjson_val *appearance = yyjson_obj_get(root, "appearance");
@@ -869,6 +889,10 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         yyjson_mut_obj_add_str(doc, mcode, "mcp_config_path", settings->mcode.mcp_config_path) &&
         yyjson_mut_obj_add_str(doc, mcode, "external_editor", editor_name) &&
         yyjson_mut_obj_add_str(doc, mcode, "external_editor_cmd", settings->mcode.external_editor_cmd) &&
+        yyjson_mut_obj_add_bool(doc, mcode, "remote_enabled", settings->mcode.remote_enabled) &&
+        yyjson_mut_obj_add_str(doc, mcode, "remote_relay_url", settings->mcode.remote_relay_url) &&
+        yyjson_mut_obj_add_str(doc, mcode, "remote_relay_key", settings->mcode.remote_relay_key) &&
+        yyjson_mut_obj_add_str(doc, mcode, "remote_worker_name", settings->mcode.remote_worker_name) &&
         yyjson_mut_obj_add_val(doc, root, "mcode", mcode);
 
     const char *theme_name = (settings->appearance.theme_mode >= 0 &&

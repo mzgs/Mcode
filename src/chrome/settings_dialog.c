@@ -758,11 +758,16 @@ void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui) {
                         case SETTINGS_SECTION_SKILLS:
                             if (chrome->draw_skills) chrome->draw_skills(ui, chrome->settings_views_user);
                             break;
+                        case SETTINGS_SECTION_REMOTE:
+                            if (chrome->draw_remote) chrome->draw_remote(ui, chrome->settings_views_user);
+                            break;
                         default:
                             changed = draw_about_section(chrome, ui);
                             break;
                         }
-                        if (changed || (chrome->settings_dirty && chrome->settings_section != SETTINGS_SECTION_GENERAL)) {
+                        if (changed || (chrome->settings_dirty &&
+                                        chrome->settings_section != SETTINGS_SECTION_GENERAL &&
+                                        chrome->settings_section != SETTINGS_SECTION_REMOTE)) {
                             chrome_save_settings(chrome, ui);
                         }
                         if (chrome->settings_save_failed) cui_secondary(ui, "Couldn’t save settings.");

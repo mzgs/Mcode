@@ -8,6 +8,7 @@
 #include "mcode_files.h"
 #include "mcode_git.h"
 #include "mcode_proc.h"
+#include "mcode_remote.h"
 #include "mcode_store.h"
 #include "mcode_thread.h"
 #include <cui/cui_vterm.h>
@@ -547,6 +548,15 @@ typedef struct {
     cui_id term_find_id;
     char term_search_buf[128];
     char term_search_applied[128];
+
+    /* Remote relay client & Add Remote Project modal */
+    mcode_remote_client *remote;
+    bool remote_proj_modal_open;
+    bool remote_proj_focus_path;
+    char remote_proj_worker_id[MCODE_ID_MAX];
+    char remote_proj_worker_name[96];
+    char remote_proj_path[MCODE_PATH_MAX];
+    char remote_proj_name[MCODE_NAME_MAX];
 } mcode_app;
 
 void mcode_app_init(mcode_app *app, app_chrome *chrome);

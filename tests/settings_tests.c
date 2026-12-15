@@ -295,6 +295,26 @@ int main(void) {
         CHECK(!none_sb.mcode.status_bar_providers[APP_AGENT_AGY]);
     }
 
+    /* Remote relay settings round-trip */
+    {
+        loaded2.mcode.remote_enabled = true;
+        snprintf(loaded2.mcode.remote_relay_url, sizeof loaded2.mcode.remote_relay_url,
+                 "92.6.163.21:7420");
+        snprintf(loaded2.mcode.remote_relay_key, sizeof loaded2.mcode.remote_relay_key,
+                 "mcr_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        snprintf(loaded2.mcode.remote_worker_name, sizeof loaded2.mcode.remote_worker_name,
+                 "win-rig");
+        CHECK(app_settings_save(&loaded2, path));
+        app_settings check_rem;
+        memset(&check_rem, 0, sizeof check_rem);
+        CHECK(app_settings_load(&check_rem, path));
+        CHECK(check_rem.mcode.remote_enabled == true);
+        CHECK_STR(check_rem.mcode.remote_relay_url, "92.6.163.21:7420");
+        CHECK_STR(check_rem.mcode.remote_relay_key,
+                  "mcr_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        CHECK_STR(check_rem.mcode.remote_worker_name, "win-rig");
+    }
+
     (void)remove(path);
 
     /* Default settings/data directory resolves to <userfolder>/.mcode */

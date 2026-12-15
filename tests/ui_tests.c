@@ -10,9 +10,13 @@
 #include <cui/cui.h>
 #include <cui/cui_render.h>
 #include "app_chrome.h"
+#include "mcode_crypto.h"
 #include "mcode_files.h"
 #include "mcode_git.h"
 #include "mcode_proc.h"
+#include "mcode_relay.h"
+#include "mcode_remote.h"
+#include "mcode_serve.h"
 #include "mcode_store.h"
 #include "mcode_ui.h"
 #include "mcode_ui_internal.h"
@@ -9169,6 +9173,118 @@ int main(int argc, char **argv) {
                  "%s", saved_sel_tid);
         h.mcode.cli_status = saved_clis;
         step_frames(&h, 2);
+    }
+
+    /* Remote Relay & Headless Worker end-to-end UI + dark/light screenshots */
+    {
+        char rkey[80];
+        CHECK(mcode_relay_gen_key(rkey, sizeof rkey));
+        int rport = 0;
+        char rerr[256] = "";
+        mcode_relay *relay = mcode_relay_start("127.0.0.1", 0, rkey, false, &rport, rerr, sizeof rerr);
+        CHECK(relay != NULL && rport > 0);
+        if (relay) {
+            char wk_db[MCODE_PATH_MAX];
+            snprintf(wk_db, sizeof wk_db, "%s/remote-worker.db", settings_dir);
+            mcode_serve_opts sopts;
+            memset(&sopts, 0, sizeof sopts);
+            snprintf(sopts.relay_addr, sizeof sopts.relay_addr, "127.0.0.1:%d", rport);
+            snprintf(sopts.auth_key, sizeof sopts.auth_key, "%s", rkey);
+            snprintf(sopts.worker_name, sizeof sopts.worker_name, "win-pc");
+            snprintf(sopts.worker_id, sizeof sopts.worker_id, "win-pc");
+            snprintf(sopts.db_path, sizeof sopts.db_path, "%s", wk_db);
+            sopts.verbose = false;
+
+            mcode_serve *srv = mcode_serve_start(&sopts, rerr, sizeof rerr);
+            CHECK(srv != NULL);
+
+            h.chrome.settings.mcode.remote_enabled = true;
+            snprintf(h.chrome.settings.mcode.remote_relay_url,
+                     sizeof h.chrome.settings.mcode.remote_relay_url, "%s", sopts.relay_addr);
+            snprintf(h.chrome.settings.mcode.remote_relay_key,
+                     sizeof h.chrome.settings.mcode.remote_relay_key, "%s", rkey);
+            mcode_remote_configure(h.mcode.remote, true, sopts.relay_addr, rkey);
+
+            for (int i = 0; i < 120 && mcode_remote_worker_count(h.mcode.remote) == 0; ++i) {
+                step_frames(&h, 1);
+#ifdef _WIN32
+                Sleep(20);
+#else
+                usleep(20000);
+#endif
+            }
+            CHECK(mcode_remote_worker_count(h.mcode.remote) == 1);
+
+            /* 1. Settings -> Remote screenshots (Dark & Light) */
+            h.chrome.settings_section = SETTINGS_SECTION_REMOTE;
+            h.chrome.settings_open = true;
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 4);
+            save_screenshot(&h, "108_remote_settings_dark.png");
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 4);
+            save_screenshot(&h, "109_remote_settings_light.png");
+
+            h.chrome.settings_open = false;
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* 2. Add a remote project & thread on win-pc and inspect Sidebar + Remote Chat */
+            CHECK(mcode_remote_add_project(h.mcode.remote, "win-pc", repo_dir, "WinApp"));
+            int rem_pi = -1;
+            for (int i = 0; i < 100 && rem_pi < 0; ++i) {
+                step_frames(&h, 1);
+                for (int pi = 0; pi < h.mcode.store.project_count; ++pi) {
+                    if (mcode_project_is_remote(&h.mcode.store.projects[pi])) { rem_pi = pi; break; }
+                }
+#ifdef _WIN32
+                Sleep(20);
+#else
+                usleep(20000);
+#endif
+            }
+            CHECK(rem_pi >= 0);
+            if (rem_pi >= 0) {
+                char rpid[MCODE_ID_MAX];
+                snprintf(rpid, sizeof rpid, "%s", h.mcode.store.projects[rem_pi].remote_project_id);
+                CHECK(mcode_remote_create_thread(h.mcode.remote, "win-pc", rpid,
+                                                 "Build Windows Target", APP_AGENT_CODEX, "",
+                                                 MCODE_PERM_ACCEPT_EDITS));
+                int rem_ti = -1;
+                for (int i = 0; i < 100 && rem_ti < 0; ++i) {
+                    step_frames(&h, 1);
+                    for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+                        if (mcode_thread_is_remote(&h.mcode.store.threads[ti])) { rem_ti = ti; break; }
+                    }
+#ifdef _WIN32
+                    Sleep(20);
+#else
+                    usleep(20000);
+#endif
+                }
+                CHECK(rem_ti >= 0);
+                if (rem_ti >= 0) {
+                    mcode_ui_select_thread(&h.mcode, h.mcode.store.threads[rem_ti].id);
+                    cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "110_remote_workspace_dark.png");
+
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "111_remote_workspace_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                }
+            }
+
+            /* Disconnect and clean up */
+            h.chrome.settings.mcode.remote_enabled = false;
+            mcode_remote_configure(h.mcode.remote, false, "", "");
+            step_frames(&h, 2);
+            mcode_serve_stop(srv);
+            mcode_relay_stop(relay);
+        }
     }
 
     mcode_app_shutdown(&h.mcode);

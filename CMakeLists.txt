@@ -146,6 +146,24 @@ if(APPLE)
     target_link_libraries(app_chrome PRIVATE "-framework Cocoa")
 endif()
 
+add_library(app_remote STATIC
+    src/remote/mcode_crypto.c
+    src/remote/mcode_net.c
+    src/remote/mcode_relay.c)
+target_include_directories(app_remote PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/remote"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/mcode")
+target_link_libraries(app_remote PRIVATE app_common yyjson Threads::Threads)
+if(WIN32)
+    target_link_libraries(app_remote PRIVATE ws2_32 bcrypt)
+endif()
+
+add_executable(mcode-relay src/remote/mcode_relay_main.c)
+target_link_libraries(mcode-relay PRIVATE app_remote app_common yyjson Threads::Threads)
+if(WIN32)
+    target_link_libraries(mcode-relay PRIVATE ws2_32 bcrypt)
+endif()
+
 add_library(app_mcode STATIC
     src/mcode/mcode_types.c
     src/mcode/mcode_proc.c
@@ -155,6 +173,9 @@ add_library(app_mcode STATIC
     src/mcode/mcode_agent.c
     src/mcode/mcode_cli_updates.c
     src/mcode/mcode_store.c
+    src/mcode/mcode_remote_proto.c
+    src/mcode/mcode_serve.c
+    src/mcode/mcode_remote.c
     src/mcode/mcode_ui.c
     src/mcode/mcode_ui_sidebar.c
     src/mcode/mcode_ui_chat.c
@@ -163,9 +184,10 @@ add_library(app_mcode STATIC
     src/mcode/mcode_ui_terminal.c
     src/mcode/mcode_ui_usage.c
     src/mcode/mcode_ui_updates.c
-    src/mcode/mcode_ui_dialogs.c)
+    src/mcode/mcode_ui_dialogs.c
+    src/mcode/mcode_ui_remote.c)
 target_include_directories(app_mcode PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/mcode")
-target_link_libraries(app_mcode PUBLIC app_chrome cui::vterm PRIVATE app_common yyjson sqlite3 Threads::Threads)
+target_link_libraries(app_mcode PUBLIC app_chrome app_remote cui::vterm PRIVATE app_common yyjson sqlite3 Threads::Threads)
 
 add_executable(mcode MACOSX_BUNDLE main.c)
 target_link_libraries(mcode PRIVATE app_mcode app_chrome app_common)

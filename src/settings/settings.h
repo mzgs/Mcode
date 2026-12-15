@@ -135,6 +135,10 @@ typedef struct {
         char mcp_config_path[APP_CLI_PATH_MAX];
         app_external_editor external_editor;
         char external_editor_cmd[APP_CLI_PATH_MAX];
+        bool remote_enabled;
+        char remote_relay_url[256];
+        char remote_relay_key[128];
+        char remote_worker_name[96];
     } mcode;
 
     /* Persisted appearance preferences. */

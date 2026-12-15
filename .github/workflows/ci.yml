@@ -102,6 +102,7 @@ jobs:
           arch=$(echo "${{ runner.arch }}" | tr '[:upper:]' '[:lower:]')
           mkdir -p release-assets
           tar -czf "release-assets/${{ github.event.repository.name }}-${{ github.ref_name }}-linux-${arch}.tar.gz" -C build/dist .
+          tar -czf "release-assets/mcode-relay-${{ github.ref_name }}-linux-${arch}.tar.gz" -C build mcode-relay
 
       - name: Package (macOS)
         if: runner.os == 'macOS'

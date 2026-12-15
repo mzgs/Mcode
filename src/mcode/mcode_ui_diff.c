@@ -1933,7 +1933,21 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     cui_color bg = right_sidebar_bg(ui);
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
-        if (!workdir[0]) {
+        if ((thread && mcode_thread_is_remote(thread)) || (proj && mcode_project_is_remote(proj))) {
+            const char *wname = (thread && thread->remote_worker_name[0]) ? thread->remote_worker_name
+                              : (proj && proj->remote_worker_name[0]) ? proj->remote_worker_name
+                                                                      : "remote machine";
+            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
+                       .pad = 24, .gap = 8) {
+                cui_icon(ui, CUI_ICON_MONITOR, 22, CUI_COLOR_TEXT_MUTED);
+                cui_text(ui, wname, .font = CUI_FONT_MEDIUM, .size = 13.5f,
+                         .color = CUI_COLOR_TEXT_SECONDARY);
+                cui_text(ui, "Remote Git & file explorer are not enabled yet. Agent chat and approvals run live on this host.",
+                         .size = 12.0f, .color = CUI_COLOR_TEXT_MUTED,
+                         .align = CUI_TEXT_CENTER);
+            }
+        } else if (!workdir[0]) {
             cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
                        .pad = 20, .gap = 8) {

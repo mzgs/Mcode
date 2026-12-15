@@ -72,6 +72,11 @@ typedef struct {
     int64_t open_cursor_pos;
     bool open_cursor_exhausted;
     bool show_all_threads;
+
+    /* Remote worker mirror metadata (not persisted in local SQLite) */
+    char remote_worker_id[MCODE_ID_MAX];
+    char remote_worker_name[96];
+    char remote_project_id[MCODE_ID_MAX];
 } mcode_project;
 
 typedef enum {
@@ -347,6 +352,12 @@ typedef struct {
     /* Live runtime state (not persisted) */
     bool is_draft;
     bool has_unread;
+    char remote_worker_id[MCODE_ID_MAX];
+    char remote_worker_name[96];
+    char remote_thread_id[MCODE_ID_MAX];
+    bool remote_running;
+    bool remote_hydrated;
+    bool remote_hydrating;
     struct mcode_agent_run *active_run;
     struct mcode_title_run *title_run;
     char title_auto_fallback[MCODE_NAME_MAX];
@@ -400,6 +411,18 @@ mcode_block *mcode_turn_find_tool(mcode_turn *turn, const char *tool_id);
 void mcode_turn_finish_reasoning(mcode_turn *turn);
 void mcode_turn_free(mcode_turn *turn);
 void mcode_thread_free(mcode_thread *thread);
+
+static inline bool mcode_project_is_remote(const mcode_project *p) {
+    return p && p->remote_worker_id[0] != '\0';
+}
+
+static inline bool mcode_thread_is_remote(const mcode_thread *t) {
+    return t && t->remote_worker_id[0] != '\0';
+}
+
+static inline bool mcode_thread_is_running(const mcode_thread *t) {
+    return t && (t->active_run != NULL || t->remote_running);
+}
 
 static inline bool mcode_thread_is_comparison_child(const mcode_thread *t) {
     return t && t->comparison_id[0] && strcmp(t->id, t->comparison_id) != 0;
