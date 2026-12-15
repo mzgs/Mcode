@@ -246,26 +246,44 @@ bool mcode_git_create_project_dir(const char *parent_dir, const char *folder_nam
         return false;
     }
 
+    while (*parent_dir && isspace((unsigned char)*parent_dir)) ++parent_dir;
+    size_t plen_in = strlen(parent_dir);
+    while (plen_in > 0 && isspace((unsigned char)parent_dir[plen_in - 1])) --plen_in;
+    if (plen_in == 0 || plen_in >= MCODE_PATH_MAX) {
+        if (err && err_cap) snprintf(err, err_cap, "Choose a location folder.");
+        return false;
+    }
+    char clean_parent[MCODE_PATH_MAX];
+    memcpy(clean_parent, parent_dir, plen_in);
+    clean_parent[plen_in] = '\0';
+
     /* Expand leading ~/ in parent_dir */
     char base[MCODE_PATH_MAX];
-    if (parent_dir[0] == '~' &&
-        (parent_dir[1] == '/' || parent_dir[1] == '\\' || parent_dir[1] == '\0')) {
+    if (clean_parent[0] == '~' &&
+        (clean_parent[1] == '/' || clean_parent[1] == '\\' || clean_parent[1] == '\0')) {
         const char *home = mcode_home_dir();
         if (!home || !home[0]) {
             if (err && err_cap) snprintf(err, err_cap, "Could not resolve home directory.");
             return false;
         }
-        snprintf(base, sizeof base, "%s%s", home, parent_dir + 1);
+        snprintf(base, sizeof base, "%s%s", home, clean_parent + 1);
     } else {
-        snprintf(base, sizeof base, "%s", parent_dir);
+        snprintf(base, sizeof base, "%s", clean_parent);
     }
     size_t blen = strlen(base);
-    while (blen > 1 && (base[blen - 1] == '/' || base[blen - 1] == '\\')) {
+    while (blen > 1 && !(blen == 3 && base[1] == ':') &&
+           (base[blen - 1] == '/' || base[blen - 1] == '\\')) {
         base[--blen] = '\0';
     }
 
     char full[MCODE_PATH_MAX];
-    int n = snprintf(full, sizeof full, "%s/%s", base, clean_name);
+    bool ends_sep = (blen > 0 && (base[blen - 1] == '/' || base[blen - 1] == '\\'));
+#ifdef _WIN32
+    const char *sep = ends_sep ? "" : "\\";
+#else
+    const char *sep = ends_sep ? "" : "/";
+#endif
+    int n = snprintf(full, sizeof full, "%s%s%s", base, sep, clean_name);
     if (n <= 0 || (size_t)n >= sizeof full) {
         if (err && err_cap) snprintf(err, err_cap, "Project path is too long.");
         return false;

@@ -4604,6 +4604,67 @@ static void test_remote_relay_serve_and_client(void) {
     CHECK(cl_store.thread_count == 1);
     CHECK(mcode_thread_is_remote(&cl_store.threads[0]));
 
+    /* Create a new remote project folder on the worker (name + location + git init) */
+    {
+        const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "win-pc");
+        CHECK(ww != NULL && ww->default_project_dir[0] != '\0');
+
+        char create_parent[MCODE_PATH_MAX];
+        snprintf(create_parent, sizeof create_parent, "%s/remote-created-root", tmp);
+        CHECK(mcode_remote_create_project(rc, "win-pc", create_parent, "  RemoteStarter  ", true));
+        int created_idx = -1;
+        char notice_msg[256] = "";
+        cui_tone notice_tone = CUI_TONE_INFO;
+        for (int i = 0; i < 120; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            char nbuf[256] = "";
+            cui_tone nt = CUI_TONE_INFO;
+            if (mcode_remote_take_notice(rc, nbuf, sizeof nbuf, &nt) && nbuf[0]) {
+                snprintf(notice_msg, sizeof notice_msg, "%s", nbuf);
+                notice_tone = nt;
+            }
+            for (int pi = 0; pi < cl_store.project_count; ++pi) {
+                if (strcmp(cl_store.projects[pi].name, "RemoteStarter") == 0) {
+                    created_idx = pi;
+                    break;
+                }
+            }
+            if (created_idx >= 0 && notice_msg[0]) break;
+            remote_test_sleep_ms(25);
+        }
+        CHECK(created_idx >= 0);
+        if (created_idx >= 0) {
+            CHECK(mcode_project_is_remote(&cl_store.projects[created_idx]));
+            CHECK(cl_store.projects[created_idx].is_git_repo);
+            CHECK(strstr(cl_store.projects[created_idx].path, "RemoteStarter") != NULL);
+            struct stat st;
+            CHECK(stat(cl_store.projects[created_idx].path, &st) == 0);
+            char git_dir[MCODE_PATH_MAX];
+            snprintf(git_dir, sizeof git_dir, "%s/.git", cl_store.projects[created_idx].path);
+            CHECK(stat(git_dir, &st) == 0);
+            /* Remove so subsequent single-project assertions stay exact */
+            char rpid_created[MCODE_ID_MAX];
+            snprintf(rpid_created, sizeof rpid_created, "%s",
+                     cl_store.projects[created_idx].remote_project_id);
+            CHECK(mcode_remote_remove_project(rc, "win-pc", rpid_created));
+            for (int i = 0; i < 120 && cl_store.project_count > 1; ++i) {
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+                remote_test_sleep_ms(25);
+            }
+            CHECK(cl_store.project_count == 1);
+        }
+        CHECK(notice_tone == CUI_TONE_SUCCESS && strstr(notice_msg, "RemoteStarter") != NULL);
+
+        /* Creating the same folder again must return an error without crashing */
+        CHECK(mcode_remote_create_project(rc, "win-pc", create_parent, "RemoteStarter", true));
+        char dup_err[192] = "";
+        for (int i = 0; i < 120 && !dup_err[0]; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, dup_err, sizeof dup_err, NULL, 0);
+            remote_test_sleep_ms(25);
+        }
+        CHECK(strstr(dup_err, "already exists") != NULL);
+    }
+
 #ifndef _WIN32
     /* Start a real remote turn and verify streaming output arrives and completes */
     CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Say hello"));

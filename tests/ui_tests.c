@@ -9245,6 +9245,138 @@ int main(int argc, char **argv) {
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
             step_frames(&h, 2);
 
+            /* 1b. Remote Add/Create Project dialog: New Project (name + location + git init) & Open Folder */
+            {
+                const mcode_remote_worker *ww = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                CHECK(ww != NULL && ww->default_project_dir[0] != '\0');
+
+                mcode_ui_open_remote_project_modal(&h.mcode, "win-pc");
+                step_frames(&h, 3);
+                CHECK(h.mcode.remote_proj_modal_open);
+                CHECK(h.mcode.remote_proj_mode == 0);
+                CHECK(h.mcode.remote_proj_init_git);
+                CHECK(h.mcode.remote_proj_parent[0] != '\0');
+                if (ww) CHECK_STR(h.mcode.remote_proj_parent, ww->default_project_dir);
+
+                /* Escape dismisses the modal cleanly even while name input has focus */
+                press_key(&h, CUI_KEY_ESCAPE, 0);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.remote_proj_modal_open);
+
+                /* Re-open, type a project name + temp location, and capture dark & light screenshots */
+                mcode_ui_open_remote_project_modal(&h.mcode, "win-pc");
+                step_frames(&h, 3);
+                CHECK(h.mcode.remote_proj_modal_open);
+
+                char remote_new_parent[MCODE_PATH_MAX];
+                snprintf(remote_new_parent, sizeof remote_new_parent, "%s/remote-projects", settings_dir);
+                snprintf(h.mcode.remote_proj_parent, sizeof h.mcode.remote_proj_parent, "%s", remote_new_parent);
+                type_text(&h, "my-remote-app");
+                step_frames(&h, 3);
+                CHECK_STR(h.mcode.remote_proj_new_name, "my-remote-app");
+
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 3);
+                save_screenshot(&h, "112_remote_new_project_dark.png");
+
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "113_remote_new_project_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Invalid project name with slash stays open and surfaces inline error */
+                snprintf(h.mcode.remote_proj_new_name, sizeof h.mcode.remote_proj_new_name, "bad/name");
+                step_frames(&h, 2);
+                cui_id rem_dlg_id = cui_make_id(h.ui, "Add Project on win-pc###remote-proj-dialog") ^ 0xD1A106u;
+                cui_push_id_int(h.ui, (int)rem_dlg_id);
+                cui_rect r_create = cui_get_rect(h.ui, cui_make_id(h.ui, "Create Project"));
+                cui_rect r_seg = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-proj-mode"));
+                cui_pop_id(h.ui);
+                CHECK(r_create.w > 60.0f && r_create.h >= 24.0f);
+                CHECK(r_seg.w > 120.0f && r_seg.h >= 24.0f);
+                if (r_create.w > 60.0f) {
+                    click_rect_center(&h, r_create);
+                    step_frames(&h, 2);
+                }
+                CHECK(h.mcode.remote_proj_modal_open);
+                CHECK(h.mcode.remote_proj_err[0] != '\0');
+
+                /* Switch segmented control to Open Folder and back to New Project
+                 * (re-query rect after inline alert shifted dialog height) */
+                cui_push_id_int(h.ui, (int)rem_dlg_id);
+                r_seg = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-proj-mode"));
+                cui_pop_id(h.ui);
+                if (r_seg.w > 120.0f) {
+                    cui_rect r_open_tab = { r_seg.x + r_seg.w * 0.5f, r_seg.y, r_seg.w * 0.5f, r_seg.h };
+                    click_rect_center(&h, r_open_tab);
+                    step_frames(&h, 2);
+                    CHECK(h.mcode.remote_proj_mode == 1);
+                    CHECK(h.mcode.remote_proj_err[0] == '\0');
+                    cui_push_id_int(h.ui, (int)rem_dlg_id);
+                    r_seg = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-proj-mode"));
+                    cui_pop_id(h.ui);
+                    cui_rect r_new_tab = { r_seg.x, r_seg.y, r_seg.w * 0.5f, r_seg.h };
+                    click_rect_center(&h, r_new_tab);
+                    step_frames(&h, 2);
+                    CHECK(h.mcode.remote_proj_mode == 0);
+                }
+
+                /* Submit a valid new remote project and verify it is created & synced */
+                snprintf(h.mcode.remote_proj_new_name, sizeof h.mcode.remote_proj_new_name, "RemoteUIApp");
+                step_frames(&h, 2);
+                cui_push_id_int(h.ui, (int)rem_dlg_id);
+                r_create = cui_get_rect(h.ui, cui_make_id(h.ui, "Create Project"));
+                cui_pop_id(h.ui);
+                if (r_create.w > 60.0f) {
+                    click_rect_center(&h, r_create);
+                    step_frames(&h, 2);
+                }
+                CHECK(!h.mcode.remote_proj_modal_open);
+
+                int created_rem_pi = -1;
+                for (int i = 0; i < 120 && created_rem_pi < 0; ++i) {
+                    step_frames(&h, 1);
+                    for (int pi = 0; pi < h.mcode.store.project_count; ++pi) {
+                        const mcode_project *pp = &h.mcode.store.projects[pi];
+                        if (mcode_project_is_remote(pp) && strcmp(pp->name, "RemoteUIApp") == 0) {
+                            created_rem_pi = pi;
+                            break;
+                        }
+                    }
+#ifdef _WIN32
+                    Sleep(20);
+#else
+                    usleep(20000);
+#endif
+                }
+                CHECK(created_rem_pi >= 0);
+                if (created_rem_pi >= 0) {
+                    CHECK(h.mcode.store.projects[created_rem_pi].is_git_repo);
+                    /* Remove the extra test project so subsequent single-remote-project assertions stay exact */
+                    char crid[MCODE_ID_MAX];
+                    snprintf(crid, sizeof crid, "%s", h.mcode.store.projects[created_rem_pi].remote_project_id);
+                    CHECK(mcode_remote_remove_project(h.mcode.remote, "win-pc", crid));
+                    for (int i = 0; i < 100; ++i) {
+                        step_frames(&h, 1);
+                        bool still = false;
+                        for (int pi = 0; pi < h.mcode.store.project_count; ++pi) {
+                            if (mcode_project_is_remote(&h.mcode.store.projects[pi]) &&
+                                strcmp(h.mcode.store.projects[pi].name, "RemoteUIApp") == 0) {
+                                still = true;
+                                break;
+                            }
+                        }
+                        if (!still) break;
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
+                    }
+                }
+            }
+
             /* 2. Add a remote project & thread on win-pc and inspect Sidebar + Remote Chat */
             CHECK(mcode_remote_add_project(h.mcode.remote, "win-pc", repo_dir, "WinApp"));
             int rem_pi = -1;

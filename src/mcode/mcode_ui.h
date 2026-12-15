@@ -552,11 +552,16 @@ typedef struct {
     /* Remote relay client & Add Remote Project / Auth modals */
     mcode_remote_client *remote;
     bool remote_proj_modal_open;
-    bool remote_proj_focus_path;
+    bool remote_proj_want_focus;
+    int remote_proj_mode; /* 0 = New Project, 1 = Open Folder */
+    bool remote_proj_init_git;
     char remote_proj_worker_id[MCODE_ID_MAX];
     char remote_proj_worker_name[96];
+    char remote_proj_parent[MCODE_PATH_MAX];
+    char remote_proj_new_name[MCODE_NAME_MAX];
     char remote_proj_path[MCODE_PATH_MAX];
     char remote_proj_name[MCODE_NAME_MAX];
+    char remote_proj_err[256];
     char remote_auth_code[512];
     bool remote_claude_modal_open;
     bool remote_claude_focus;

@@ -795,6 +795,23 @@ bool mcode_remote_add_project(mcode_remote_client *rc, const char *worker_id,
     return ok;
 }
 
+bool mcode_remote_create_project(mcode_remote_client *rc, const char *worker_id,
+                                 const char *parent_dir, const char *name,
+                                 bool init_git) {
+    if (!rc || !worker_id || !worker_id[0] || !name || !name[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "project.create");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    if (parent_dir && parent_dir[0]) yyjson_mut_obj_add_strcpy(doc, root, "parent_dir", parent_dir);
+    yyjson_mut_obj_add_strcpy(doc, root, "name", name);
+    yyjson_mut_obj_add_bool(doc, root, "init_git", init_git);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
 bool mcode_remote_rename_project(mcode_remote_client *rc, const char *worker_id,
                                  const char *remote_project_id, const char *name) {
     if (!rc || !worker_id || !worker_id[0] || !remote_project_id || !remote_project_id[0] ||

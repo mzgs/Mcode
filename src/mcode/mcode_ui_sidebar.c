@@ -1001,7 +1001,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                                 }
                                 if (cui_icon_button(ui, CUI_ICON_PLUS, .size = CUI_SIZE_SM,
                                                     .variant = CUI_BUTTON_GHOST,
-                                                    .tooltip = "Add project on remote machine")) {
+                                                    .tooltip = "Create or add project on remote machine")) {
                                     mcode_ui_open_remote_project_modal(app, wid_copy);
                                 }
                             }
@@ -1016,7 +1016,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                             }
                             if (w_projs == 0 && !searching) {
                                 cui_row(ui, .width = CUI_FILL, .pad_left = 20, .pad_y = 2) {
-                                    cui_text(ui, "Click + to add a remote folder",
+                                    cui_text(ui, "Click + to create or add a project",
                                              .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
                                              .nowrap = true);
                                 }

@@ -1,6 +1,12 @@
 #include "mcode_ui_internal.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
+
+enum {
+    REMOTE_PROJ_MODE_CREATE = 0,
+    REMOTE_PROJ_MODE_OPEN = 1,
+};
 
 static void remote_setting_row_begin(cui_ctx *ui, const char *label, bool compact) {
     cui_box_begin(ui, &(cui_box){
@@ -11,66 +17,242 @@ static void remote_setting_row_begin(cui_ctx *ui, const char *label, bool compac
     cui_text(ui, label, .font = CUI_FONT_MEDIUM, .width = compact ? CUI_FILL : CUI_PX(148));
 }
 
+static void remote_trim_copy(const char *src, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!src) return;
+    while (*src && isspace((unsigned char)*src)) ++src;
+    size_t len = strlen(src);
+    while (len > 0 && isspace((unsigned char)src[len - 1])) --len;
+    if (len >= cap) len = cap - 1;
+    memcpy(out, src, len);
+    out[len] = '\0';
+}
+
+static void remote_join_preview(const char *parent, const char *leaf, bool is_win,
+                                char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    char pbuf[MCODE_PATH_MAX];
+    char lbuf[MCODE_NAME_MAX];
+    remote_trim_copy(parent, pbuf, sizeof pbuf);
+    remote_trim_copy(leaf, lbuf, sizeof lbuf);
+    size_t plen = strlen(pbuf);
+    while (plen > 1 && !(plen == 3 && pbuf[1] == ':') &&
+           (pbuf[plen - 1] == '/' || pbuf[plen - 1] == '\\')) {
+        pbuf[--plen] = '\0';
+    }
+    const char *name = lbuf[0] ? lbuf : "<project-name>";
+    if (!pbuf[0]) {
+        snprintf(out, cap, "%s", name);
+        return;
+    }
+    bool use_backslash = is_win || (strchr(pbuf, '\\') != NULL && strchr(pbuf, '/') == NULL);
+    bool ends_sep = (plen > 0 && (pbuf[plen - 1] == '/' || pbuf[plen - 1] == '\\'));
+    const char *sep = ends_sep ? "" : (use_backslash ? "\\" : "/");
+    snprintf(out, cap, "%s%s%s", pbuf, sep, name);
+}
+
+static void remote_focus_last(cui_ctx *ui, bool *want_focus) {
+    cui_id id = cui_last_id(ui);
+    if (*want_focus && id != 0) {
+        cui_set_focus(ui, id);
+        cui_request_redraw(ui);
+        *want_focus = false;
+    }
+}
+
+static void try_create_remote_project(mcode_app *app, const mcode_remote_worker *w) {
+    if (!w) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
+                 "Remote machine is offline.");
+        return;
+    }
+    char clean_name[MCODE_NAME_MAX];
+    char clean_parent[MCODE_PATH_MAX];
+    remote_trim_copy(app->remote_proj_new_name, clean_name, sizeof clean_name);
+    remote_trim_copy(app->remote_proj_parent, clean_parent, sizeof clean_parent);
+    if (!clean_name[0]) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "Enter a project name.");
+        return;
+    }
+    if (!clean_parent[0]) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "Choose a location folder.");
+        return;
+    }
+    if (strcmp(clean_name, ".") == 0 || strcmp(clean_name, "..") == 0 ||
+        strchr(clean_name, '/') != NULL || strchr(clean_name, '\\') != NULL) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
+                 "Project name cannot contain path separators.");
+        return;
+    }
+    if (!mcode_remote_create_project(app->remote, app->remote_proj_worker_id,
+                                     clean_parent, clean_name, app->remote_proj_init_git)) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "Relay is not connected.");
+        return;
+    }
+    app->remote_proj_err[0] = '\0';
+    app->remote_proj_modal_open = false;
+}
+
+static void try_add_remote_project(mcode_app *app, cui_ctx *ui, const mcode_remote_worker *w) {
+    if (!w) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
+                 "Remote machine is offline.");
+        return;
+    }
+    char clean_path[MCODE_PATH_MAX];
+    char clean_name[MCODE_NAME_MAX];
+    remote_trim_copy(app->remote_proj_path, clean_path, sizeof clean_path);
+    remote_trim_copy(app->remote_proj_name, clean_name, sizeof clean_name);
+    if (!clean_path[0]) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "Enter a remote folder path.");
+        return;
+    }
+    if (!mcode_remote_add_project(app->remote, app->remote_proj_worker_id,
+                                  clean_path, clean_name)) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "Relay is not connected.");
+        return;
+    }
+    app->remote_proj_err[0] = '\0';
+    app->remote_proj_modal_open = false;
+    app_chrome_notify(app->chrome, ui, "Added remote project.", CUI_TONE_SUCCESS);
+}
+
 void mcode_ui_open_remote_project_modal(mcode_app *app, const char *worker_id) {
     if (!app || !worker_id || !worker_id[0]) return;
     const mcode_remote_worker *w = mcode_remote_find_worker(app->remote, worker_id);
     if (!w) return;
     snprintf(app->remote_proj_worker_id, sizeof app->remote_proj_worker_id, "%s", w->id);
     snprintf(app->remote_proj_worker_name, sizeof app->remote_proj_worker_name, "%s", w->name);
+    app->remote_proj_mode = REMOTE_PROJ_MODE_CREATE;
+    app->remote_proj_init_git = true;
+    app->remote_proj_new_name[0] = '\0';
+    if (w->default_project_dir[0]) {
+        snprintf(app->remote_proj_parent, sizeof app->remote_proj_parent, "%s",
+                 w->default_project_dir);
+    } else {
+        snprintf(app->remote_proj_parent, sizeof app->remote_proj_parent, "~/.mcode/projects");
+    }
     app->remote_proj_path[0] = '\0';
     app->remote_proj_name[0] = '\0';
-    app->remote_proj_focus_path = true;
+    app->remote_proj_err[0] = '\0';
+    app->remote_proj_want_focus = true;
     app->remote_proj_modal_open = true;
 }
 
 void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
-    if (!app || !app->remote_proj_modal_open) return;
+    if (!app) return;
 
-    char title[160];
-    snprintf(title, sizeof title, "Add Project on %s",
+    char title[192];
+    snprintf(title, sizeof title, "Add Project on %s###remote-proj-dialog",
              app->remote_proj_worker_name[0] ? app->remote_proj_worker_name : "Remote Machine");
 
     if (cui_dialog_begin(ui, title, &app->remote_proj_modal_open,
-                         &(cui_dialog_opts){ .width = 480 })) {
+                         &(cui_dialog_opts){
+                             .description = "Create a new project or open an existing folder on the remote machine.",
+                             .width = 520,
+                         })) {
+        if (app->remote_proj_modal_open && cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
+            app->remote_proj_modal_open = false;
+            cui_key_consume(ui, CUI_KEY_ESCAPE);
+        }
+
         const mcode_remote_worker *w = mcode_remote_find_worker(app->remote, app->remote_proj_worker_id);
-        const char *placeholder = (w && strcmp(w->os, "windows") == 0)
-            ? "C:\\Users\\you\\project"
-            : "/home/you/project";
+        bool is_win = (w && strcmp(w->os, "windows") == 0);
 
-        cui_column(ui, .width = CUI_FILL, .gap = 12) {
-            cui_muted(ui, "Enter the folder path on the remote machine.");
+        static const char *const mode_labels[2] = { "New Project", "Open Folder" };
+        static const char *const mode_icons[2] = { CUI_ICON_PLUS, CUI_ICON_FOLDER_OPEN };
+        int seg_mode = app->remote_proj_mode;
+        if (cui_segmented(ui, "remote-proj-mode", mode_labels, 2, &seg_mode,
+                          .icons = mode_icons, .full_width = true)) {
+            if (seg_mode != app->remote_proj_mode) {
+                app->remote_proj_mode = seg_mode;
+                app->remote_proj_err[0] = '\0';
+                app->remote_proj_want_focus = true;
+            }
+        }
 
+        if (app->remote_proj_mode == REMOTE_PROJ_MODE_CREATE) {
+            int nf = cui_input(ui, "remote-new-proj-name", app->remote_proj_new_name,
+                               sizeof app->remote_proj_new_name,
+                               .label = "Project name",
+                               .placeholder = "e.g. my-app",
+                               .width = CUI_FILL);
+            remote_focus_last(ui, &app->remote_proj_want_focus);
+            if (nf & CUI_CHANGED) app->remote_proj_err[0] = '\0';
+
+            const char *loc_ph = is_win ? "C:\\Users\\you\\.mcode\\projects" : "~/.mcode/projects";
+            int lf = cui_input(ui, "remote-new-proj-parent", app->remote_proj_parent,
+                               sizeof app->remote_proj_parent,
+                               .label = "Location",
+                               .placeholder = loc_ph,
+                               .width = CUI_FILL);
+            if (lf & CUI_CHANGED) app->remote_proj_err[0] = '\0';
+
+            char preview[MCODE_PATH_MAX + MCODE_NAME_MAX + 32];
+            remote_join_preview(app->remote_proj_parent, app->remote_proj_new_name,
+                                is_win, preview, sizeof preview);
+            cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                cui_icon(ui, CUI_ICON_FOLDER, 13, CUI_COLOR_TEXT_MUTED);
+                cui_text(ui, preview, .font = CUI_FONT_MONO, .size = 11.5f,
+                         .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL, .nowrap = true);
+            }
+
+            cui_switch(ui, "Initialize Git repository", &app->remote_proj_init_git,
+                       .description = "Runs git init so diffs and commits work immediately");
+
+            bool can_create = !mcode_ui_str_is_blank(app->remote_proj_new_name) &&
+                              !mcode_ui_str_is_blank(app->remote_proj_parent) &&
+                              w != NULL;
+            if (((nf | lf) & CUI_SUBMITTED) && can_create) {
+                try_create_remote_project(app, w);
+            }
+        } else {
+            const char *placeholder = is_win ? "C:\\Users\\you\\project" : "/home/you/project";
             int fp = cui_input(ui, "remote-proj-path", app->remote_proj_path,
                                sizeof app->remote_proj_path,
                                .label = "Remote folder path",
                                .placeholder = placeholder,
-                               .autofocus = app->remote_proj_focus_path,
                                .width = CUI_FILL);
-            app->remote_proj_focus_path = false;
+            remote_focus_last(ui, &app->remote_proj_want_focus);
+            if (fp & CUI_CHANGED) app->remote_proj_err[0] = '\0';
 
             int fn = cui_input(ui, "remote-proj-name", app->remote_proj_name,
                                sizeof app->remote_proj_name,
                                .label = "Display name (optional)",
                                .placeholder = "Defaults to folder name",
                                .width = CUI_FILL);
+            if (fn & CUI_CHANGED) app->remote_proj_err[0] = '\0';
 
-            bool submit = ((fp | fn) & CUI_SUBMITTED) != 0;
             bool can_add = !mcode_ui_str_is_blank(app->remote_proj_path) && w != NULL;
+            if (((fp | fn) & CUI_SUBMITTED) && can_add) {
+                try_add_remote_project(app, ui, w);
+            }
+        }
 
-            cui_row(ui, .width = CUI_FILL, .gap = 8, .justify = CUI_JUSTIFY_END) {
-                if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
-                    app->remote_proj_modal_open = false;
+        if (app->remote_proj_err[0]) {
+            cui_alert(ui, app->remote_proj_err, .tone = CUI_TONE_DANGER);
+        }
+
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "Cancel")) {
+                app->remote_proj_modal_open = false;
+            }
+            if (app->remote_proj_mode == REMOTE_PROJ_MODE_CREATE) {
+                bool dis = mcode_ui_str_is_blank(app->remote_proj_new_name) ||
+                           mcode_ui_str_is_blank(app->remote_proj_parent) ||
+                           w == NULL;
+                if (cui_button(ui, "Create Project",
+                               .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                               .icon = CUI_ICON_PLUS, .disabled = dis)) {
+                    try_create_remote_project(app, w);
                 }
-                if (cui_button(ui, "Add Project", .variant = CUI_BUTTON_PRIMARY,
-                               .size = CUI_SIZE_SM, .disabled = !can_add) ||
-                    (submit && can_add)) {
-                    if (mcode_remote_add_project(app->remote, app->remote_proj_worker_id,
-                                                 app->remote_proj_path, app->remote_proj_name)) {
-                        app->remote_proj_modal_open = false;
-                        app_chrome_notify(app->chrome, ui, "Added remote project.", CUI_TONE_SUCCESS);
-                    } else {
-                        app_chrome_notify(app->chrome, ui, "Relay is not connected.", CUI_TONE_DANGER);
-                    }
+            } else {
+                bool dis = mcode_ui_str_is_blank(app->remote_proj_path) || w == NULL;
+                if (cui_button(ui, "Add Project",
+                               .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                               .icon = CUI_ICON_FOLDER_OPEN, .disabled = dis)) {
+                    try_add_remote_project(app, ui, w);
                 }
             }
         }

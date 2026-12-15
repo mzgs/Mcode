@@ -78,6 +78,9 @@ const mcode_remote_worker *mcode_remote_find_worker(const mcode_remote_client *r
 /* Remote RPC actions */
 bool mcode_remote_add_project(mcode_remote_client *rc, const char *worker_id,
                               const char *path, const char *name);
+bool mcode_remote_create_project(mcode_remote_client *rc, const char *worker_id,
+                                 const char *parent_dir, const char *name,
+                                 bool init_git);
 bool mcode_remote_rename_project(mcode_remote_client *rc, const char *worker_id,
                                  const char *remote_project_id, const char *name);
 bool mcode_remote_remove_project(mcode_remote_client *rc, const char *worker_id,

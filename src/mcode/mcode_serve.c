@@ -785,6 +785,47 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
                 serve_send_state(s, "*", req_id);
             }
         }
+    } else if (strcmp(type, "project.create") == 0) {
+        const char *parent_in = jstr_or(root, "parent_dir", "");
+        const char *name = jstr_or(root, "name", "");
+        yyjson_val *igv = yyjson_obj_get(root, "init_git");
+        bool init_git = yyjson_is_bool(igv) ? yyjson_get_bool(igv) : true;
+        char parent_buf[MCODE_PATH_MAX] = "";
+        const char *parent = parent_in;
+        if (!parent[0]) {
+            mcode_git_default_projects_dir(parent_buf, sizeof parent_buf);
+            parent = parent_buf;
+        }
+        char created_path[MCODE_PATH_MAX] = "";
+        char err[256] = "";
+        if (!mcode_git_create_project_dir(parent, name, init_git,
+                                          created_path, sizeof created_path,
+                                          err, sizeof err)) {
+            serve_send_error(s, from, req_id, err[0] ? err : "Could not create project folder.");
+        } else {
+            while (*name == ' ' || *name == '\t' || *name == '\r' || *name == '\n') ++name;
+            size_t nlen = strlen(name);
+            while (nlen > 0 && (name[nlen - 1] == ' ' || name[nlen - 1] == '\t' ||
+                                name[nlen - 1] == '\r' || name[nlen - 1] == '\n')) {
+                --nlen;
+            }
+            char clean_name[MCODE_NAME_MAX];
+            snprintf(clean_name, sizeof clean_name, "%.*s", (int)nlen, name);
+            mcode_project *p = mcode_store_add_project(&s->store, created_path, clean_name);
+            if (!p) {
+                serve_send_error(s, from, req_id, "Could not add created project.");
+            } else {
+                (void)mcode_git_inspect_repo(p->path, &p->is_git_repo,
+                                             p->default_branch, sizeof p->default_branch,
+                                             p->remote_url, sizeof p->remote_url);
+                s->store_dirty = true;
+                serve_save_store(s, true);
+                serve_send_state(s, "*", req_id);
+                char msg[256];
+                snprintf(msg, sizeof msg, "Created project %s on %s.", p->name, s->worker_name);
+                serve_send_notice(s, from, "success", msg);
+            }
+        }
     } else if (strcmp(type, "project.remove") == 0) {
         const char *pid = jstr_or(root, "project_id", "");
         if (pid[0] && mcode_store_remove_project(&s->store, pid)) {
