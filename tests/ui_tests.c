@@ -9302,21 +9302,97 @@ int main(int argc, char **argv) {
                 CHECK(h.mcode.remote_proj_modal_open);
                 CHECK(h.mcode.remote_proj_err[0] != '\0');
 
-                /* Switch segmented control to Open Folder and back to New Project
+                /* Switch segmented control across all 4 tabs: Open Folder, Clone URL, GitHub, and back to New Project
                  * (re-query rect after inline alert shifted dialog height) */
                 cui_push_id_int(h.ui, (int)rem_dlg_id);
                 r_seg = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-proj-mode"));
                 cui_pop_id(h.ui);
-                if (r_seg.w > 120.0f) {
-                    cui_rect r_open_tab = { r_seg.x + r_seg.w * 0.5f, r_seg.y, r_seg.w * 0.5f, r_seg.h };
+                if (r_seg.w > 160.0f) {
+                    float qw = r_seg.w * 0.25f;
+                    cui_rect r_open_tab = { r_seg.x + qw * 1.0f, r_seg.y, qw, r_seg.h };
                     click_rect_center(&h, r_open_tab);
                     step_frames(&h, 2);
                     CHECK(h.mcode.remote_proj_mode == 1);
                     CHECK(h.mcode.remote_proj_err[0] == '\0');
+
+                    /* Switch to Clone URL tab and capture screenshot */
                     cui_push_id_int(h.ui, (int)rem_dlg_id);
                     r_seg = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-proj-mode"));
                     cui_pop_id(h.ui);
-                    cui_rect r_new_tab = { r_seg.x, r_seg.y, r_seg.w * 0.5f, r_seg.h };
+                    qw = r_seg.w * 0.25f;
+                    cui_rect r_clone_tab = { r_seg.x + qw * 2.0f, r_seg.y, qw, r_seg.h };
+                    click_rect_center(&h, r_clone_tab);
+                    step_frames(&h, 2);
+                    CHECK(h.mcode.remote_proj_mode == 2);
+                    snprintf(h.mcode.remote_clone_url, sizeof h.mcode.remote_clone_url,
+                             "https://github.com/acme/remote-service.git");
+                    mcode_git_repo_name_from_url(h.mcode.remote_clone_url,
+                                                 h.mcode.remote_clone_folder,
+                                                 sizeof h.mcode.remote_clone_folder);
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "114_remote_clone_url_dark.png");
+
+                    /* Switch to GitHub tab with seeded repos & remote not-signed-in banner; capture dark & light */
+                    mcode_github_state saved_gh_state = h.mcode.gh_state;
+                    int saved_gh_count = h.mcode.gh_repo_count;
+                    char saved_gh_user[64];
+                    snprintf(saved_gh_user, sizeof saved_gh_user, "%s", h.mcode.gh_username);
+                    mcode_github_repo *saved_gh_repos = h.mcode.gh_repos;
+                    mcode_github_repo mock_repos[3];
+                    memset(mock_repos, 0, sizeof mock_repos);
+                    snprintf(mock_repos[0].full_name, sizeof mock_repos[0].full_name, "mustafa/mcode-engine");
+                    snprintf(mock_repos[0].name, sizeof mock_repos[0].name, "mcode-engine");
+                    snprintf(mock_repos[0].clone_url, sizeof mock_repos[0].clone_url, "https://github.com/mustafa/mcode-engine.git");
+                    snprintf(mock_repos[0].description, sizeof mock_repos[0].description, "Core remote workspace engine");
+                    snprintf(mock_repos[0].language, sizeof mock_repos[0].language, "C");
+                    mock_repos[0].is_private = true;
+                    snprintf(mock_repos[1].full_name, sizeof mock_repos[1].full_name, "mustafa/starter-kit");
+                    snprintf(mock_repos[1].name, sizeof mock_repos[1].name, "starter-kit");
+                    snprintf(mock_repos[1].clone_url, sizeof mock_repos[1].clone_url, "https://github.com/mustafa/starter-kit.git");
+                    snprintf(mock_repos[1].description, sizeof mock_repos[1].description, "Cross-platform desktop template");
+                    snprintf(mock_repos[1].language, sizeof mock_repos[1].language, "TypeScript");
+                    h.mcode.gh_state = MCODE_GH_READY;
+                    snprintf(h.mcode.gh_username, sizeof h.mcode.gh_username, "mustafa");
+                    h.mcode.gh_repos = mock_repos;
+                    h.mcode.gh_repo_count = 2;
+                    mcode_remote_worker *wmut2 = (mcode_remote_worker *)mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                    bool saved_gh_inst = wmut2 ? wmut2->gh_installed : false;
+                    int8_t saved_gh_auth = wmut2 ? wmut2->gh_auth : -1;
+                    if (wmut2) { wmut2->gh_installed = true; wmut2->gh_auth = 0; }
+
+                    cui_push_id_int(h.ui, (int)rem_dlg_id);
+                    r_seg = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-proj-mode"));
+                    cui_pop_id(h.ui);
+                    qw = r_seg.w * 0.25f;
+                    cui_rect r_gh_tab = { r_seg.x + qw * 3.0f, r_seg.y, qw, r_seg.h };
+                    click_rect_center(&h, r_gh_tab);
+                    step_frames(&h, 3);
+                    CHECK(h.mcode.remote_proj_mode == 3);
+
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "115_remote_github_dark.png");
+
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "116_remote_github_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+
+                    /* Restore mocked GitHub state and settle layout before clicking back to New Project */
+                    h.mcode.gh_state = saved_gh_state;
+                    h.mcode.gh_repo_count = saved_gh_count;
+                    h.mcode.gh_repos = saved_gh_repos;
+                    snprintf(h.mcode.gh_username, sizeof h.mcode.gh_username, "%s", saved_gh_user);
+                    if (wmut2) { wmut2->gh_installed = saved_gh_inst; wmut2->gh_auth = saved_gh_auth; }
+                    step_frames(&h, 2);
+
+                    /* Switch back to New Project */
+                    cui_push_id_int(h.ui, (int)rem_dlg_id);
+                    r_seg = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-proj-mode"));
+                    cui_pop_id(h.ui);
+                    qw = r_seg.w * 0.25f;
+                    cui_rect r_new_tab = { r_seg.x, r_seg.y, qw, r_seg.h };
                     click_rect_center(&h, r_new_tab);
                     step_frames(&h, 2);
                     CHECK(h.mcode.remote_proj_mode == 0);

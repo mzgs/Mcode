@@ -3888,6 +3888,9 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                         app->project_dialog_mode == MCODE_PROJ_DIALOG_GITHUB) {
                         app->project_dialog_want_focus = true;
                     }
+                    if (app->remote_proj_modal_open && app->remote_proj_mode == 3) {
+                        app->remote_proj_want_focus = true;
+                    }
                 } else if (!gkilled) {
                     app->gh_state = MCODE_GH_ERROR;
                     gh_extract_error_line(err_s, app->gh_err, sizeof app->gh_err);

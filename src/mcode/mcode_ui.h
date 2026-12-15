@@ -553,7 +553,7 @@ typedef struct {
     mcode_remote_client *remote;
     bool remote_proj_modal_open;
     bool remote_proj_want_focus;
-    int remote_proj_mode; /* 0 = New Project, 1 = Open Folder */
+    int remote_proj_mode; /* 0 = New Project, 1 = Open Folder, 2 = Clone URL, 3 = GitHub */
     bool remote_proj_init_git;
     char remote_proj_worker_id[MCODE_ID_MAX];
     char remote_proj_worker_name[96];
@@ -561,6 +561,11 @@ typedef struct {
     char remote_proj_new_name[MCODE_NAME_MAX];
     char remote_proj_path[MCODE_PATH_MAX];
     char remote_proj_name[MCODE_NAME_MAX];
+    char remote_clone_url[384];
+    char remote_clone_folder[MCODE_NAME_MAX];
+    bool remote_clone_folder_edited;
+    char remote_gh_filter[128];
+    double remote_gh_code_copied_at;
     char remote_proj_err[256];
     char remote_auth_code[512];
     bool remote_claude_modal_open;

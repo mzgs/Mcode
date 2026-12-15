@@ -21,9 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
 #include <sys/stat.h>
-#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -59,25 +57,53 @@ struct mcode_serve {
     mcode_cli_status cli_status;
     mcode_cli_updates cli_updates;
     int8_t cli_auth[APP_AGENT_COUNT]; /* -1 unknown, 0 signed out, 1 signed in */
+    bool gh_installed;
+    bool gh_installing;
+    int8_t gh_auth; /* -1 unknown, 0 signed out, 1 signed in */
+    char gh_user[64];
     uint64_t auth_state_gen;
     bool auth_check_running;
     bool auth_check_done;
     uint64_t auth_check_result_gen;
     int8_t auth_check_results[APP_AGENT_COUNT];
+    bool auth_check_gh_installed;
+    int8_t auth_check_gh_auth;
+    char auth_check_gh_user[64];
     mcode_thread_handle auth_check_thread;
     bool auth_check_thread_joinable;
     double last_auth_check_mono;
     double last_cli_update_check_mono;
 
-    /* Active interactive remote CLI login (e.g. `agy login --no-browser`) */
+    /* Active interactive remote CLI login (e.g. `agy login --no-browser` or `gh auth login --web`) */
     mcode_proc *login_proc;
+    bool login_is_github;
     app_agent_kind login_agent;
     char login_requester[64];
     char login_url[1024];
+    char login_code[32];
     bool login_url_sent;
     bool login_exited;
     int login_exit_code;
     mcode_str login_buf;
+
+    /* Active remote GitHub CLI install */
+    mcode_proc *gh_install_proc;
+    bool gh_install_exited;
+    int gh_install_exit_code;
+    char gh_install_requester[64];
+
+    /* Active remote git/gh clone */
+    mcode_proc *clone_proc;
+    char clone_requester[64];
+    char clone_dest[MCODE_PATH_MAX];
+    char clone_target[192];
+    char clone_status[256];
+    char clone_err[256];
+    bool clone_status_dirty;
+    bool clone_exited;
+    int clone_exit_code;
+    bool clone_canceled;
+    double last_clone_push_mono;
 
     mcode_model_catalog models;
     mcode_command_catalog commands;
@@ -266,12 +292,16 @@ typedef struct {
     char agy_bin[APP_CLI_PATH_MAX];
     char env_vars[2048];
     char home[MCODE_PATH_MAX];
+    bool has_home_override;
 } auth_check_arg;
 
 static void *auth_check_thread_fn(void *arg) {
     auth_check_arg *a = (auth_check_arg *)arg;
     mcode_serve *s = a->srv;
     int8_t res[APP_AGENT_COUNT] = { 0, 0, 0 };
+    bool gh_inst = false;
+    int8_t gh_auth = 0;
+    char gh_user[64] = "";
 
     /* Codex: file / env check */
     res[APP_AGENT_CODEX] = probe_codex_auth(s);
@@ -317,8 +347,40 @@ static void *auth_check_thread_fn(void *arg) {
         }
     }
 
+    /* GitHub CLI: check presence + login status */
+    {
+        char gh_bin[512] = "";
+        gh_inst = mcode_find_executable("gh", gh_bin, sizeof gh_bin);
+        if (a->has_home_override && a->home[0]) {
+            char tp[MCODE_PATH_MAX];
+            snprintf(tp, sizeof tp, "%s/.gh_token_test", a->home);
+            FILE *tf = fopen(tp, "rb");
+            if (tf) {
+                fclose(tf);
+                gh_auth = 1;
+                snprintf(gh_user, sizeof gh_user, "remote-gh-user");
+            }
+        } else if (gh_inst && gh_bin[0]) {
+            const char *argv[] = { gh_bin, "api", "user", NULL };
+            const char *env[] = { "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1", NULL };
+            int ec = -1;
+            char *out = NULL;
+            size_t olen = 0;
+            if (mcode_proc_run_capture_env(argv, NULL, env, false, &ec, &out, &olen)) {
+                if (ec == 0 && out && olen > 0) {
+                    gh_auth = 1;
+                    (void)mcode_github_parse_user_json(out, olen, gh_user, sizeof gh_user);
+                }
+                free(out);
+            }
+        }
+    }
+
     mcode_mutex_lock(&s->mu);
     memcpy(s->auth_check_results, res, sizeof res);
+    s->auth_check_gh_installed = gh_inst;
+    s->auth_check_gh_auth = gh_auth;
+    snprintf(s->auth_check_gh_user, sizeof s->auth_check_gh_user, "%s", gh_user);
     s->auth_check_result_gen = a->start_gen;
     s->auth_check_done = true;
     mcode_mutex_unlock(&s->mu);
@@ -349,6 +411,7 @@ static void serve_start_auth_check(mcode_serve *s, bool force) {
     snprintf(a->env_vars, sizeof a->env_vars, "%s", s->settings.mcode.env_vars);
     const char *h = serve_home_dir(s);
     if (h) snprintf(a->home, sizeof a->home, "%s", h);
+    a->has_home_override = (s->opts.home_override[0] != '\0');
 
     s->last_auth_check_mono = now;
     mcode_mutex_lock(&s->mu);
@@ -388,7 +451,11 @@ static void login_proc_on_bytes(const char *data, size_t len, bool is_stderr, vo
     if (s->login_buf.len < 16384) {
         mcode_str_append(&s->login_buf, data, len);
     }
-    if (!s->login_url[0]) {
+    if (s->login_is_github) {
+        mcode_github_parse_device_login(mcode_str_cstr(&s->login_buf),
+                                        s->login_code, sizeof s->login_code,
+                                        s->login_url, sizeof s->login_url);
+    } else if (!s->login_url[0]) {
         extract_first_https_url(mcode_str_cstr(&s->login_buf), s->login_url, sizeof s->login_url);
     }
     mcode_mutex_unlock(&s->mu);
@@ -409,11 +476,176 @@ static void serve_stop_login_proc(mcode_serve *s) {
     mcode_proc_destroy(s->login_proc);
     s->login_proc = NULL;
     mcode_mutex_lock(&s->mu);
+    s->login_is_github = false;
     s->login_url[0] = '\0';
+    s->login_code[0] = '\0';
     s->login_url_sent = false;
     s->login_exited = false;
     mcode_str_clear(&s->login_buf);
     mcode_mutex_unlock(&s->mu);
+}
+
+static void gh_install_on_exit(int exit_code, bool killed, void *user) {
+    mcode_serve *s = (mcode_serve *)user;
+    if (!s) return;
+    mcode_mutex_lock(&s->mu);
+    s->gh_install_exit_code = killed ? -1 : exit_code;
+    s->gh_install_exited = true;
+    mcode_mutex_unlock(&s->mu);
+}
+
+static void serve_stop_gh_install_proc(mcode_serve *s) {
+    if (!s || !s->gh_install_proc) return;
+    mcode_proc_kill(s->gh_install_proc);
+    mcode_proc_destroy(s->gh_install_proc);
+    s->gh_install_proc = NULL;
+    s->gh_installing = false;
+    mcode_mutex_lock(&s->mu);
+    s->gh_install_exited = false;
+    mcode_mutex_unlock(&s->mu);
+}
+
+static void clone_proc_on_bytes(const char *data, size_t len, bool is_stderr, void *user) {
+    (void)is_stderr;
+    mcode_serve *s = (mcode_serve *)user;
+    if (!s || !data || len == 0) return;
+    mcode_mutex_lock(&s->mu);
+    size_t seg = 0;
+    for (size_t i = 0; i <= len; ++i) {
+        if (i == len || data[i] == '\r' || data[i] == '\n') {
+            size_t a = seg, b = i;
+            while (a < b && isspace((unsigned char)data[a])) ++a;
+            while (b > a && isspace((unsigned char)data[b - 1])) --b;
+            if (b > a) {
+                size_t n = b - a;
+                if (n >= sizeof s->clone_status) n = sizeof s->clone_status - 1;
+                memcpy(s->clone_status, data + a, n);
+                s->clone_status[n] = '\0';
+                s->clone_status_dirty = true;
+                if (strstr(s->clone_status, "fatal:") || strstr(s->clone_status, "ERROR:") ||
+                    strstr(s->clone_status, "error:") || strstr(s->clone_status, "Permission denied") ||
+                    strstr(s->clone_status, "Authentication failed") ||
+                    strstr(s->clone_status, "could not read Username") ||
+                    strstr(s->clone_status, "not found")) {
+                    snprintf(s->clone_err, sizeof s->clone_err, "%s", s->clone_status);
+                }
+            }
+            seg = i + 1;
+        }
+    }
+    mcode_mutex_unlock(&s->mu);
+}
+
+static void clone_proc_on_exit(int exit_code, bool killed, void *user) {
+    mcode_serve *s = (mcode_serve *)user;
+    if (!s) return;
+    mcode_mutex_lock(&s->mu);
+    s->clone_exit_code = killed ? -1 : exit_code;
+    s->clone_exited = true;
+    mcode_mutex_unlock(&s->mu);
+}
+
+static void serve_stop_clone_proc(mcode_serve *s) {
+    if (!s || !s->clone_proc) return;
+    mcode_proc_kill(s->clone_proc);
+    mcode_proc_destroy(s->clone_proc);
+    s->clone_proc = NULL;
+    mcode_mutex_lock(&s->mu);
+    s->clone_exited = false;
+    s->clone_status_dirty = false;
+    s->clone_canceled = false;
+    s->clone_status[0] = '\0';
+    s->clone_err[0] = '\0';
+    mcode_mutex_unlock(&s->mu);
+}
+
+static void serve_send_clone_done(mcode_serve *s, const char *to, bool ok,
+                                  bool canceled, const char *err_msg) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "project.clone_done");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", (to && to[0]) ? to : "*");
+    yyjson_mut_obj_add_bool(doc, root, "ok", ok);
+    yyjson_mut_obj_add_bool(doc, root, "canceled", canceled);
+    if (err_msg && err_msg[0]) yyjson_mut_obj_add_strcpy(doc, root, "error", err_msg);
+    (void)serve_send_doc(s, doc);
+    yyjson_mut_doc_free(doc);
+}
+
+typedef struct {
+    mcode_mutex mu;
+    bool done;
+    int exit_code;
+    char last_err[256];
+} stdin_run_state;
+
+static void stdin_run_on_bytes(const char *data, size_t len, bool is_stderr, void *user) {
+    (void)is_stderr;
+    stdin_run_state *st = (stdin_run_state *)user;
+    if (!st || !data || len == 0) return;
+    mcode_mutex_lock(&st->mu);
+    size_t a = 0, b = len;
+    while (a < b && isspace((unsigned char)data[a])) ++a;
+    while (b > a && isspace((unsigned char)data[b - 1])) --b;
+    if (b > a) {
+        size_t n = b - a;
+        if (n >= sizeof st->last_err) n = sizeof st->last_err - 1;
+        memcpy(st->last_err, data + a, n);
+        st->last_err[n] = '\0';
+    }
+    mcode_mutex_unlock(&st->mu);
+}
+
+static void stdin_run_on_exit(int exit_code, bool killed, void *user) {
+    stdin_run_state *st = (stdin_run_state *)user;
+    if (!st) return;
+    mcode_mutex_lock(&st->mu);
+    st->exit_code = killed ? -1 : exit_code;
+    st->done = true;
+    mcode_mutex_unlock(&st->mu);
+}
+
+static bool serve_run_with_stdin(const char *const *argv, const char *const *env,
+                                 const char *stdin_data, size_t stdin_len,
+                                 int *out_exit, char *err_out, size_t err_cap) {
+    if (out_exit) *out_exit = -1;
+    if (err_out && err_cap) err_out[0] = '\0';
+    stdin_run_state st;
+    memset(&st, 0, sizeof st);
+    mcode_mutex_init(&st.mu);
+    mcode_proc *p = mcode_proc_spawn(&(mcode_proc_desc){
+        .argv = argv,
+        .env = env,
+        .merge_stderr = true,
+        .open_stdin = true,
+        .on_bytes = stdin_run_on_bytes,
+        .on_exit = stdin_run_on_exit,
+        .user = &st,
+    });
+    if (!p) {
+        mcode_mutex_destroy(&st.mu);
+        return false;
+    }
+    if (stdin_data && stdin_len > 0) {
+        (void)mcode_proc_write(p, stdin_data, stdin_len);
+    }
+    mcode_proc_close_stdin(p);
+    for (int i = 0; i < 400; ++i) {
+        mcode_mutex_lock(&st.mu);
+        bool done = st.done;
+        mcode_mutex_unlock(&st.mu);
+        if (done) break;
+        serve_sleep_ms(25);
+    }
+    mcode_proc_destroy_timeout(p, 500);
+    mcode_mutex_lock(&st.mu);
+    if (out_exit) *out_exit = st.done ? st.exit_code : -1;
+    if (err_out && err_cap && st.last_err[0]) snprintf(err_out, err_cap, "%s", st.last_err);
+    bool done = st.done;
+    mcode_mutex_unlock(&st.mu);
+    mcode_mutex_destroy(&st.mu);
+    return done;
 }
 
 static void serve_send_state(mcode_serve *s, const char *to, const char *req_id) {
@@ -458,6 +690,10 @@ static void serve_send_state(mcode_serve *s, const char *to, const char *req_id)
     char def_dir[MCODE_PATH_MAX] = "";
     mcode_git_default_projects_dir(def_dir, sizeof def_dir);
     yyjson_mut_obj_add_strcpy(doc, wk, "default_project_dir", def_dir);
+    yyjson_mut_obj_add_bool(doc, wk, "gh_installed", s->gh_installed);
+    yyjson_mut_obj_add_bool(doc, wk, "gh_installing", s->gh_installing);
+    yyjson_mut_obj_add_int(doc, wk, "gh_auth", (int)s->gh_auth);
+    yyjson_mut_obj_add_strcpy(doc, wk, "gh_user", s->gh_user);
     yyjson_mut_obj_add_val(doc, root, "worker", wk);
 
     yyjson_mut_val *projs = yyjson_mut_arr(doc);
@@ -767,6 +1003,352 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
         }
     } else if (strcmp(type, "auth.login_cancel") == 0) {
         serve_stop_login_proc(s);
+    } else if (strcmp(type, "gh.install") == 0) {
+        char gh_bin[512] = "";
+        if (s->gh_installing && s->gh_install_proc) {
+            serve_send_notice(s, from, "info", "GitHub CLI installation is already in progress.");
+        } else if (mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
+            s->gh_installed = true;
+            serve_start_auth_check(s, true);
+            serve_send_notice(s, from, "info", "GitHub CLI is already installed on this machine.");
+            serve_send_state(s, "*", NULL);
+        } else {
+            mcode_github_install_plan plan;
+            mcode_github_detect_install_plan(&plan);
+            if (!plan.can_run_direct || !plan.exe_path[0]) {
+                char emsg[256];
+                if (plan.cmd_display[0]) {
+                    snprintf(emsg, sizeof emsg,
+                             "Install GitHub CLI on %s by running: %s",
+                             s->worker_name, plan.cmd_display);
+                } else {
+                    snprintf(emsg, sizeof emsg,
+                             "Install GitHub CLI on %s from https://cli.github.com.",
+                             s->worker_name);
+                }
+                serve_send_error(s, from, req_id, emsg);
+            } else {
+                const char *argv[10] = { NULL };
+                const char *env[4] = { NULL };
+#ifdef _WIN32
+                if (strstr(plan.cmd_display, "winget") != NULL) {
+                    argv[0] = plan.exe_path;
+                    argv[1] = "install";
+                    argv[2] = "--id";
+                    argv[3] = "GitHub.cli";
+                    argv[4] = "-e";
+                    argv[5] = "--accept-source-agreements";
+                    argv[6] = "--accept-package-agreements";
+                    argv[7] = NULL;
+                } else {
+                    argv[0] = plan.exe_path;
+                    argv[1] = "install";
+                    argv[2] = "gh";
+                    argv[3] = NULL;
+                }
+#else
+                argv[0] = plan.exe_path;
+                argv[1] = "install";
+                argv[2] = "gh";
+                argv[3] = NULL;
+                env[0] = "HOMEBREW_NO_AUTO_UPDATE=1";
+                env[1] = NULL;
+#endif
+                serve_stop_gh_install_proc(s);
+                snprintf(s->gh_install_requester, sizeof s->gh_install_requester, "%s", from);
+                s->gh_install_proc = mcode_proc_spawn(&(mcode_proc_desc){
+                    .argv = argv,
+                    .env = env[0] ? env : NULL,
+                    .merge_stderr = true,
+                    .on_exit = gh_install_on_exit,
+                    .user = s,
+                });
+                if (!s->gh_install_proc) {
+                    serve_send_error(s, from, req_id, "Could not start GitHub CLI installer.");
+                } else {
+                    s->gh_installing = true;
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "Installing GitHub CLI on %s...", s->worker_name);
+                    serve_send_notice(s, from, "info", msg);
+                    serve_send_state(s, "*", NULL);
+                }
+            }
+        }
+    } else if (strcmp(type, "auth.sync_github") == 0) {
+        const char *tok_in = jstr_or(root, "token", "");
+        while (*tok_in && isspace((unsigned char)*tok_in)) ++tok_in;
+        size_t tlen = strlen(tok_in);
+        while (tlen > 0 && isspace((unsigned char)tok_in[tlen - 1])) --tlen;
+        bool bad_tok = (tlen == 0 || tlen > 512);
+        for (size_t i = 0; !bad_tok && i < tlen; ++i) {
+            if (tok_in[i] == '\r' || tok_in[i] == '\n') bad_tok = true;
+        }
+        if (bad_tok) {
+            serve_send_error(s, from, req_id, "Invalid GitHub token.");
+        } else if (s->opts.home_override[0]) {
+            /* Test isolation: store marker in home_override without mutating developer's gh keyring */
+            char tp[MCODE_PATH_MAX];
+            snprintf(tp, sizeof tp, "%s/.gh_token_test", s->opts.home_override);
+            FILE *tf = fopen(tp, "wb");
+            bool ok = tf && fwrite(tok_in, 1, tlen, tf) == tlen;
+            if (tf && fclose(tf) != 0) ok = false;
+#ifndef _WIN32
+            if (ok) (void)chmod(tp, 0600);
+#endif
+            if (!ok) {
+                serve_send_error(s, from, req_id, "Failed to save GitHub token on remote host.");
+            } else {
+                s->gh_installed = true;
+                s->gh_auth = 1;
+                snprintf(s->gh_user, sizeof s->gh_user, "remote-gh-user");
+                s->auth_state_gen++;
+                char msg[160];
+                snprintf(msg, sizeof msg, "Synced GitHub auth to %s.", s->worker_name);
+                serve_send_notice(s, from, "success", msg);
+                serve_send_state(s, "*", NULL);
+            }
+        } else {
+            char gh_bin[512] = "";
+            if (!mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
+                char emsg[192];
+                snprintf(emsg, sizeof emsg,
+                         "GitHub CLI (gh) is not installed on %s. Click Install gh first.",
+                         s->worker_name);
+                serve_send_error(s, from, req_id, emsg);
+            } else {
+                char line[520];
+                snprintf(line, sizeof line, "%.*s\n", (int)tlen, tok_in);
+                const char *argv[] = {
+                    gh_bin, "auth", "login",
+                    "--hostname", "github.com",
+                    "--git-protocol", "https",
+                    "--with-token", NULL
+                };
+                const char *env[] = { "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1", NULL };
+                int ec = -1;
+                char gerr[256] = "";
+                bool ran = serve_run_with_stdin(argv, env, line, strlen(line), &ec, gerr, sizeof gerr);
+                memset(line, 0, sizeof line);
+                if (!ran || ec != 0) {
+                    serve_send_error(s, from, req_id,
+                                     gerr[0] ? gerr : "Failed to save GitHub auth on remote host.");
+                } else {
+                    const char *sg_argv[] = { gh_bin, "auth", "setup-git", "--hostname", "github.com", NULL };
+                    int sgec = -1;
+                    char *sgout = NULL;
+                    size_t sglen = 0;
+                    if (mcode_proc_run_capture_env(sg_argv, NULL, env, true, &sgec, &sgout, &sglen)) {
+                        free(sgout);
+                    }
+                    s->gh_installed = true;
+                    s->gh_auth = 1;
+                    s->auth_state_gen++;
+                    serve_start_auth_check(s, true);
+                    char msg[160];
+                    snprintf(msg, sizeof msg, "Synced GitHub auth to %s.", s->worker_name);
+                    serve_send_notice(s, from, "success", msg);
+                    serve_send_state(s, "*", NULL);
+                }
+            }
+        }
+    } else if (strcmp(type, "auth.github_login_start") == 0) {
+        char gh_bin[512] = "";
+        if (!mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
+            char emsg[192];
+            snprintf(emsg, sizeof emsg,
+                     "GitHub CLI (gh) is not installed on %s. Click Install gh first.",
+                     s->worker_name);
+            serve_send_error(s, from, req_id, emsg);
+        } else {
+            serve_stop_login_proc(s);
+            const char *argv[] = {
+                gh_bin, "auth", "login",
+                "--hostname", "github.com",
+                "--git-protocol", "https",
+                "--web", NULL
+            };
+            const char *env[] = { "GH_NO_UPDATE_NOTIFIER=1", NULL };
+            mcode_proc_desc pd;
+            memset(&pd, 0, sizeof pd);
+            pd.argv = argv;
+            pd.env = env;
+            pd.merge_stderr = true;
+            pd.open_stdin = true;
+            pd.on_bytes = login_proc_on_bytes;
+            pd.on_exit = login_proc_on_exit;
+            pd.user = s;
+            s->login_is_github = true;
+            snprintf(s->login_requester, sizeof s->login_requester, "%s", from);
+            s->login_proc = mcode_proc_spawn(&pd);
+            if (!s->login_proc) {
+                s->login_is_github = false;
+                serve_send_error(s, from, req_id, "Failed to start GitHub sign-in on remote machine.");
+            }
+        }
+    } else if (strcmp(type, "project.clone") == 0) {
+        const char *url_in = jstr_or(root, "url", "");
+        const char *full_in = jstr_or(root, "full_name", "");
+        const char *parent_in = jstr_or(root, "parent_dir", "");
+        const char *folder_in = jstr_or(root, "folder_name", "");
+        if (s->clone_proc) {
+            serve_send_clone_done(s, from, false, false, "A clone is already in progress on this machine.");
+        } else {
+            char url[384] = "", full_name[192] = "", parent[MCODE_PATH_MAX] = "", folder[MCODE_NAME_MAX] = "";
+            while (*url_in && isspace((unsigned char)*url_in)) ++url_in;
+            size_t ulen = strlen(url_in);
+            while (ulen > 0 && isspace((unsigned char)url_in[ulen - 1])) --ulen;
+            snprintf(url, sizeof url, "%.*s", (int)ulen, url_in);
+
+            while (*full_in && isspace((unsigned char)*full_in)) ++full_in;
+            size_t flen = strlen(full_in);
+            while (flen > 0 && isspace((unsigned char)full_in[flen - 1])) --flen;
+            snprintf(full_name, sizeof full_name, "%.*s", (int)flen, full_in);
+
+            while (*parent_in && isspace((unsigned char)*parent_in)) ++parent_in;
+            size_t plen = strlen(parent_in);
+            while (plen > 0 && isspace((unsigned char)parent_in[plen - 1])) --plen;
+            if (plen > 0) snprintf(parent, sizeof parent, "%.*s", (int)plen, parent_in);
+            else mcode_git_default_projects_dir(parent, sizeof parent);
+
+            while (*folder_in && isspace((unsigned char)*folder_in)) ++folder_in;
+            size_t follen = strlen(folder_in);
+            while (follen > 0 && isspace((unsigned char)folder_in[follen - 1])) --follen;
+            if (follen > 0) snprintf(folder, sizeof folder, "%.*s", (int)follen, folder_in);
+            else if (url[0]) mcode_git_repo_name_from_url(url, folder, sizeof folder);
+            else if (full_name[0]) {
+                const char *sl = strrchr(full_name, '/');
+                snprintf(folder, sizeof folder, "%s", sl ? sl + 1 : full_name);
+            }
+
+            if ((!url[0] && !full_name[0]) || url[0] == '-' || full_name[0] == '-') {
+                serve_send_clone_done(s, from, false, false, "Invalid repository URL or identifier.");
+            } else if (!parent[0]) {
+                serve_send_clone_done(s, from, false, false, "Choose a destination folder.");
+            } else if (!folder[0] || strcmp(folder, ".") == 0 || strcmp(folder, "..") == 0 ||
+                       strchr(folder, '/') != NULL || strchr(folder, '\\') != NULL) {
+                serve_send_clone_done(s, from, false, false, "Invalid folder name.");
+            } else {
+                char base[MCODE_PATH_MAX];
+                if (parent[0] == '~' && (parent[1] == '/' || parent[1] == '\\' || parent[1] == '\0')) {
+                    const char *h = serve_home_dir(s);
+                    if (!h || !h[0]) {
+                        base[0] = '\0';
+                    } else {
+                        snprintf(base, sizeof base, "%s%s", h, parent + 1);
+                    }
+                } else {
+                    snprintf(base, sizeof base, "%s", parent);
+                }
+                size_t blen = strlen(base);
+                while (blen > 1 && !(blen == 3 && base[1] == ':') &&
+                       (base[blen - 1] == '/' || base[blen - 1] == '\\')) {
+                    base[--blen] = '\0';
+                }
+                bool ends_sep = (blen > 0 && (base[blen - 1] == '/' || base[blen - 1] == '\\'));
+#ifdef _WIN32
+                const char *sep = ends_sep ? "" : "\\";
+#else
+                const char *sep = ends_sep ? "" : "/";
+#endif
+                char dest[MCODE_PATH_MAX];
+                int dn = base[0] ? snprintf(dest, sizeof dest, "%s%s%s", base, sep, folder) : -1;
+                if (dn <= 0 || (size_t)dn >= sizeof dest) {
+                    serve_send_clone_done(s, from, false, false, "Destination path is invalid or too long.");
+                } else {
+                    struct stat st;
+                    if (stat(dest, &st) == 0) {
+                        bool matched_existing = false;
+                        if (full_name[0]) {
+                            bool is_repo = false;
+                            char br[MCODE_BRANCH_MAX] = "", rem[512] = "";
+                            char eslug[192] = "", tslug[192] = "";
+                            for (size_t i = 0; full_name[i] && i + 1 < sizeof tslug; ++i) {
+                                tslug[i] = (char)tolower((unsigned char)full_name[i]);
+                                tslug[i + 1] = '\0';
+                            }
+                            if (mcode_git_inspect_repo(dest, &is_repo, br, sizeof br, rem, sizeof rem) &&
+                                is_repo && mcode_github_extract_owner_repo(rem, eslug, sizeof eslug) &&
+                                strcmp(eslug, tslug) == 0) {
+                                matched_existing = true;
+                            }
+                        }
+                        if (matched_existing) {
+                            mcode_project *p = mcode_store_add_project(&s->store, dest, NULL);
+                            if (p) {
+                                (void)mcode_git_inspect_repo(p->path, &p->is_git_repo,
+                                                             p->default_branch, sizeof p->default_branch,
+                                                             p->remote_url, sizeof p->remote_url);
+                                s->store_dirty = true;
+                                serve_save_store(s, true);
+                                serve_send_state(s, "*", req_id);
+                                serve_send_clone_done(s, from, true, false, NULL);
+                                char msg[256];
+                                snprintf(msg, sizeof msg, "Opened existing %s on %s.", p->name, s->worker_name);
+                                serve_send_notice(s, from, "success", msg);
+                            } else {
+                                serve_send_clone_done(s, from, false, false, "Could not register project.");
+                            }
+                        } else {
+                            char emsg[256];
+                            snprintf(emsg, sizeof emsg,
+                                     "Folder already exists: %s (choose another location or use Open Folder).",
+                                     folder);
+                            serve_send_clone_done(s, from, false, false, emsg);
+                        }
+                    } else if (!mcode_mkdir_p(base)) {
+                        serve_send_clone_done(s, from, false, false, "Could not create parent folder.");
+                    } else {
+                        char gh_bin[512] = "";
+                        bool use_gh = full_name[0] &&
+                                      mcode_find_executable("gh", gh_bin, sizeof gh_bin) &&
+                                      (s->gh_auth == 1 || !url[0]);
+                        const char *gh_argv[] = {
+                            gh_bin, "repo", "clone", full_name, dest, "--", "--progress", NULL
+                        };
+                        const char *git_argv[] = {
+                            "git", "clone", "--progress", "--", url, dest, NULL
+                        };
+                        const char *env[] = {
+                            "GH_NO_UPDATE_NOTIFIER=1",
+                            "GIT_TERMINAL_PROMPT=0",
+                            NULL
+                        };
+                        mcode_mutex_lock(&s->mu);
+                        snprintf(s->clone_requester, sizeof s->clone_requester, "%s", from);
+                        snprintf(s->clone_dest, sizeof s->clone_dest, "%s", dest);
+                        snprintf(s->clone_target, sizeof s->clone_target, "%s",
+                                 full_name[0] ? full_name : folder);
+                        snprintf(s->clone_status, sizeof s->clone_status, "Cloning %s...", s->clone_target);
+                        s->clone_err[0] = '\0';
+                        s->clone_status_dirty = true;
+                        s->clone_exited = false;
+                        s->clone_canceled = false;
+                        mcode_mutex_unlock(&s->mu);
+                        s->last_clone_push_mono = 0.0;
+
+                        s->clone_proc = mcode_proc_spawn(&(mcode_proc_desc){
+                            .argv = use_gh ? gh_argv : git_argv,
+                            .env = env,
+                            .merge_stderr = true,
+                            .on_bytes = clone_proc_on_bytes,
+                            .on_exit = clone_proc_on_exit,
+                            .user = s,
+                        });
+                        if (!s->clone_proc) {
+                            serve_send_clone_done(s, from, false, false,
+                                                  "Could not start git/gh clone on remote machine.");
+                        }
+                    }
+                }
+            }
+        }
+    } else if (strcmp(type, "project.clone_cancel") == 0) {
+        if (s->clone_proc) {
+            mcode_mutex_lock(&s->mu);
+            s->clone_canceled = true;
+            mcode_mutex_unlock(&s->mu);
+            mcode_proc_stop(s->clone_proc);
+        }
     } else if (strcmp(type, "project.add") == 0) {
         const char *path = jstr_or(root, "path", "");
         const char *name = jstr_or(root, "name", "");
@@ -1266,9 +1848,15 @@ static void *serve_work_thread_fn(void *arg) {
         bool auth_ready = false;
         uint64_t auth_gen = 0;
         int8_t auth_res[APP_AGENT_COUNT] = {0};
+        bool gh_inst_res = false;
+        int8_t gh_auth_res = -1;
+        char gh_user_res[64] = "";
         mcode_mutex_lock(&s->mu);
         if (s->auth_check_done) {
             memcpy(auth_res, s->auth_check_results, sizeof auth_res);
+            gh_inst_res = s->auth_check_gh_installed;
+            gh_auth_res = s->auth_check_gh_auth;
+            snprintf(gh_user_res, sizeof gh_user_res, "%s", s->auth_check_gh_user);
             auth_gen = s->auth_check_result_gen;
             s->auth_check_done = false;
             s->auth_check_running = false;
@@ -1276,17 +1864,33 @@ static void *serve_work_thread_fn(void *arg) {
         }
         mcode_mutex_unlock(&s->mu);
         if (auth_ready && auth_gen == s->auth_state_gen) {
-            bool auth_changed = memcmp(s->cli_auth, auth_res, sizeof auth_res) != 0;
+            bool auth_changed = memcmp(s->cli_auth, auth_res, sizeof auth_res) != 0 ||
+                                s->gh_installed != gh_inst_res ||
+                                s->gh_auth != gh_auth_res ||
+                                strcmp(s->gh_user, gh_user_res) != 0;
             memcpy(s->cli_auth, auth_res, sizeof auth_res);
+            s->gh_installed = gh_inst_res;
+            s->gh_auth = gh_auth_res;
+            snprintf(s->gh_user, sizeof s->gh_user, "%s", gh_user_res);
             if (auth_changed) serve_send_state(s, "*", NULL);
         }
 
         if (s->login_proc) {
             char send_url[1024] = "";
+            char send_code[32] = "";
+            bool is_gh = false;
             bool exited = false;
             int exit_code = -1;
             mcode_mutex_lock(&s->mu);
-            if (s->login_url[0] && !s->login_url_sent) {
+            is_gh = s->login_is_github;
+            if (is_gh) {
+                if (s->login_code[0] && !s->login_url_sent) {
+                    snprintf(send_code, sizeof send_code, "%s", s->login_code);
+                    snprintf(send_url, sizeof send_url, "%s",
+                             s->login_url[0] ? s->login_url : "https://github.com/login/device");
+                    s->login_url_sent = true;
+                }
+            } else if (s->login_url[0] && !s->login_url_sent) {
                 snprintf(send_url, sizeof send_url, "%s", s->login_url);
                 s->login_url_sent = true;
             }
@@ -1302,9 +1906,11 @@ static void *serve_work_thread_fn(void *arg) {
                 yyjson_mut_doc_set_root(pdoc, proot);
                 yyjson_mut_obj_add_str(pdoc, proot, "type", "auth.login_prompt");
                 yyjson_mut_obj_add_strcpy(pdoc, proot, "to", s->login_requester);
-                yyjson_mut_obj_add_int(pdoc, proot, "agent", (int)s->login_agent);
+                yyjson_mut_obj_add_bool(pdoc, proot, "is_github", is_gh);
+                if (!is_gh) yyjson_mut_obj_add_int(pdoc, proot, "agent", (int)s->login_agent);
                 yyjson_mut_obj_add_strcpy(pdoc, proot, "url", send_url);
-                yyjson_mut_obj_add_bool(pdoc, proot, "needs_code", s->login_agent == APP_AGENT_AGY);
+                if (send_code[0]) yyjson_mut_obj_add_strcpy(pdoc, proot, "code", send_code);
+                yyjson_mut_obj_add_bool(pdoc, proot, "needs_code", !is_gh && s->login_agent == APP_AGENT_AGY);
                 (void)serve_send_doc(s, pdoc);
                 yyjson_mut_doc_free(pdoc);
             }
@@ -1314,7 +1920,24 @@ static void *serve_work_thread_fn(void *arg) {
                 snprintf(req_to, sizeof req_to, "%s", s->login_requester);
                 serve_stop_login_proc(s);
                 bool ok = (exit_code == 0);
-                if (ok) {
+                if (is_gh) {
+                    if (ok) {
+                        char gh_bin[512] = "";
+                        if (mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
+                            const char *sg_argv[] = { gh_bin, "auth", "setup-git", "--hostname", "github.com", NULL };
+                            const char *sg_env[] = { "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1", NULL };
+                            int sgec = -1;
+                            char *sgout = NULL;
+                            size_t sglen = 0;
+                            if (mcode_proc_run_capture_env(sg_argv, NULL, sg_env, true, &sgec, &sgout, &sglen)) {
+                                free(sgout);
+                            }
+                        }
+                        s->gh_installed = true;
+                        s->gh_auth = 1;
+                        s->auth_state_gen++;
+                    }
+                } else if (ok) {
                     s->cli_auth[ag] = 1;
                     s->auth_state_gen++;
                 }
@@ -1324,12 +1947,19 @@ static void *serve_work_thread_fn(void *arg) {
                 yyjson_mut_doc_set_root(ddoc, droot);
                 yyjson_mut_obj_add_str(ddoc, droot, "type", "auth.login_done");
                 yyjson_mut_obj_add_strcpy(ddoc, droot, "to", req_to);
-                yyjson_mut_obj_add_int(ddoc, droot, "agent", (int)ag);
+                yyjson_mut_obj_add_bool(ddoc, droot, "is_github", is_gh);
+                if (!is_gh) yyjson_mut_obj_add_int(ddoc, droot, "agent", (int)ag);
                 yyjson_mut_obj_add_bool(ddoc, droot, "ok", ok);
                 char msg[160];
-                snprintf(msg, sizeof msg, ok ? "Signed in to %s on %s."
-                                             : "Sign-in to %s on %s failed.",
-                         mcode_agent_label(ag), s->worker_name);
+                if (is_gh) {
+                    snprintf(msg, sizeof msg, ok ? "Signed in to GitHub on %s."
+                                                 : "GitHub sign-in on %s failed.",
+                             s->worker_name);
+                } else {
+                    snprintf(msg, sizeof msg, ok ? "Signed in to %s on %s."
+                                                 : "Sign-in to %s on %s failed.",
+                             mcode_agent_label(ag), s->worker_name);
+                }
                 yyjson_mut_obj_add_strcpy(ddoc, droot, "message", msg);
                 (void)serve_send_doc(s, ddoc);
                 yyjson_mut_doc_free(ddoc);
@@ -1337,10 +1967,105 @@ static void *serve_work_thread_fn(void *arg) {
             }
         }
 
+        if (s->gh_install_proc) {
+            bool gi_exited = false;
+            int gi_code = -1;
+            mcode_mutex_lock(&s->mu);
+            if (s->gh_install_exited) {
+                gi_exited = true;
+                gi_code = s->gh_install_exit_code;
+            }
+            mcode_mutex_unlock(&s->mu);
+            if (gi_exited) {
+                char req_to[64];
+                snprintf(req_to, sizeof req_to, "%s", s->gh_install_requester);
+                serve_stop_gh_install_proc(s);
+                char gh_bin[512] = "";
+                s->gh_installed = mcode_find_executable("gh", gh_bin, sizeof gh_bin);
+                bool ok = (gi_code == 0 && s->gh_installed);
+                serve_start_auth_check(s, true);
+                char msg[160];
+                snprintf(msg, sizeof msg, ok ? "Installed GitHub CLI on %s."
+                                             : "GitHub CLI installation failed on %s.",
+                         s->worker_name);
+                serve_send_notice(s, req_to[0] ? req_to : "*", ok ? "success" : "danger", msg);
+                serve_send_state(s, "*", NULL);
+            }
+        }
+
+        if (s->clone_proc) {
+            char st_line[256] = "";
+            char err_line[256] = "";
+            bool dirty = false;
+            bool exited = false;
+            bool canceled = false;
+            int exit_code = -1;
+            mcode_mutex_lock(&s->mu);
+            if (s->clone_status_dirty && (now - s->last_clone_push_mono) >= 0.12) {
+                snprintf(st_line, sizeof st_line, "%s", s->clone_status);
+                s->clone_status_dirty = false;
+                dirty = true;
+            }
+            if (s->clone_exited) {
+                exited = true;
+                exit_code = s->clone_exit_code;
+                canceled = s->clone_canceled;
+                snprintf(err_line, sizeof err_line, "%s",
+                         s->clone_err[0] ? s->clone_err : s->clone_status);
+            }
+            mcode_mutex_unlock(&s->mu);
+
+            if (dirty && st_line[0] && !exited) {
+                yyjson_mut_doc *sdoc = yyjson_mut_doc_new(NULL);
+                yyjson_mut_val *sroot = yyjson_mut_obj(sdoc);
+                yyjson_mut_doc_set_root(sdoc, sroot);
+                yyjson_mut_obj_add_str(sdoc, sroot, "type", "project.clone_status");
+                yyjson_mut_obj_add_strcpy(sdoc, sroot, "to", s->clone_requester);
+                yyjson_mut_obj_add_strcpy(sdoc, sroot, "status", st_line);
+                (void)serve_send_doc(s, sdoc);
+                yyjson_mut_doc_free(sdoc);
+                s->last_clone_push_mono = now;
+            }
+            if (exited) {
+                char req_to[64], dest[MCODE_PATH_MAX], tgt[192];
+                snprintf(req_to, sizeof req_to, "%s", s->clone_requester);
+                snprintf(dest, sizeof dest, "%s", s->clone_dest);
+                snprintf(tgt, sizeof tgt, "%s", s->clone_target);
+                serve_stop_clone_proc(s);
+                if (canceled) {
+                    serve_send_clone_done(s, req_to, false, true, NULL);
+                } else if (exit_code == 0) {
+                    mcode_project *p = mcode_store_add_project(&s->store, dest, NULL);
+                    if (p) {
+                        (void)mcode_git_inspect_repo(p->path, &p->is_git_repo,
+                                                     p->default_branch, sizeof p->default_branch,
+                                                     p->remote_url, sizeof p->remote_url);
+                        s->store_dirty = true;
+                        serve_save_store(s, true);
+                        serve_send_state(s, "*", NULL);
+                        serve_send_clone_done(s, req_to, true, false, NULL);
+                        char msg[256];
+                        snprintf(msg, sizeof msg, "Cloned %s on %s.", p->name, s->worker_name);
+                        serve_send_notice(s, req_to, "success", msg);
+                    } else {
+                        serve_send_clone_done(s, req_to, false, false,
+                                              "Cloned repository, but could not register project.");
+                    }
+                } else {
+                    char emsg[300];
+                    snprintf(emsg, sizeof emsg, "%s",
+                             err_line[0] ? err_line : "Clone failed on remote machine.");
+                    serve_send_clone_done(s, req_to, false, false, emsg);
+                }
+            }
+        }
+
         serve_save_store(s, false);
         serve_sleep_ms(25);
     }
 
+    serve_stop_clone_proc(s);
+    serve_stop_gh_install_proc(s);
     serve_stop_login_proc(s);
     mcode_cli_updates_begin_shutdown(&s->cli_updates);
 
@@ -1509,6 +2234,11 @@ mcode_serve *mcode_serve_start(const mcode_serve_opts *opts, char *err, size_t e
     mcode_cli_updates_init(&s->cli_updates);
     for (int i = 0; i < APP_AGENT_COUNT; ++i) s->cli_auth[i] = -1;
     s->cli_auth[APP_AGENT_CODEX] = probe_codex_auth(s);
+    {
+        char gh_bin[512] = "";
+        s->gh_installed = mcode_find_executable("gh", gh_bin, sizeof gh_bin);
+        s->gh_auth = -1;
+    }
     mcode_str_init(&s->login_buf);
     mcode_model_catalog_init(&s->models);
     mcode_command_catalog_init(&s->commands);

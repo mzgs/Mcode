@@ -4,9 +4,11 @@
 
 #include "mcode_remote.h"
 #include "mcode_net.h"
+#include "mcode_proc.h"
 #include "mcode_remote_proto.h"
 #include "mcode_thread.h"
 #include <yyjson.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,6 +62,7 @@ struct mcode_remote_client {
     char pending_draft_id[MCODE_ID_MAX];
     char *pending_prompt;
     mcode_remote_auth_prompt auth_prompt;
+    mcode_remote_clone_state clone;
     bool has_notice;
     char notice_msg[256];
     cui_tone notice_tone;
@@ -543,7 +546,18 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             /* Remove workers that went offline */
             for (int i = rc->worker_count - 1; i >= 0; --i) {
                 if (!seen[i]) {
-                    remove_worker_mirrors(store, rc->workers[i].id);
+                    const char *off_id = rc->workers[i].id;
+                    if (rc->clone.active && strcmp(rc->clone.worker_id, off_id) == 0) {
+                        rc->clone.active = false;
+                        rc->clone.done = true;
+                        rc->clone.ok = false;
+                        snprintf(rc->clone.error, sizeof rc->clone.error,
+                                 "Remote machine disconnected during clone.");
+                    }
+                    if (rc->auth_prompt.active && strcmp(rc->auth_prompt.worker_id, off_id) == 0) {
+                        rc->auth_prompt.active = false;
+                    }
+                    remove_worker_mirrors(store, off_id);
                     if (i + 1 < rc->worker_count) {
                         memmove(&rc->workers[i], &rc->workers[i + 1],
                                 (size_t)(rc->worker_count - i - 1) * sizeof rc->workers[0]);
@@ -568,6 +582,13 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     snprintf(w->hostname, sizeof w->hostname, "%s", jstr_or(wo, "hostname", w->hostname));
                     snprintf(w->default_project_dir, sizeof w->default_project_dir, "%s",
                              jstr_or(wo, "default_project_dir", ""));
+                    yyjson_val *ghi = yyjson_obj_get(wo, "gh_installed");
+                    w->gh_installed = yyjson_is_bool(ghi) ? yyjson_get_bool(ghi) : false;
+                    yyjson_val *ghing = yyjson_obj_get(wo, "gh_installing");
+                    w->gh_installing = yyjson_is_bool(ghing) ? yyjson_get_bool(ghing) : false;
+                    yyjson_val *gha = yyjson_obj_get(wo, "gh_auth");
+                    w->gh_auth = yyjson_is_int(gha) ? (int8_t)yyjson_get_int(gha) : -1;
+                    snprintf(w->gh_user, sizeof w->gh_user, "%s", jstr_or(wo, "gh_user", ""));
                     yyjson_val *clis = yyjson_obj_get(wo, "clis");
                     if (yyjson_is_arr(clis)) {
                         for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
@@ -720,17 +741,21 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             }
         } else if (strcmp(type, "auth.login_prompt") == 0 && from[0]) {
             const mcode_remote_worker *w = mcode_remote_find_worker(rc, from);
+            bool is_gh = yyjson_is_bool(yyjson_obj_get(root, "is_github")) &&
+                         yyjson_get_bool(yyjson_obj_get(root, "is_github"));
             yyjson_val *av = yyjson_obj_get(root, "agent");
             int ag = yyjson_is_int(av) ? yyjson_get_int(av) : (int)APP_AGENT_AGY;
-            if (ag >= 0 && ag < APP_AGENT_COUNT) {
+            if (is_gh || (ag >= 0 && ag < APP_AGENT_COUNT)) {
                 rc->auth_prompt.active = true;
+                rc->auth_prompt.is_github = is_gh;
                 snprintf(rc->auth_prompt.worker_id, sizeof rc->auth_prompt.worker_id, "%s", from);
                 snprintf(rc->auth_prompt.worker_name, sizeof rc->auth_prompt.worker_name, "%s",
                          w ? w->name : from);
-                rc->auth_prompt.agent = (app_agent_kind)ag;
+                rc->auth_prompt.agent = is_gh ? APP_AGENT_CLAUDE : (app_agent_kind)ag;
                 snprintf(rc->auth_prompt.url, sizeof rc->auth_prompt.url, "%s", jstr_or(root, "url", ""));
+                snprintf(rc->auth_prompt.code, sizeof rc->auth_prompt.code, "%s", jstr_or(root, "code", ""));
                 yyjson_val *nc = yyjson_obj_get(root, "needs_code");
-                rc->auth_prompt.needs_code = yyjson_is_bool(nc) ? yyjson_get_bool(nc) : true;
+                rc->auth_prompt.needs_code = yyjson_is_bool(nc) ? yyjson_get_bool(nc) : !is_gh;
                 rc->auth_prompt.waiting_url = false;
                 rc->auth_prompt.done = false;
                 rc->auth_prompt.ok = false;
@@ -752,6 +777,29 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             snprintf(rc->notice_msg, sizeof rc->notice_msg, "%s", msg);
             rc->notice_tone = ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER;
             changed = true;
+        } else if (strcmp(type, "project.clone_status") == 0 && from[0]) {
+            if (rc->clone.active && strcmp(rc->clone.worker_id, from) == 0) {
+                const char *st = jstr_or(root, "status", "");
+                if (st[0]) {
+                    snprintf(rc->clone.status, sizeof rc->clone.status, "%s", st);
+                    changed = true;
+                }
+            }
+        } else if (strcmp(type, "project.clone_done") == 0 && from[0]) {
+            bool ok = yyjson_is_bool(yyjson_obj_get(root, "ok")) &&
+                      yyjson_get_bool(yyjson_obj_get(root, "ok"));
+            bool canceled = yyjson_is_bool(yyjson_obj_get(root, "canceled")) &&
+                            yyjson_get_bool(yyjson_obj_get(root, "canceled"));
+            const char *cerr = jstr_or(root, "error", "");
+            if (rc->clone.worker_id[0] && strcmp(rc->clone.worker_id, from) == 0) {
+                rc->clone.active = false;
+                rc->clone.done = !canceled;
+                rc->clone.ok = ok;
+                snprintf(rc->clone.error, sizeof rc->clone.error, "%s",
+                         (ok || canceled) ? "" : (cerr[0] ? cerr : "Clone failed on remote machine."));
+                if (canceled) memset(&rc->clone, 0, sizeof rc->clone);
+                changed = true;
+            }
         } else if (strcmp(type, "error") == 0) {
             const char *msg = jstr_or(root, "message", "Remote request failed.");
             if (err_out && err_cap) snprintf(err_out, err_cap, "%s", msg);
@@ -810,6 +858,58 @@ bool mcode_remote_create_project(mcode_remote_client *rc, const char *worker_id,
     bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
     return ok;
+}
+
+bool mcode_remote_clone_project(mcode_remote_client *rc, const char *worker_id,
+                                const char *url, const char *full_name,
+                                const char *parent_dir, const char *folder_name) {
+    if (!rc || !worker_id || !worker_id[0]) return false;
+    if ((!url || !url[0]) && (!full_name || !full_name[0])) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "project.clone");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    if (url && url[0]) yyjson_mut_obj_add_strcpy(doc, root, "url", url);
+    if (full_name && full_name[0]) yyjson_mut_obj_add_strcpy(doc, root, "full_name", full_name);
+    if (parent_dir && parent_dir[0]) yyjson_mut_obj_add_strcpy(doc, root, "parent_dir", parent_dir);
+    if (folder_name && folder_name[0]) yyjson_mut_obj_add_strcpy(doc, root, "folder_name", folder_name);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    if (ok) {
+        memset(&rc->clone, 0, sizeof rc->clone);
+        rc->clone.active = true;
+        snprintf(rc->clone.worker_id, sizeof rc->clone.worker_id, "%s", worker_id);
+        const char *tgt = (full_name && full_name[0]) ? full_name
+                        : (folder_name && folder_name[0]) ? folder_name : url;
+        snprintf(rc->clone.target, sizeof rc->clone.target, "%s", tgt ? tgt : "");
+        snprintf(rc->clone.status, sizeof rc->clone.status, "Cloning %s...",
+                 rc->clone.target[0] ? rc->clone.target : "repository");
+    }
+    return ok;
+}
+
+bool mcode_remote_cancel_clone(mcode_remote_client *rc, const char *worker_id) {
+    if (!rc || !worker_id || !worker_id[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "project.clone_cancel");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    if (strcmp(rc->clone.worker_id, worker_id) == 0) {
+        memset(&rc->clone, 0, sizeof rc->clone);
+    }
+    return ok;
+}
+
+const mcode_remote_clone_state *mcode_remote_clone_state_get(const mcode_remote_client *rc) {
+    return rc ? &rc->clone : NULL;
+}
+
+void mcode_remote_clone_state_clear(mcode_remote_client *rc) {
+    if (rc) memset(&rc->clone, 0, sizeof rc->clone);
 }
 
 bool mcode_remote_rename_project(mcode_remote_client *rc, const char *worker_id,
@@ -1197,6 +1297,108 @@ bool mcode_remote_cancel_login(mcode_remote_client *rc, const char *worker_id) {
     yyjson_mut_doc_free(doc);
     memset(&rc->auth_prompt, 0, sizeof rc->auth_prompt);
     return ok;
+}
+
+bool mcode_remote_install_gh(mcode_remote_client *rc, const char *worker_id) {
+    if (!rc || !worker_id || !worker_id[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "gh.install");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_sync_github_auth(mcode_remote_client *rc, const char *worker_id,
+                                   const char *token_override, char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = '\0';
+    if (!rc || !worker_id || !worker_id[0]) return false;
+
+    char tok[512] = "";
+    if (token_override && token_override[0]) {
+        snprintf(tok, sizeof tok, "%s", token_override);
+    } else {
+        char gh_bin[512] = "";
+        if (!mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
+            if (err_out && err_cap) {
+                snprintf(err_out, err_cap, "GitHub CLI (gh) is not installed on this computer.");
+            }
+            return false;
+        }
+        const char *argv[] = { gh_bin, "auth", "token", NULL };
+        const char *env[] = { "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1", NULL };
+        int ec = -1;
+        char *out = NULL;
+        size_t olen = 0;
+        bool ran = mcode_proc_run_capture_env(argv, NULL, env, false, &ec, &out, &olen);
+        if (!ran || ec != 0 || !out || olen == 0) {
+            if (out) { memset(out, 0, olen); free(out); }
+            if (err_out && err_cap) {
+                snprintf(err_out, err_cap, "Not signed in to GitHub CLI on this computer. Sign in locally first.");
+            }
+            return false;
+        }
+        const char *a = out;
+        const char *b = out + olen;
+        while (a < b && isspace((unsigned char)*a)) ++a;
+        while (b > a && isspace((unsigned char)b[-1])) --b;
+        size_t tlen = (size_t)(b - a);
+        if (tlen > 0 && tlen < sizeof tok) {
+            memcpy(tok, a, tlen);
+            tok[tlen] = '\0';
+        }
+        memset(out, 0, olen);
+        free(out);
+        if (!tok[0]) {
+            if (err_out && err_cap) {
+                snprintf(err_out, err_cap, "Could not read GitHub token from local gh CLI.");
+            }
+            return false;
+        }
+    }
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "auth.sync_github");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "token", tok);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    memset(tok, 0, sizeof tok);
+    if (!ok && err_out && err_cap) {
+        snprintf(err_out, err_cap, "Remote relay is not connected.");
+    }
+    return ok;
+}
+
+bool mcode_remote_start_github_login(mcode_remote_client *rc, const char *worker_id) {
+    if (!rc || !worker_id || !worker_id[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "auth.github_login_start");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    if (ok) {
+        const mcode_remote_worker *w = mcode_remote_find_worker(rc, worker_id);
+        memset(&rc->auth_prompt, 0, sizeof rc->auth_prompt);
+        rc->auth_prompt.active = true;
+        rc->auth_prompt.is_github = true;
+        rc->auth_prompt.waiting_url = true;
+        rc->auth_prompt.needs_code = false;
+        snprintf(rc->auth_prompt.worker_id, sizeof rc->auth_prompt.worker_id, "%s", worker_id);
+        snprintf(rc->auth_prompt.worker_name, sizeof rc->auth_prompt.worker_name, "%s",
+                 w ? w->name : worker_id);
+    }
+    return ok;
+}
+
+bool mcode_remote_cancel_github_login(mcode_remote_client *rc, const char *worker_id) {
+    return mcode_remote_cancel_login(rc, worker_id);
 }
 
 const mcode_remote_auth_prompt *mcode_remote_auth_prompt_get(const mcode_remote_client *rc) {

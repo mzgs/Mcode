@@ -1,4 +1,5 @@
 #include "mcode_ui_internal.h"
+#include "mcode_git.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
@@ -6,6 +7,8 @@
 enum {
     REMOTE_PROJ_MODE_CREATE = 0,
     REMOTE_PROJ_MODE_OPEN = 1,
+    REMOTE_PROJ_MODE_CLONE = 2,
+    REMOTE_PROJ_MODE_GITHUB = 3,
 };
 
 static void remote_setting_row_begin(cui_ctx *ui, const char *label, bool compact) {
@@ -59,6 +62,28 @@ static void remote_focus_last(cui_ctx *ui, bool *want_focus) {
         cui_request_redraw(ui);
         *want_focus = false;
     }
+}
+
+static const mcode_project *find_remote_project_by_github_slug(const mcode_app *app,
+                                                               const char *worker_id,
+                                                               const char *full_name) {
+    if (!app || !worker_id || !worker_id[0] || !full_name || !full_name[0]) return NULL;
+    char target[192] = "";
+    for (size_t i = 0; full_name[i] && i + 1 < sizeof target; ++i) {
+        target[i] = (char)tolower((unsigned char)full_name[i]);
+        target[i + 1] = '\0';
+    }
+    for (int i = 0; i < app->store.project_count; ++i) {
+        const mcode_project *p = &app->store.projects[i];
+        if (!mcode_project_is_remote(p) || strcmp(p->remote_worker_id, worker_id) != 0) continue;
+        char slug[192] = "";
+        if (p->remote_url[0] &&
+            mcode_github_extract_owner_repo(p->remote_url, slug, sizeof slug) &&
+            strcmp(slug, target) == 0) {
+            return p;
+        }
+    }
+    return NULL;
 }
 
 static void try_create_remote_project(mcode_app *app, const mcode_remote_worker *w) {
@@ -118,6 +143,418 @@ static void try_add_remote_project(mcode_app *app, cui_ctx *ui, const mcode_remo
     app_chrome_notify(app->chrome, ui, "Added remote project.", CUI_TONE_SUCCESS);
 }
 
+static void try_clone_remote_project(mcode_app *app, const mcode_remote_worker *w,
+                                     const char *url, const char *full_name,
+                                     const char *parent_dir, const char *folder_name) {
+    if (!w) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
+                 "Remote machine is offline.");
+        return;
+    }
+    char clean_url[384], clean_full[192], clean_parent[MCODE_PATH_MAX], clean_folder[MCODE_NAME_MAX];
+    remote_trim_copy(url, clean_url, sizeof clean_url);
+    remote_trim_copy(full_name, clean_full, sizeof clean_full);
+    remote_trim_copy(parent_dir, clean_parent, sizeof clean_parent);
+    remote_trim_copy(folder_name, clean_folder, sizeof clean_folder);
+    if ((!clean_url[0] && !clean_full[0]) || clean_url[0] == '-' || clean_full[0] == '-') {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
+                 "Enter a valid Git repository URL.");
+        return;
+    }
+    if (!clean_parent[0]) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "Choose a location folder.");
+        return;
+    }
+    if (!clean_folder[0] || strcmp(clean_folder, ".") == 0 || strcmp(clean_folder, "..") == 0 ||
+        strchr(clean_folder, '/') != NULL || strchr(clean_folder, '\\') != NULL) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
+                 "Folder name cannot contain path separators.");
+        return;
+    }
+    if (!mcode_remote_clone_project(app->remote, app->remote_proj_worker_id,
+                                    clean_url, clean_full, clean_parent, clean_folder)) {
+        snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "Relay is not connected.");
+        return;
+    }
+    app->remote_proj_err[0] = '\0';
+}
+
+static void draw_remote_project_github(mcode_app *app, cui_ctx *ui,
+                                       const mcode_remote_worker *w,
+                                       bool cloning, const mcode_remote_clone_state *cs,
+                                       const mcode_remote_auth_prompt *ap) {
+    const char *wname = app->remote_proj_worker_name[0] ? app->remote_proj_worker_name : "Remote Machine";
+    bool is_win = (w && strcmp(w->os, "windows") == 0);
+    bool rem_gh_login = (ap && ap->active && ap->is_github &&
+                         strcmp(ap->worker_id, app->remote_proj_worker_id) == 0);
+
+    /* Remote host GitHub CLI & auth readiness banner */
+    if (w) {
+        cui_card(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 9, .gap = 8, .muted = true, .radius = 8) {
+            if (rem_gh_login) {
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_spinner(ui, 14);
+                    char wlbl[160];
+                    snprintf(wlbl, sizeof wlbl, "Signing in to GitHub on %s...", wname);
+                    cui_text(ui, wlbl, .font = CUI_FONT_MEDIUM, .size = 12.5f, .width = CUI_FILL);
+                }
+                if (ap->code[0]) {
+                    cui_text(ui, "Enter this one-time code in your browser to authorize the remote machine:",
+                             .size = 12.0f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
+                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                        cui_box(ui, .pad_x = 10, .pad_y = 5, .bg = CUI_COLOR_SURFACE,
+                                .border = 1, .border_color = CUI_COLOR_BORDER, .radius = 6) {
+                            cui_text(ui, ap->code, .font = CUI_FONT_MONO, .size = 15.0f);
+                        }
+                        bool copied = app->remote_gh_code_copied_at > 0.0 &&
+                                      (mcode_now_mono() - app->remote_gh_code_copied_at) < 2.0;
+                        if (cui_button(ui, copied ? "Copied##rem-gh-copy" : "Copy Code##rem-gh-copy",
+                                       .variant = CUI_BUTTON_OUTLINE,
+                                       .icon = copied ? CUI_ICON_CHECK : CUI_ICON_COPY,
+                                       .size = CUI_SIZE_SM)) {
+                            cui_clipboard_set(ui, ap->code);
+                            app->remote_gh_code_copied_at = mcode_now_mono();
+                        }
+                        if (cui_button(ui, "Open Browser##rem-gh-open", .variant = CUI_BUTTON_PRIMARY,
+                                       .icon = CUI_ICON_EXTERNAL_LINK, .size = CUI_SIZE_SM)) {
+                            cui_app_open_url(ap->url[0] ? ap->url : "https://github.com/login/device");
+                        }
+                    }
+                } else {
+                    cui_text(ui, "Requesting one-time device code from GitHub...",
+                             .size = 12.0f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
+                }
+            } else if (w->gh_installing) {
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_spinner(ui, 14);
+                    char ilbl[160];
+                    snprintf(ilbl, sizeof ilbl, "Installing GitHub CLI on %s...", wname);
+                    cui_text(ui, ilbl, .font = CUI_FONT_MEDIUM, .size = 12.5f);
+                }
+            } else if (!w->gh_installed) {
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 14, CUI_COLOR_WARNING);
+                    char nlbl[160];
+                    snprintf(nlbl, sizeof nlbl, "GitHub CLI not installed on %s", wname);
+                    cui_text(ui, nlbl, .font = CUI_FONT_MEDIUM, .size = 12.5f,
+                             .width = CUI_FILL, .nowrap = true);
+                    if (cui_button(ui, "Install gh", .variant = CUI_BUTTON_SECONDARY,
+                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_DOWNLOAD,
+                                   .disabled = cloning)) {
+                        if (!mcode_remote_install_gh(app->remote, app->remote_proj_worker_id)) {
+                            snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
+                                     "Relay is not connected.");
+                        }
+                    }
+                }
+                cui_text(ui, "Public repos still clone via git; install gh to clone private repos and push.",
+                         .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
+            } else if (w->gh_auth == 1) {
+                cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    cui_icon(ui, CUI_ICON_MONITOR, 13.5f, CUI_COLOR_TEXT_SECONDARY);
+                    cui_text(ui, wname, .font = CUI_FONT_MEDIUM, .size = 12.5f);
+                    char gh_badge[80];
+                    if (w->gh_user[0]) snprintf(gh_badge, sizeof gh_badge, "GitHub @%s", w->gh_user);
+                    else snprintf(gh_badge, sizeof gh_badge, "GitHub Signed in");
+                    cui_badge(ui, gh_badge, .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+                    cui_spacer(ui);
+                    if (app->gh_state == MCODE_GH_READY) {
+                        if (cui_button(ui, "Re-sync##rem-gh-resync", .variant = CUI_BUTTON_GHOST,
+                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_UPLOAD,
+                                       .disabled = cloning,
+                                       .tooltip = "Re-sync local GitHub CLI token to this remote machine")) {
+                            char serr[192] = "";
+                            if (!mcode_remote_sync_github_auth(app->remote, app->remote_proj_worker_id,
+                                                               NULL, serr, sizeof serr)) {
+                                snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "%s",
+                                         serr[0] ? serr : "Could not sync GitHub auth.");
+                            }
+                        }
+                    }
+                }
+            } else {
+                cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    cui_icon(ui, CUI_ICON_MONITOR, 13.5f, CUI_COLOR_TEXT_SECONDARY);
+                    cui_text(ui, wname, .font = CUI_FONT_MEDIUM, .size = 12.5f);
+                    cui_badge(ui, "Not signed in", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                    cui_spacer(ui);
+                    if (app->gh_state == MCODE_GH_READY) {
+                        if (cui_button(ui, "Sync Auth##rem-gh-sync", .variant = CUI_BUTTON_PRIMARY,
+                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_UPLOAD,
+                                       .disabled = cloning,
+                                       .tooltip = "Copy this computer's GitHub CLI auth to the remote machine")) {
+                            char serr[192] = "";
+                            if (!mcode_remote_sync_github_auth(app->remote, app->remote_proj_worker_id,
+                                                               NULL, serr, sizeof serr)) {
+                                snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "%s",
+                                         serr[0] ? serr : "Could not sync GitHub auth.");
+                            }
+                        }
+                    }
+                    if (cui_button(ui, "Sign in##rem-gh-login", .variant = CUI_BUTTON_SECONDARY,
+                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_LOG_IN,
+                                   .disabled = cloning,
+                                   .tooltip = "Sign in to GitHub directly on the remote machine via device code")) {
+                        if (!mcode_remote_start_github_login(app->remote, app->remote_proj_worker_id)) {
+                            snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
+                                     "Relay is not connected.");
+                        }
+                    }
+                }
+                cui_text(ui, "Sync your local GitHub login or sign in to clone private repos and push from this machine.",
+                         .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
+            }
+        }
+    }
+
+    /* Local GitHub repository browser */
+    if (app->gh_state == MCODE_GH_IDLE || app->gh_state == MCODE_GH_LOADING) {
+        const char *label = app->gh_op == MCODE_GH_OP_LOGOUT      ? "Signing out of GitHub..."
+                          : app->gh_op == MCODE_GH_OP_FETCH_REPOS ? "Loading GitHub repositories..."
+                                                                  : "Checking GitHub account...";
+        cui_box(ui, .pad_y = 22, .width = CUI_FILL, .align = CUI_ALIGN_CENTER) {
+            cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_spinner(ui, 15);
+                cui_text(ui, label, .size = 13, .color = CUI_COLOR_TEXT_SECONDARY);
+            }
+        }
+        return;
+    }
+
+    if (app->gh_state == MCODE_GH_NO_CLI) {
+        if (!app->gh_install_plan.cmd_display[0]) {
+            mcode_github_detect_install_plan(&app->gh_install_plan);
+        }
+        const mcode_github_install_plan *plan = &app->gh_install_plan;
+        cui_card(ui, .width = CUI_FILL, .pad = 14, .gap = 8, .muted = true, .radius = 8) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 15, CUI_COLOR_WARNING);
+                cui_text(ui, "Install GitHub CLI locally to browse your repos",
+                         .font = CUI_FONT_MEDIUM, .size = 13.0f);
+            }
+            cui_text(ui, "Mcode uses your local gh CLI to list repositories, or you can paste any URL in the Clone URL tab.",
+                     .size = 12.0f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                if (plan->can_run_direct || plan->needs_terminal) {
+                    if (cui_button(ui, "Install GitHub CLI", .variant = CUI_BUTTON_PRIMARY,
+                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_DOWNLOAD)) {
+                        mcode_ui_github_start_install(app, ui);
+                    }
+                }
+                if (cui_button(ui, "Check Again", .variant = CUI_BUTTON_OUTLINE,
+                               .size = CUI_SIZE_SM, .icon = CUI_ICON_REFRESH_CW)) {
+                    mcode_ui_github_refresh(app);
+                }
+            }
+        }
+        return;
+    }
+
+    if (app->gh_state == MCODE_GH_INSTALLING_CLI) {
+        cui_card(ui, .width = CUI_FILL, .pad = 14, .gap = 8, .muted = true, .radius = 8) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_spinner(ui, 14);
+                cui_text(ui, "Installing local GitHub CLI...", .font = CUI_FONT_MEDIUM, .size = 13.0f);
+            }
+        }
+        return;
+    }
+
+    if (app->gh_state == MCODE_GH_LOGGED_OUT) {
+        cui_card(ui, .width = CUI_FILL, .pad = 14, .gap = 8, .muted = true, .radius = 8) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_icon(ui, CUI_ICON_GIT_BRANCH, 15, CUI_COLOR_ACCENT);
+                cui_text(ui, "Sign in to GitHub", .font = CUI_FONT_MEDIUM, .size = 13.5f);
+            }
+            cui_text(ui, "Sign in locally to browse your repositories and sync GitHub auth to remote machines.",
+                     .size = 12.0f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
+            if (cui_button(ui, "Sign in with GitHub", .variant = CUI_BUTTON_PRIMARY,
+                           .icon = CUI_ICON_LOG_IN, .full_width = true)) {
+                mcode_ui_github_start_login(app);
+            }
+        }
+        return;
+    }
+
+    if (app->gh_state == MCODE_GH_LOGGING_IN) {
+        char login_code[32] = "";
+        char login_url[256] = "";
+        mcode_mutex_lock(&app->gh_mu);
+        snprintf(login_code, sizeof login_code, "%s", app->gh_login_code);
+        snprintf(login_url, sizeof login_url, "%s", app->gh_login_url);
+        mcode_mutex_unlock(&app->gh_mu);
+
+        cui_card(ui, .width = CUI_FILL, .pad = 14, .gap = 8, .muted = true, .radius = 8) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_spinner(ui, 14);
+                cui_text(ui, "Waiting for GitHub authorization...",
+                         .font = CUI_FONT_MEDIUM, .size = 13.0f);
+            }
+            if (login_code[0]) {
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_box(ui, .pad_x = 10, .pad_y = 5, .bg = CUI_COLOR_SURFACE,
+                            .border = 1, .border_color = CUI_COLOR_BORDER, .radius = 6) {
+                        cui_text(ui, login_code, .font = CUI_FONT_MONO, .size = 15.0f);
+                    }
+                    bool copied = app->gh_login_copied_at > 0.0 &&
+                                  (mcode_now_mono() - app->gh_login_copied_at) < 2.0;
+                    if (cui_button(ui, copied ? "Copied##rgh-copy-local" : "Copy Code##rgh-copy-local",
+                                   .variant = CUI_BUTTON_OUTLINE,
+                                   .icon = copied ? CUI_ICON_CHECK : CUI_ICON_COPY,
+                                   .size = CUI_SIZE_SM)) {
+                        cui_clipboard_set(ui, login_code);
+                        app->gh_login_copied_at = mcode_now_mono();
+                    }
+                    if (cui_button(ui, "Open Browser##rgh-open-local", .variant = CUI_BUTTON_PRIMARY,
+                                   .icon = CUI_ICON_EXTERNAL_LINK, .size = CUI_SIZE_SM)) {
+                        cui_app_open_url(login_url[0] ? login_url : "https://github.com/login/device");
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (app->gh_state == MCODE_GH_ERROR) {
+        cui_alert(ui, app->gh_err[0] ? app->gh_err : "Could not load GitHub repositories.",
+                  .tone = CUI_TONE_DANGER);
+        if (cui_button(ui, "Retry", .variant = CUI_BUTTON_PRIMARY,
+                       .size = CUI_SIZE_SM, .icon = CUI_ICON_REFRESH_CW)) {
+            mcode_ui_github_refresh(app);
+        }
+        return;
+    }
+
+    /* MCODE_GH_READY */
+    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+        cui_icon(ui, CUI_ICON_CIRCLE_USER, 14, CUI_COLOR_TEXT_SECONDARY);
+        char acct[128];
+        snprintf(acct, sizeof acct, "@%s", app->gh_username[0] ? app->gh_username : "github");
+        cui_text(ui, acct, .font = CUI_FONT_MEDIUM, .size = 12.5f);
+        if (app->gh_repo_count > 0) {
+            char cnt[16];
+            snprintf(cnt, sizeof cnt, "%d", app->gh_repo_count);
+            cui_badge(ui, cnt, .size = CUI_SIZE_SM);
+        }
+        cui_spacer(ui);
+        if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
+                            .variant = CUI_BUTTON_GHOST, .disabled = cloning,
+                            .tooltip = "Refresh GitHub repositories")) {
+            mcode_ui_github_refresh(app);
+        }
+    }
+
+    cui_search(ui, "remote-gh-filter", app->remote_gh_filter, sizeof app->remote_gh_filter,
+               .placeholder = "Search GitHub repositories...",
+               .size = CUI_SIZE_SM, .width = CUI_FILL, .disabled = cloning);
+    remote_focus_last(ui, &app->remote_proj_want_focus);
+
+    if (app->gh_repo_count == 0) {
+        cui_box(ui, .pad_y = 14, .width = CUI_FILL) {
+            cui_muted(ui, "No repositories found on this GitHub account.");
+        }
+    } else {
+        float list_h = app->gh_repo_count <= 3 ? (float)app->gh_repo_count * 50.0f + 8.0f : 186.0f;
+        cui_scroll(ui, .id = "remote-gh-repo-list", .width = CUI_FILL,
+                   .height = CUI_PX(list_h), .gap = 4) {
+            int shown = 0;
+            for (int i = 0; i < app->gh_repo_count; ++i) {
+                const mcode_github_repo *r = &app->gh_repos[i];
+                if (app->remote_gh_filter[0] &&
+                    !mcode_ui_contains_icase(r->full_name, app->remote_gh_filter) &&
+                    !mcode_ui_contains_icase(r->description, app->remote_gh_filter) &&
+                    !mcode_ui_contains_icase(r->language, app->remote_gh_filter)) {
+                    continue;
+                }
+                ++shown;
+                const mcode_project *existing =
+                    find_remote_project_by_github_slug(app, app->remote_proj_worker_id, r->full_name);
+                bool cloning_this = cloning && cs && strcmp(cs->target, r->full_name) == 0;
+
+                cui_push_id_int(ui, i);
+                bool clicked = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "rghrepo",
+                    .dir = CUI_ROW,
+                    .align = CUI_ALIGN_CENTER,
+                    .width = CUI_FILL,
+                    .pad_x = 10,
+                    .pad_y = 7,
+                    .gap = 8,
+                    .hoverable = !cloning && w != NULL,
+                    .muted = true,
+                    .radius = 7,
+                });
+                cui_icon(ui, r->is_private ? CUI_ICON_LOCK : CUI_ICON_GIT_BRANCH, 14,
+                         CUI_COLOR_TEXT_SECONDARY);
+                cui_column(ui, .width = CUI_FILL, .gap = 2) {
+                    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                        cui_text(ui, r->full_name, .font = CUI_FONT_MEDIUM, .size = 13,
+                                 .nowrap = true);
+                        if (r->is_private) {
+                            cui_badge(ui, "Private", .size = CUI_SIZE_SM);
+                        }
+                        if (r->is_archived) {
+                            cui_badge(ui, "Archived", .size = CUI_SIZE_SM);
+                        }
+                        if (r->language[0]) {
+                            cui_text(ui, r->language, .size = 11,
+                                     .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                        }
+                    }
+                    if (r->description[0]) {
+                        cui_text(ui, r->description, .size = 11.5f,
+                                 .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL,
+                                 .nowrap = true);
+                    }
+                }
+                if (existing) {
+                    cui_badge(ui, "Added", .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+                } else if (cloning_this) {
+                    cui_spinner(ui, 13);
+                } else {
+                    cui_icon(ui, CUI_ICON_DOWNLOAD, 14, CUI_COLOR_ACCENT);
+                }
+                cui_card_end(ui);
+                cui_pop_id(ui);
+
+                if (clicked && !cloning && w) {
+                    if (existing) {
+                        app->remote_proj_modal_open = false;
+                    } else {
+                        try_clone_remote_project(app, w, r->clone_url, r->full_name,
+                                                 app->remote_proj_parent, r->name);
+                    }
+                    break;
+                }
+            }
+            if (shown == 0) {
+                cui_box(ui, .pad = 8) {
+                    cui_muted(ui, "No repositories match your search.");
+                }
+            }
+        }
+    }
+
+    const char *loc_ph = is_win ? "C:\\Users\\you\\.mcode\\projects" : "~/.mcode/projects";
+    int lf = cui_input(ui, "remote-gh-parent", app->remote_proj_parent,
+                       sizeof app->remote_proj_parent,
+                       .label = "Clone into",
+                       .placeholder = loc_ph,
+                       .size = CUI_SIZE_SM,
+                       .disabled = cloning,
+                       .width = CUI_FILL);
+    if (lf & CUI_CHANGED) app->remote_proj_err[0] = '\0';
+
+    if (cloning && cs) {
+        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+            cui_spinner(ui, 14);
+            cui_text(ui, cs->status[0] ? cs->status : "Cloning repository...",
+                     .font = CUI_FONT_MONO, .size = 12,
+                     .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL, .nowrap = true);
+        }
+    }
+}
+
 void mcode_ui_open_remote_project_modal(mcode_app *app, const char *worker_id) {
     if (!app || !worker_id || !worker_id[0]) return;
     const mcode_remote_worker *w = mcode_remote_find_worker(app->remote, worker_id);
@@ -135,13 +572,43 @@ void mcode_ui_open_remote_project_modal(mcode_app *app, const char *worker_id) {
     }
     app->remote_proj_path[0] = '\0';
     app->remote_proj_name[0] = '\0';
+    app->remote_clone_url[0] = '\0';
+    app->remote_clone_folder[0] = '\0';
+    app->remote_clone_folder_edited = false;
+    app->remote_gh_filter[0] = '\0';
+    app->remote_gh_code_copied_at = 0.0;
     app->remote_proj_err[0] = '\0';
     app->remote_proj_want_focus = true;
+    if (app->remote) mcode_remote_clone_state_clear(app->remote);
     app->remote_proj_modal_open = true;
 }
 
 void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
     if (!app) return;
+
+    const mcode_remote_clone_state *cs = app->remote ? mcode_remote_clone_state_get(app->remote) : NULL;
+    if (cs && cs->done) {
+        if (cs->ok) {
+            app->remote_proj_err[0] = '\0';
+            if (strcmp(cs->worker_id, app->remote_proj_worker_id) == 0) {
+                app->remote_proj_modal_open = false;
+            }
+        } else if (cs->error[0]) {
+            if (app->remote_proj_modal_open && strcmp(cs->worker_id, app->remote_proj_worker_id) == 0) {
+                snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "%s", cs->error);
+            } else {
+                app_chrome_notify(app->chrome, ui, cs->error, CUI_TONE_DANGER);
+            }
+        }
+        mcode_remote_clone_state_clear(app->remote);
+        cs = mcode_remote_clone_state_get(app->remote);
+    }
+
+    const mcode_remote_auth_prompt *ap = app->remote ? mcode_remote_auth_prompt_get(app->remote) : NULL;
+    bool was_open = app->remote_proj_modal_open;
+    bool cloning = (cs && cs->active && strcmp(cs->worker_id, app->remote_proj_worker_id) == 0);
+    bool rem_gh_logging_in = (ap && ap->active && ap->is_github &&
+                              strcmp(ap->worker_id, app->remote_proj_worker_id) == 0);
 
     char title[192];
     snprintf(title, sizeof title, "Add Project on %s###remote-proj-dialog",
@@ -149,8 +616,8 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
 
     if (cui_dialog_begin(ui, title, &app->remote_proj_modal_open,
                          &(cui_dialog_opts){
-                             .description = "Create a new project or open an existing folder on the remote machine.",
-                             .width = 520,
+                             .description = "Create a new project, open a folder, clone a URL, or browse GitHub on the remote machine.",
+                             .width = 560,
                          })) {
         if (app->remote_proj_modal_open && cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
             app->remote_proj_modal_open = false;
@@ -160,15 +627,35 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
         const mcode_remote_worker *w = mcode_remote_find_worker(app->remote, app->remote_proj_worker_id);
         bool is_win = (w && strcmp(w->os, "windows") == 0);
 
-        static const char *const mode_labels[2] = { "New Project", "Open Folder" };
-        static const char *const mode_icons[2] = { CUI_ICON_PLUS, CUI_ICON_FOLDER_OPEN };
+        static const char *const mode_labels[4] = {
+            "New Project", "Open Folder", "Clone URL", "GitHub"
+        };
+        static const char *const mode_icons[4] = {
+            CUI_ICON_PLUS, CUI_ICON_FOLDER_OPEN, CUI_ICON_DOWNLOAD, CUI_ICON_GIT_BRANCH
+        };
         int seg_mode = app->remote_proj_mode;
-        if (cui_segmented(ui, "remote-proj-mode", mode_labels, 2, &seg_mode,
+        if (cui_segmented(ui, "remote-proj-mode", mode_labels, 4, &seg_mode,
                           .icons = mode_icons, .full_width = true)) {
-            if (seg_mode != app->remote_proj_mode) {
+            if (!cloning && seg_mode != app->remote_proj_mode) {
+                if (rem_gh_logging_in) {
+                    (void)mcode_remote_cancel_github_login(app->remote, app->remote_proj_worker_id);
+                }
+                if (app->gh_state == MCODE_GH_LOGGING_IN) {
+                    mcode_ui_github_cancel_login(app);
+                } else if (app->gh_state == MCODE_GH_INSTALLING_CLI) {
+                    mcode_ui_github_cancel_install(app);
+                }
                 app->remote_proj_mode = seg_mode;
                 app->remote_proj_err[0] = '\0';
-                app->remote_proj_want_focus = true;
+                if (app->remote_proj_mode == REMOTE_PROJ_MODE_GITHUB) {
+                    if (app->gh_state == MCODE_GH_IDLE &&
+                        !(app->chrome && app->chrome->env_screenshot_mode)) {
+                        mcode_ui_github_refresh(app);
+                    }
+                    app->remote_proj_want_focus = (app->gh_state == MCODE_GH_READY);
+                } else {
+                    app->remote_proj_want_focus = true;
+                }
             }
         }
 
@@ -207,7 +694,7 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
             if (((nf | lf) & CUI_SUBMITTED) && can_create) {
                 try_create_remote_project(app, w);
             }
-        } else {
+        } else if (app->remote_proj_mode == REMOTE_PROJ_MODE_OPEN) {
             const char *placeholder = is_win ? "C:\\Users\\you\\project" : "/home/you/project";
             int fp = cui_input(ui, "remote-proj-path", app->remote_proj_path,
                                sizeof app->remote_proj_path,
@@ -228,6 +715,71 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
             if (((fp | fn) & CUI_SUBMITTED) && can_add) {
                 try_add_remote_project(app, ui, w);
             }
+        } else if (app->remote_proj_mode == REMOTE_PROJ_MODE_CLONE) {
+            int uf = cui_input(ui, "remote-clone-url", app->remote_clone_url,
+                               sizeof app->remote_clone_url,
+                               .label = "Git repository URL",
+                               .placeholder = "https://github.com/owner/repo.git",
+                               .disabled = cloning,
+                               .width = CUI_FILL);
+            remote_focus_last(ui, &app->remote_proj_want_focus);
+            if (uf & CUI_CHANGED) {
+                app->remote_proj_err[0] = '\0';
+                if (!app->remote_clone_folder_edited) {
+                    mcode_git_repo_name_from_url(app->remote_clone_url, app->remote_clone_folder,
+                                                 sizeof app->remote_clone_folder);
+                }
+            }
+
+            int ff = cui_input(ui, "remote-clone-folder", app->remote_clone_folder,
+                               sizeof app->remote_clone_folder,
+                               .label = "Folder name",
+                               .placeholder = "Derived automatically from URL",
+                               .disabled = cloning,
+                               .width = CUI_FILL);
+            if (ff & CUI_CHANGED) {
+                app->remote_clone_folder_edited = (app->remote_clone_folder[0] != '\0');
+                app->remote_proj_err[0] = '\0';
+            }
+
+            const char *loc_ph = is_win ? "C:\\Users\\you\\.mcode\\projects" : "~/.mcode/projects";
+            int lf = cui_input(ui, "remote-clone-parent", app->remote_proj_parent,
+                               sizeof app->remote_proj_parent,
+                               .label = "Location",
+                               .placeholder = loc_ph,
+                               .disabled = cloning,
+                               .width = CUI_FILL);
+            if (lf & CUI_CHANGED) app->remote_proj_err[0] = '\0';
+
+            char preview[MCODE_PATH_MAX + MCODE_NAME_MAX + 32];
+            remote_join_preview(app->remote_proj_parent, app->remote_clone_folder,
+                                is_win, preview, sizeof preview);
+            cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                cui_icon(ui, CUI_ICON_FOLDER, 13, CUI_COLOR_TEXT_MUTED);
+                cui_text(ui, preview, .font = CUI_FONT_MONO, .size = 11.5f,
+                         .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL, .nowrap = true);
+            }
+
+            if (cloning && cs) {
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_spinner(ui, 14);
+                    cui_text(ui, cs->status[0] ? cs->status : "Cloning repository...",
+                             .font = CUI_FONT_MONO, .size = 12,
+                             .color = CUI_COLOR_TEXT_SECONDARY, .width = CUI_FILL, .nowrap = true);
+                }
+            }
+
+            bool can_clone = !cloning &&
+                             !mcode_ui_str_is_blank(app->remote_clone_url) &&
+                             !mcode_ui_str_is_blank(app->remote_proj_parent) &&
+                             !mcode_ui_str_is_blank(app->remote_clone_folder) &&
+                             w != NULL;
+            if (((uf | ff | lf) & CUI_SUBMITTED) && can_clone) {
+                try_clone_remote_project(app, w, app->remote_clone_url, NULL,
+                                         app->remote_proj_parent, app->remote_clone_folder);
+            }
+        } else {
+            draw_remote_project_github(app, ui, w, cloning, cs, ap);
         }
 
         if (app->remote_proj_err[0]) {
@@ -235,9 +787,32 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
         }
 
         cui_dialog_footer(ui) {
-            if (cui_button(ui, "Cancel")) {
-                app->remote_proj_modal_open = false;
+            if (cloning) {
+                if (cui_button(ui, "Stop Clone", .variant = CUI_BUTTON_DANGER,
+                               .icon = CUI_ICON_SQUARE)) {
+                    (void)mcode_remote_cancel_clone(app->remote, app->remote_proj_worker_id);
+                }
+            } else if (app->remote_proj_mode == REMOTE_PROJ_MODE_GITHUB && rem_gh_logging_in) {
+                if (cui_button(ui, "Cancel Sign-in", .variant = CUI_BUTTON_OUTLINE)) {
+                    (void)mcode_remote_cancel_github_login(app->remote, app->remote_proj_worker_id);
+                }
+            } else if (app->remote_proj_mode == REMOTE_PROJ_MODE_GITHUB &&
+                       app->gh_state == MCODE_GH_LOGGING_IN) {
+                if (cui_button(ui, "Cancel Sign-in", .variant = CUI_BUTTON_OUTLINE)) {
+                    mcode_ui_github_cancel_login(app);
+                }
+            } else if (app->remote_proj_mode == REMOTE_PROJ_MODE_GITHUB &&
+                       app->gh_state == MCODE_GH_INSTALLING_CLI) {
+                if (cui_button(ui, "Cancel Install", .variant = CUI_BUTTON_OUTLINE)) {
+                    mcode_ui_github_cancel_install(app);
+                }
+            } else {
+                bool is_close = (app->remote_proj_mode == REMOTE_PROJ_MODE_GITHUB);
+                if (cui_button(ui, is_close ? "Close" : "Cancel")) {
+                    app->remote_proj_modal_open = false;
+                }
             }
+
             if (app->remote_proj_mode == REMOTE_PROJ_MODE_CREATE) {
                 bool dis = mcode_ui_str_is_blank(app->remote_proj_new_name) ||
                            mcode_ui_str_is_blank(app->remote_proj_parent) ||
@@ -247,25 +822,45 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
                                .icon = CUI_ICON_PLUS, .disabled = dis)) {
                     try_create_remote_project(app, w);
                 }
-            } else {
+            } else if (app->remote_proj_mode == REMOTE_PROJ_MODE_OPEN) {
                 bool dis = mcode_ui_str_is_blank(app->remote_proj_path) || w == NULL;
                 if (cui_button(ui, "Add Project",
                                .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                                .icon = CUI_ICON_FOLDER_OPEN, .disabled = dis)) {
                     try_add_remote_project(app, ui, w);
                 }
+            } else if (app->remote_proj_mode == REMOTE_PROJ_MODE_CLONE) {
+                bool dis = mcode_ui_str_is_blank(app->remote_clone_url) ||
+                           mcode_ui_str_is_blank(app->remote_proj_parent) ||
+                           mcode_ui_str_is_blank(app->remote_clone_folder) ||
+                           w == NULL;
+                if (cui_button(ui, "Clone Project",
+                               .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                               .icon = CUI_ICON_DOWNLOAD,
+                               .loading = cloning, .disabled = dis)) {
+                    try_clone_remote_project(app, w, app->remote_clone_url, NULL,
+                                             app->remote_proj_parent, app->remote_clone_folder);
+                }
             }
         }
         cui_dialog_end(ui);
     }
 
-    /* Remote interactive sign-in modal (e.g. Antigravity `agy login --no-browser` -> Windows Credential Manager) */
-    const mcode_remote_auth_prompt *ap = app->remote ? mcode_remote_auth_prompt_get(app->remote) : NULL;
-    if (ap && ap->active) {
+    if (was_open && !app->remote_proj_modal_open) {
+        if (cloning) (void)mcode_remote_cancel_clone(app->remote, app->remote_proj_worker_id);
+        if (rem_gh_logging_in) (void)mcode_remote_cancel_github_login(app->remote, app->remote_proj_worker_id);
+        if (app->gh_proc && app->gh_op == MCODE_GH_OP_LOGIN) mcode_ui_github_cancel_login(app);
+        if (app->gh_proc && app->gh_op == MCODE_GH_OP_INSTALL_CLI) mcode_ui_github_cancel_install(app);
+    }
+
+    /* Remote interactive sign-in modal (e.g. Antigravity `agy login --no-browser` -> Windows Credential Manager).
+     * GitHub device sign-in renders inline inside the remote project dialog when it is open. */
+    ap = app->remote ? mcode_remote_auth_prompt_get(app->remote) : NULL;
+    if (ap && ap->active && !(ap->is_github && app->remote_proj_modal_open)) {
         bool open = true;
         char atitle[160];
         snprintf(atitle, sizeof atitle, "Sign in to %s on %s",
-                 mcode_agent_label(ap->agent),
+                 ap->is_github ? "GitHub" : mcode_agent_label(ap->agent),
                  ap->worker_name[0] ? ap->worker_name : "Remote Machine");
         if (cui_dialog_begin(ui, atitle, &open, &(cui_dialog_opts){ .width = 500 })) {
             cui_column(ui, .width = CUI_FILL, .gap = 12) {

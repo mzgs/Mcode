@@ -4663,6 +4663,101 @@ static void test_remote_relay_serve_and_client(void) {
             remote_test_sleep_ms(25);
         }
         CHECK(strstr(dup_err, "already exists") != NULL);
+
+        /* Sync GitHub auth token over encrypted relay */
+        {
+            char gerr[192] = "";
+            CHECK(mcode_remote_sync_github_auth(rc, "win-pc", "gho_test_sync_token_42",
+                                                gerr, sizeof gerr));
+            bool gh_synced = false;
+            for (int i = 0; i < 120; ++i) {
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+                const mcode_remote_worker *w2 = mcode_remote_find_worker(rc, "win-pc");
+                if (w2 && w2->gh_installed && w2->gh_auth == 1) {
+                    gh_synced = true;
+                    break;
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(gh_synced);
+            char gpath[MCODE_PATH_MAX];
+            snprintf(gpath, sizeof gpath, "%s/.gh_token_test", wk_home);
+            FILE *gf = fopen(gpath, "rb");
+            CHECK(gf != NULL);
+            if (gf) {
+                char gbuf[128] = "";
+                size_t gn = fread(gbuf, 1, sizeof gbuf - 1, gf);
+                fclose(gf);
+                gbuf[gn] = '\0';
+                CHECK_STR(gbuf, "gho_test_sync_token_42");
+            }
+        }
+
+        /* Clone a git repository on the remote worker via project.clone RPC */
+        {
+            char src_repo[MCODE_PATH_MAX];
+            snprintf(src_repo, sizeof src_repo, "%s/RemoteStarter", create_parent);
+            char clone_parent[MCODE_PATH_MAX];
+            snprintf(clone_parent, sizeof clone_parent, "%s/remote-clones", tmp);
+
+            CHECK(mcode_remote_clone_project(rc, "win-pc", src_repo, NULL,
+                                             clone_parent, "ClonedRepo"));
+            bool clone_ok = false;
+            int cloned_idx = -1;
+            for (int i = 0; i < 200; ++i) {
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+                const mcode_remote_clone_state *cs = mcode_remote_clone_state_get(rc);
+                if (cs && cs->done) {
+                    clone_ok = cs->ok;
+                    break;
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(clone_ok);
+            mcode_remote_clone_state_clear(rc);
+            for (int i = 0; i < 40 && cloned_idx < 0; ++i) {
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+                for (int pi = 0; pi < cl_store.project_count; ++pi) {
+                    if (strcmp(cl_store.projects[pi].name, "ClonedRepo") == 0) {
+                        cloned_idx = pi;
+                        break;
+                    }
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(cloned_idx >= 0);
+            if (cloned_idx >= 0) {
+                CHECK(cl_store.projects[cloned_idx].is_git_repo);
+                char rpid_cloned[MCODE_ID_MAX];
+                snprintf(rpid_cloned, sizeof rpid_cloned, "%s",
+                         cl_store.projects[cloned_idx].remote_project_id);
+                CHECK(mcode_remote_remove_project(rc, "win-pc", rpid_cloned));
+                for (int i = 0; i < 120 && cl_store.project_count > 1; ++i) {
+                    (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+                    remote_test_sleep_ms(25);
+                }
+                CHECK(cl_store.project_count == 1);
+            }
+
+            /* Cloning into an already-existing folder returns a clean error */
+            CHECK(mcode_remote_clone_project(rc, "win-pc", src_repo, NULL,
+                                             clone_parent, "ClonedRepo"));
+            bool dup_clone_failed = false;
+            char dup_clone_err[256] = "";
+            for (int i = 0; i < 120; ++i) {
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+                const mcode_remote_clone_state *cs = mcode_remote_clone_state_get(rc);
+                if (cs && cs->done) {
+                    dup_clone_failed = !cs->ok;
+                    snprintf(dup_clone_err, sizeof dup_clone_err, "%s", cs->error);
+                    break;
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(dup_clone_failed);
+            CHECK(strstr(dup_clone_err, "already exists") != NULL);
+            mcode_remote_clone_state_clear(rc);
+        }
     }
 
 #ifndef _WIN32

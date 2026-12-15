@@ -29,6 +29,10 @@ typedef struct {
     char cli_version[APP_AGENT_COUNT][32];
     char cli_latest[APP_AGENT_COUNT][32];
     int8_t cli_auth[APP_AGENT_COUNT]; /* -1 unknown, 0 signed out, 1 signed in */
+    bool gh_installed;
+    bool gh_installing;
+    int8_t gh_auth; /* -1 unknown, 0 signed out, 1 signed in */
+    char gh_user[64];
     char default_project_dir[MCODE_PATH_MAX];
     bool online;
     bool state_synced;
@@ -36,16 +40,28 @@ typedef struct {
 
 typedef struct {
     bool active;
+    bool is_github;
     char worker_id[MCODE_ID_MAX];
     char worker_name[96];
     app_agent_kind agent;
     char url[1024];
+    char code[32];
     bool needs_code;
     bool waiting_url;
     bool done;
     bool ok;
     char message[192];
 } mcode_remote_auth_prompt;
+
+typedef struct {
+    bool active;
+    char worker_id[MCODE_ID_MAX];
+    char target[192];
+    char status[256];
+    bool done;
+    bool ok;
+    char error[256];
+} mcode_remote_clone_state;
 
 typedef struct mcode_remote_client mcode_remote_client;
 
@@ -81,6 +97,12 @@ bool mcode_remote_add_project(mcode_remote_client *rc, const char *worker_id,
 bool mcode_remote_create_project(mcode_remote_client *rc, const char *worker_id,
                                  const char *parent_dir, const char *name,
                                  bool init_git);
+bool mcode_remote_clone_project(mcode_remote_client *rc, const char *worker_id,
+                                const char *url, const char *full_name,
+                                const char *parent_dir, const char *folder_name);
+bool mcode_remote_cancel_clone(mcode_remote_client *rc, const char *worker_id);
+const mcode_remote_clone_state *mcode_remote_clone_state_get(const mcode_remote_client *rc);
+void mcode_remote_clone_state_clear(mcode_remote_client *rc);
 bool mcode_remote_rename_project(mcode_remote_client *rc, const char *worker_id,
                                  const char *remote_project_id, const char *name);
 bool mcode_remote_remove_project(mcode_remote_client *rc, const char *worker_id,
@@ -118,6 +140,13 @@ bool mcode_remote_set_claude_token(mcode_remote_client *rc, const char *worker_i
 bool mcode_remote_start_login(mcode_remote_client *rc, const char *worker_id, app_agent_kind agent);
 bool mcode_remote_submit_login_code(mcode_remote_client *rc, const char *worker_id, const char *code);
 bool mcode_remote_cancel_login(mcode_remote_client *rc, const char *worker_id);
+
+/* Remote GitHub CLI install & auth */
+bool mcode_remote_install_gh(mcode_remote_client *rc, const char *worker_id);
+bool mcode_remote_sync_github_auth(mcode_remote_client *rc, const char *worker_id,
+                                   const char *token_override, char *err_out, size_t err_cap);
+bool mcode_remote_start_github_login(mcode_remote_client *rc, const char *worker_id);
+bool mcode_remote_cancel_github_login(mcode_remote_client *rc, const char *worker_id);
 
 const mcode_remote_auth_prompt *mcode_remote_auth_prompt_get(const mcode_remote_client *rc);
 void mcode_remote_auth_prompt_clear(mcode_remote_client *rc);
