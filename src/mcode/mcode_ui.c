@@ -2731,8 +2731,9 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
                                                prompt, images, image_count);
     if (res == MCODE_STEER_INJECTED) {
         if (thread->turn_count > 0) {
-            mcode_block *b = mcode_turn_add_block(&thread->turns[thread->turn_count - 1],
-                                                  MCODE_BLOCK_STEER);
+            mcode_turn *cur_turn = &thread->turns[thread->turn_count - 1];
+            mcode_turn_finish_reasoning(cur_turn);
+            mcode_block *b = mcode_turn_add_block(cur_turn, MCODE_BLOCK_STEER);
             if (b) {
                 mcode_str_set(&b->text, prompt);
                 if (has_imgs) mcode_image_list_append_from(&b->images, images, image_count);

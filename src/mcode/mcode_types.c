@@ -260,6 +260,20 @@ mcode_block *mcode_turn_find_tool(mcode_turn *turn, const char *tool_id) {
     return NULL;
 }
 
+void mcode_turn_finish_reasoning(mcode_turn *turn) {
+    if (!turn) return;
+    double now = mcode_now_mono();
+    for (int i = turn->block_count - 1; i >= 0; --i) {
+        mcode_block *b = &turn->blocks[i];
+        if (b->kind == MCODE_BLOCK_REASONING && b->thinking) {
+            b->thinking = false;
+            if (b->started_mono > 0.0) {
+                b->duration_sec = (float)(now - b->started_mono);
+            }
+        }
+    }
+}
+
 void mcode_turn_free(mcode_turn *turn) {
     if (!turn) return;
     mcode_str_free(&turn->prompt);

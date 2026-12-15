@@ -349,6 +349,82 @@ static void test_agent_parsers(void) {
         mcode_thread_free(&thr);
     }
 
+    /* 10b2. AGY ACP thinking blocks finalize when tools/text/new thinking arrive */
+    {
+        mcode_thread thr;
+        memset(&thr, 0, sizeof thr);
+        snprintf(thr.id, sizeof thr.id, "t_agy_thinking");
+        thr.agent = APP_AGENT_AGY;
+        mcode_turn *turn = mcode_thread_add_turn(&thr, "investigate store race");
+        CHECK(turn != NULL);
+        turn->running = true;
+
+        const char *th1 =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\","
+            "\"update\":{\"sessionUpdate\":\"agent_thought_chunk\","
+            "\"content\":{\"type\":\"text\",\"text\":\"Checking storage persistence layer.\"}}}}";
+        const char *tc1 =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\","
+            "\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_r1\","
+            "\"name\":\"read_file\",\"title\":\"Read mcode_store.c\",\"status\":\"in_progress\","
+            "\"rawInput\":{\"Path\":\"src/mcode/mcode_store.c\"}}}}";
+        const char *th2 =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\","
+            "\"update\":{\"sessionUpdate\":\"agent_thought_chunk\","
+            "\"content\":{\"type\":\"text\",\"text\":\"Found concurrent write conflict.\"}}}}";
+        const char *tc1_upd =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\","
+            "\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"call_r1\","
+            "\"status\":\"completed\",\"rawOutput\":\"ok\"}}}";
+        const char *tc2 =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\","
+            "\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"call_c2\","
+            "\"name\":\"run_command\",\"title\":\"Run tests\",\"status\":\"completed\","
+            "\"rawInput\":{\"CommandLine\":\"ctest\"},\"rawOutput\":\"pass\"}}}";
+        const char *th3 =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\","
+            "\"update\":{\"sessionUpdate\":\"agent_thought_chunk\","
+            "\"content\":{\"type\":\"text\",\"text\":\"Preparing final atomic write fix.\"}}}}";
+        const char *msg =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\","
+            "\"update\":{\"sessionUpdate\":\"agent_message_chunk\","
+            "\"content\":{\"type\":\"text\",\"text\":\"Fixed the race condition.\"}}}}";
+
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, th1, false);
+        CHECK(turn->block_count == 1);
+        CHECK(turn->blocks[0].kind == MCODE_BLOCK_REASONING && turn->blocks[0].thinking);
+
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, tc1, false);
+        CHECK(turn->block_count == 2);
+        CHECK(!turn->blocks[0].thinking);
+        CHECK(turn->blocks[1].kind == MCODE_BLOCK_TOOL);
+
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, th2, false);
+        CHECK(turn->block_count == 3);
+        CHECK(!turn->blocks[0].thinking);
+        CHECK(turn->blocks[2].kind == MCODE_BLOCK_REASONING && turn->blocks[2].thinking);
+
+        /* Updating an earlier tool must not kill the newer active thinking block. */
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, tc1_upd, false);
+        CHECK(turn->block_count == 3);
+        CHECK(turn->blocks[2].thinking);
+
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, tc2, false);
+        CHECK(turn->block_count == 4);
+        CHECK(!turn->blocks[2].thinking);
+
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, th3, false);
+        CHECK(turn->block_count == 5);
+        CHECK(!turn->blocks[0].thinking);
+        CHECK(!turn->blocks[2].thinking);
+        CHECK(turn->blocks[4].kind == MCODE_BLOCK_REASONING && turn->blocks[4].thinking);
+
+        mcode_agent_parse_line_for_test(APP_AGENT_AGY, &thr, turn, msg, false);
+        CHECK(turn->block_count == 6);
+        CHECK(!turn->blocks[4].thinking);
+        mcode_thread_free(&thr);
+    }
+
     /* 10c. Codex request_user_input_async (agentMessage with delivery="async" & questions) */
     {
         mcode_thread thr;

@@ -397,6 +397,7 @@ const char *mcode_home_dir(void);
 mcode_turn *mcode_thread_add_turn(mcode_thread *thread, const char *prompt);
 mcode_block *mcode_turn_add_block(mcode_turn *turn, mcode_block_kind kind);
 mcode_block *mcode_turn_find_tool(mcode_turn *turn, const char *tool_id);
+void mcode_turn_finish_reasoning(mcode_turn *turn);
 void mcode_turn_free(mcode_turn *turn);
 void mcode_thread_free(mcode_thread *thread);
 

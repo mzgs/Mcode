@@ -1679,7 +1679,16 @@ static int draw_turn_block_at(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     snprintf(bid, sizeof bid, "blk-%d-%d", turn_idx, bi);
 
     if (b->kind == MCODE_BLOCK_REASONING) {
-        bool thinking = turn->running && b->thinking;
+        bool is_latest_reasoning = true;
+        if (turn->running && b->thinking) {
+            for (int ri = bi + 1; ri < turn->block_count; ++ri) {
+                if (turn->blocks[ri].kind == MCODE_BLOCK_REASONING) {
+                    is_latest_reasoning = false;
+                    break;
+                }
+            }
+        }
+        bool thinking = turn->running && b->thinking && is_latest_reasoning;
         float secs = (thinking && b->started_mono > 0.0)
             ? (float)(mcode_now_mono() - b->started_mono)
             : b->duration_sec;

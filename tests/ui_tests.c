@@ -6910,6 +6910,126 @@ int main(int argc, char **argv) {
                 CHECK(t3_work_a.w > 40.0f && t3_txt_a.w > 40.0f &&
                       t3_work_b.w > 40.0f && t3_txt_b.w > 40.0f);
             }
+
+            /* Running turn with multiple thinking blocks: collapse all old thinkings, expand only latest */
+            mcode_thread *lt = mcode_store_add_thread(&h.mcode.store, p0, "Latest thinking only",
+                                                      APP_AGENT_AGY, "", false, p0->path, "main");
+            CHECK(lt != NULL);
+            if (lt) {
+                lt->is_draft = false;
+                mcode_turn *tr = mcode_thread_add_turn(lt, "Investigate persistence race");
+                CHECK(tr != NULL);
+                if (tr) {
+                    tr->running = true;
+                    mcode_block *r0 = mcode_turn_add_block(tr, MCODE_BLOCK_REASONING);
+                    if (r0) {
+                        r0->thinking = true;
+                        r0->duration_sec = 16.0f;
+                        mcode_str_set(&r0->text,
+                            "Line 2218 reveals divergent persistence strategies within the storage layer "
+                            "where thread records rely on tombstones and conflict updates.\n\n"
+                            "Log trace reconstruction confirms a multi-instance race condition.");
+                    }
+
+                    mcode_ui_select_thread(&h.mcode, lt->id);
+                    h.mcode.active_tab = -1;
+                    h.mcode.store.show_diff_panel = false;
+                    h.mcode.store.show_terminal_panel = false;
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 8);
+
+                    cui_rect r0_head, r0_body;
+                    cui_push_id(h.ui, "thread-transcript");
+                    cui_push_id(h.ui, lt->id);
+                    cui_push_id_int(h.ui, 0);
+                    cui_id r0_id = cui_make_id(h.ui, "blk-0-0");
+                    r0_head = cui_get_rect(h.ui, r0_id);
+                    r0_body = cui_get_rect(h.ui, r0_id ^ 0xF01Du);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(r0_head.w > 40.0f && r0_body.h > 30.0f);
+
+                    /* Add tools + newer thinking (leave r0->thinking true to verify UI guard collapses old thinking too) */
+                    mcode_block *t1 = mcode_turn_add_block(tr, MCODE_BLOCK_TOOL);
+                    if (t1) {
+                        snprintf(t1->tool_name, sizeof t1->tool_name, "Read");
+                        snprintf(t1->tool_detail, sizeof t1->tool_detail, "src/mcode/mcode_store.c");
+                        t1->status = CUI_TASK_DONE;
+                        t1->duration_sec = 1.0f;
+                    }
+                    mcode_block *t2 = mcode_turn_add_block(tr, MCODE_BLOCK_TOOL);
+                    if (t2) {
+                        snprintf(t2->tool_name, sizeof t2->tool_name, "Bash");
+                        snprintf(t2->tool_detail, sizeof t2->tool_detail, "git log -n 5");
+                        t2->status = CUI_TASK_DONE;
+                        t2->duration_sec = 1.0f;
+                    }
+                    mcode_block *r3 = mcode_turn_add_block(tr, MCODE_BLOCK_REASONING);
+                    if (r3) {
+                        r3->thinking = true;
+                        r3->duration_sec = 21.0f;
+                        mcode_str_set(&r3->text,
+                            "Targeting the persistence layer for concurrent write conflicts reveals "
+                            "potential race conditions. Evaluating single-instance locking or atomic writes.");
+                    }
+                    step_frames(&h, 30);
+
+                    cui_rect r0_head2, tgrp_r, r3_head, r3_body;
+                    cui_push_id(h.ui, "thread-transcript");
+                    cui_push_id(h.ui, lt->id);
+                    cui_push_id_int(h.ui, 0);
+                    cui_id id0 = cui_make_id(h.ui, "blk-0-0");
+                    cui_id id3 = cui_make_id(h.ui, "blk-0-3");
+                    r0_head2 = cui_get_rect(h.ui, id0);
+                    tgrp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tgrp-0-1"));
+                    r3_head = cui_get_rect(h.ui, id3);
+                    r3_body = cui_get_rect(h.ui, id3 ^ 0xF01Du);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(r0_head2.w > 40.0f && r0_head2.h > 14.0f);
+                    CHECK(tgrp_r.y > r0_head2.y && tgrp_r.y < r0_head2.y + r0_head2.h + 20.0f);
+                    CHECK(r3_head.w > 40.0f && r3_body.h > 25.0f);
+
+                    cui_input_mouse_move(h.ui, 2.0f, 2.0f);
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "108_latest_thinking_only_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "109_latest_thinking_only_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 4);
+
+                    /* User can still click collapsed old thinking to expand it manually */
+                    click_rect_center(&h, r0_head2);
+                    step_frames(&h, 24);
+                    cui_rect tgrp_r_manual, r3_head_manual;
+                    cui_push_id(h.ui, "thread-transcript");
+                    cui_push_id(h.ui, lt->id);
+                    cui_push_id_int(h.ui, 0);
+                    tgrp_r_manual = cui_get_rect(h.ui, cui_make_id(h.ui, "tgrp-0-1"));
+                    r3_head_manual = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-3"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(tgrp_r_manual.y > tgrp_r.y + 30.0f);
+                    CHECK(r3_head_manual.y > r3_head.y + 30.0f);
+
+                    /* Clicking it again folds it back cleanly */
+                    click_rect_center(&h, r0_head2);
+                    step_frames(&h, 24);
+                    cui_rect tgrp_r_recol;
+                    cui_push_id(h.ui, "thread-transcript");
+                    cui_push_id(h.ui, lt->id);
+                    cui_push_id_int(h.ui, 0);
+                    tgrp_r_recol = cui_get_rect(h.ui, cui_make_id(h.ui, "tgrp-0-1"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(tgrp_r_recol.y < r0_head2.y + r0_head2.h + 20.0f);
+                }
+            }
         }
     }
 

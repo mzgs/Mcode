@@ -5482,6 +5482,7 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
             snprintf(detail, sizeof detail, "%s", tc_title);
         }
         char *inp_json = stringify_json_val(raw_in);
+        if (!is_update) emit_simple(run, EV_REASONING_DONE, NULL);
         emit_tool_start(run, tid, tname, detail, inp_json ? inp_json : "");
         free(inp_json);
 
@@ -5791,6 +5792,7 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
         break;
     case EV_TEXT_DELTA: {
         if (!ev->text || !ev->text[0]) break;
+        mcode_turn_finish_reasoning(turn);
         mcode_block *b = (turn->block_count > 0 &&
                           turn->blocks[turn->block_count - 1].kind == MCODE_BLOCK_TEXT)
             ? &turn->blocks[turn->block_count - 1]
@@ -5805,7 +5807,11 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
                           turn->blocks[turn->block_count - 1].kind == MCODE_BLOCK_REASONING &&
                           turn->blocks[turn->block_count - 1].thinking)
             ? &turn->blocks[turn->block_count - 1]
-            : mcode_turn_add_block(turn, MCODE_BLOCK_REASONING);
+            : NULL;
+        if (!b) {
+            mcode_turn_finish_reasoning(turn);
+            b = mcode_turn_add_block(turn, MCODE_BLOCK_REASONING);
+        }
         if (b) {
             b->thinking = true;
             mcode_str_append_cstr(&b->text, ev->text);
@@ -5814,18 +5820,13 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
         maybe_scroll_bottom(thread, 2);
         break;
     }
-    case EV_REASONING_DONE: {
-        for (int i = turn->block_count - 1; i >= 0; --i) {
-            if (turn->blocks[i].kind == MCODE_BLOCK_REASONING && turn->blocks[i].thinking) {
-                turn->blocks[i].thinking = false;
-                turn->blocks[i].duration_sec = (float)(mcode_now_mono() - turn->blocks[i].started_mono);
-            }
-        }
+    case EV_REASONING_DONE:
+        mcode_turn_finish_reasoning(turn);
         break;
-    }
     case EV_TOOL_START: {
         mcode_block *b = (ev->tool_id && ev->tool_id[0]) ? mcode_turn_find_tool(turn, ev->tool_id) : NULL;
         if (!b) {
+            mcode_turn_finish_reasoning(turn);
             b = mcode_turn_add_block(turn, MCODE_BLOCK_TOOL);
             if (!b) break;
             b->status = CUI_TASK_RUNNING;
@@ -5891,6 +5892,7 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
     }
     case EV_IMAGE: {
         if (!ev->extra_a || !ev->extra_a[0]) break;
+        mcode_turn_finish_reasoning(turn);
         if (turn->block_count > 0 &&
             turn->blocks[turn->block_count - 1].kind == MCODE_BLOCK_IMAGE &&
             strcmp(turn->blocks[turn->block_count - 1].image_path, ev->extra_a) == 0) {
@@ -5923,6 +5925,7 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
     }
     case EV_PLAN_DELTA: {
         if (!ev->text || !ev->text[0]) break;
+        mcode_turn_finish_reasoning(turn);
         mcode_block *b = (turn->block_count > 0 &&
                           turn->blocks[turn->block_count - 1].kind == MCODE_BLOCK_PLAN)
             ? &turn->blocks[turn->block_count - 1]
@@ -5933,6 +5936,7 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
     }
     case EV_PLAN_SET: {
         if (!ev->text || !ev->text[0]) break;
+        mcode_turn_finish_reasoning(turn);
         mcode_block *b = (turn->block_count > 0 &&
                           turn->blocks[turn->block_count - 1].kind == MCODE_BLOCK_PLAN)
             ? &turn->blocks[turn->block_count - 1]
@@ -5943,6 +5947,7 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
     }
     case EV_NOTICE: {
         if (!ev->text || !ev->text[0]) break;
+        mcode_turn_finish_reasoning(turn);
         if (turn->block_count > 0 &&
             turn->blocks[turn->block_count - 1].kind == MCODE_BLOCK_NOTICE &&
             strcmp(mcode_str_cstr(&turn->blocks[turn->block_count - 1].text), ev->text) == 0) {
@@ -5957,6 +5962,7 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
         break;
     }
     case EV_APPROVAL_REQUEST: {
+        mcode_turn_finish_reasoning(turn);
         mcode_pending_approval *pa = &thread->pending_approval;
         memset(pa, 0, sizeof *pa);
         pa->active = true;
@@ -5973,6 +5979,7 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
         memset(&thread->pending_approval, 0, sizeof thread->pending_approval);
         break;
     case EV_QUESTION_REQUEST:
+        mcode_turn_finish_reasoning(turn);
         if (ev->question) {
             thread->pending_question = *ev->question;
             thread->pending_question.active = true;
@@ -6052,6 +6059,7 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
         break;
     case EV_ERROR: {
         if (ev->text && ev->text[0]) {
+            mcode_turn_finish_reasoning(turn);
             const char *new_norm = ev->text;
             while (*new_norm == ' ' || *new_norm == '\t') ++new_norm;
             bool new_has_prefix = false;
