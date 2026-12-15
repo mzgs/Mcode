@@ -100,17 +100,45 @@ install_prebuilt() {
     return 1
 }
 
-build_from_source() {
-    CC_BIN=""
+find_compiler() {
     for cand in cc gcc clang; do
         if command -v "$cand" >/dev/null 2>&1; then
-            CC_BIN="$cand"
-            break
+            printf '%s' "$cand"
+            return 0
         fi
     done
+    return 1
+}
+
+install_compiler() {
+    echo "No prebuilt binary found for this release; installing gcc to build mcode-relay..."
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcc libc6-dev
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q gcc glibc-devel
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q gcc glibc-devel
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache gcc musl-dev
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -Sy --noconfirm gcc
+    elif command -v zypper >/dev/null 2>&1; then
+        zypper --non-interactive install -y gcc glibc-devel
+    else
+        return 1
+    fi
+}
+
+build_from_source() {
+    CC_BIN="$(find_compiler || true)"
     if [ -z "$CC_BIN" ]; then
-        echo "No prebuilt binary found and no C compiler (cc/gcc/clang) installed." >&2
-        echo "Install gcc (e.g. 'apt-get update && apt-get install -y gcc') and re-run." >&2
+        install_compiler || true
+        CC_BIN="$(find_compiler || true)"
+    fi
+    if [ -z "$CC_BIN" ]; then
+        echo "No prebuilt binary found and could not install a C compiler (cc/gcc/clang)." >&2
+        echo "Install gcc manually and re-run." >&2
         exit 1
     fi
 
