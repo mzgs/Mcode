@@ -224,6 +224,8 @@ typedef struct {
     double cli_checked_at;
     app_external_editor detected_editor;
     mcode_cli_updates cli_updates;
+    mcode_cli_install_plan cli_install_plans[APP_AGENT_COUNT];
+    bool cli_install_plans_ready;
     double cli_updates_checked_at;
     double cli_updates_local_recheck_at;
     bool cli_updates_open_requested;

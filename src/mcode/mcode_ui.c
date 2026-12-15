@@ -3116,6 +3116,13 @@ static void mcode_draw_settings_skills(cui_ctx *ui, void *user) {
     }
 }
 
+static void mcode_draw_settings_cli_install_action(cui_ctx *ui, app_agent_kind agent, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app || agent < 0 || agent >= APP_AGENT_COUNT) return;
+    if (app->cli_status.available[agent]) return;
+    mcode_ui_draw_cli_install_button(app, ui, agent, false, CUI_SIZE_MD, CUI_BUTTON_OUTLINE);
+}
+
 void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     if (!app) return;
     memset(app, 0, sizeof *app);
@@ -3124,6 +3131,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
         app_chrome_set_close_guard(chrome, mcode_on_close_request, app);
         app_chrome_set_settings_views(chrome, mcode_draw_settings_text_gen_picker,
                                       mcode_draw_settings_skills, app);
+        app_chrome_set_cli_install_action(chrome, mcode_draw_settings_cli_install_action, app);
     }
     mcode_store_init(&app->store);
     mcode_file_tree_init(&app->file_tree);
@@ -3190,6 +3198,7 @@ void mcode_app_shutdown(mcode_app *app) {
     if (app->chrome) {
         app_chrome_set_close_guard(app->chrome, NULL, NULL);
         app_chrome_set_settings_views(app->chrome, NULL, NULL, NULL);
+        app_chrome_set_cli_install_action(app->chrome, NULL, NULL);
     }
 
     /* Flush the native window close immediately so the window vanishes on screen
@@ -3849,6 +3858,11 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
             app->cli_checked_at = mcode_now_mono();
             mcode_model_catalog_refresh(&app->models, &app->cli_status);
             mcode_command_catalog_invalidate(&app->commands, APP_AGENT_COUNT);
+            mcode_usage_tracker_refresh_agent(&app->usage, &app->cli_status, cli_upd_res.agent);
+            if (cli_upd_res.fresh_install) {
+                mcode_cli_updates_check_agent(&app->cli_updates, &app->cli_status,
+                                              cli_upd_res.agent, false);
+            }
         }
         if (ui && cli_upd_res.message[0]) {
             app_chrome_notify(app->chrome, ui, cli_upd_res.message,
@@ -4000,6 +4014,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     if (now - app->cli_checked_at > 30.0) {
         mcode_cli_status prev_clis = app->cli_status;
         mcode_agent_detect_clis(app_chrome_settings(app->chrome), &app->cli_status);
+        app->cli_install_plans_ready = false;
         app->detected_editor = mcode_editor_detect();
         app->cli_checked_at = now;
         if (!(app->chrome && app->chrome->env_screenshot_mode) &&

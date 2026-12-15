@@ -250,6 +250,154 @@ void mcode_cli_format_update_cmd(app_agent_kind agent,
     }
 }
 
+typedef enum {
+    CLI_FRESH_NONE = 0,
+    CLI_FRESH_CURL_SCRIPT,
+    CLI_FRESH_PWSH_SCRIPT,
+    CLI_FRESH_BREW_CASK,
+    CLI_FRESH_WINGET,
+    CLI_FRESH_NPM_GLOBAL,
+    CLI_FRESH_BUN_GLOBAL,
+    CLI_FRESH_PNPM_GLOBAL,
+} cli_fresh_method;
+
+static cli_fresh_method detect_fresh_install_internal(app_agent_kind agent,
+                                                      mcode_cli_install_plan *out,
+                                                      const char **out_script_url,
+                                                      const char **out_shell_name,
+                                                      const char **out_pkg) {
+    if (out) memset(out, 0, sizeof *out);
+    if (out_script_url) *out_script_url = "";
+    if (out_shell_name) *out_shell_name = "";
+    if (out_pkg) *out_pkg = "";
+    if (!out || agent < 0 || agent >= APP_AGENT_COUNT) return CLI_FRESH_NONE;
+
+    const char *docs = "";
+    const char *sh_url = "";
+    const char *sh_shell = "bash";
+    const char *ps1_url = "";
+    switch (agent) {
+    case APP_AGENT_CLAUDE:
+        docs = "https://claude.ai/code";
+        sh_url = "https://claude.ai/install.sh";
+        sh_shell = "bash";
+        ps1_url = "https://claude.ai/install.ps1";
+        break;
+    case APP_AGENT_CODEX:
+        docs = "https://github.com/openai/codex";
+        sh_url = "https://chatgpt.com/codex/install.sh";
+        sh_shell = "sh";
+        ps1_url = "https://chatgpt.com/codex/install.ps1";
+        break;
+    case APP_AGENT_AGY:
+        docs = "https://antigravity.google/cli";
+        sh_url = "https://antigravity.google/cli/install.sh";
+        sh_shell = "bash";
+        ps1_url = "https://antigravity.google/cli/install.ps1";
+        break;
+    default:
+        return CLI_FRESH_NONE;
+    }
+    snprintf(out->docs_url, sizeof out->docs_url, "%s", docs);
+
+#ifdef _WIN32
+    if (mcode_find_executable("pwsh", out->exe_path, sizeof out->exe_path) ||
+        mcode_find_executable("powershell", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display, "irm %s | iex", ps1_url);
+        out->can_run_direct = true;
+        if (out_script_url) *out_script_url = ps1_url;
+        return CLI_FRESH_PWSH_SCRIPT;
+    }
+    if (agent == APP_AGENT_CLAUDE &&
+        mcode_find_executable("winget", out->exe_path, sizeof out->exe_path)) {
+        snprintf(out->cmd_display, sizeof out->cmd_display,
+                 "winget install --id Anthropic.ClaudeCode");
+        out->can_run_direct = true;
+        if (out_pkg) *out_pkg = "Anthropic.ClaudeCode";
+        return CLI_FRESH_WINGET;
+    }
+    if (agent == APP_AGENT_CODEX) {
+        if (mcode_find_executable("npm", out->exe_path, sizeof out->exe_path)) {
+            snprintf(out->cmd_display, sizeof out->cmd_display, "npm install -g @openai/codex");
+            out->can_run_direct = true;
+            if (out_pkg) *out_pkg = "@openai/codex";
+            return CLI_FRESH_NPM_GLOBAL;
+        }
+        if (mcode_find_executable("bun", out->exe_path, sizeof out->exe_path)) {
+            snprintf(out->cmd_display, sizeof out->cmd_display, "bun add -g @openai/codex");
+            out->can_run_direct = true;
+            if (out_pkg) *out_pkg = "@openai/codex";
+            return CLI_FRESH_BUN_GLOBAL;
+        }
+        if (mcode_find_executable("pnpm", out->exe_path, sizeof out->exe_path)) {
+            snprintf(out->cmd_display, sizeof out->cmd_display, "pnpm add -g @openai/codex");
+            out->can_run_direct = true;
+            if (out_pkg) *out_pkg = "@openai/codex";
+            return CLI_FRESH_PNPM_GLOBAL;
+        }
+    }
+    snprintf(out->cmd_display, sizeof out->cmd_display, "irm %s | iex", ps1_url);
+    return CLI_FRESH_NONE;
+#else
+    (void)ps1_url;
+    char curl_bin[APP_CLI_PATH_MAX] = "";
+    bool has_curl = mcode_find_executable("curl", curl_bin, sizeof curl_bin);
+    if (has_curl) {
+        const char *chosen_shell = sh_shell;
+        if (!mcode_find_executable(chosen_shell, out->exe_path, sizeof out->exe_path)) {
+            chosen_shell = (strcmp(sh_shell, "bash") == 0) ? "sh" : "bash";
+            if (!mcode_find_executable(chosen_shell, out->exe_path, sizeof out->exe_path)) {
+                out->exe_path[0] = '\0';
+            }
+        }
+        if (out->exe_path[0]) {
+            snprintf(out->cmd_display, sizeof out->cmd_display,
+                     "curl -fsSL %s | %s", sh_url, chosen_shell);
+            out->can_run_direct = true;
+            if (out_script_url) *out_script_url = sh_url;
+            if (out_shell_name) *out_shell_name = chosen_shell;
+            return CLI_FRESH_CURL_SCRIPT;
+        }
+    }
+#ifdef __APPLE__
+    if ((agent == APP_AGENT_CLAUDE || agent == APP_AGENT_CODEX) &&
+        mcode_find_executable("brew", out->exe_path, sizeof out->exe_path)) {
+        const char *cask = (agent == APP_AGENT_CLAUDE) ? "claude-code" : "codex";
+        snprintf(out->cmd_display, sizeof out->cmd_display, "brew install --cask %s", cask);
+        out->can_run_direct = true;
+        if (out_pkg) *out_pkg = cask;
+        return CLI_FRESH_BREW_CASK;
+    }
+#endif
+    if (agent == APP_AGENT_CODEX) {
+        if (mcode_find_executable("npm", out->exe_path, sizeof out->exe_path)) {
+            snprintf(out->cmd_display, sizeof out->cmd_display, "npm install -g @openai/codex");
+            out->can_run_direct = true;
+            if (out_pkg) *out_pkg = "@openai/codex";
+            return CLI_FRESH_NPM_GLOBAL;
+        }
+        if (mcode_find_executable("bun", out->exe_path, sizeof out->exe_path)) {
+            snprintf(out->cmd_display, sizeof out->cmd_display, "bun add -g @openai/codex");
+            out->can_run_direct = true;
+            if (out_pkg) *out_pkg = "@openai/codex";
+            return CLI_FRESH_BUN_GLOBAL;
+        }
+        if (mcode_find_executable("pnpm", out->exe_path, sizeof out->exe_path)) {
+            snprintf(out->cmd_display, sizeof out->cmd_display, "pnpm add -g @openai/codex");
+            out->can_run_direct = true;
+            if (out_pkg) *out_pkg = "@openai/codex";
+            return CLI_FRESH_PNPM_GLOBAL;
+        }
+    }
+    snprintf(out->cmd_display, sizeof out->cmd_display, "curl -fsSL %s | %s", sh_url, sh_shell);
+    return CLI_FRESH_NONE;
+#endif
+}
+
+void mcode_cli_detect_install_plan(app_agent_kind agent, mcode_cli_install_plan *out) {
+    (void)detect_fresh_install_internal(agent, out, NULL, NULL, NULL);
+}
+
 static void resolve_realpath_safe(const char *path, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = '\0';
@@ -307,6 +455,7 @@ typedef struct mcode_cli_check_job {
     app_agent_kind agent;
     bool local_only;
     bool post_update_verify;
+    bool post_fresh_install;
     char bin_path[APP_CLI_PATH_MAX];
     char cached_latest_ver[64];
     char cached_latest_tag[64];
@@ -496,7 +645,7 @@ static void *check_worker_main(void *arg) {
         }
         info->checked_epoch = mcode_now_epoch();
 
-        if (!info->updating) {
+        if (!info->updating && !info->installing) {
             if (!got_installed) {
                 info->update_available = false;
                 info->state = MCODE_CLI_UPD_ERROR;
@@ -523,6 +672,10 @@ static void *check_worker_main(void *arg) {
                     info->state = MCODE_CLI_UPD_ERROR;
                 }
                 snprintf(info->error, sizeof info->error, "%s", err_msg);
+            } else {
+                info->update_available = false;
+                info->state = MCODE_CLI_UPD_UP_TO_DATE;
+                info->error[0] = '\0';
             }
         }
 
@@ -530,11 +683,21 @@ static void *check_worker_main(void *arg) {
             mcode_cli_update_result *res = &u->finished_results[ag];
             memset(res, 0, sizeof *res);
             res->agent = ag;
+            res->fresh_install = job->post_fresh_install;
             snprintf(res->installed_version, sizeof res->installed_version, "%s",
                      info->installed_version);
             snprintf(res->latest_version, sizeof res->latest_version, "%s",
                      info->latest_version);
-            if (!got_installed || info->state == MCODE_CLI_UPD_ERROR) {
+            if (job->post_fresh_install) {
+                res->ok = true;
+                if (got_installed && info->installed_version[0]) {
+                    snprintf(res->message, sizeof res->message, "Installed %s %s.",
+                             mcode_agent_label(ag), info->installed_version);
+                } else {
+                    snprintf(res->message, sizeof res->message, "Installed %s.",
+                             mcode_agent_label(ag));
+                }
+            } else if (!got_installed || info->state == MCODE_CLI_UPD_ERROR) {
                 res->ok = false;
                 snprintf(res->message, sizeof res->message,
                          "%s update finished, but verifying the installed version failed.",
@@ -581,7 +744,9 @@ typedef struct mcode_cli_install_job {
     mcode_cli_updates *owner;
     app_agent_kind agent;
     mcode_proc *proc;
+    bool is_fresh_install;
     char bin_path[APP_CLI_PATH_MAX];
+    char target_bin_name[APP_CLI_PATH_MAX];
     char last_line[160];
     bool spawning;
     bool finished;
@@ -695,7 +860,7 @@ void mcode_cli_updates_free(mcode_cli_updates *u) {
 
 static void start_check_job(mcode_cli_updates *u, app_agent_kind agent,
                             const char *bin_path, bool local_only,
-                            bool post_update_verify) {
+                            bool post_update_verify, bool post_fresh_install) {
     if (!u || !u->initialized || agent < 0 || agent >= APP_AGENT_COUNT) return;
 
     mcode_mutex_lock(&u->mu);
@@ -705,8 +870,9 @@ static void start_check_job(mcode_cli_updates *u, app_agent_kind agent,
     }
     if (!bin_path || !bin_path[0]) {
         mcode_cli_update_info *info = &u->items[agent];
-        if (!u->install_jobs[agent] &&
-            (info->installed || info->update_available || info->state != MCODE_CLI_UPD_IDLE)) {
+        if (!u->install_jobs[agent] && !info->installing &&
+            (info->installed || info->update_available ||
+             (info->state != MCODE_CLI_UPD_IDLE && info->state != MCODE_CLI_UPD_ERROR))) {
             memset(info, 0, sizeof *info);
             u->dirty = true;
         }
@@ -741,6 +907,7 @@ static void start_check_job(mcode_cli_updates *u, app_agent_kind agent,
     job->agent = agent;
     job->local_only = local_only;
     job->post_update_verify = post_update_verify;
+    job->post_fresh_install = post_fresh_install;
     snprintf(job->bin_path, sizeof job->bin_path, "%s", bin_path);
     snprintf(job->cached_latest_ver, sizeof job->cached_latest_ver, "%s",
              u->items[agent].latest_version);
@@ -775,7 +942,7 @@ void mcode_cli_updates_check_agent(mcode_cli_updates *u, const mcode_cli_status 
     if (!u || !clis || agent < 0 || agent >= APP_AGENT_COUNT) return;
     const char *bin = (clis->available[agent] && clis->resolved_path[agent][0])
         ? clis->resolved_path[agent] : NULL;
-    start_check_job(u, agent, bin, local_only, false);
+    start_check_job(u, agent, bin, local_only, false, false);
 }
 
 void mcode_cli_updates_check_all(mcode_cli_updates *u, const mcode_cli_status *clis,
@@ -908,14 +1075,160 @@ bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_statu
     return true;
 }
 
+bool mcode_cli_updates_start_fresh_install(mcode_cli_updates *u, const app_settings *settings,
+                                           app_agent_kind agent) {
+    if (!u || !u->initialized || agent < 0 || agent >= APP_AGENT_COUNT) return false;
+
+    mcode_cli_install_plan plan;
+    const char *script_url = "";
+    const char *shell_name = "";
+    const char *pkg = "";
+    cli_fresh_method method = detect_fresh_install_internal(
+        agent, &plan, &script_url, &shell_name, &pkg);
+    if (!plan.can_run_direct || !plan.exe_path[0] || method == CLI_FRESH_NONE) {
+        return false;
+    }
+
+    char script_cmd[512] = "";
+    const char *argv[10] = { NULL };
+    const char *env[4] = { NULL };
+    int argc = 0;
+    switch (method) {
+    case CLI_FRESH_CURL_SCRIPT:
+        /* Download to a temp file first so curl failures propagate non-zero even under plain sh. */
+        snprintf(script_cmd, sizeof script_cmd,
+                 "tmp=$(mktemp) && curl -fsSL '%s' -o \"$tmp\" && %s \"$tmp\"; rc=$?; rm -f \"$tmp\"; exit $rc",
+                 script_url, (shell_name && shell_name[0]) ? shell_name : "sh");
+        argv[argc++] = plan.exe_path;
+        argv[argc++] = "-c";
+        argv[argc++] = script_cmd;
+        break;
+    case CLI_FRESH_PWSH_SCRIPT:
+        snprintf(script_cmd, sizeof script_cmd,
+                 "$ErrorActionPreference='Stop'; irm '%s' | iex", script_url);
+        argv[argc++] = plan.exe_path;
+        argv[argc++] = "-NoProfile";
+        argv[argc++] = "-ExecutionPolicy";
+        argv[argc++] = "Bypass";
+        argv[argc++] = "-Command";
+        argv[argc++] = script_cmd;
+        break;
+    case CLI_FRESH_BREW_CASK:
+        argv[argc++] = plan.exe_path;
+        argv[argc++] = "install";
+        argv[argc++] = "--cask";
+        argv[argc++] = pkg;
+        env[0] = "HOMEBREW_NO_AUTO_UPDATE=1";
+        break;
+    case CLI_FRESH_WINGET:
+        argv[argc++] = plan.exe_path;
+        argv[argc++] = "install";
+        argv[argc++] = "--id";
+        argv[argc++] = pkg;
+        argv[argc++] = "-e";
+        argv[argc++] = "--accept-source-agreements";
+        argv[argc++] = "--accept-package-agreements";
+        break;
+    case CLI_FRESH_NPM_GLOBAL:
+        argv[argc++] = plan.exe_path;
+        argv[argc++] = "install";
+        argv[argc++] = "-g";
+        argv[argc++] = pkg;
+        break;
+    case CLI_FRESH_BUN_GLOBAL:
+    case CLI_FRESH_PNPM_GLOBAL:
+        argv[argc++] = plan.exe_path;
+        argv[argc++] = "add";
+        argv[argc++] = "-g";
+        argv[argc++] = pkg;
+        break;
+    default:
+        return false;
+    }
+    argv[argc] = NULL;
+
+    const char *target_bin = (agent == APP_AGENT_CLAUDE)
+        ? ((settings && settings->mcode.claude_bin[0]) ? settings->mcode.claude_bin : "claude")
+        : (agent == APP_AGENT_CODEX)
+        ? ((settings && settings->mcode.codex_bin[0]) ? settings->mcode.codex_bin : "codex")
+        : ((settings && settings->mcode.agy_bin[0]) ? settings->mcode.agy_bin : "agy");
+
+    mcode_mutex_lock(&u->mu);
+    if (u->abort_requested || u->install_jobs[agent] != NULL) {
+        mcode_mutex_unlock(&u->mu);
+        return false;
+    }
+
+    mcode_cli_install_job *job = calloc(1, sizeof *job);
+    if (!job) {
+        mcode_mutex_unlock(&u->mu);
+        return false;
+    }
+    job->owner = u;
+    job->agent = agent;
+    job->is_fresh_install = true;
+    job->spawning = true;
+    snprintf(job->target_bin_name, sizeof job->target_bin_name, "%s", target_bin);
+
+    u->install_jobs[agent] = job;
+    u->items[agent].installing = true;
+    u->items[agent].updating = false;
+    u->items[agent].state = MCODE_CLI_UPD_UPDATING;
+    u->items[agent].error[0] = '\0';
+    snprintf(u->items[agent].update_cmd_display, sizeof u->items[agent].update_cmd_display,
+             "%s", plan.cmd_display);
+    snprintf(u->items[agent].status_line, sizeof u->items[agent].status_line,
+             "Running `%s`...", plan.cmd_display);
+    u->dirty = true;
+    mcode_mutex_unlock(&u->mu);
+
+    mcode_proc *proc = mcode_proc_spawn(&(mcode_proc_desc){
+        .argv = argv,
+        .env = env[0] ? env : NULL,
+        .cwd = NULL,
+        .merge_stderr = true,
+        .open_stdin = false,
+        .on_bytes = on_install_bytes,
+        .on_exit = on_install_exit,
+        .user = job,
+    });
+
+    mcode_mutex_lock(&u->mu);
+    job->proc = proc;
+    job->spawning = false;
+    if (!proc) {
+        u->install_jobs[agent] = NULL;
+        u->items[agent].installing = false;
+        u->items[agent].state = MCODE_CLI_UPD_ERROR;
+        u->items[agent].status_line[0] = '\0';
+        snprintf(u->items[agent].error, sizeof u->items[agent].error,
+                 "Could not start `%s`.", plan.cmd_display);
+        u->dirty = true;
+        mcode_mutex_unlock(&u->mu);
+        free(job);
+        return false;
+    }
+    if (u->abort_requested) {
+        mcode_proc_kill(proc);
+    }
+    mcode_mutex_unlock(&u->mu);
+
+    app_log_info("Started CLI install for %s: %s", mcode_agent_label(agent), plan.cmd_display);
+    return true;
+}
+
 bool mcode_cli_updates_poll(mcode_cli_updates *u, const mcode_cli_status *clis) {
     if (!u || !u->initialized) return false;
 
     mcode_cli_check_job *done_checks[APP_AGENT_COUNT] = { 0 };
     mcode_cli_install_job *done_installs[APP_AGENT_COUNT] = { 0 };
     bool verify_agents[APP_AGENT_COUNT] = { 0 };
+    bool verify_fresh[APP_AGENT_COUNT] = { 0 };
     char verify_bins[APP_AGENT_COUNT][APP_CLI_PATH_MAX];
     memset(verify_bins, 0, sizeof verify_bins);
+    bool fresh_probe[APP_AGENT_COUNT] = { 0 };
+    char fresh_targets[APP_AGENT_COUNT][APP_CLI_PATH_MAX];
+    memset(fresh_targets, 0, sizeof fresh_targets);
 
     mcode_mutex_lock(&u->mu);
     bool changed = u->dirty;
@@ -933,36 +1246,51 @@ bool mcode_cli_updates_poll(mcode_cli_updates *u, const mcode_cli_status *clis) 
             done_installs[i] = ij;
             changed = true;
 
+            bool is_fresh = ij->is_fresh_install;
             mcode_cli_update_info *info = &u->items[i];
             info->updating = false;
+            info->installing = false;
             info->status_line[0] = '\0';
 
             if (!ij->killed && ij->exit_code == 0) {
                 info->error[0] = '\0';
-                u->pending_post_verify[i] = true;
-                const char *bin = (clis && clis->available[i] && clis->resolved_path[i][0])
-                    ? clis->resolved_path[i] : ij->bin_path;
-                snprintf(u->pending_post_bin[i], sizeof u->pending_post_bin[i], "%s", bin);
+                if (is_fresh) {
+                    fresh_probe[i] = true;
+                    snprintf(fresh_targets[i], sizeof fresh_targets[i], "%s", ij->target_bin_name);
+                } else {
+                    u->pending_post_verify[i] = true;
+                    u->pending_post_fresh[i] = false;
+                    const char *bin = (clis && clis->available[i] && clis->resolved_path[i][0])
+                        ? clis->resolved_path[i] : ij->bin_path;
+                    snprintf(u->pending_post_bin[i], sizeof u->pending_post_bin[i], "%s", bin);
+                }
             } else if (!ij->killed) {
-                info->state = info->update_available ? MCODE_CLI_UPD_AVAILABLE : MCODE_CLI_UPD_ERROR;
+                info->state = (!is_fresh && info->update_available)
+                    ? MCODE_CLI_UPD_AVAILABLE : MCODE_CLI_UPD_ERROR;
                 if (ij->last_line[0]) {
                     snprintf(info->error, sizeof info->error, "%s", ij->last_line);
                 } else {
                     snprintf(info->error, sizeof info->error,
-                             "Update exited with code %d.", ij->exit_code);
+                             "%s exited with code %d.",
+                             is_fresh ? "Install" : "Update", ij->exit_code);
                 }
                 mcode_cli_update_result *res = &u->finished_results[i];
                 memset(res, 0, sizeof *res);
                 res->agent = (app_agent_kind)i;
+                res->fresh_install = is_fresh;
                 res->ok = false;
-                snprintf(res->message, sizeof res->message, "%s update failed: %s",
-                         mcode_agent_label((app_agent_kind)i), info->error);
+                snprintf(res->message, sizeof res->message, "%s %s failed: %s",
+                         mcode_agent_label((app_agent_kind)i),
+                         is_fresh ? "install" : "update",
+                         info->error);
                 u->finished_result_ready[i] = true;
             }
         }
         if (u->pending_post_verify[i] && !u->check_jobs[i]) {
             u->pending_post_verify[i] = false;
             verify_agents[i] = true;
+            verify_fresh[i] = u->pending_post_fresh[i];
+            u->pending_post_fresh[i] = false;
             snprintf(verify_bins[i], sizeof verify_bins[i], "%s", u->pending_post_bin[i]);
         }
     }
@@ -971,8 +1299,31 @@ bool mcode_cli_updates_poll(mcode_cli_updates *u, const mcode_cli_status *clis) 
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         if (done_checks[i]) check_job_destroy(done_checks[i]);
         if (done_installs[i]) install_job_destroy(done_installs[i], 0);
-        if (verify_agents[i]) {
-            start_check_job(u, (app_agent_kind)i, verify_bins[i], true, true);
+        if (fresh_probe[i]) {
+            char found_bin[APP_CLI_PATH_MAX] = "";
+            if (mcode_find_executable(fresh_targets[i], found_bin, sizeof found_bin)) {
+                start_check_job(u, (app_agent_kind)i, found_bin, true, true, true);
+            } else {
+                mcode_mutex_lock(&u->mu);
+                mcode_cli_update_info *info = &u->items[i];
+                info->state = MCODE_CLI_UPD_ERROR;
+                snprintf(info->error, sizeof info->error,
+                         "Installer finished, but '%s' was not found on PATH.",
+                         fresh_targets[i]);
+                mcode_cli_update_result *res = &u->finished_results[i];
+                memset(res, 0, sizeof *res);
+                res->agent = (app_agent_kind)i;
+                res->fresh_install = true;
+                res->ok = false;
+                snprintf(res->message, sizeof res->message,
+                         "%s installer finished, but '%s' was not found on PATH.",
+                         mcode_agent_label((app_agent_kind)i), fresh_targets[i]);
+                u->finished_result_ready[i] = true;
+                u->dirty = true;
+                mcode_mutex_unlock(&u->mu);
+            }
+        } else if (verify_agents[i]) {
+            start_check_job(u, (app_agent_kind)i, verify_bins[i], true, true, verify_fresh[i]);
         }
     }
     return changed;
@@ -1007,6 +1358,7 @@ void mcode_cli_updates_snapshot_get(mcode_cli_updates *u, mcode_cli_updates_snap
         }
         if (u->items[i].checking) out->checking_count++;
         if (u->items[i].updating) out->updating_count++;
+        if (u->items[i].installing) out->installing_count++;
     }
     mcode_mutex_unlock(&u->mu);
 }

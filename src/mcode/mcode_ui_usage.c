@@ -535,6 +535,13 @@ static void draw_provider_limit_card(mcode_app *app, cui_ctx *ui, app_agent_kind
     bool installed = app->cli_status.available[agent];
     const usage_bucket *mcode_all = &snap->scopes[2].by_agent[agent];
     int64_t mcode_tot = mcode_all->input_tokens + mcode_all->output_tokens;
+    mcode_cli_updates_snapshot cli_snap;
+    memset(&cli_snap, 0, sizeof cli_snap);
+    if (!installed) {
+        mcode_cli_updates_snapshot_get(&app->cli_updates, &cli_snap);
+    }
+    const mcode_cli_update_info *ci = &cli_snap.items[agent];
+    const mcode_cli_install_plan *plan = installed ? NULL : mcode_ui_cli_install_plan(app, agent);
 
     cui_push_id_int(ui, (int)agent);
     cui_card(ui, .width = CUI_FILL, .muted = true, .pad_x = 10, .pad_y = 8,
@@ -564,23 +571,47 @@ static void draw_provider_limit_card(mcode_app *app, cui_ctx *ui, app_agent_kind
             }
 
             cui_spacer(ui);
-            bool card_busy = q->loading ||
-                             (agent == APP_AGENT_CODEX && mcode_usage_tracker_is_resetting_codex(&app->usage));
-            if (card_busy) {
-                cui_spinner(ui, 11.0f);
-            } else if (q->updated_epoch > 0) {
-                char age[32];
-                format_age_short(q->updated_epoch, now_epoch, age, sizeof age);
-                if (age[0]) {
-                    cui_text(ui, age, .size = 10.5f, .color = CUI_COLOR_TEXT_MUTED,
-                             .tabular = true, .nowrap = true);
+            if (!installed) {
+                mcode_ui_draw_cli_install_button(app, ui, agent, false,
+                                                 CUI_SIZE_SM, CUI_BUTTON_PRIMARY);
+            } else {
+                bool card_busy = q->loading ||
+                                 (agent == APP_AGENT_CODEX && mcode_usage_tracker_is_resetting_codex(&app->usage));
+                if (card_busy) {
+                    cui_spinner(ui, 11.0f);
+                } else if (q->updated_epoch > 0) {
+                    char age[32];
+                    format_age_short(q->updated_epoch, now_epoch, age, sizeof age);
+                    if (age[0]) {
+                        cui_text(ui, age, .size = 10.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                 .tabular = true, .nowrap = true);
+                    }
                 }
             }
         }
 
         if (!installed) {
-            cui_text(ui, "Configure CLI path in Settings to enable usage tracking.",
-                     .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED);
+            if (ci->installing && ci->status_line[0]) {
+                cui_text(ui, ci->status_line, .font = CUI_FONT_MONO, .size = 10.5f,
+                         .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+            } else if (ci->error[0]) {
+                cui_text(ui, ci->error, .size = 11.0f, .color = CUI_COLOR_DANGER);
+                if (plan && plan->cmd_display[0]) {
+                    cui_row(ui, .width = CUI_FILL, .gap = 4, .align = CUI_ALIGN_CENTER) {
+                        cui_text(ui, plan->cmd_display, .font = CUI_FONT_MONO, .size = 10.5f,
+                                 .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL, .nowrap = true);
+                        if (cui_icon_button(ui, CUI_ICON_SQUARE_TERMINAL, .size = CUI_SIZE_SM,
+                                            .variant = CUI_BUTTON_GHOST,
+                                            .tooltip = "Run install command in Terminal")) {
+                            mcode_ui_run_terminal_cmd(app, ui, plan->cmd_display, mcode_home_dir());
+                            cui_popover_close(ui, "mcode-usage-pop");
+                        }
+                    }
+                }
+            } else {
+                cui_text(ui, "Install the CLI or configure its path in Settings to enable usage tracking.",
+                         .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED);
+            }
         } else if (q->group_count > 0) {
             /* Multi-group quotas (Antigravity: Gemini Models + Claude & GPT models) */
             for (int gi = 0; gi < q->group_count; ++gi) {
@@ -1021,7 +1052,7 @@ void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *threa
         char lbl[48];
         snprintf(lbl, sizeof lbl, "%s###cli-%d", mcode_agent_short_label((app_agent_kind)i), i);
         if (cui_status_bar_item(ui, lbl, .icon = CUI_ICON_CIRCLE_X, .tone = CUI_TONE_NEUTRAL,
-                                .tooltip = "Not detected (configure in Settings)")) {
+                                .tooltip = "Not installed (install or configure in Settings)")) {
             app->chrome->settings_open = true;
             app->chrome->settings_section = SETTINGS_SECTION_GENERAL;
         }

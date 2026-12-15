@@ -8704,6 +8704,159 @@ int main(int argc, char **argv) {
         mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
     }
 
+    /* Missing provider CLIs show Install buttons across composer, picker, usage, settings & dialogs */
+    {
+        mcode_cli_status saved_clis = h.mcode.cli_status;
+        char saved_sel_tid[64];
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+
+        mcode_thread *t = mcode_store_selected_thread(&h.mcode.store);
+        app_agent_kind saved_agent = t ? t->agent : APP_AGENT_CLAUDE;
+        if (t) t->agent = APP_AGENT_CODEX;
+
+        h.mcode.cli_status.available[APP_AGENT_CLAUDE] = true;
+        h.mcode.cli_status.available[APP_AGENT_CODEX] = false;
+        h.mcode.cli_status.available[APP_AGENT_AGY] = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 3);
+
+        /* 1. Composer strip shows Install button for missing thread provider */
+        cui_rect cmp_install_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Install Codex###cli-install-1"));
+        CHECK(cmp_install_r.w > 60.0f && cmp_install_r.h >= 22.0f);
+        save_screenshot(&h, "100_missing_provider_composer_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "101_missing_provider_composer_light.png");
+
+        /* 2. Model/provider picker shows inline not-installed banner + Install button */
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+        cui_rect model_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "model-btn"));
+        CHECK(model_btn_r.w > 40.0f && model_btn_r.h >= 24.0f);
+        click_rect_center(&h, model_btn_r);
+        step_frames(&h, 3);
+        CHECK(cui_popover_is_open(h.ui, "model-picker-pop"));
+        cui_id mp_pid = cui_make_id(h.ui, "model-picker-pop");
+        cui_push_id_int(h.ui, (int)mp_pid);
+        cui_rect pick_install_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Install###cli-install-1"));
+        cui_pop_id(h.ui);
+        CHECK(pick_install_r.w > 50.0f && pick_install_r.h >= 22.0f);
+        save_screenshot(&h, "102_missing_provider_picker_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "103_missing_provider_picker_light.png");
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 3);
+        CHECK(!cui_popover_is_open(h.ui, "model-picker-pop"));
+
+        /* 3. Usage popover shows Install button for missing providers & installing progress state */
+        mcode_mutex_lock(&h.mcode.cli_updates.mu);
+        mcode_cli_update_info saved_cx_upd = h.mcode.cli_updates.items[APP_AGENT_CODEX];
+        mcode_cli_update_info saved_ag_upd = h.mcode.cli_updates.items[APP_AGENT_AGY];
+        memset(&h.mcode.cli_updates.items[APP_AGENT_CODEX], 0, sizeof(mcode_cli_update_info));
+        memset(&h.mcode.cli_updates.items[APP_AGENT_AGY], 0, sizeof(mcode_cli_update_info));
+        h.mcode.cli_updates.items[APP_AGENT_CODEX].installing = true;
+        h.mcode.cli_updates.items[APP_AGENT_CODEX].state = MCODE_CLI_UPD_UPDATING;
+        snprintf(h.mcode.cli_updates.items[APP_AGENT_CODEX].status_line,
+                 sizeof h.mcode.cli_updates.items[APP_AGENT_CODEX].status_line,
+                 "Downloading codex release...");
+        mcode_mutex_unlock(&h.mcode.cli_updates.mu);
+
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 3);
+        /* Status bar CLI pill shows active Installing state */
+        cui_push_id(h.ui, "mcode-status");
+        cui_rect sb_inst_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-cli-updates"));
+        cui_rect sb_usage_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-usage-track"));
+        cui_pop_id(h.ui);
+        CHECK(sb_inst_r.w > 70.0f && sb_inst_r.h >= 20.0f);
+        CHECK(sb_usage_r.w > 20.0f && sb_usage_r.h >= 18.0f);
+        click_rect_center(&h, sb_usage_r);
+        step_frames(&h, 3);
+        cui_push_id(h.ui, "mcode-status");
+        CHECK(cui_popover_is_open(h.ui, "mcode-usage-pop"));
+        cui_id usage_pid = cui_make_id(h.ui, "mcode-usage-pop");
+        cui_push_id_int(h.ui, (int)usage_pid);
+        cui_push_id_int(h.ui, (int)APP_AGENT_CODEX);
+        cui_rect usage_cx_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Installing###cli-install-1"));
+        cui_pop_id(h.ui);
+        cui_push_id_int(h.ui, (int)APP_AGENT_AGY);
+        cui_rect usage_ag_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Install###cli-install-2"));
+        cui_pop_id(h.ui);
+        cui_pop_id(h.ui);
+        cui_pop_id(h.ui);
+        CHECK(usage_cx_r.w > 60.0f && usage_cx_r.h >= 22.0f);
+        CHECK(usage_ag_r.w > 50.0f && usage_ag_r.h >= 22.0f);
+        save_screenshot(&h, "104_missing_provider_usage_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "105_missing_provider_usage_light.png");
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 3);
+
+        mcode_mutex_lock(&h.mcode.cli_updates.mu);
+        h.mcode.cli_updates.items[APP_AGENT_CODEX] = saved_cx_upd;
+        h.mcode.cli_updates.items[APP_AGENT_AGY] = saved_ag_upd;
+        mcode_mutex_unlock(&h.mcode.cli_updates.mu);
+
+        /* 4. Settings -> General shows inline Install buttons only for missing CLIs */
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        h.chrome.settings_open = true;
+        h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+        step_frames(&h, 3);
+        cui_id set_dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+        cui_push_id_int(h.ui, (int)set_dlg_id);
+        cui_rect set_page_r = cui_get_rect(h.ui, cui_make_id(h.ui, "settings-page"));
+        cui_pop_id(h.ui);
+        if (set_page_r.w > 200.0f && set_page_r.h > 200.0f) {
+            cui_input_mouse_move(h.ui, set_page_r.x + set_page_r.w * 0.5f,
+                                 set_page_r.y + set_page_r.h * 0.5f);
+            for (int si = 0; si < 20; ++si) {
+                cui_input_scroll(h.ui, 0.0f, 12.0f);
+                step_frame(&h);
+            }
+            for (int si = 0; si < 5; ++si) {
+                cui_input_scroll(h.ui, 0.0f, -2.0f);
+                step_frame(&h);
+            }
+            step_frames(&h, 2);
+        }
+        cui_push_id_int(h.ui, (int)set_dlg_id);
+        cui_rect set_cl_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Install###cli-install-0"));
+        cui_rect set_cx_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Install###cli-install-1"));
+        cui_rect set_ag_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Install###cli-install-2"));
+        cui_pop_id(h.ui);
+        CHECK(set_cl_r.w == 0.0f);
+        CHECK(set_cx_r.w > 50.0f && set_cx_r.h >= 26.0f);
+        CHECK(set_ag_r.w > 50.0f && set_ag_r.h >= 26.0f);
+        save_screenshot(&h, "106_missing_provider_settings_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "107_missing_provider_settings_light.png");
+        h.chrome.settings_open = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 3);
+
+        /* 5. New Thread dialog shows Install button when missing provider is selected */
+        h.mcode.new_thread_open = true;
+        h.mcode.new_thread_agent = APP_AGENT_CODEX;
+        step_frames(&h, 3);
+        cui_id nt_dlg_id = cui_make_id(h.ui, "New Thread") ^ 0xD1A106u;
+        cui_push_id_int(h.ui, (int)nt_dlg_id);
+        cui_rect nt_inst_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Install Codex###cli-install-1"));
+        cui_pop_id(h.ui);
+        CHECK(nt_inst_r.w > 60.0f && nt_inst_r.h >= 22.0f);
+        h.mcode.new_thread_open = false;
+        step_frames(&h, 2);
+
+        /* Restore state */
+        if (t) t->agent = saved_agent;
+        snprintf(h.mcode.store.selected_thread_id, sizeof h.mcode.store.selected_thread_id,
+                 "%s", saved_sel_tid);
+        h.mcode.cli_status = saved_clis;
+        step_frames(&h, 2);
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

@@ -238,6 +238,11 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_status_cli_updates(mcode_app *app, cui_ctx *ui);
+const mcode_cli_install_plan *mcode_ui_cli_install_plan(mcode_app *app, app_agent_kind agent);
+bool mcode_ui_start_cli_install(mcode_app *app, cui_ctx *ui, app_agent_kind agent);
+void mcode_ui_draw_cli_install_button(mcode_app *app, cui_ctx *ui, app_agent_kind agent,
+                                      bool include_name, cui_control_size size,
+                                      cui_button_variant variant);
 void mcode_ui_draw_composer_usage_ring(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
                                        cui_placement hover_placement);
 bool mcode_ui_draw_text_gen_picker(mcode_app *app, cui_ctx *ui, app_settings *settings);

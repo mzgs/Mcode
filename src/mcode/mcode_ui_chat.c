@@ -1370,12 +1370,31 @@ static void draw_empty_workspace(mcode_app *app, cui_ctx *ui) {
                 "Orchestrate parallel Claude Code, Codex, and Antigravity CLI threads "
                 "with inline diff reviews and an integrated shell.");
 
-            /* Detected CLI pills */
-            cui_row(ui, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
+            /* Detected CLI pills / install buttons for missing providers */
+            {
+                mcode_cli_updates_snapshot usnap;
+                mcode_cli_updates_snapshot_get(&app->cli_updates, &usnap);
+                cui_row(ui, .gap = 8, .wrap = true, .align = CUI_ALIGN_CENTER) {
+                    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+                        app_agent_kind ag = (app_agent_kind)i;
+                        if (app->cli_status.available[i]) {
+                            cui_badge(ui, mcode_agent_label(ag),
+                                      .tone = CUI_TONE_SUCCESS, .dot = true);
+                        } else {
+                            mcode_ui_draw_cli_install_button(app, ui, ag, true,
+                                                             CUI_SIZE_SM, CUI_BUTTON_OUTLINE);
+                        }
+                    }
+                }
                 for (int i = 0; i < APP_AGENT_COUNT; ++i) {
-                    cui_tone tone = app->cli_status.available[i] ? CUI_TONE_SUCCESS : CUI_TONE_NEUTRAL;
-                    cui_badge(ui, mcode_agent_label((app_agent_kind)i),
-                              .tone = tone, .dot = true);
+                    if (app->cli_status.available[i]) continue;
+                    const mcode_cli_update_info *ci = &usnap.items[i];
+                    if (ci->installing && ci->status_line[0]) {
+                        cui_text(ui, ci->status_line, .font = CUI_FONT_MONO, .size = 11.0f,
+                                 .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                    } else if (ci->error[0]) {
+                        cui_text(ui, ci->error, .size = 11.5f, .color = CUI_COLOR_DANGER);
+                    }
                 }
             }
 
@@ -2593,6 +2612,31 @@ static model_picker_result draw_model_picker_columns(mcode_app *app, cui_ctx *ui
                                 .border_color = CUI_RGBA(0x00000001u));
             cui_separator(ui);
 
+            if (!app->cli_status.available[spec->agent]) {
+                mcode_cli_updates_snapshot usnap;
+                mcode_cli_updates_snapshot_get(&app->cli_updates, &usnap);
+                const mcode_cli_update_info *ci = &usnap.items[spec->agent];
+                cui_card(ui, .width = CUI_FILL, .muted = true, .pad_x = 8, .pad_y = 6,
+                         .radius = 8, .gap = 4) {
+                    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                        cui_icon(ui, CUI_ICON_TRIANGLE_ALERT, 13, CUI_COLOR_WARNING);
+                        char msg[64];
+                        snprintf(msg, sizeof msg, "%s not installed",
+                                 mcode_agent_short_label(spec->agent));
+                        cui_text(ui, msg, .size = 11.5f, .color = CUI_COLOR_TEXT_SECONDARY,
+                                 .width = CUI_FILL, .nowrap = true);
+                        mcode_ui_draw_cli_install_button(app, ui, spec->agent, false,
+                                                         CUI_SIZE_SM, CUI_BUTTON_PRIMARY);
+                    }
+                    if (ci->installing && ci->status_line[0]) {
+                        cui_text(ui, ci->status_line, .font = CUI_FONT_MONO, .size = 10.5f,
+                                 .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                    } else if (ci->error[0]) {
+                        cui_text(ui, ci->error, .size = 11.0f, .color = CUI_COLOR_DANGER);
+                    }
+                }
+            }
+
             bool filtering = (spec->search_buf[0] != '\0');
             int match_indices[MCODE_MAX_MODELS_PER_AGENT + 1];
             int match_count = 0;
@@ -3434,9 +3478,30 @@ static const char *thread_project_display_name(mcode_app *app, const mcode_threa
 static void draw_composer_options_strip(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     if (app->cli_status.available[thread->agent]) return;
 
-    cui_row(ui, .width = CUI_FILL, .gap = 10, .align = CUI_ALIGN_CENTER, .wrap = true) {
+    mcode_cli_updates_snapshot usnap;
+    mcode_cli_updates_snapshot_get(&app->cli_updates, &usnap);
+    const mcode_cli_update_info *ci = &usnap.items[thread->agent];
+    const mcode_cli_install_plan *plan = mcode_ui_cli_install_plan(app, thread->agent);
+
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
         cui_badge(ui, "CLI not found", .icon = CUI_ICON_TRIANGLE_ALERT,
                   .tone = CUI_TONE_DANGER, .size = CUI_SIZE_SM);
+        mcode_ui_draw_cli_install_button(app, ui, thread->agent, true,
+                                         CUI_SIZE_SM, CUI_BUTTON_PRIMARY);
+        if (ci->installing && ci->status_line[0]) {
+            cui_text(ui, ci->status_line, .font = CUI_FONT_MONO, .size = 11.0f,
+                     .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+        } else if (ci->error[0]) {
+            cui_text(ui, ci->error, .size = 11.0f, .color = CUI_COLOR_DANGER);
+            if (plan && plan->cmd_display[0]) {
+                if (cui_icon_button(ui, CUI_ICON_SQUARE_TERMINAL, .size = CUI_SIZE_SM,
+                                    .variant = CUI_BUTTON_GHOST,
+                                    .tooltip = "Run install command in Terminal")) {
+                    mcode_ui_run_terminal_cmd(app, ui, plan->cmd_display,
+                                              thread->workdir[0] ? thread->workdir : mcode_home_dir());
+                }
+            }
+        }
     }
 }
 

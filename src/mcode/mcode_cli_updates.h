@@ -22,6 +22,7 @@ typedef struct {
     bool update_available;
     bool checking;
     bool updating;
+    bool installing;
     char installed_version[64];
     char latest_version[64];
     char latest_tag[64];
@@ -37,15 +38,24 @@ typedef struct {
     int available_count;
     int checking_count;
     int updating_count;
+    int installing_count;
 } mcode_cli_updates_snapshot;
 
 typedef struct {
     bool ok;
+    bool fresh_install;
     app_agent_kind agent;
     char installed_version[64];
     char latest_version[64];
     char message[192];
 } mcode_cli_update_result;
+
+typedef struct {
+    char cmd_display[256];
+    char docs_url[128];
+    char exe_path[APP_CLI_PATH_MAX];
+    bool can_run_direct;
+} mcode_cli_install_plan;
 
 struct mcode_cli_check_job;
 struct mcode_cli_install_job;
@@ -59,6 +69,7 @@ typedef struct {
     struct mcode_cli_check_job *check_jobs[APP_AGENT_COUNT];
     struct mcode_cli_install_job *install_jobs[APP_AGENT_COUNT];
     bool pending_post_verify[APP_AGENT_COUNT];
+    bool pending_post_fresh[APP_AGENT_COUNT];
     char pending_post_bin[APP_AGENT_COUNT][APP_CLI_PATH_MAX];
     bool finished_result_ready[APP_AGENT_COUNT];
     mcode_cli_update_result finished_results[APP_AGENT_COUNT];
@@ -75,6 +86,8 @@ void mcode_cli_format_update_cmd(app_agent_kind agent,
                                  const char *resolved_path,
                                  const char *real_path,
                                  char *cmd_out, size_t cmd_cap);
+/* Detect the recommended fresh-install command for a missing provider CLI. */
+void mcode_cli_detect_install_plan(app_agent_kind agent, mcode_cli_install_plan *out);
 
 /* Lifecycle */
 void mcode_cli_updates_init(mcode_cli_updates *u);
@@ -92,6 +105,9 @@ void mcode_cli_updates_check_agent(mcode_cli_updates *u, const mcode_cli_status 
 /* Start updating a specific provider CLI asynchronously in the background. */
 bool mcode_cli_updates_start_install(mcode_cli_updates *u, const mcode_cli_status *clis,
                                      app_agent_kind agent);
+/* Start fresh-installing a missing provider CLI asynchronously in the background. */
+bool mcode_cli_updates_start_fresh_install(mcode_cli_updates *u, const app_settings *settings,
+                                           app_agent_kind agent);
 
 /* Poll background check/update jobs on the UI thread.
  * Returns true if any state changed since the last poll. */

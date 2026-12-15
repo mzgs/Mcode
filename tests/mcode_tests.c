@@ -497,15 +497,31 @@ static void test_cli_updates_helpers(void) {
                                 NULL, cmd, sizeof cmd);
     CHECK(strstr(cmd, "pnpm") != NULL);
 
+    /* Fresh-install plan detection for every provider + invalid agent guard */
+    {
+        mcode_cli_install_plan cl_plan, cx_plan, ag_plan, bad_plan;
+        mcode_cli_detect_install_plan(APP_AGENT_CLAUDE, &cl_plan);
+        mcode_cli_detect_install_plan(APP_AGENT_CODEX, &cx_plan);
+        mcode_cli_detect_install_plan(APP_AGENT_AGY, &ag_plan);
+        mcode_cli_detect_install_plan(APP_AGENT_COUNT, &bad_plan);
+
+        CHECK(cl_plan.cmd_display[0] != '\0' && strstr(cl_plan.docs_url, "claude.ai") != NULL);
+        CHECK(cx_plan.cmd_display[0] != '\0' && strstr(cx_plan.docs_url, "codex") != NULL);
+        CHECK(ag_plan.cmd_display[0] != '\0' && strstr(ag_plan.docs_url, "antigravity.google") != NULL);
+        CHECK(bad_plan.cmd_display[0] == '\0' && !bad_plan.can_run_direct);
+    }
+
     /* Uninitialized zeroed mcode_cli_updates handles all public APIs safely */
     mcode_cli_updates uninit;
     memset(&uninit, 0, sizeof uninit);
     mcode_cli_updates_snapshot snap;
     mcode_cli_updates_snapshot_get(&uninit, &snap);
-    CHECK(snap.available_count == 0 && snap.updating_count == 0);
+    CHECK(snap.available_count == 0 && snap.updating_count == 0 && snap.installing_count == 0);
     CHECK(mcode_cli_updates_available_count(&uninit) == 0);
     CHECK(!mcode_cli_updates_is_busy(&uninit));
     CHECK(!mcode_cli_updates_poll(&uninit, NULL));
+    CHECK(!mcode_cli_updates_start_fresh_install(&uninit, NULL, APP_AGENT_CLAUDE));
+    CHECK(!mcode_cli_updates_start_fresh_install(&uninit, NULL, APP_AGENT_COUNT));
     mcode_cli_updates_begin_shutdown(&uninit);
     mcode_cli_updates_free(&uninit);
 }

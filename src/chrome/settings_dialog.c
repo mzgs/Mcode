@@ -88,28 +88,43 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
     cui_separator(ui);
     cui_text(ui, "Agent CLI Binaries", .font = CUI_FONT_MEDIUM);
 
-    setting_row_begin(ui, "Claude CLI", compact, false);
-    int f_claude = cui_input(ui, "claude-bin", chrome->settings.mcode.claude_bin,
-                             sizeof chrome->settings.mcode.claude_bin,
-                             .placeholder = "claude", .width = CUI_FILL);
-    if (f_claude & CUI_CHANGED) chrome->settings_dirty = true;
-    if (chrome->settings_dirty && (f_claude & (CUI_SUBMITTED | CUI_BLURRED))) changed = true;
+    setting_row_begin(ui, "Claude CLI", compact, true);
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+        int f_claude = cui_input(ui, "claude-bin", chrome->settings.mcode.claude_bin,
+                                 sizeof chrome->settings.mcode.claude_bin,
+                                 .placeholder = "claude", .width = CUI_FILL);
+        if (f_claude & CUI_CHANGED) chrome->settings_dirty = true;
+        if (chrome->settings_dirty && (f_claude & (CUI_SUBMITTED | CUI_BLURRED))) changed = true;
+        if (chrome->cli_install_action) {
+            chrome->cli_install_action(ui, APP_AGENT_CLAUDE, chrome->settings_views_user);
+        }
+    }
     cui_box_end(ui);
 
-    setting_row_begin(ui, "Codex CLI", compact, false);
-    int f_codex = cui_input(ui, "codex-bin", chrome->settings.mcode.codex_bin,
-                            sizeof chrome->settings.mcode.codex_bin,
-                            .placeholder = "codex", .width = CUI_FILL);
-    if (f_codex & CUI_CHANGED) chrome->settings_dirty = true;
-    if (chrome->settings_dirty && (f_codex & (CUI_SUBMITTED | CUI_BLURRED))) changed = true;
+    setting_row_begin(ui, "Codex CLI", compact, true);
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+        int f_codex = cui_input(ui, "codex-bin", chrome->settings.mcode.codex_bin,
+                                sizeof chrome->settings.mcode.codex_bin,
+                                .placeholder = "codex", .width = CUI_FILL);
+        if (f_codex & CUI_CHANGED) chrome->settings_dirty = true;
+        if (chrome->settings_dirty && (f_codex & (CUI_SUBMITTED | CUI_BLURRED))) changed = true;
+        if (chrome->cli_install_action) {
+            chrome->cli_install_action(ui, APP_AGENT_CODEX, chrome->settings_views_user);
+        }
+    }
     cui_box_end(ui);
 
-    setting_row_begin(ui, "Antigravity CLI", compact, false);
-    int f_agy = cui_input(ui, "agy-bin", chrome->settings.mcode.agy_bin,
-                          sizeof chrome->settings.mcode.agy_bin,
-                          .placeholder = "agy", .width = CUI_FILL);
-    if (f_agy & CUI_CHANGED) chrome->settings_dirty = true;
-    if (chrome->settings_dirty && (f_agy & (CUI_SUBMITTED | CUI_BLURRED))) changed = true;
+    setting_row_begin(ui, "Antigravity CLI", compact, true);
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+        int f_agy = cui_input(ui, "agy-bin", chrome->settings.mcode.agy_bin,
+                              sizeof chrome->settings.mcode.agy_bin,
+                              .placeholder = "agy", .width = CUI_FILL);
+        if (f_agy & CUI_CHANGED) chrome->settings_dirty = true;
+        if (chrome->settings_dirty && (f_agy & (CUI_SUBMITTED | CUI_BLURRED))) changed = true;
+        if (chrome->cli_install_action) {
+            chrome->cli_install_action(ui, APP_AGENT_AGY, chrome->settings_views_user);
+        }
+    }
     cui_box_end(ui);
 
     cui_separator(ui);

@@ -974,6 +974,13 @@ void app_chrome_set_settings_views(app_chrome *chrome, app_text_gen_picker_fn pi
     chrome->settings_views_user = user;
 }
 
+void app_chrome_set_cli_install_action(app_chrome *chrome,
+                                       app_cli_install_action_fn fn, void *user) {
+    if (!chrome) return;
+    chrome->cli_install_action = fn;
+    if (user) chrome->settings_views_user = user;
+}
+
 bool app_chrome_request_quit(app_chrome *chrome) {
     if (!chrome_allow_close(chrome)) return false;
     app_chrome_force_quit(chrome);

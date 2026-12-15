@@ -835,9 +835,23 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
                 app->new_thread_custom_model = false;
             }
             if (!app->cli_status.available[app->new_thread_agent]) {
+                app_agent_kind miss_ag = (app_agent_kind)app->new_thread_agent;
+                mcode_cli_updates_snapshot usnap;
+                mcode_cli_updates_snapshot_get(&app->cli_updates, &usnap);
+                const mcode_cli_update_info *ci = &usnap.items[miss_ag];
                 cui_alert(ui, "CLI not detected",
-                          .description = "You can still create the thread and configure the CLI path in Settings.",
+                          .description = "Install the CLI below, or create the thread and configure its path in Settings.",
                           .tone = CUI_TONE_WARNING);
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+                    mcode_ui_draw_cli_install_button(app, ui, miss_ag, true,
+                                                     CUI_SIZE_SM, CUI_BUTTON_PRIMARY);
+                    if (ci->installing && ci->status_line[0]) {
+                        cui_text(ui, ci->status_line, .font = CUI_FONT_MONO, .size = 11.0f,
+                                 .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                    } else if (ci->error[0]) {
+                        cui_text(ui, ci->error, .size = 11.0f, .color = CUI_COLOR_DANGER);
+                    }
+                }
             }
 
             cui_input(ui, "nt-title", app->new_thread_title, sizeof app->new_thread_title,

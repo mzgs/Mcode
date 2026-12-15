@@ -32,19 +32,106 @@ static const char *active_terminal_cwd(mcode_app *app) {
     return NULL;
 }
 
+const mcode_cli_install_plan *mcode_ui_cli_install_plan(mcode_app *app, app_agent_kind agent) {
+    if (!app || agent < 0 || agent >= APP_AGENT_COUNT) return NULL;
+    if (!app->cli_install_plans_ready) {
+        for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+            mcode_cli_detect_install_plan((app_agent_kind)i, &app->cli_install_plans[i]);
+        }
+        app->cli_install_plans_ready = true;
+    }
+    return &app->cli_install_plans[agent];
+}
+
+bool mcode_ui_start_cli_install(mcode_app *app, cui_ctx *ui, app_agent_kind agent) {
+    if (!app || agent < 0 || agent >= APP_AGENT_COUNT) return false;
+    app->cli_install_plans_ready = false;
+    const mcode_cli_install_plan *plan = mcode_ui_cli_install_plan(app, agent);
+    if (!plan) return false;
+
+    if (plan->can_run_direct) {
+        if (!mcode_cli_updates_start_fresh_install(&app->cli_updates,
+                                                   app_chrome_settings(app->chrome), agent)) {
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  "Could not start CLI install.", CUI_TONE_DANGER);
+            }
+            return false;
+        }
+        if (ui) cui_request_redraw(ui);
+        return true;
+    }
+
+    if (plan->docs_url[0] && cui_app_open_url(plan->docs_url)) {
+        if (ui) {
+            char msg[160];
+            snprintf(msg, sizeof msg, "Opened %s install page.", mcode_agent_label(agent));
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+        }
+    } else if (ui) {
+        app_chrome_notify(app->chrome, ui,
+                          "Could not open install instructions.", CUI_TONE_DANGER);
+    }
+    return false;
+}
+
+void mcode_ui_draw_cli_install_button(mcode_app *app, cui_ctx *ui, app_agent_kind agent,
+                                      bool include_name, cui_control_size size,
+                                      cui_button_variant variant) {
+    if (!app || !ui || agent < 0 || agent >= APP_AGENT_COUNT) return;
+    const mcode_cli_install_plan *plan = mcode_ui_cli_install_plan(app, agent);
+    mcode_cli_updates_snapshot snap;
+    mcode_cli_updates_snapshot_get(&app->cli_updates, &snap);
+    const mcode_cli_update_info *info = &snap.items[agent];
+
+    char lbl[96];
+    if (info->installing) {
+        if (include_name) {
+            snprintf(lbl, sizeof lbl, "Installing %s###cli-install-%d",
+                     mcode_agent_short_label(agent), (int)agent);
+        } else {
+            snprintf(lbl, sizeof lbl, "Installing###cli-install-%d", (int)agent);
+        }
+        cui_button(ui, lbl, .size = size, .variant = CUI_BUTTON_SECONDARY,
+                   .loading = true,
+                   .tooltip = info->status_line[0] ? info->status_line : "Installing CLI...");
+        return;
+    }
+
+    if (include_name) {
+        snprintf(lbl, sizeof lbl, "Install %s###cli-install-%d",
+                 mcode_agent_short_label(agent), (int)agent);
+    } else {
+        snprintf(lbl, sizeof lbl, "Install###cli-install-%d", (int)agent);
+    }
+    const char *tip = (plan && plan->cmd_display[0]) ? plan->cmd_display : "Install CLI";
+    const char *icon = (plan && !plan->can_run_direct)
+        ? CUI_ICON_EXTERNAL_LINK : CUI_ICON_DOWNLOAD;
+    if (cui_button(ui, lbl, .size = size, .variant = variant,
+                   .icon = icon, .tooltip = tip)) {
+        mcode_ui_start_cli_install(app, ui, agent);
+    }
+}
+
 static void draw_cli_update_card(mcode_app *app, cui_ctx *ui, app_agent_kind agent,
                                  const mcode_cli_update_info *info, bool *out_close_pop) {
-    bool ag_busy = is_agent_busy(app, agent);
+    bool installed = app->cli_status.available[agent];
+    bool ag_busy = installed && is_agent_busy(app, agent);
+    const mcode_cli_install_plan *plan = installed ? NULL : mcode_ui_cli_install_plan(app, agent);
 
     cui_push_id_int(ui, (int)agent);
     cui_card(ui, .width = CUI_FILL, .muted = true, .pad_x = 10, .pad_y = 8,
              .radius = 9, .gap = 5) {
         cui_row(ui, .width = CUI_FILL, .gap = 5, .align = CUI_ALIGN_CENTER) {
-            mcode_ui_draw_provider_icon(app, ui, agent, 14.0f, CUI_COLOR_TEXT_SECONDARY);
+            mcode_ui_draw_provider_icon(app, ui, agent, 14.0f,
+                                        installed ? CUI_COLOR_TEXT_SECONDARY : CUI_COLOR_TEXT_MUTED);
             cui_text(ui, mcode_agent_label(agent), .font = CUI_FONT_MEDIUM, .size = 12.5f,
-                     .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+                     .color = installed ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED,
+                     .nowrap = true);
 
-            if (info->update_available && info->installed_version[0] && info->latest_version[0]) {
+            if (!installed) {
+                cui_badge(ui, "Not installed", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+            } else if (info->update_available && info->installed_version[0] && info->latest_version[0]) {
                 cui_text(ui, info->installed_version, .size = 11.0f,
                          .color = CUI_COLOR_TEXT_MUTED, .tabular = true, .nowrap = true);
                 cui_text(ui, "→", .size = 11.0f,
@@ -59,7 +146,10 @@ static void draw_cli_update_card(mcode_app *app, cui_ctx *ui, app_agent_kind age
 
             cui_spacer(ui);
 
-            if (info->updating) {
+            if (!installed) {
+                mcode_ui_draw_cli_install_button(app, ui, agent, false,
+                                                 CUI_SIZE_SM, CUI_BUTTON_PRIMARY);
+            } else if (info->updating) {
                 cui_button(ui, "Updating", .size = CUI_SIZE_SM,
                            .variant = CUI_BUTTON_SECONDARY, .loading = true);
             } else if (info->update_available) {
@@ -87,7 +177,7 @@ static void draw_cli_update_card(mcode_app *app, cui_ctx *ui, app_agent_kind age
             }
         }
 
-        if (info->updating && info->status_line[0]) {
+        if ((info->updating || info->installing) && info->status_line[0]) {
             cui_text(ui, info->status_line, .font = CUI_FONT_MONO, .size = 10.5f,
                      .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
         }
@@ -96,35 +186,47 @@ static void draw_cli_update_card(mcode_app *app, cui_ctx *ui, app_agent_kind age
             cui_text(ui, info->error, .size = 11.0f, .color = CUI_COLOR_DANGER);
         }
 
-        if ((info->update_available || info->error[0]) && !info->updating &&
-            (info->update_cmd_display[0] || info->release_url[0])) {
+        const char *cmd_disp = installed
+            ? info->update_cmd_display
+            : (plan && plan->cmd_display[0] ? plan->cmd_display : "");
+        const char *link_url = installed
+            ? info->release_url
+            : (plan && plan->docs_url[0] ? plan->docs_url : "");
+        bool show_cmd_row = installed
+            ? ((info->update_available || info->error[0]) && !info->updating)
+            : (!info->installing);
+        if (show_cmd_row && (cmd_disp[0] || link_url[0])) {
             cui_row(ui, .width = CUI_FILL, .gap = 4, .align = CUI_ALIGN_CENTER) {
-                if (info->update_cmd_display[0]) {
-                    cui_text(ui, info->update_cmd_display, .font = CUI_FONT_MONO, .size = 10.5f,
+                if (cmd_disp[0]) {
+                    cui_text(ui, cmd_disp, .font = CUI_FONT_MONO, .size = 10.5f,
                              .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL, .nowrap = true);
                 } else {
                     cui_spacer(ui);
                 }
 
-                if (info->update_cmd_display[0]) {
+                if (cmd_disp[0]) {
                     if (cui_icon_button(ui, CUI_ICON_SQUARE_TERMINAL, .size = CUI_SIZE_SM,
                                         .variant = CUI_BUTTON_GHOST,
                                         .disabled = ag_busy,
                                         .tooltip = ag_busy
                                             ? "Finish active turns for this provider before updating"
-                                            : "Run update command in Terminal")) {
-                        mcode_ui_run_terminal_cmd(app, ui, info->update_cmd_display,
+                                            : (installed ? "Run update command in Terminal"
+                                                         : "Run install command in Terminal"))) {
+                        mcode_ui_run_terminal_cmd(app, ui, cmd_disp,
                                                   active_terminal_cwd(app));
                         if (out_close_pop) *out_close_pop = true;
                     }
                 }
-                if (info->release_url[0]) {
+                if (link_url[0]) {
                     if (cui_icon_button(ui, CUI_ICON_EXTERNAL_LINK, .size = CUI_SIZE_SM,
                                         .variant = CUI_BUTTON_GHOST,
-                                        .tooltip = "Open release notes")) {
-                        if (!cui_app_open_url(info->release_url)) {
+                                        .tooltip = installed ? "Open release notes"
+                                                             : "Open install documentation")) {
+                        if (!cui_app_open_url(link_url)) {
                             app_chrome_notify(app->chrome, ui,
-                                              "Could not open release notes.", CUI_TONE_DANGER);
+                                              installed ? "Could not open release notes."
+                                                        : "Could not open install documentation.",
+                                              CUI_TONE_DANGER);
                         }
                     }
                 }
@@ -184,22 +286,17 @@ static void draw_cli_updates_popover_body(mcode_app *app, cui_ctx *ui,
 
         cui_column(ui, .id = "cli-updates-scroll", .width = CUI_FILL,
                    .max_height = 340.0f, .scroll_y = true, .gap = 7) {
-            int shown = 0;
-            /* Show providers with available updates or active installs first. */
-            for (int pass = 0; pass < 2; ++pass) {
+            /* Pass 0: updates available or active update/install; Pass 1: installed; Pass 2: missing. */
+            for (int pass = 0; pass < 3; ++pass) {
                 for (int oi = 0; oi < APP_AGENT_COUNT; ++oi) {
                     app_agent_kind ag = k_order[oi];
-                    if (!app->cli_status.available[ag]) continue;
+                    bool avail = app->cli_status.available[ag];
                     const mcode_cli_update_info *info = &snap->items[ag];
-                    bool urgent = info->update_available || info->updating;
-                    if ((pass == 0) != urgent) continue;
+                    int bucket = (info->update_available || info->updating || info->installing)
+                        ? 0 : (avail ? 1 : 2);
+                    if (bucket != pass) continue;
                     draw_cli_update_card(app, ui, ag, info, out_close_pop);
-                    ++shown;
                 }
-            }
-            if (shown == 0) {
-                cui_text(ui, "No provider CLIs detected.", .size = 12.0f,
-                         .color = CUI_COLOR_TEXT_MUTED);
             }
         }
     }
@@ -212,19 +309,22 @@ void mcode_ui_draw_status_cli_updates(mcode_app *app, cui_ctx *ui) {
     mcode_cli_updates_snapshot_get(&app->cli_updates, &snap);
     snap.available_count = 0;
     snap.updating_count = 0;
+    snap.installing_count = 0;
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         if (!app->cli_status.available[i]) {
             snap.items[i].installed = false;
             snap.items[i].update_available = false;
             snap.items[i].updating = false;
+            if (snap.items[i].installing) snap.installing_count++;
             continue;
         }
+        snap.items[i].installing = false;
         if (snap.items[i].updating) snap.updating_count++;
         else if (snap.items[i].installed && snap.items[i].update_available) snap.available_count++;
     }
 
     bool open = cui_popover_is_open(ui, "mcode-cli-updates-pop");
-    if (snap.available_count == 0 && snap.updating_count == 0 &&
+    if (snap.available_count == 0 && snap.updating_count == 0 && snap.installing_count == 0 &&
         !open && !app->cli_updates_open_requested) {
         return;
     }
@@ -247,7 +347,8 @@ void mcode_ui_draw_status_cli_updates(mcode_app *app, cui_ctx *ui) {
     cui_color fg_col = cui_color_of(ui, CUI_COLOR_FOREGROUND);
     cui_color sec_col = cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY);
 
-    bool has_action = (snap.available_count > 0 || snap.updating_count > 0);
+    bool has_action = (snap.available_count > 0 || snap.updating_count > 0 ||
+                       snap.installing_count > 0);
     cui_color bg;
     if (has_action) {
         bg = prs ? cui_alpha(info_col, dark ? 0.28f : 0.20f)
@@ -275,20 +376,25 @@ void mcode_ui_draw_status_cli_updates(mcode_app *app, cui_ctx *ui) {
         .bg = bg,
     });
 
-    if (snap.updating_count > 0) {
+    if (snap.updating_count > 0 || snap.installing_count > 0) {
         cui_spinner(ui, 10.0f);
         char lbl[48];
-        if (snap.updating_count == 1) {
-            app_agent_kind upd_ag = APP_AGENT_CLAUDE;
+        int active_count = snap.updating_count + snap.installing_count;
+        bool only_installing = (snap.updating_count == 0);
+        if (active_count == 1) {
+            app_agent_kind act_ag = APP_AGENT_CLAUDE;
             for (int oi = 0; oi < APP_AGENT_COUNT; ++oi) {
-                if (snap.items[k_order[oi]].updating) {
-                    upd_ag = k_order[oi];
+                if (snap.items[k_order[oi]].updating || snap.items[k_order[oi]].installing) {
+                    act_ag = k_order[oi];
                     break;
                 }
             }
-            snprintf(lbl, sizeof lbl, "Updating %s...", mcode_agent_short_label(upd_ag));
+            snprintf(lbl, sizeof lbl, "%s %s...",
+                     only_installing ? "Installing" : "Updating",
+                     mcode_agent_short_label(act_ag));
         } else {
-            snprintf(lbl, sizeof lbl, "Updating CLIs...");
+            snprintf(lbl, sizeof lbl, "%s CLIs...",
+                     only_installing ? "Installing" : "Updating");
         }
         cui_text(ui, lbl, .font = CUI_FONT_MEDIUM, .size = text_sz,
                  .color = text_col, .nowrap = true);
