@@ -76,6 +76,117 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
         }
         cui_dialog_end(ui);
     }
+
+    /* Remote interactive sign-in modal (e.g. Antigravity `agy login --no-browser` -> Windows Credential Manager) */
+    const mcode_remote_auth_prompt *ap = app->remote ? mcode_remote_auth_prompt_get(app->remote) : NULL;
+    if (ap && ap->active) {
+        bool open = true;
+        char atitle[160];
+        snprintf(atitle, sizeof atitle, "Sign in to %s on %s",
+                 mcode_agent_label(ap->agent),
+                 ap->worker_name[0] ? ap->worker_name : "Remote Machine");
+        if (cui_dialog_begin(ui, atitle, &open, &(cui_dialog_opts){ .width = 500 })) {
+            cui_column(ui, .width = CUI_FILL, .gap = 12) {
+                if (ap->waiting_url) {
+                    cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                        cui_spinner(ui, 14.0f);
+                        cui_text(ui, "Starting headless sign-in on remote machine...",
+                                 .size = 13.0f, .color = CUI_COLOR_TEXT_SECONDARY);
+                    }
+                } else {
+                    cui_muted(ui, "1. Open the sign-in link in your browser and approve your account. The remote CLI saves credentials directly to its OS secure storage.");
+                    if (ap->url[0]) {
+                        cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                            if (cui_button(ui, "Open Sign-in Page", .variant = CUI_BUTTON_PRIMARY,
+                                           .size = CUI_SIZE_SM, .icon = CUI_ICON_EXTERNAL_LINK)) {
+                                if (!cui_app_open_url(ap->url)) {
+                                    app_chrome_notify(app->chrome, ui, "Could not open browser.", CUI_TONE_DANGER);
+                                }
+                            }
+                            if (cui_copy_button(ui, "copy-remote-auth-url", ap->url)) {
+                                app_chrome_notify(app->chrome, ui, "Sign-in URL copied.", CUI_TONE_INFO);
+                            }
+                            cui_spacer(ui);
+                        }
+                        cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
+                                   .radius = 8, .pad_x = 10, .pad_y = 8) {
+                            cui_text(ui, ap->url, .font = CUI_FONT_MONO, .size = 11.5f, .selectable = true);
+                        }
+                    }
+                    if (ap->needs_code) {
+                        int fc = cui_input(ui, "remote-auth-code", app->remote_auth_code,
+                                           sizeof app->remote_auth_code,
+                                           .label = "2. Paste authorization code",
+                                           .placeholder = "Paste code from browser...",
+                                           .width = CUI_FILL);
+                        bool can_sub = !mcode_ui_str_is_blank(app->remote_auth_code);
+                        if (((fc & CUI_SUBMITTED) && can_sub) ||
+                            cui_button(ui, "Complete Sign-in", .variant = CUI_BUTTON_PRIMARY,
+                                       .size = CUI_SIZE_SM, .disabled = !can_sub)) {
+                            if (mcode_remote_submit_login_code(app->remote, ap->worker_id,
+                                                               app->remote_auth_code)) {
+                                app->remote_auth_code[0] = '\0';
+                                app_chrome_notify(app->chrome, ui, "Completing sign-in on remote machine...", CUI_TONE_INFO);
+                            }
+                        }
+                    }
+                }
+                if (ap->done && !ap->ok && ap->message[0]) {
+                    cui_text(ui, ap->message, .size = 12.5f, .color = CUI_COLOR_DANGER);
+                }
+                cui_row(ui, .width = CUI_FILL, .justify = CUI_JUSTIFY_END) {
+                    if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                        open = false;
+                    }
+                }
+            }
+            cui_dialog_end(ui);
+        }
+        if (!open) {
+            app->remote_auth_code[0] = '\0';
+            (void)mcode_remote_cancel_login(app->remote, ap->worker_id);
+        }
+    }
+
+    /* Remote Claude token modal */
+    if (app->remote_claude_modal_open) {
+        char ctitle[160];
+        snprintf(ctitle, sizeof ctitle, "Set Claude Token on %s",
+                 app->remote_claude_worker_name[0] ? app->remote_claude_worker_name : "Remote Machine");
+        if (cui_dialog_begin(ui, ctitle, &app->remote_claude_modal_open,
+                             &(cui_dialog_opts){ .width = 480 })) {
+            cui_column(ui, .width = CUI_FILL, .gap = 12) {
+                cui_muted(ui, "Run 'claude setup-token' on this computer and paste your Claude subscription OAuth token below.");
+                int ft = cui_input(ui, "remote-claude-token", app->remote_claude_token,
+                                   sizeof app->remote_claude_token,
+                                   .label = "Claude subscription OAuth token",
+                                   .placeholder = "sk-ant-oat01-...",
+                                   .password = true,
+                                   .autofocus = app->remote_claude_focus,
+                                   .width = CUI_FILL);
+                app->remote_claude_focus = false;
+                bool can_save = !mcode_ui_str_is_blank(app->remote_claude_token);
+                cui_row(ui, .width = CUI_FILL, .gap = 8, .justify = CUI_JUSTIFY_END) {
+                    if (cui_button(ui, "Cancel", .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                        app->remote_claude_modal_open = false;
+                        app->remote_claude_token[0] = '\0';
+                    }
+                    if (cui_button(ui, "Save Token", .variant = CUI_BUTTON_PRIMARY,
+                                   .size = CUI_SIZE_SM, .disabled = !can_save) ||
+                        ((ft & CUI_SUBMITTED) && can_save)) {
+                        if (mcode_remote_set_claude_token(app->remote, app->remote_claude_worker_id,
+                                                          app->remote_claude_token)) {
+                            app->remote_claude_modal_open = false;
+                            app->remote_claude_token[0] = '\0';
+                        } else {
+                            app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+                        }
+                    }
+                }
+            }
+            cui_dialog_end(ui);
+        }
+    }
 }
 
 void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
@@ -173,32 +284,170 @@ void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
                 const mcode_remote_worker *w = mcode_remote_worker_at(app->remote, i);
                 if (!w) continue;
                 cui_push_id(ui, w->id);
-                cui_row(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
-                        .radius = 8, .pad_x = 12, .pad_y = 10, .gap = 10,
-                        .align = CUI_ALIGN_CENTER) {
-                    cui_box(ui, .width = CUI_PX(8), .height = CUI_PX(8), .radius = 4.0f,
-                            .bg = CUI_COLOR_SUCCESS) {}
-                    cui_icon(ui, CUI_ICON_MONITOR, 15.0f, CUI_COLOR_TEXT_SECONDARY);
-                    cui_column(ui, .width = CUI_FILL, .gap = 2) {
-                        cui_row(ui, .gap = 6, .align = CUI_ALIGN_CENTER) {
-                            cui_text(ui, w->name, .font = CUI_FONT_MEDIUM, .size = 13.5f);
-                            if (w->os[0]) {
-                                cui_badge(ui, w->os, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                char wid_copy[MCODE_ID_MAX];
+                char wname_copy[96];
+                snprintf(wid_copy, sizeof wid_copy, "%s", w->id);
+                snprintf(wname_copy, sizeof wname_copy, "%s", w->name);
+
+                cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
+                           .radius = 8, .pad_x = 12, .pad_y = 10, .gap = 8) {
+                    /* Worker header row */
+                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                        cui_box(ui, .width = CUI_PX(8), .height = CUI_PX(8), .radius = 4.0f,
+                                .bg = CUI_COLOR_SUCCESS) {}
+                        cui_icon(ui, CUI_ICON_MONITOR, 15.0f, CUI_COLOR_TEXT_SECONDARY);
+                        cui_text(ui, w->name, .font = CUI_FONT_MEDIUM, .size = 13.5f);
+                        if (w->os[0]) {
+                            cui_badge(ui, w->os, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                        }
+                        cui_spacer(ui);
+                        if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
+                                            .variant = CUI_BUTTON_GHOST,
+                                            .tooltip = "Check CLI versions, updates & auth status")) {
+                            (void)mcode_remote_check_cli_updates(app->remote, wid_copy);
+                        }
+                        if (cui_button(ui, "Add Project", .variant = CUI_BUTTON_SECONDARY,
+                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_PLUS)) {
+                            mcode_ui_open_remote_project_modal(app, wid_copy);
+                        }
+                    }
+
+                    cui_separator(ui);
+
+                    /* Per-provider CLI installation, update & auth status rows */
+                    static const app_agent_kind k_order[APP_AGENT_COUNT] = {
+                        APP_AGENT_CODEX, APP_AGENT_CLAUDE, APP_AGENT_AGY
+                    };
+                    for (int oi = 0; oi < APP_AGENT_COUNT; ++oi) {
+                        app_agent_kind ag = k_order[oi];
+                        bool installed = w->clis[ag];
+                        bool installing = w->cli_installing[ag];
+                        bool updating = w->cli_updating[ag];
+                        bool upd_avail = w->cli_update_available[ag];
+                        int8_t auth = w->cli_auth[ag];
+
+                        cui_push_id_int(ui, (int)ag);
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                            mcode_ui_draw_provider_icon(app, ui, ag, 14.0f, CUI_COLOR_TEXT_SECONDARY);
+                            cui_text(ui, mcode_agent_label(ag), .font = CUI_FONT_MEDIUM,
+                                     .size = 12.5f, .width = CUI_PX(108), .nowrap = true);
+                            if (installing) {
+                                cui_badge(ui, "Installing...", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                            } else if (updating) {
+                                cui_badge(ui, "Updating...", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                            } else if (installed) {
+                                char ver_lbl[48];
+                                if (w->cli_version[ag][0]) {
+                                    snprintf(ver_lbl, sizeof ver_lbl, "v%s", w->cli_version[ag]);
+                                } else {
+                                    snprintf(ver_lbl, sizeof ver_lbl, "Installed");
+                                }
+                                cui_badge(ui, ver_lbl, .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+                                if (upd_avail) {
+                                    char upd_lbl[48];
+                                    if (w->cli_latest[ag][0]) {
+                                        snprintf(upd_lbl, sizeof upd_lbl, "Update v%s", w->cli_latest[ag]);
+                                    } else {
+                                        snprintf(upd_lbl, sizeof upd_lbl, "Update available");
+                                    }
+                                    cui_badge(ui, upd_lbl, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                                }
+                                if (auth == 1) {
+                                    cui_badge(ui, "Signed in", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                                } else if (auth == 0) {
+                                    cui_badge(ui, "Not signed in", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                                }
+                            } else {
+                                cui_badge(ui, "Not installed", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                            }
+                            cui_spacer(ui);
+
+                            if (!installed || installing) {
+                                if (cui_button(ui, installing ? "Installing" : "Install",
+                                               .variant = CUI_BUTTON_SECONDARY,
+                                               .size = CUI_SIZE_SM,
+                                               .icon = CUI_ICON_DOWNLOAD,
+                                               .loading = installing,
+                                               .disabled = installing)) {
+                                    if (!mcode_remote_install_cli(app->remote, wid_copy, ag)) {
+                                        app_chrome_notify(chrome, ui, "Relay is not connected.", CUI_TONE_DANGER);
+                                    }
+                                }
+                            } else {
+                                if (updating || upd_avail) {
+                                    char utip[96] = "Update CLI on remote machine";
+                                    if (w->cli_latest[ag][0]) {
+                                        snprintf(utip, sizeof utip, "Update %s to v%s on %s",
+                                                 mcode_agent_label(ag), w->cli_latest[ag], wname_copy);
+                                    }
+                                    if (cui_button(ui, updating ? "Updating" : "Update",
+                                                   .variant = CUI_BUTTON_PRIMARY,
+                                                   .size = CUI_SIZE_SM,
+                                                   .icon = CUI_ICON_ARROW_UP,
+                                                   .loading = updating,
+                                                   .disabled = updating,
+                                                   .tooltip = utip)) {
+                                        if (!mcode_remote_update_cli(app->remote, wid_copy, ag)) {
+                                            app_chrome_notify(chrome, ui, "Relay is not connected.", CUI_TONE_DANGER);
+                                        }
+                                    }
+                                }
+                                if (ag == APP_AGENT_CODEX) {
+                                    if (cui_button(ui, "Sync auth.json",
+                                                   .variant = CUI_BUTTON_SECONDARY,
+                                                   .size = CUI_SIZE_SM,
+                                                   .icon = CUI_ICON_UPLOAD,
+                                                   .tooltip = "Copy this computer's ~/.codex/auth.json to the remote machine")) {
+                                        char serr[192] = "";
+                                        if (!mcode_remote_sync_codex_auth(app->remote, wid_copy, NULL,
+                                                                          serr, sizeof serr)) {
+                                            app_chrome_notify(chrome, ui,
+                                                              serr[0] ? serr : "Could not sync Codex auth.json.",
+                                                              CUI_TONE_DANGER);
+                                        }
+                                    }
+                                } else if (ag == APP_AGENT_AGY) {
+                                    if (cui_button(ui, "Sync Auth",
+                                                   .variant = CUI_BUTTON_SECONDARY,
+                                                   .size = CUI_SIZE_SM,
+                                                   .icon = CUI_ICON_UPLOAD,
+                                                   .tooltip = "Copy this computer's Antigravity keyring credential to the remote machine's OS secure storage")) {
+                                        char aerr[192] = "";
+                                        if (!mcode_remote_sync_agy_auth(app->remote, wid_copy, NULL,
+                                                                        aerr, sizeof aerr)) {
+                                            app_chrome_notify(chrome, ui,
+                                                              aerr[0] ? aerr : "Could not sync Antigravity auth.",
+                                                              CUI_TONE_DANGER);
+                                        }
+                                    }
+                                    if (cui_button(ui, "Sign in",
+                                                   .variant = CUI_BUTTON_GHOST,
+                                                   .size = CUI_SIZE_SM,
+                                                   .icon = CUI_ICON_LOG_IN,
+                                                   .tooltip = "Sign in to Antigravity via browser on the remote machine")) {
+                                        app->remote_auth_code[0] = '\0';
+                                        if (!mcode_remote_start_login(app->remote, wid_copy, APP_AGENT_AGY)) {
+                                            app_chrome_notify(chrome, ui, "Relay is not connected.", CUI_TONE_DANGER);
+                                        }
+                                    }
+                                } else if (ag == APP_AGENT_CLAUDE) {
+                                    if (cui_button(ui, auth == 1 ? "Update Token" : "Set Token",
+                                                   .variant = CUI_BUTTON_SECONDARY,
+                                                   .size = CUI_SIZE_SM,
+                                                   .icon = CUI_ICON_LOCK,
+                                                   .tooltip = "Save a Claude subscription token ('claude setup-token') on the remote machine")) {
+                                        snprintf(app->remote_claude_worker_id, sizeof app->remote_claude_worker_id,
+                                                 "%s", wid_copy);
+                                        snprintf(app->remote_claude_worker_name, sizeof app->remote_claude_worker_name,
+                                                 "%s", wname_copy);
+                                        app->remote_claude_token[0] = '\0';
+                                        app->remote_claude_focus = true;
+                                        app->remote_claude_modal_open = true;
+                                    }
+                                }
                             }
                         }
-                        char clis_buf[128] = "";
-                        size_t pos = 0;
-                        for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
-                            if (!w->clis[ci]) continue;
-                            pos += (size_t)snprintf(clis_buf + pos, sizeof clis_buf - pos, "%s%s",
-                                                    pos ? ", " : "CLIs: ",
-                                                    mcode_agent_short_label((app_agent_kind)ci));
-                        }
-                        cui_muted(ui, clis_buf[0] ? clis_buf : "Connected");
-                    }
-                    if (cui_button(ui, "Add Project", .variant = CUI_BUTTON_SECONDARY,
-                                   .size = CUI_SIZE_SM, .icon = CUI_ICON_PLUS)) {
-                        mcode_ui_open_remote_project_modal(app, w->id);
+                        cui_pop_id(ui);
                     }
                 }
                 cui_pop_id(ui);

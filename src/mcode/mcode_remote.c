@@ -57,6 +57,10 @@ struct mcode_remote_client {
     int worker_count;
     uint64_t req_seq;
     char pending_select_req[32];
+    mcode_remote_auth_prompt auth_prompt;
+    bool has_notice;
+    char notice_msg[256];
+    cui_tone notice_tone;
 };
 
 static void inbox_push(mcode_remote_client *rc, char *json, size_t len) {
@@ -513,6 +517,7 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                         if (rc->worker_count >= MCODE_MAX_REMOTE_WORKERS) continue;
                         w = &rc->workers[rc->worker_count++];
                         memset(w, 0, sizeof *w);
+                        for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) w->cli_auth[ci] = -1;
                         is_new = true;
                     }
                     snprintf(w->id, sizeof w->id, "%s", wid);
@@ -560,6 +565,50 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                         for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
                             yyjson_val *cv = yyjson_arr_get(clis, (size_t)ci);
                             w->clis[ci] = yyjson_is_bool(cv) ? yyjson_get_bool(cv) : false;
+                        }
+                    }
+                    yyjson_val *cli_inst = yyjson_obj_get(wo, "cli_installing");
+                    if (yyjson_is_arr(cli_inst)) {
+                        for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
+                            yyjson_val *iv = yyjson_arr_get(cli_inst, (size_t)ci);
+                            w->cli_installing[ci] = yyjson_is_bool(iv) ? yyjson_get_bool(iv) : false;
+                        }
+                    }
+                    yyjson_val *cli_upd = yyjson_obj_get(wo, "cli_updating");
+                    if (yyjson_is_arr(cli_upd)) {
+                        for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
+                            yyjson_val *uv = yyjson_arr_get(cli_upd, (size_t)ci);
+                            w->cli_updating[ci] = yyjson_is_bool(uv) ? yyjson_get_bool(uv) : false;
+                        }
+                    }
+                    yyjson_val *cli_ua = yyjson_obj_get(wo, "cli_update_available");
+                    if (yyjson_is_arr(cli_ua)) {
+                        for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
+                            yyjson_val *uav = yyjson_arr_get(cli_ua, (size_t)ci);
+                            w->cli_update_available[ci] = yyjson_is_bool(uav) ? yyjson_get_bool(uav) : false;
+                        }
+                    }
+                    yyjson_val *cli_ver = yyjson_obj_get(wo, "cli_version");
+                    if (yyjson_is_arr(cli_ver)) {
+                        for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
+                            yyjson_val *vv = yyjson_arr_get(cli_ver, (size_t)ci);
+                            snprintf(w->cli_version[ci], sizeof w->cli_version[ci], "%s",
+                                     yyjson_is_str(vv) ? yyjson_get_str(vv) : "");
+                        }
+                    }
+                    yyjson_val *cli_lat = yyjson_obj_get(wo, "cli_latest");
+                    if (yyjson_is_arr(cli_lat)) {
+                        for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
+                            yyjson_val *lv = yyjson_arr_get(cli_lat, (size_t)ci);
+                            snprintf(w->cli_latest[ci], sizeof w->cli_latest[ci], "%s",
+                                     yyjson_is_str(lv) ? yyjson_get_str(lv) : "");
+                        }
+                    }
+                    yyjson_val *cli_auth = yyjson_obj_get(wo, "cli_auth");
+                    if (yyjson_is_arr(cli_auth)) {
+                        for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
+                            yyjson_val *av = yyjson_arr_get(cli_auth, (size_t)ci);
+                            w->cli_auth[ci] = yyjson_is_int(av) ? (int8_t)yyjson_get_int(av) : -1;
                         }
                     }
                 }
@@ -630,6 +679,52 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 }
                 changed = true;
             }
+        } else if (strcmp(type, "notice") == 0) {
+            const char *msg = jstr_or(root, "message", "");
+            const char *tone = jstr_or(root, "tone", "info");
+            if (msg[0]) {
+                rc->has_notice = true;
+                snprintf(rc->notice_msg, sizeof rc->notice_msg, "%s", msg);
+                if (strcmp(tone, "success") == 0) rc->notice_tone = CUI_TONE_SUCCESS;
+                else if (strcmp(tone, "danger") == 0) rc->notice_tone = CUI_TONE_DANGER;
+                else if (strcmp(tone, "warning") == 0) rc->notice_tone = CUI_TONE_WARNING;
+                else rc->notice_tone = CUI_TONE_INFO;
+                changed = true;
+            }
+        } else if (strcmp(type, "auth.login_prompt") == 0 && from[0]) {
+            const mcode_remote_worker *w = mcode_remote_find_worker(rc, from);
+            yyjson_val *av = yyjson_obj_get(root, "agent");
+            int ag = yyjson_is_int(av) ? yyjson_get_int(av) : (int)APP_AGENT_AGY;
+            if (ag >= 0 && ag < APP_AGENT_COUNT) {
+                rc->auth_prompt.active = true;
+                snprintf(rc->auth_prompt.worker_id, sizeof rc->auth_prompt.worker_id, "%s", from);
+                snprintf(rc->auth_prompt.worker_name, sizeof rc->auth_prompt.worker_name, "%s",
+                         w ? w->name : from);
+                rc->auth_prompt.agent = (app_agent_kind)ag;
+                snprintf(rc->auth_prompt.url, sizeof rc->auth_prompt.url, "%s", jstr_or(root, "url", ""));
+                yyjson_val *nc = yyjson_obj_get(root, "needs_code");
+                rc->auth_prompt.needs_code = yyjson_is_bool(nc) ? yyjson_get_bool(nc) : true;
+                rc->auth_prompt.waiting_url = false;
+                rc->auth_prompt.done = false;
+                rc->auth_prompt.ok = false;
+                rc->auth_prompt.message[0] = '\0';
+                changed = true;
+            }
+        } else if (strcmp(type, "auth.login_done") == 0 && from[0]) {
+            bool ok = yyjson_is_bool(yyjson_obj_get(root, "ok")) &&
+                      yyjson_get_bool(yyjson_obj_get(root, "ok"));
+            const char *msg = jstr_or(root, "message", ok ? "Signed in." : "Sign-in failed.");
+            if (rc->auth_prompt.active && strcmp(rc->auth_prompt.worker_id, from) == 0) {
+                rc->auth_prompt.done = true;
+                rc->auth_prompt.ok = ok;
+                rc->auth_prompt.waiting_url = false;
+                snprintf(rc->auth_prompt.message, sizeof rc->auth_prompt.message, "%s", msg);
+                if (ok) rc->auth_prompt.active = false;
+            }
+            rc->has_notice = true;
+            snprintf(rc->notice_msg, sizeof rc->notice_msg, "%s", msg);
+            rc->notice_tone = ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER;
+            changed = true;
         } else if (strcmp(type, "error") == 0) {
             const char *msg = jstr_or(root, "message", "Remote request failed.");
             if (err_out && err_cap) snprintf(err_out, err_cap, "%s", msg);
@@ -799,4 +894,206 @@ bool mcode_remote_question(mcode_remote_client *rc, const mcode_thread *thread, 
     bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
     return ok;
+}
+
+bool mcode_remote_install_cli(mcode_remote_client *rc, const char *worker_id, app_agent_kind agent) {
+    if (!rc || !worker_id || !worker_id[0] || agent < 0 || agent >= APP_AGENT_COUNT) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "cli.install");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_int(doc, root, "agent", (int)agent);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    if (ok) {
+        mcode_remote_worker *w = find_worker_mut(rc, worker_id);
+        if (w) w->cli_installing[agent] = true;
+    }
+    return ok;
+}
+
+bool mcode_remote_update_cli(mcode_remote_client *rc, const char *worker_id, app_agent_kind agent) {
+    if (!rc || !worker_id || !worker_id[0] || agent < 0 || agent >= APP_AGENT_COUNT) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "cli.update");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_int(doc, root, "agent", (int)agent);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    if (ok) {
+        mcode_remote_worker *w = find_worker_mut(rc, worker_id);
+        if (w) w->cli_updating[agent] = true;
+    }
+    return ok;
+}
+
+bool mcode_remote_check_cli_updates(mcode_remote_client *rc, const char *worker_id) {
+    if (!rc || !worker_id || !worker_id[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "cli.check_updates");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_sync_codex_auth(mcode_remote_client *rc, const char *worker_id,
+                                  const char *home_override, char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = '\0';
+    if (!rc || !worker_id || !worker_id[0]) return false;
+    const char *home = (home_override && home_override[0]) ? home_override : mcode_home_dir();
+    if (!home || !home[0]) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "Could not locate local home directory.");
+        return false;
+    }
+    char path[MCODE_PATH_MAX];
+    snprintf(path, sizeof path, "%s/.codex/auth.json", home);
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (err_out && err_cap) {
+            snprintf(err_out, err_cap, "Local ~/.codex/auth.json not found. Sign in to Codex on this computer first.");
+        }
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 256 * 1024) {
+        fclose(f);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "Local ~/.codex/auth.json is empty or too large.");
+        return false;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return false; }
+    size_t got = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    buf[got] = '\0';
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "auth.sync_codex");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_strncpy(doc, root, "content", buf, got);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    memset(buf, 0, got);
+    free(buf);
+    if (!ok && err_out && err_cap) {
+        snprintf(err_out, err_cap, "Remote relay is not connected.");
+    }
+    return ok;
+}
+
+bool mcode_remote_sync_agy_auth(mcode_remote_client *rc, const char *worker_id,
+                                const char *encoded_override, char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = '\0';
+    if (!rc || !worker_id || !worker_id[0]) return false;
+
+    char encoded[4096] = "";
+    if (encoded_override && encoded_override[0]) {
+        snprintf(encoded, sizeof encoded, "%s", encoded_override);
+    } else if (!mcode_agy_keyring_read(encoded, sizeof encoded, err_out, err_cap)) {
+        return false;
+    }
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "auth.sync_agy");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "credential", encoded);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    memset(encoded, 0, sizeof encoded);
+    if (!ok && err_out && err_cap) {
+        snprintf(err_out, err_cap, "Remote relay is not connected.");
+    }
+    return ok;
+}
+
+bool mcode_remote_set_claude_token(mcode_remote_client *rc, const char *worker_id, const char *token) {
+    if (!rc || !worker_id || !worker_id[0] || !token || !token[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "auth.set_claude_token");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "token", token);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_start_login(mcode_remote_client *rc, const char *worker_id, app_agent_kind agent) {
+    if (!rc || !worker_id || !worker_id[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "auth.login_start");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_int(doc, root, "agent", (int)agent);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    if (ok) {
+        const mcode_remote_worker *w = mcode_remote_find_worker(rc, worker_id);
+        memset(&rc->auth_prompt, 0, sizeof rc->auth_prompt);
+        rc->auth_prompt.active = true;
+        rc->auth_prompt.waiting_url = true;
+        rc->auth_prompt.needs_code = (agent == APP_AGENT_AGY);
+        rc->auth_prompt.agent = agent;
+        snprintf(rc->auth_prompt.worker_id, sizeof rc->auth_prompt.worker_id, "%s", worker_id);
+        snprintf(rc->auth_prompt.worker_name, sizeof rc->auth_prompt.worker_name, "%s",
+                 w ? w->name : worker_id);
+    }
+    return ok;
+}
+
+bool mcode_remote_submit_login_code(mcode_remote_client *rc, const char *worker_id, const char *code) {
+    if (!rc || !worker_id || !worker_id[0] || !code || !code[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "auth.login_code");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "code", code);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_cancel_login(mcode_remote_client *rc, const char *worker_id) {
+    if (!rc || !worker_id || !worker_id[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "auth.login_cancel");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    memset(&rc->auth_prompt, 0, sizeof rc->auth_prompt);
+    return ok;
+}
+
+const mcode_remote_auth_prompt *mcode_remote_auth_prompt_get(const mcode_remote_client *rc) {
+    return rc ? &rc->auth_prompt : NULL;
+}
+
+void mcode_remote_auth_prompt_clear(mcode_remote_client *rc) {
+    if (rc) memset(&rc->auth_prompt, 0, sizeof rc->auth_prompt);
+}
+
+bool mcode_remote_take_notice(mcode_remote_client *rc, char *msg_out, size_t msg_cap,
+                              cui_tone *tone_out) {
+    if (!rc || !rc->has_notice) return false;
+    if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "%s", rc->notice_msg);
+    if (tone_out) *tone_out = rc->notice_tone;
+    rc->has_notice = false;
+    rc->notice_msg[0] = '\0';
+    return true;
 }

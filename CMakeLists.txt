@@ -188,6 +188,9 @@ add_library(app_mcode STATIC
     src/mcode/mcode_ui_remote.c)
 target_include_directories(app_mcode PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/mcode")
 target_link_libraries(app_mcode PUBLIC app_chrome app_remote cui::vterm PRIVATE app_common yyjson sqlite3 Threads::Threads)
+if(WIN32)
+    target_link_libraries(app_mcode PRIVATE advapi32)
+endif()
 
 add_executable(mcode MACOSX_BUNDLE main.c)
 target_link_libraries(mcode PRIVATE app_mcode app_chrome app_common)

@@ -23,10 +23,29 @@ typedef struct {
     char os[32];
     char hostname[96];
     bool clis[APP_AGENT_COUNT];
+    bool cli_installing[APP_AGENT_COUNT];
+    bool cli_updating[APP_AGENT_COUNT];
+    bool cli_update_available[APP_AGENT_COUNT];
+    char cli_version[APP_AGENT_COUNT][32];
+    char cli_latest[APP_AGENT_COUNT][32];
+    int8_t cli_auth[APP_AGENT_COUNT]; /* -1 unknown, 0 signed out, 1 signed in */
     char default_project_dir[MCODE_PATH_MAX];
     bool online;
     bool state_synced;
 } mcode_remote_worker;
+
+typedef struct {
+    bool active;
+    char worker_id[MCODE_ID_MAX];
+    char worker_name[96];
+    app_agent_kind agent;
+    char url[1024];
+    bool needs_code;
+    bool waiting_url;
+    bool done;
+    bool ok;
+    char message[192];
+} mcode_remote_auth_prompt;
 
 typedef struct mcode_remote_client mcode_remote_client;
 
@@ -77,5 +96,23 @@ bool mcode_remote_stop_turn(mcode_remote_client *rc, const mcode_thread *thread)
 bool mcode_remote_approve(mcode_remote_client *rc, const mcode_thread *thread,
                           mcode_approval_decision decision);
 bool mcode_remote_question(mcode_remote_client *rc, const mcode_thread *thread, bool submit);
+
+/* Remote CLI installation, updates & authentication */
+bool mcode_remote_install_cli(mcode_remote_client *rc, const char *worker_id, app_agent_kind agent);
+bool mcode_remote_update_cli(mcode_remote_client *rc, const char *worker_id, app_agent_kind agent);
+bool mcode_remote_check_cli_updates(mcode_remote_client *rc, const char *worker_id);
+bool mcode_remote_sync_codex_auth(mcode_remote_client *rc, const char *worker_id,
+                                  const char *home_override, char *err_out, size_t err_cap);
+bool mcode_remote_sync_agy_auth(mcode_remote_client *rc, const char *worker_id,
+                                const char *encoded_override, char *err_out, size_t err_cap);
+bool mcode_remote_set_claude_token(mcode_remote_client *rc, const char *worker_id, const char *token);
+bool mcode_remote_start_login(mcode_remote_client *rc, const char *worker_id, app_agent_kind agent);
+bool mcode_remote_submit_login_code(mcode_remote_client *rc, const char *worker_id, const char *code);
+bool mcode_remote_cancel_login(mcode_remote_client *rc, const char *worker_id);
+
+const mcode_remote_auth_prompt *mcode_remote_auth_prompt_get(const mcode_remote_client *rc);
+void mcode_remote_auth_prompt_clear(mcode_remote_client *rc);
+bool mcode_remote_take_notice(mcode_remote_client *rc, char *msg_out, size_t msg_cap,
+                              cui_tone *tone_out);
 
 #endif /* MCODE_REMOTE_H */

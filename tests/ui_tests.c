@@ -9193,6 +9193,7 @@ int main(int argc, char **argv) {
             snprintf(sopts.worker_name, sizeof sopts.worker_name, "win-pc");
             snprintf(sopts.worker_id, sizeof sopts.worker_id, "win-pc");
             snprintf(sopts.db_path, sizeof sopts.db_path, "%s", wk_db);
+            sopts.skip_update_check = true;
             sopts.verbose = false;
 
             mcode_serve *srv = mcode_serve_start(&sopts, rerr, sizeof rerr);
@@ -9205,8 +9206,10 @@ int main(int argc, char **argv) {
                      sizeof h.chrome.settings.mcode.remote_relay_key, "%s", rkey);
             mcode_remote_configure(h.mcode.remote, true, sopts.relay_addr, rkey);
 
-            for (int i = 0; i < 120 && mcode_remote_worker_count(h.mcode.remote) == 0; ++i) {
+            for (int i = 0; i < 120; ++i) {
                 step_frames(&h, 1);
+                const mcode_remote_worker *ww = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                if (ww && ww->state_synced) break;
 #ifdef _WIN32
                 Sleep(20);
 #else
@@ -9215,14 +9218,26 @@ int main(int argc, char **argv) {
             }
             CHECK(mcode_remote_worker_count(h.mcode.remote) == 1);
 
+            /* Seed a simulated remote CLI update-available state so dark/light screenshots verify the Update badge & button */
+            {
+                mcode_remote_worker *wmut = (mcode_remote_worker *)mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                if (wmut) {
+                    snprintf(wmut->cli_version[APP_AGENT_CODEX], sizeof wmut->cli_version[APP_AGENT_CODEX], "0.112.0");
+                    snprintf(wmut->cli_latest[APP_AGENT_CODEX], sizeof wmut->cli_latest[APP_AGENT_CODEX], "0.114.0");
+                    wmut->cli_update_available[APP_AGENT_CODEX] = true;
+                }
+            }
+
             /* 1. Settings -> Remote screenshots (Dark & Light) */
             h.chrome.settings_section = SETTINGS_SECTION_REMOTE;
             h.chrome.settings_open = true;
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            cui_scroll_to(h.ui, "settings-page", 0.0f);
             step_frames(&h, 4);
             save_screenshot(&h, "108_remote_settings_dark.png");
 
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            cui_scroll_to(h.ui, "settings-page", 0.0f);
             step_frames(&h, 4);
             save_screenshot(&h, "109_remote_settings_light.png");
 

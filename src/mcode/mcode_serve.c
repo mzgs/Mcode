@@ -6,17 +6,24 @@
 #include "app_chrome.h"
 #include "app_log.h"
 #include "mcode_agent.h"
+#include "mcode_cli_updates.h"
+#include "mcode_files.h"
 #include "mcode_git.h"
 #include "mcode_net.h"
+#include "mcode_proc.h"
 #include "mcode_remote_proto.h"
 #include "mcode_store.h"
 #include "mcode_thread.h"
 #include "settings.h"
 #include <yyjson.h>
+#include <ctype.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -50,6 +57,26 @@ struct mcode_serve {
     app_settings settings;
     mcode_store store;
     mcode_cli_status cli_status;
+    mcode_cli_updates cli_updates;
+    int8_t cli_auth[APP_AGENT_COUNT]; /* -1 unknown, 0 signed out, 1 signed in */
+    bool auth_check_running;
+    bool auth_check_done;
+    int8_t auth_check_results[APP_AGENT_COUNT];
+    mcode_thread_handle auth_check_thread;
+    bool auth_check_thread_joinable;
+    double last_auth_check_mono;
+    double last_cli_update_check_mono;
+
+    /* Active interactive remote CLI login (e.g. `agy login --no-browser`) */
+    mcode_proc *login_proc;
+    app_agent_kind login_agent;
+    char login_requester[64];
+    char login_url[1024];
+    bool login_url_sent;
+    bool login_exited;
+    int login_exit_code;
+    mcode_str login_buf;
+
     mcode_model_catalog models;
     mcode_command_catalog commands;
     mcode_usage_tracker usage;
@@ -129,6 +156,261 @@ static void serve_send_error(mcode_serve *s, const char *to, const char *req_id,
     yyjson_mut_doc_free(doc);
 }
 
+static void serve_send_notice(mcode_serve *s, const char *to, const char *tone,
+                              const char *message) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "notice");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", (to && to[0]) ? to : "*");
+    yyjson_mut_obj_add_strcpy(doc, root, "tone", (tone && tone[0]) ? tone : "info");
+    yyjson_mut_obj_add_strcpy(doc, root, "message", message ? message : "");
+    (void)serve_send_doc(s, doc);
+    yyjson_mut_doc_free(doc);
+}
+
+static const char *serve_home_dir(const mcode_serve *s) {
+    if (s && s->opts.home_override[0]) return s->opts.home_override;
+    return mcode_home_dir();
+}
+
+static bool env_vars_has_key(const char *env_vars, const char *key) {
+    if (!env_vars || !key || !key[0]) return false;
+    size_t klen = strlen(key);
+    const char *p = env_vars;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (!*p) break;
+        const char *eol = p;
+        while (*eol && *eol != '\n' && *eol != '\r') ++eol;
+        if ((size_t)(eol - p) > klen + 1 && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *val = p + klen + 1;
+            while (val < eol && (*val == ' ' || *val == '\t')) ++val;
+            if (val < eol) return true;
+        }
+        p = *eol ? eol + 1 : eol;
+    }
+    return false;
+}
+
+static void env_vars_upsert(char *buf, size_t cap, const char *key, const char *val) {
+    if (!buf || cap == 0 || !key || !key[0] || !val) return;
+    size_t klen = strlen(key);
+    char out[2048];
+    size_t pos = 0;
+    bool replaced = false;
+    const char *p = buf;
+    while (*p) {
+        const char *eol = p;
+        while (*eol && *eol != '\n') ++eol;
+        size_t llen = (size_t)(eol - p);
+        while (llen > 0 && p[llen - 1] == '\r') --llen;
+        const char *trim = p;
+        while (trim < p + llen && (*trim == ' ' || *trim == '\t')) ++trim;
+        size_t tlen = (size_t)((p + llen) - trim);
+        if (tlen > klen && strncmp(trim, key, klen) == 0 && trim[klen] == '=') {
+            if (!replaced) {
+                pos += (size_t)snprintf(out + pos, sizeof out - pos, "%s%s=%s",
+                                        pos ? "\n" : "", key, val);
+                replaced = true;
+            }
+        } else if (llen > 0) {
+            pos += (size_t)snprintf(out + pos, sizeof out - pos, "%s%.*s",
+                                    pos ? "\n" : "", (int)llen, p);
+        }
+        p = (*eol == '\n') ? (eol + 1) : eol;
+    }
+    if (!replaced) {
+        pos += (size_t)snprintf(out + pos, sizeof out - pos, "%s%s=%s",
+                                pos ? "\n" : "", key, val);
+    }
+    snprintf(buf, cap, "%s", out);
+}
+
+static bool file_nonempty_json(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    if (n < 2) return false;
+    buf[n] = '\0';
+    for (size_t i = 0; i < n; ++i) {
+        if (!isspace((unsigned char)buf[i])) return buf[i] == '{';
+    }
+    return false;
+}
+
+static int8_t probe_codex_auth(const mcode_serve *s) {
+    if (env_vars_has_key(s->settings.mcode.env_vars, "OPENAI_API_KEY") ||
+        (getenv("OPENAI_API_KEY") && getenv("OPENAI_API_KEY")[0])) {
+        return 1;
+    }
+    const char *home = serve_home_dir(s);
+    if (home && home[0]) {
+        char p[MCODE_PATH_MAX];
+        snprintf(p, sizeof p, "%s/.codex/auth.json", home);
+        if (file_nonempty_json(p)) return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    mcode_serve *srv;
+    bool has_claude;
+    bool has_agy;
+    char claude_bin[APP_CLI_PATH_MAX];
+    char agy_bin[APP_CLI_PATH_MAX];
+    char env_vars[2048];
+    char home[MCODE_PATH_MAX];
+} auth_check_arg;
+
+static void *auth_check_thread_fn(void *arg) {
+    auth_check_arg *a = (auth_check_arg *)arg;
+    mcode_serve *s = a->srv;
+    int8_t res[APP_AGENT_COUNT] = { 0, 0, 0 };
+
+    /* Codex: file / env check */
+    res[APP_AGENT_CODEX] = probe_codex_auth(s);
+
+    /* Claude: env / credentials file / `claude auth status` */
+    if (env_vars_has_key(a->env_vars, "ANTHROPIC_API_KEY") ||
+        env_vars_has_key(a->env_vars, "CLAUDE_CODE_OAUTH_TOKEN") ||
+        (getenv("ANTHROPIC_API_KEY") && getenv("ANTHROPIC_API_KEY")[0]) ||
+        (getenv("CLAUDE_CODE_OAUTH_TOKEN") && getenv("CLAUDE_CODE_OAUTH_TOKEN")[0])) {
+        res[APP_AGENT_CLAUDE] = 1;
+    } else if (a->home[0]) {
+        char cp[MCODE_PATH_MAX];
+        snprintf(cp, sizeof cp, "%s/.claude/.credentials.json", a->home);
+        if (file_nonempty_json(cp)) res[APP_AGENT_CLAUDE] = 1;
+    }
+    if (res[APP_AGENT_CLAUDE] == 0 && a->has_claude && a->claude_bin[0]) {
+        const char *argv[] = { a->claude_bin, "auth", "status", NULL };
+        int ec = -1;
+        char *out = NULL;
+        size_t olen = 0;
+        if (mcode_proc_run_capture(argv, NULL, true, &ec, &out, &olen) && out) {
+            mcode_provider_quota q;
+            memset(&q, 0, sizeof q);
+            if (mcode_agent_parse_claude_auth_json(out, olen, &q) && q.logged_in) {
+                res[APP_AGENT_CLAUDE] = 1;
+            }
+            free(out);
+        }
+    }
+
+    /* Antigravity: GEMINI_API_KEY or `agy login --status` */
+    if (env_vars_has_key(a->env_vars, "GEMINI_API_KEY") ||
+        (getenv("GEMINI_API_KEY") && getenv("GEMINI_API_KEY")[0])) {
+        res[APP_AGENT_AGY] = 1;
+    } else if (a->has_agy && a->agy_bin[0]) {
+        const char *argv[] = { a->agy_bin, "login", "--status", NULL };
+        int ec = -1;
+        char *out = NULL;
+        size_t olen = 0;
+        if (mcode_proc_run_capture(argv, NULL, true, &ec, &out, &olen)) {
+            free(out);
+            if (ec == 0) res[APP_AGENT_AGY] = 1;
+        }
+    }
+
+    mcode_mutex_lock(&s->mu);
+    memcpy(s->auth_check_results, res, sizeof res);
+    s->auth_check_done = true;
+    mcode_mutex_unlock(&s->mu);
+    free(a);
+    return NULL;
+}
+
+static void serve_start_auth_check(mcode_serve *s, bool force) {
+    if (!s) return;
+    double now = mcode_now_mono();
+    if (!force && (now - s->last_auth_check_mono) < 15.0) return;
+    mcode_mutex_lock(&s->mu);
+    bool running = s->auth_check_running;
+    mcode_mutex_unlock(&s->mu);
+    if (running) return;
+    if (s->auth_check_thread_joinable) {
+        mcode_thread_join(s->auth_check_thread);
+        s->auth_check_thread_joinable = false;
+    }
+    auth_check_arg *a = (auth_check_arg *)calloc(1, sizeof *a);
+    if (!a) return;
+    a->srv = s;
+    a->has_claude = s->cli_status.available[APP_AGENT_CLAUDE];
+    a->has_agy = s->cli_status.available[APP_AGENT_AGY];
+    snprintf(a->claude_bin, sizeof a->claude_bin, "%s", s->cli_status.resolved_path[APP_AGENT_CLAUDE]);
+    snprintf(a->agy_bin, sizeof a->agy_bin, "%s", s->cli_status.resolved_path[APP_AGENT_AGY]);
+    snprintf(a->env_vars, sizeof a->env_vars, "%s", s->settings.mcode.env_vars);
+    const char *h = serve_home_dir(s);
+    if (h) snprintf(a->home, sizeof a->home, "%s", h);
+
+    s->last_auth_check_mono = now;
+    mcode_mutex_lock(&s->mu);
+    s->auth_check_running = true;
+    s->auth_check_done = false;
+    mcode_mutex_unlock(&s->mu);
+    if (mcode_thread_create(&s->auth_check_thread, auth_check_thread_fn, a)) {
+        s->auth_check_thread_joinable = true;
+    } else {
+        mcode_mutex_lock(&s->mu);
+        s->auth_check_running = false;
+        mcode_mutex_unlock(&s->mu);
+        free(a);
+    }
+}
+
+static void extract_first_https_url(const char *text, char *out, size_t cap) {
+    if (!text || !out || cap < 16) return;
+    const char *p = strstr(text, "https://");
+    if (!p) return;
+    size_t i = 0;
+    while (p[i] && i + 1 < cap) {
+        unsigned char c = (unsigned char)p[i];
+        if (isspace(c) || c == '"' || c == '\'' || c == '>' || c == ')' || c == ']' || c == 0x1b) {
+            break;
+        }
+        out[i++] = (char)c;
+    }
+    out[i] = '\0';
+}
+
+static void login_proc_on_bytes(const char *data, size_t len, bool is_stderr, void *user) {
+    (void)is_stderr;
+    mcode_serve *s = (mcode_serve *)user;
+    if (!s || !data || len == 0) return;
+    mcode_mutex_lock(&s->mu);
+    if (s->login_buf.len < 16384) {
+        mcode_str_append(&s->login_buf, data, len);
+    }
+    if (!s->login_url[0]) {
+        extract_first_https_url(mcode_str_cstr(&s->login_buf), s->login_url, sizeof s->login_url);
+    }
+    mcode_mutex_unlock(&s->mu);
+}
+
+static void login_proc_on_exit(int exit_code, bool killed, void *user) {
+    mcode_serve *s = (mcode_serve *)user;
+    if (!s) return;
+    mcode_mutex_lock(&s->mu);
+    s->login_exit_code = killed ? -1 : exit_code;
+    s->login_exited = true;
+    mcode_mutex_unlock(&s->mu);
+}
+
+static void serve_stop_login_proc(mcode_serve *s) {
+    if (!s || !s->login_proc) return;
+    mcode_proc_kill(s->login_proc);
+    mcode_proc_destroy(s->login_proc);
+    s->login_proc = NULL;
+    mcode_mutex_lock(&s->mu);
+    s->login_url[0] = '\0';
+    s->login_url_sent = false;
+    s->login_exited = false;
+    mcode_str_clear(&s->login_buf);
+    mcode_mutex_unlock(&s->mu);
+}
+
 static void serve_send_state(mcode_serve *s, const char *to, const char *req_id) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
@@ -137,16 +419,37 @@ static void serve_send_state(mcode_serve *s, const char *to, const char *req_id)
     yyjson_mut_obj_add_strcpy(doc, root, "to", (to && to[0]) ? to : "*");
     if (req_id && req_id[0]) yyjson_mut_obj_add_strcpy(doc, root, "req_id", req_id);
 
+    mcode_cli_updates_snapshot upd;
+    mcode_cli_updates_snapshot_get(&s->cli_updates, &upd);
+
     yyjson_mut_val *wk = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_strcpy(doc, wk, "id", s->worker_id);
     yyjson_mut_obj_add_strcpy(doc, wk, "name", s->worker_name);
     yyjson_mut_obj_add_str(doc, wk, "os", mcode_remote_os_tag());
     yyjson_mut_obj_add_strcpy(doc, wk, "hostname", s->hostname);
     yyjson_mut_val *clis = yyjson_mut_arr(doc);
+    yyjson_mut_val *cli_inst = yyjson_mut_arr(doc);
+    yyjson_mut_val *cli_upd = yyjson_mut_arr(doc);
+    yyjson_mut_val *cli_upd_avail = yyjson_mut_arr(doc);
+    yyjson_mut_val *cli_ver = yyjson_mut_arr(doc);
+    yyjson_mut_val *cli_lat = yyjson_mut_arr(doc);
+    yyjson_mut_val *cli_auth = yyjson_mut_arr(doc);
     for (int i = 0; i < APP_AGENT_COUNT; ++i) {
         yyjson_mut_arr_add_bool(doc, clis, s->cli_status.available[i]);
+        yyjson_mut_arr_add_bool(doc, cli_inst, upd.items[i].installing);
+        yyjson_mut_arr_add_bool(doc, cli_upd, upd.items[i].updating);
+        yyjson_mut_arr_add_bool(doc, cli_upd_avail, upd.items[i].update_available);
+        yyjson_mut_arr_add_strcpy(doc, cli_ver, upd.items[i].installed_version);
+        yyjson_mut_arr_add_strcpy(doc, cli_lat, upd.items[i].latest_version);
+        yyjson_mut_arr_add_int(doc, cli_auth, (int)s->cli_auth[i]);
     }
     yyjson_mut_obj_add_val(doc, wk, "clis", clis);
+    yyjson_mut_obj_add_val(doc, wk, "cli_installing", cli_inst);
+    yyjson_mut_obj_add_val(doc, wk, "cli_updating", cli_upd);
+    yyjson_mut_obj_add_val(doc, wk, "cli_update_available", cli_upd_avail);
+    yyjson_mut_obj_add_val(doc, wk, "cli_version", cli_ver);
+    yyjson_mut_obj_add_val(doc, wk, "cli_latest", cli_lat);
+    yyjson_mut_obj_add_val(doc, wk, "cli_auth", cli_auth);
     char def_dir[MCODE_PATH_MAX] = "";
     mcode_git_default_projects_dir(def_dir, sizeof def_dir);
     yyjson_mut_obj_add_strcpy(doc, wk, "default_project_dir", def_dir);
@@ -254,7 +557,208 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
 
     if (strcmp(type, "state.get") == 0) {
         mcode_agent_detect_clis(&s->settings, &s->cli_status);
+        s->cli_auth[APP_AGENT_CODEX] = probe_codex_auth(s);
+        serve_start_auth_check(s, false);
+        double now = mcode_now_mono();
+        if (!s->opts.skip_update_check &&
+            (s->last_cli_update_check_mono <= 0.0 || (now - s->last_cli_update_check_mono) >= 1800.0)) {
+            mcode_cli_updates_check_all(&s->cli_updates, &s->cli_status, false);
+            s->last_cli_update_check_mono = now;
+        }
         serve_send_state(s, from, req_id);
+    } else if (strcmp(type, "cli.check_updates") == 0) {
+        mcode_agent_detect_clis(&s->settings, &s->cli_status);
+        s->cli_auth[APP_AGENT_CODEX] = probe_codex_auth(s);
+        serve_start_auth_check(s, true);
+        if (!s->opts.skip_update_check) {
+            mcode_cli_updates_check_all(&s->cli_updates, &s->cli_status, false);
+            s->last_cli_update_check_mono = mcode_now_mono();
+        }
+        serve_send_state(s, "*", NULL);
+    } else if (strcmp(type, "cli.update") == 0) {
+        yyjson_val *av = yyjson_obj_get(root, "agent");
+        int ag = yyjson_is_int(av) ? yyjson_get_int(av) : -1;
+        if (ag < 0 || ag >= APP_AGENT_COUNT) {
+            serve_send_error(s, from, req_id, "Invalid CLI provider.");
+        } else if (!mcode_cli_updates_start_install(&s->cli_updates, &s->cli_status,
+                                                    (app_agent_kind)ag)) {
+            char emsg[160];
+            snprintf(emsg, sizeof emsg, "Could not start %s update on %s.",
+                     mcode_agent_label((app_agent_kind)ag), s->worker_name);
+            serve_send_error(s, from, req_id, emsg);
+        } else {
+            char msg[160];
+            snprintf(msg, sizeof msg, "Updating %s on %s...",
+                     mcode_agent_label((app_agent_kind)ag), s->worker_name);
+            serve_send_notice(s, from, "info", msg);
+            serve_send_state(s, "*", NULL);
+        }
+    } else if (strcmp(type, "cli.install") == 0) {
+        yyjson_val *av = yyjson_obj_get(root, "agent");
+        int ag = yyjson_is_int(av) ? yyjson_get_int(av) : -1;
+        if (ag < 0 || ag >= APP_AGENT_COUNT) {
+            serve_send_error(s, from, req_id, "Invalid CLI provider.");
+        } else if (!mcode_cli_updates_start_fresh_install(&s->cli_updates, &s->settings,
+                                                          (app_agent_kind)ag)) {
+            char emsg[160];
+            snprintf(emsg, sizeof emsg, "Could not start %s installer on %s.",
+                     mcode_agent_label((app_agent_kind)ag), s->worker_name);
+            serve_send_error(s, from, req_id, emsg);
+        } else {
+            char msg[160];
+            snprintf(msg, sizeof msg, "Installing %s on %s...",
+                     mcode_agent_label((app_agent_kind)ag), s->worker_name);
+            serve_send_notice(s, from, "info", msg);
+            serve_send_state(s, "*", NULL);
+        }
+    } else if (strcmp(type, "auth.sync_codex") == 0) {
+        yyjson_val *cv = yyjson_obj_get(root, "content");
+        const char *content = yyjson_is_str(cv) ? yyjson_get_str(cv) : NULL;
+        size_t clen = yyjson_is_str(cv) ? yyjson_get_len(cv) : 0;
+        if (!content || clen == 0 || clen > 256 * 1024) {
+            serve_send_error(s, from, req_id, "Invalid Codex auth.json payload.");
+        } else {
+            yyjson_doc *check = yyjson_read(content, clen, 0);
+            if (!check || !yyjson_is_obj(yyjson_doc_get_root(check))) {
+                if (check) yyjson_doc_free(check);
+                serve_send_error(s, from, req_id, "Codex auth.json must be a valid JSON object.");
+            } else {
+                yyjson_doc_free(check);
+                const char *home = serve_home_dir(s);
+                if (!home || !home[0]) {
+                    serve_send_error(s, from, req_id, "Could not resolve remote home directory.");
+                } else {
+                    char dir[MCODE_PATH_MAX], dst[MCODE_PATH_MAX], tmp[MCODE_PATH_MAX];
+                    snprintf(dir, sizeof dir, "%s/.codex", home);
+                    snprintf(dst, sizeof dst, "%s/.codex/auth.json", home);
+                    snprintf(tmp, sizeof tmp, "%s/.codex/auth.json.tmp", home);
+                    bool ok = mcode_mkdir_p(dir);
+                    if (ok) {
+                        FILE *f = fopen(tmp, "wb");
+                        ok = f && fwrite(content, 1, clen, f) == clen;
+                        if (f && fclose(f) != 0) ok = false;
+#ifndef _WIN32
+                        if (ok) (void)chmod(tmp, 0600);
+#endif
+                        if (ok) {
+#ifdef _WIN32
+                            ok = MoveFileExA(tmp, dst, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+                            ok = rename(tmp, dst) == 0;
+#endif
+                        }
+                        if (!ok) (void)remove(tmp);
+                    }
+                    if (!ok) {
+                        serve_send_error(s, from, req_id, "Failed to write ~/.codex/auth.json on remote host.");
+                    } else {
+                        s->cli_auth[APP_AGENT_CODEX] = 1;
+                        char msg[160];
+                        snprintf(msg, sizeof msg, "Synced Codex auth.json to %s.", s->worker_name);
+                        serve_send_notice(s, from, "success", msg);
+                        serve_send_state(s, "*", NULL);
+                    }
+                }
+            }
+        }
+    } else if (strcmp(type, "auth.sync_agy") == 0) {
+        const char *cred = jstr_or(root, "credential", "");
+        if (!cred[0]) {
+            serve_send_error(s, from, req_id, "Antigravity credential payload is empty.");
+        } else {
+            bool ok = false;
+            char kerr[192] = "";
+            if (s->opts.home_override[0]) {
+                /* Test isolation: validate + decode without mutating the developer's live Keychain */
+                uint8_t dec[2560];
+                size_t dlen = 0;
+                if (mcode_agy_cred_decode(cred, dec, sizeof dec, &dlen)) {
+                    char tp[MCODE_PATH_MAX];
+                    snprintf(tp, sizeof tp, "%s/.agy_keyring_test", s->opts.home_override);
+                    FILE *tf = fopen(tp, "wb");
+                    ok = tf && fwrite(dec, 1, dlen, tf) == dlen;
+                    if (tf && fclose(tf) != 0) ok = false;
+                    memset(dec, 0, sizeof dec);
+                } else {
+                    snprintf(kerr, sizeof kerr, "Invalid Antigravity credential payload.");
+                }
+            } else {
+                ok = mcode_agy_keyring_write(cred, kerr, sizeof kerr);
+            }
+            if (!ok) {
+                serve_send_error(s, from, req_id,
+                                 kerr[0] ? kerr : "Failed to import Antigravity credential on remote host.");
+            } else {
+                s->cli_auth[APP_AGENT_AGY] = 1;
+                char msg[160];
+                snprintf(msg, sizeof msg, "Synced Antigravity auth to %s.", s->worker_name);
+                serve_send_notice(s, from, "success", msg);
+                serve_send_state(s, "*", NULL);
+            }
+        }
+    } else if (strcmp(type, "auth.set_claude_token") == 0) {
+        const char *tok = jstr_or(root, "token", "");
+        while (*tok == ' ' || *tok == '\t' || *tok == '\r' || *tok == '\n') ++tok;
+        if (!tok[0] || strlen(tok) > 1024) {
+            serve_send_error(s, from, req_id, "Claude token is empty or too long.");
+        } else {
+            const char *var_name = (strncmp(tok, "sk-ant-api", 10) == 0)
+                ? "ANTHROPIC_API_KEY" : "CLAUDE_CODE_OAUTH_TOKEN";
+            env_vars_upsert(s->settings.mcode.env_vars, sizeof s->settings.mcode.env_vars,
+                            var_name, tok);
+            const char *spath = s->opts.settings_path[0] ? s->opts.settings_path : NULL;
+            (void)app_settings_save(&s->settings, spath);
+            s->cli_auth[APP_AGENT_CLAUDE] = 1;
+            char msg[160];
+            snprintf(msg, sizeof msg, "Saved Claude token (%s) on %s.", var_name, s->worker_name);
+            serve_send_notice(s, from, "success", msg);
+            serve_send_state(s, "*", NULL);
+        }
+    } else if (strcmp(type, "auth.login_start") == 0) {
+        yyjson_val *av = yyjson_obj_get(root, "agent");
+        int ag = yyjson_is_int(av) ? yyjson_get_int(av) : -1;
+        if (ag != APP_AGENT_AGY && ag != APP_AGENT_CODEX) {
+            serve_send_error(s, from, req_id, "Interactive remote sign-in is only supported for Antigravity and Codex.");
+        } else {
+            mcode_agent_detect_clis(&s->settings, &s->cli_status);
+            if (!s->cli_status.available[ag]) {
+                serve_send_error(s, from, req_id, "Install the CLI on the remote machine first.");
+            } else {
+                serve_stop_login_proc(s);
+                const char *bin = s->cli_status.resolved_path[ag];
+                const char *argv_agy[] = { bin, "login", "--no-browser", NULL };
+                const char *argv_codex[] = { bin, "login", "--device-auth", NULL };
+                mcode_proc_desc pd;
+                memset(&pd, 0, sizeof pd);
+                pd.argv = (ag == APP_AGENT_AGY) ? argv_agy : argv_codex;
+                pd.merge_stderr = true;
+                pd.open_stdin = true;
+                pd.on_bytes = login_proc_on_bytes;
+                pd.on_exit = login_proc_on_exit;
+                pd.user = s;
+                s->login_agent = (app_agent_kind)ag;
+                snprintf(s->login_requester, sizeof s->login_requester, "%s", from);
+                s->login_proc = mcode_proc_spawn(&pd);
+                if (!s->login_proc) {
+                    serve_send_error(s, from, req_id, "Failed to launch remote login command.");
+                }
+            }
+        }
+    } else if (strcmp(type, "auth.login_code") == 0) {
+        const char *code = jstr_or(root, "code", "");
+        if (!s->login_proc) {
+            serve_send_error(s, from, req_id, "No active remote sign-in session.");
+        } else if (!code[0]) {
+            serve_send_error(s, from, req_id, "Authorization code is empty.");
+        } else {
+            char line[1024];
+            int n = snprintf(line, sizeof line, "%s\n", code);
+            if (n > 0 && (size_t)n < sizeof line) {
+                (void)mcode_proc_write(s->login_proc, line, (size_t)n);
+            }
+        }
+    } else if (strcmp(type, "auth.login_cancel") == 0) {
+        serve_stop_login_proc(s);
     } else if (strcmp(type, "project.add") == 0) {
         const char *path = jstr_or(root, "path", "");
         const char *name = jstr_or(root, "name", "");
@@ -656,9 +1160,98 @@ static void *serve_work_thread_fn(void *arg) {
             }
         }
 
+        /* 3. Poll CLI fresh-install / update jobs, async auth status check, and interactive login */
+        if (mcode_cli_updates_poll(&s->cli_updates, &s->cli_status)) {
+            mcode_cli_update_result res;
+            while (mcode_cli_updates_take_result(&s->cli_updates, &res)) {
+                mcode_agent_detect_clis(&s->settings, &s->cli_status);
+                s->cli_auth[APP_AGENT_CODEX] = probe_codex_auth(s);
+                serve_start_auth_check(s, true);
+                char msg[256];
+                snprintf(msg, sizeof msg, "%s: %s", s->worker_name,
+                         res.message[0] ? res.message
+                                        : (res.ok ? (res.fresh_install ? "CLI installed." : "CLI updated.")
+                                                  : "CLI operation failed."));
+                serve_send_notice(s, "*", res.ok ? "success" : "danger", msg);
+            }
+            serve_send_state(s, "*", NULL);
+        }
+
+        bool auth_ready = false;
+        int8_t auth_res[APP_AGENT_COUNT] = {0};
+        mcode_mutex_lock(&s->mu);
+        if (s->auth_check_done) {
+            memcpy(auth_res, s->auth_check_results, sizeof auth_res);
+            s->auth_check_done = false;
+            s->auth_check_running = false;
+            auth_ready = true;
+        }
+        mcode_mutex_unlock(&s->mu);
+        if (auth_ready) {
+            bool auth_changed = memcmp(s->cli_auth, auth_res, sizeof auth_res) != 0;
+            memcpy(s->cli_auth, auth_res, sizeof auth_res);
+            if (auth_changed) serve_send_state(s, "*", NULL);
+        }
+
+        if (s->login_proc) {
+            char send_url[1024] = "";
+            bool exited = false;
+            int exit_code = -1;
+            mcode_mutex_lock(&s->mu);
+            if (s->login_url[0] && !s->login_url_sent) {
+                snprintf(send_url, sizeof send_url, "%s", s->login_url);
+                s->login_url_sent = true;
+            }
+            if (s->login_exited) {
+                exited = true;
+                exit_code = s->login_exit_code;
+            }
+            mcode_mutex_unlock(&s->mu);
+
+            if (send_url[0]) {
+                yyjson_mut_doc *pdoc = yyjson_mut_doc_new(NULL);
+                yyjson_mut_val *proot = yyjson_mut_obj(pdoc);
+                yyjson_mut_doc_set_root(pdoc, proot);
+                yyjson_mut_obj_add_str(pdoc, proot, "type", "auth.login_prompt");
+                yyjson_mut_obj_add_strcpy(pdoc, proot, "to", s->login_requester);
+                yyjson_mut_obj_add_int(pdoc, proot, "agent", (int)s->login_agent);
+                yyjson_mut_obj_add_strcpy(pdoc, proot, "url", send_url);
+                yyjson_mut_obj_add_bool(pdoc, proot, "needs_code", s->login_agent == APP_AGENT_AGY);
+                (void)serve_send_doc(s, pdoc);
+                yyjson_mut_doc_free(pdoc);
+            }
+            if (exited) {
+                app_agent_kind ag = s->login_agent;
+                char req_to[64];
+                snprintf(req_to, sizeof req_to, "%s", s->login_requester);
+                serve_stop_login_proc(s);
+                bool ok = (exit_code == 0);
+                if (ok) s->cli_auth[ag] = 1;
+                serve_start_auth_check(s, true);
+                yyjson_mut_doc *ddoc = yyjson_mut_doc_new(NULL);
+                yyjson_mut_val *droot = yyjson_mut_obj(ddoc);
+                yyjson_mut_doc_set_root(ddoc, droot);
+                yyjson_mut_obj_add_str(ddoc, droot, "type", "auth.login_done");
+                yyjson_mut_obj_add_strcpy(ddoc, droot, "to", req_to);
+                yyjson_mut_obj_add_int(ddoc, droot, "agent", (int)ag);
+                yyjson_mut_obj_add_bool(ddoc, droot, "ok", ok);
+                char msg[160];
+                snprintf(msg, sizeof msg, ok ? "Signed in to %s on %s."
+                                             : "Sign-in to %s on %s failed.",
+                         mcode_agent_label(ag), s->worker_name);
+                yyjson_mut_obj_add_strcpy(ddoc, droot, "message", msg);
+                (void)serve_send_doc(s, ddoc);
+                yyjson_mut_doc_free(ddoc);
+                serve_send_state(s, "*", NULL);
+            }
+        }
+
         serve_save_store(s, false);
         serve_sleep_ms(25);
     }
+
+    serve_stop_login_proc(s);
+    mcode_cli_updates_begin_shutdown(&s->cli_updates);
 
     /* Clean shutdown: stop all running agents and save DB */
     for (int i = 0; i < s->store.thread_count; ++i) {
@@ -822,6 +1415,10 @@ mcode_serve *mcode_serve_start(const mcode_serve_opts *opts, char *err, size_t e
         (void)mcode_store_load(&s->store, s->db_path);
     }
     mcode_agent_detect_clis(&s->settings, &s->cli_status);
+    mcode_cli_updates_init(&s->cli_updates);
+    for (int i = 0; i < APP_AGENT_COUNT; ++i) s->cli_auth[i] = -1;
+    s->cli_auth[APP_AGENT_CODEX] = probe_codex_auth(s);
+    mcode_str_init(&s->login_buf);
     mcode_model_catalog_init(&s->models);
     mcode_command_catalog_init(&s->commands);
     mcode_usage_tracker_init(&s->usage);
@@ -876,6 +1473,10 @@ void mcode_serve_stop(mcode_serve *s) {
         mcode_thread_join(s->work_thread);
         s->work_started = false;
     }
+    if (s->auth_check_thread_joinable) {
+        mcode_thread_join(s->auth_check_thread);
+        s->auth_check_thread_joinable = false;
+    }
 
     serve_msg *m = inbox_pop_all(s);
     while (m) {
@@ -885,6 +1486,8 @@ void mcode_serve_stop(mcode_serve *s) {
         m = next;
     }
 
+    mcode_str_free(&s->login_buf);
+    mcode_cli_updates_free(&s->cli_updates);
     mcode_command_catalog_free(&s->commands);
     mcode_model_catalog_free(&s->models);
     mcode_usage_tracker_free(&s->usage);

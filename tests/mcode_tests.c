@@ -17,6 +17,7 @@
 #include "mcode_proc.h"
 #include "mcode_relay.h"
 #include "mcode_remote.h"
+#include "mcode_remote_proto.h"
 #include "mcode_serve.h"
 #include "mcode_store.h"
 #include "mcode_ui_internal.h"
@@ -4241,6 +4242,31 @@ static void test_remote_crypto_and_net(void) {
         CHECK(strcmp(host, "::1") == 0 && port == 8443);
         CHECK(!mcode_net_parse_addr("bad:99999", host, sizeof host, &port));
     }
+
+    /* 5. Antigravity go-keyring base64/hex codec & strict validation */
+    {
+        const uint8_t sample[] = "{\"refresh_token\":\"rt-xyz-123\"}";
+        char enc[256] = "";
+        CHECK(mcode_agy_cred_encode(sample, sizeof(sample) - 1, enc, sizeof enc));
+        CHECK(strncmp(enc, "go-keyring-base64:", 18) == 0);
+        uint8_t dec[256];
+        size_t dlen = 0;
+        CHECK(mcode_agy_cred_decode(enc, dec, sizeof dec, &dlen));
+        CHECK(dlen == sizeof(sample) - 1 && memcmp(dec, sample, dlen) == 0);
+
+        /* go-keyring-encoded hex support */
+        CHECK(mcode_agy_cred_decode("go-keyring-encoded:48656c6c6f", dec, sizeof dec, &dlen));
+        CHECK(dlen == 5 && memcmp(dec, "Hello", 5) == 0);
+
+        /* Reject bad prefixes, quotes/newlines, odd hex, and >2560-byte payloads */
+        CHECK(!mcode_agy_cred_decode("plain-secret", dec, sizeof dec, &dlen));
+        CHECK(!mcode_agy_cred_decode("go-keyring-base64:YWJj\"\n", dec, sizeof dec, &dlen));
+        CHECK(!mcode_agy_cred_decode("go-keyring-encoded:abc", dec, sizeof dec, &dlen));
+        uint8_t too_big[2561];
+        memset(too_big, 'A', sizeof too_big);
+        char big_enc[4096];
+        CHECK(!mcode_agy_cred_encode(too_big, sizeof too_big, big_enc, sizeof big_enc));
+    }
 }
 
 static void remote_test_sleep_ms(int ms) {
@@ -4273,14 +4299,33 @@ static void test_remote_relay_serve_and_client(void) {
     make_temp_dir(tmp, sizeof tmp, "remote_e2e");
 
     char wk_dir[MCODE_PATH_MAX], wk_db[MCODE_PATH_MAX], wk_cfg[MCODE_PATH_MAX];
+    char wk_home[MCODE_PATH_MAX], cl_home[MCODE_PATH_MAX];
     char cl_db[MCODE_PATH_MAX], proj_dir[MCODE_PATH_MAX];
     snprintf(wk_dir, sizeof wk_dir, "%s/worker", tmp);
+    snprintf(wk_home, sizeof wk_home, "%s/wk_home", tmp);
+    snprintf(cl_home, sizeof cl_home, "%s/cl_home", tmp);
     snprintf(wk_db, sizeof wk_db, "%s/worker.db", tmp);
     snprintf(wk_cfg, sizeof wk_cfg, "%s/worker-settings.json", tmp);
     snprintf(cl_db, sizeof cl_db, "%s/client.db", tmp);
     snprintf(proj_dir, sizeof proj_dir, "%s/sample-repo", tmp);
     CHECK(mcode_mkdir_p(wk_dir));
+    CHECK(mcode_mkdir_p(wk_home));
+    CHECK(mcode_mkdir_p(cl_home));
     CHECK(mcode_mkdir_p(proj_dir));
+
+    /* Create fake local ~/.codex/auth.json for Codex auth sync test */
+    {
+        char cdir[MCODE_PATH_MAX], cfile[MCODE_PATH_MAX];
+        snprintf(cdir, sizeof cdir, "%s/.codex", cl_home);
+        snprintf(cfile, sizeof cfile, "%s/.codex/auth.json", cl_home);
+        CHECK(mcode_mkdir_p(cdir));
+        FILE *cf = fopen(cfile, "wb");
+        CHECK(cf != NULL);
+        if (cf) {
+            fputs("{\"tokens\":{\"access_token\":\"codex-sync-tok-99\"}}", cf);
+            fclose(cf);
+        }
+    }
 
 #ifndef _WIN32
     /* Create a lightweight mock claude CLI that emits a valid stream-json turn */
@@ -4299,13 +4344,41 @@ static void test_remote_relay_serve_and_client(void) {
             chmod(mock_cli, 0755);
         }
     }
+    /* Create a mock agy CLI that handles `login --status` and `login --no-browser` */
+    char mock_agy[MCODE_PATH_MAX], agy_flag[MCODE_PATH_MAX];
+    snprintf(mock_agy, sizeof mock_agy, "%s/mock_agy.sh", tmp);
+    snprintf(agy_flag, sizeof agy_flag, "%s/agy_signed_in", wk_home);
+    {
+        FILE *f = fopen(mock_agy, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                    "#!/bin/sh\n"
+                    "if [ \"$1\" = \"login\" ] && [ \"$2\" = \"--status\" ]; then\n"
+                    "  [ -f \"%s\" ] && exit 0 || exit 1\n"
+                    "fi\n"
+                    "if [ \"$1\" = \"login\" ] && [ \"$2\" = \"--no-browser\" ]; then\n"
+                    "  echo 'Open https://accounts.google.com/o/oauth2/test-agy to sign in'\n"
+                    "  read code\n"
+                    "  if [ \"$code\" = \"AGY-CODE-42\" ]; then\n"
+                    "    touch \"%s\"\n"
+                    "    exit 0\n"
+                    "  fi\n"
+                    "  exit 1\n"
+                    "fi\n"
+                    "exit 0\n",
+                    agy_flag, agy_flag);
+            fclose(f);
+            chmod(mock_agy, 0755);
+        }
+    }
     {
         app_settings ws;
         memset(&ws, 0, sizeof ws);
         ws.mcode.default_agent = APP_AGENT_CLAUDE;
         snprintf(ws.mcode.claude_bin, sizeof ws.mcode.claude_bin, "%s", mock_cli);
         snprintf(ws.mcode.codex_bin, sizeof ws.mcode.codex_bin, "codex");
-        snprintf(ws.mcode.agy_bin, sizeof ws.mcode.agy_bin, "agy");
+        snprintf(ws.mcode.agy_bin, sizeof ws.mcode.agy_bin, "%s", mock_agy);
         CHECK(app_settings_save(&ws, wk_cfg));
     }
 #endif
@@ -4330,6 +4403,8 @@ static void test_remote_relay_serve_and_client(void) {
     snprintf(sopts.worker_id, sizeof sopts.worker_id, "win-pc");
     snprintf(sopts.settings_path, sizeof sopts.settings_path, "%s", wk_cfg);
     snprintf(sopts.db_path, sizeof sopts.db_path, "%s", wk_db);
+    snprintf(sopts.home_override, sizeof sopts.home_override, "%s", wk_home);
+    sopts.skip_update_check = true;
     sopts.verbose = false;
 
     mcode_serve *srv = mcode_serve_start(&sopts, err, sizeof err);
@@ -4351,6 +4426,109 @@ static void test_remote_relay_serve_and_client(void) {
     CHECK(mcode_remote_worker_count(rc) == 1);
     const mcode_remote_worker *w = mcode_remote_worker_at(rc, 0);
     CHECK(w != NULL && strcmp(w->name, "win-pc") == 0);
+
+    /* Check remote CLI update-check RPC cleanly */
+    CHECK(mcode_remote_check_cli_updates(rc, "win-pc"));
+    remote_test_sleep_ms(60);
+    (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+
+    /* Sync Codex auth.json from local cl_home to remote wk_home */
+    {
+        char serr[192] = "";
+        CHECK(mcode_remote_sync_codex_auth(rc, "win-pc", cl_home, serr, sizeof serr));
+        bool synced = false;
+        for (int i = 0; i < 120; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "win-pc");
+            if (ww && ww->cli_auth[APP_AGENT_CODEX] == 1) { synced = true; break; }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(synced);
+        char dst_auth[MCODE_PATH_MAX];
+        snprintf(dst_auth, sizeof dst_auth, "%s/.codex/auth.json", wk_home);
+        FILE *df = fopen(dst_auth, "rb");
+        CHECK(df != NULL);
+        if (df) {
+            char abuf[256] = "";
+            size_t an = fread(abuf, 1, sizeof abuf - 1, df);
+            fclose(df);
+            abuf[an] = '\0';
+            CHECK(strstr(abuf, "codex-sync-tok-99") != NULL);
+        }
+    }
+
+    /* Sync Antigravity go-keyring credential over encrypted relay */
+    {
+        const uint8_t raw_agy[] = "{\"token\":\"agy-sync-test-77\"}";
+        char enc_agy[256] = "";
+        CHECK(mcode_agy_cred_encode(raw_agy, sizeof(raw_agy) - 1, enc_agy, sizeof enc_agy));
+        char aerr[192] = "";
+        CHECK(mcode_remote_sync_agy_auth(rc, "win-pc", enc_agy, aerr, sizeof aerr));
+        bool agy_synced = false;
+        for (int i = 0; i < 120; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "win-pc");
+            if (ww && ww->cli_auth[APP_AGENT_AGY] == 1) { agy_synced = true; break; }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(agy_synced);
+        char kt_path[MCODE_PATH_MAX];
+        snprintf(kt_path, sizeof kt_path, "%s/.agy_keyring_test", wk_home);
+        FILE *kf = fopen(kt_path, "rb");
+        CHECK(kf != NULL);
+        if (kf) {
+            char kbuf[128] = "";
+            size_t kn = fread(kbuf, 1, sizeof kbuf - 1, kf);
+            fclose(kf);
+            kbuf[kn] = '\0';
+            CHECK(strcmp(kbuf, "{\"token\":\"agy-sync-test-77\"}") == 0);
+        }
+    }
+
+    /* Set Claude token on remote worker */
+    {
+        CHECK(mcode_remote_set_claude_token(rc, "win-pc", "sk-ant-api03-test-key"));
+        bool claude_ok = false;
+        for (int i = 0; i < 120; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "win-pc");
+            if (ww && ww->cli_auth[APP_AGENT_CLAUDE] == 1) { claude_ok = true; break; }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(claude_ok);
+    }
+
+#ifndef _WIN32
+    /* Interactive Antigravity remote sign-in (`agy login --no-browser`) */
+    {
+        CHECK(mcode_remote_start_login(rc, "win-pc", APP_AGENT_AGY));
+        bool got_url = false;
+        for (int i = 0; i < 160; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            const mcode_remote_auth_prompt *ap = mcode_remote_auth_prompt_get(rc);
+            if (ap && ap->active && !ap->waiting_url &&
+                strcmp(ap->url, "https://accounts.google.com/o/oauth2/test-agy") == 0) {
+                got_url = true;
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(got_url);
+        CHECK(mcode_remote_submit_login_code(rc, "win-pc", "AGY-CODE-42"));
+        bool agy_signed_in = false;
+        for (int i = 0; i < 160; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "win-pc");
+            const mcode_remote_auth_prompt *ap = mcode_remote_auth_prompt_get(rc);
+            if (ww && ww->cli_auth[APP_AGENT_AGY] == 1 && ap && !ap->active) {
+                agy_signed_in = true;
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(agy_signed_in);
+    }
+#endif
 
     /* Add remote project and verify mirror appears without polluting local client DB */
     CHECK(mcode_remote_add_project(rc, "win-pc", proj_dir, "WinRepo"));

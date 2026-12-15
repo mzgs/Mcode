@@ -5344,6 +5344,8 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
            app->quick_open_open ||
            app->project_search_open ||
            app->remote_proj_modal_open ||
+           app->remote_claude_modal_open ||
+           (app->remote && mcode_remote_auth_prompt_get(app->remote)->active) ||
            (app->chrome && (app->chrome->settings_open || app->chrome->palette_open));
 }
 
@@ -5387,6 +5389,11 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         }
         if (rem_err[0]) {
             app_chrome_notify(app->chrome, ui, rem_err, CUI_TONE_DANGER);
+        }
+        char rem_notice[256] = "";
+        cui_tone rem_tone = CUI_TONE_INFO;
+        if (mcode_remote_take_notice(app->remote, rem_notice, sizeof rem_notice, &rem_tone)) {
+            app_chrome_notify(app->chrome, ui, rem_notice, rem_tone);
         }
         if (rem_sel[0]) {
             mcode_ui_select_thread(app, rem_sel);

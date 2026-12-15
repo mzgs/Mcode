@@ -549,7 +549,7 @@ typedef struct {
     char term_search_buf[128];
     char term_search_applied[128];
 
-    /* Remote relay client & Add Remote Project modal */
+    /* Remote relay client & Add Remote Project / Auth modals */
     mcode_remote_client *remote;
     bool remote_proj_modal_open;
     bool remote_proj_focus_path;
@@ -557,6 +557,12 @@ typedef struct {
     char remote_proj_worker_name[96];
     char remote_proj_path[MCODE_PATH_MAX];
     char remote_proj_name[MCODE_NAME_MAX];
+    char remote_auth_code[512];
+    bool remote_claude_modal_open;
+    bool remote_claude_focus;
+    char remote_claude_worker_id[MCODE_ID_MAX];
+    char remote_claude_worker_name[96];
+    char remote_claude_token[512];
 } mcode_app;
 
 void mcode_app_init(mcode_app *app, app_chrome *chrome);

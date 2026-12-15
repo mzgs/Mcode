@@ -3,6 +3,8 @@
 #endif
 
 #include "mcode_remote_proto.h"
+#include "mcode_proc.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <wincred.h>
 #else
 #include <unistd.h>
 #endif
@@ -465,4 +468,283 @@ void mcode_remote_apply_question_answers(mcode_pending_question *pq, yyjson_val 
         snprintf(pq->items[target].other_text, sizeof pq->items[target].other_text,
                  "%s", jstr(av, "other_text", ""));
     }
+}
+
+/* =========================================================================
+ * Cross-OS Antigravity (go-keyring `gemini` / `antigravity`) Credential Sync
+ * ========================================================================= */
+
+static void agy_zero(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) *p++ = 0;
+}
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static int hex_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool mcode_agy_cred_decode(const char *encoded, uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!encoded || !out || out_cap == 0) return false;
+
+    static const char p_b64[] = "go-keyring-base64:";
+    static const char p_hex[] = "go-keyring-encoded:";
+
+    if (strncmp(encoded, p_b64, sizeof(p_b64) - 1) == 0) {
+        const char *s = encoded + (sizeof(p_b64) - 1);
+        size_t slen = strlen(s);
+        if (slen == 0 || (slen % 4) != 0) return false;
+        size_t n = 0;
+        for (size_t i = 0; i < slen; i += 4) {
+            int v0 = b64_val((unsigned char)s[i]);
+            int v1 = b64_val((unsigned char)s[i + 1]);
+            if (v0 < 0 || v1 < 0) return false;
+            bool pad2 = (s[i + 2] == '=');
+            bool pad3 = (s[i + 3] == '=');
+            if (pad2 && !pad3) return false;
+            if ((pad2 || pad3) && (i + 4 < slen)) return false;
+            int v2 = pad2 ? 0 : b64_val((unsigned char)s[i + 2]);
+            int v3 = pad3 ? 0 : b64_val((unsigned char)s[i + 3]);
+            if ((!pad2 && v2 < 0) || (!pad3 && v3 < 0)) return false;
+
+            if (n >= out_cap) return false;
+            out[n++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+            if (!pad2) {
+                if (n >= out_cap) return false;
+                out[n++] = (uint8_t)(((v1 & 0x0f) << 4) | (v2 >> 2));
+            }
+            if (!pad3) {
+                if (n >= out_cap) return false;
+                out[n++] = (uint8_t)(((v2 & 0x03) << 6) | v3);
+            }
+        }
+        if (n == 0 || n > 2560) return false;
+        if (out_len) *out_len = n;
+        return true;
+    }
+
+    if (strncmp(encoded, p_hex, sizeof(p_hex) - 1) == 0) {
+        const char *s = encoded + (sizeof(p_hex) - 1);
+        size_t slen = strlen(s);
+        if (slen == 0 || (slen % 2) != 0) return false;
+        size_t n = slen / 2;
+        if (n > out_cap || n > 2560) return false;
+        for (size_t i = 0; i < n; ++i) {
+            int hi = hex_val((unsigned char)s[i * 2]);
+            int lo = hex_val((unsigned char)s[i * 2 + 1]);
+            if (hi < 0 || lo < 0) return false;
+            out[i] = (uint8_t)((hi << 4) | lo);
+        }
+        if (out_len) *out_len = n;
+        return true;
+    }
+
+    return false;
+}
+
+bool mcode_agy_cred_encode(const uint8_t *raw, size_t raw_len, char *out, size_t out_cap) {
+    if (!raw || raw_len == 0 || raw_len > 2560 || !out) return false;
+    static const char pfx[] = "go-keyring-base64:";
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t b64_len = ((raw_len + 2) / 3) * 4;
+    if ((sizeof(pfx) - 1) + b64_len + 1 > out_cap) return false;
+
+    memcpy(out, pfx, sizeof(pfx) - 1);
+    char *p = out + (sizeof(pfx) - 1);
+    for (size_t i = 0; i < raw_len; i += 3) {
+        uint32_t v = (uint32_t)raw[i] << 16;
+        if (i + 1 < raw_len) v |= (uint32_t)raw[i + 1] << 8;
+        if (i + 2 < raw_len) v |= (uint32_t)raw[i + 2];
+        *p++ = tbl[(v >> 18) & 0x3f];
+        *p++ = tbl[(v >> 12) & 0x3f];
+        *p++ = (i + 1 < raw_len) ? tbl[(v >> 6) & 0x3f] : '=';
+        *p++ = (i + 2 < raw_len) ? tbl[v & 0x3f] : '=';
+    }
+    *p = '\0';
+    return true;
+}
+
+#ifndef _WIN32
+typedef struct {
+    bool done;
+    int exit_code;
+} agy_proc_wait;
+
+static void agy_proc_on_exit(int exit_code, bool killed, void *user) {
+    agy_proc_wait *w = (agy_proc_wait *)user;
+    if (!w) return;
+    w->exit_code = killed ? -1 : exit_code;
+    w->done = true;
+}
+
+static bool agy_run_with_stdin(const char *const *argv, const void *data, size_t len) {
+    agy_proc_wait w = { false, -1 };
+    mcode_proc_desc pd;
+    memset(&pd, 0, sizeof pd);
+    pd.argv = argv;
+    pd.merge_stderr = true;
+    pd.open_stdin = true;
+    pd.on_exit = agy_proc_on_exit;
+    pd.user = &w;
+    mcode_proc *p = mcode_proc_spawn(&pd);
+    if (!p) return false;
+    bool ok = (len == 0) || mcode_proc_write(p, (const char *)data, len);
+    mcode_proc_close_stdin(p);
+    mcode_proc_destroy_timeout(p, 5000);
+    return ok && w.done && w.exit_code == 0;
+}
+#endif
+
+bool mcode_agy_keyring_read(char *out_encoded, size_t cap, char *err, size_t err_cap) {
+    if (out_encoded && cap) out_encoded[0] = '\0';
+    if (err && err_cap) err[0] = '\0';
+    if (!out_encoded || cap < 64) return false;
+
+#if defined(_WIN32)
+    PCREDENTIALW cred = NULL;
+    if (!CredReadW(L"gemini:antigravity", CRED_TYPE_GENERIC, 0, &cred) || !cred) {
+        if (err && err_cap) {
+            snprintf(err, err_cap, "Antigravity credential not found in Windows Credential Manager.");
+        }
+        return false;
+    }
+    bool ok = cred->CredentialBlob && cred->CredentialBlobSize > 0 &&
+              cred->CredentialBlobSize <= 2560 &&
+              mcode_agy_cred_encode(cred->CredentialBlob, cred->CredentialBlobSize, out_encoded, cap);
+    CredFree(cred);
+    if (!ok && err && err_cap) {
+        snprintf(err, err_cap, "Could not encode Antigravity credential from Windows Credential Manager.");
+    }
+    return ok;
+#elif defined(__APPLE__)
+    const char *argv[] = {
+        "/usr/bin/security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w", NULL
+    };
+    int ec = -1;
+    char *raw = NULL;
+    size_t rlen = 0;
+    if (!mcode_proc_run_capture(argv, NULL, false, &ec, &raw, &rlen) || ec != 0 || !raw || rlen == 0) {
+        if (raw) { agy_zero(raw, rlen); free(raw); }
+        if (err && err_cap) {
+            snprintf(err, err_cap, "Could not read Antigravity credential from macOS Keychain (check sign-in & Keychain access).");
+        }
+        return false;
+    }
+    while (rlen > 0 && (raw[rlen - 1] == '\n' || raw[rlen - 1] == '\r')) raw[--rlen] = '\0';
+    uint8_t decoded[2560];
+    size_t dlen = 0;
+    bool ok = false;
+    if (mcode_agy_cred_decode(raw, decoded, sizeof decoded, &dlen)) {
+        ok = mcode_agy_cred_encode(decoded, dlen, out_encoded, cap);
+    } else if (rlen > 0 && rlen <= 2560) {
+        ok = mcode_agy_cred_encode((const uint8_t *)raw, rlen, out_encoded, cap);
+    }
+    agy_zero(decoded, sizeof decoded);
+    agy_zero(raw, rlen);
+    free(raw);
+    if (!ok && err && err_cap) {
+        snprintf(err, err_cap, "Unexpected Antigravity Keychain credential format.");
+    }
+    return ok;
+#else
+    const char *argv[] = {
+        "secret-tool", "lookup", "service", "gemini", "username", "antigravity", NULL
+    };
+    int ec = -1;
+    char *raw = NULL;
+    size_t rlen = 0;
+    if (!mcode_proc_run_capture(argv, NULL, false, &ec, &raw, &rlen) || ec != 0 || !raw || rlen == 0) {
+        if (raw) { agy_zero(raw, rlen); free(raw); }
+        if (err && err_cap) {
+            snprintf(err, err_cap, "Could not read Antigravity credential via secret-tool.");
+        }
+        return false;
+    }
+    bool ok = mcode_agy_cred_encode((const uint8_t *)raw, rlen, out_encoded, cap);
+    agy_zero(raw, rlen);
+    free(raw);
+    if (!ok && err && err_cap) {
+        snprintf(err, err_cap, "Antigravity credential exceeds maximum keyring size.");
+    }
+    return ok;
+#endif
+}
+
+bool mcode_agy_keyring_write(const char *encoded, char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    uint8_t raw[2560];
+    size_t raw_len = 0;
+    if (!mcode_agy_cred_decode(encoded, raw, sizeof raw, &raw_len)) {
+        agy_zero(raw, sizeof raw);
+        if (err && err_cap) snprintf(err, err_cap, "Invalid Antigravity keyring payload.");
+        return false;
+    }
+
+    char canonical[4096];
+    if (!mcode_agy_cred_encode(raw, raw_len, canonical, sizeof canonical)) {
+        agy_zero(raw, sizeof raw);
+        return false;
+    }
+
+    bool ok = false;
+#if defined(_WIN32)
+    CREDENTIALW cred;
+    memset(&cred, 0, sizeof cred);
+    cred.Type = CRED_TYPE_GENERIC;
+    cred.TargetName = (LPWSTR)L"gemini:antigravity";
+    cred.UserName = (LPWSTR)L"antigravity";
+    cred.CredentialBlobSize = (DWORD)raw_len;
+    cred.CredentialBlob = raw;
+    cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    if (CredWriteW(&cred, 0)) {
+        PCREDENTIALW verify = NULL;
+        if (CredReadW(L"gemini:antigravity", CRED_TYPE_GENERIC, 0, &verify) && verify) {
+            ok = (verify->CredentialBlobSize == raw_len &&
+                  verify->CredentialBlob &&
+                  memcmp(verify->CredentialBlob, raw, raw_len) == 0);
+            CredFree(verify);
+        }
+    }
+    if (!ok && err && err_cap) {
+        snprintf(err, err_cap, "Failed to write gemini:antigravity into Windows Credential Manager.");
+    }
+#elif defined(__APPLE__)
+    const char *argv[] = { "/usr/bin/security", "-i", NULL };
+    char cmd[4200];
+    int n = snprintf(cmd, sizeof cmd,
+                     "add-generic-password -U -s gemini -a antigravity -w \"%s\"\n",
+                     canonical);
+    if (n > 0 && (size_t)n < sizeof cmd) {
+        ok = agy_run_with_stdin(argv, cmd, (size_t)n);
+    }
+    agy_zero(cmd, sizeof cmd);
+    if (!ok && err && err_cap) {
+        snprintf(err, err_cap, "Failed to import Antigravity credential into macOS Keychain.");
+    }
+#else
+    const char *argv[] = {
+        "secret-tool", "store", "--label=Password for 'antigravity' on 'gemini'",
+        "service", "gemini", "username", "antigravity", NULL
+    };
+    ok = agy_run_with_stdin(argv, raw, raw_len);
+    if (!ok && err && err_cap) {
+        snprintf(err, err_cap, "Failed to store Antigravity credential via secret-tool (install libsecret-tools).");
+    }
+#endif
+
+    agy_zero(raw, sizeof raw);
+    agy_zero(canonical, sizeof canonical);
+    return ok;
 }

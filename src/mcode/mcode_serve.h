@@ -12,6 +12,8 @@ typedef struct {
     char worker_id[64];
     char settings_path[1024];
     char db_path[1024];
+    char home_override[1024]; /* Optional: override home dir for auth.json tests */
+    bool skip_update_check;   /* Optional: disable auto network CLI update checks in tests */
     bool verbose;
 } mcode_serve_opts;
 
