@@ -3669,7 +3669,11 @@ int main(int argc, char **argv) {
                 CHECK(!h.mcode.project_dialog_open);
 
                 char created_proj[MCODE_PATH_MAX];
+#ifdef _WIN32
+                snprintf(created_proj, sizeof created_proj, "%s\\sandbox-app", expected_dir);
+#else
                 snprintf(created_proj, sizeof created_proj, "%s/sandbox-app", expected_dir);
+#endif
                 CHECK(mcode_store_find_project_by_path(&h.mcode.store, created_proj) != NULL);
             }
         }

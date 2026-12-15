@@ -4178,21 +4178,30 @@ static void test_github_helpers(void) {
 
             const char *old_global = getenv("GIT_CONFIG_GLOBAL");
             const char *old_nosys = getenv("GIT_CONFIG_NOSYSTEM");
+            const char *old_email = getenv("EMAIL");
             char saved_global[MCODE_PATH_MAX] = "";
             char saved_nosys[64] = "";
+            char saved_email[192] = "";
             bool had_global = old_global != NULL;
             bool had_nosys = old_nosys != NULL;
+            bool had_email = old_email != NULL;
             if (had_global) snprintf(saved_global, sizeof saved_global, "%s", old_global);
             if (had_nosys) snprintf(saved_nosys, sizeof saved_nosys, "%s", old_nosys);
+            if (had_email) snprintf(saved_email, sizeof saved_email, "%s", old_email);
 
+            /* Even when git could auto-detect an email (e.g. macOS .local hostname or EMAIL env),
+             * GitHub fallback must still apply when user.name/user.email are not configured. */
             setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
             setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+            setenv("EMAIL", "auto@machine.local", 1);
             mcode_git_set_github_identity("Octo Fallback", "42+octo@users.noreply.github.com");
             CHECK(mcode_git_commit_staged(cdir, "test fallback author", cerr, sizeof cerr));
             if (had_global) setenv("GIT_CONFIG_GLOBAL", saved_global, 1);
             else unsetenv("GIT_CONFIG_GLOBAL");
             if (had_nosys) setenv("GIT_CONFIG_NOSYSTEM", saved_nosys, 1);
             else unsetenv("GIT_CONFIG_NOSYSTEM");
+            if (had_email) setenv("EMAIL", saved_email, 1);
+            else unsetenv("EMAIL");
 
             const char *log_argv[] = { "git", "log", "-1", "--format=%an <%ae>", NULL };
             int lrc = -1;
@@ -4200,6 +4209,23 @@ static void test_github_helpers(void) {
             CHECK(mcode_proc_run_capture(log_argv, cdir, false, &lrc, &lout, NULL) && lrc == 0 && lout != NULL);
             if (lout) {
                 CHECK(strstr(lout, "Octo Fallback <42+octo@users.noreply.github.com>") != NULL);
+                free(lout);
+            }
+
+            /* Explicit repo user.name/user.email still take precedence over GitHub fallback */
+            const char *cfg_name[] = { "git", "config", "user.name", "Local Author", NULL };
+            const char *cfg_email[] = { "git", "config", "user.email", "local@example.com", NULL };
+            CHECK(mcode_proc_run_capture(cfg_name, cdir, true, &irc, NULL, NULL) && irc == 0);
+            CHECK(mcode_proc_run_capture(cfg_email, cdir, true, &irc, NULL, NULL) && irc == 0);
+            hf = fopen(fpath, "ab");
+            CHECK(hf != NULL);
+            if (hf) { fputs("more\n", hf); fclose(hf); }
+            CHECK(mcode_git_stage_all(cdir, cerr, sizeof cerr));
+            CHECK(mcode_git_commit_staged(cdir, "test explicit author", cerr, sizeof cerr));
+            lout = NULL;
+            CHECK(mcode_proc_run_capture(log_argv, cdir, false, &lrc, &lout, NULL) && lrc == 0 && lout != NULL);
+            if (lout) {
+                CHECK(strstr(lout, "Local Author <local@example.com>") != NULL);
                 free(lout);
             }
         }
@@ -4670,6 +4696,9 @@ static void test_remote_relay_serve_and_client(void) {
         mcode_project *wp1 = mcode_store_add_project(&win_store, "C:\\Users\\dev\\MyWinApp", "");
         CHECK(wp1 != NULL);
         if (wp1) CHECK_STR(wp1->name, "MyWinApp");
+#ifdef _WIN32
+        CHECK(mcode_store_find_project_by_path(&win_store, "C:/Users/dev/MyWinApp") == wp1);
+#endif
         mcode_project *wp2 = mcode_store_add_project(&win_store, "C:\\Users\\dev\\TrailingSlash\\", NULL);
         CHECK(wp2 != NULL);
         if (wp2) CHECK_STR(wp2->name, "TrailingSlash");

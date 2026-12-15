@@ -1055,10 +1055,19 @@ static bool git_config_has_key(const char *workdir, const char *key) {
     return ok;
 }
 
+static bool git_has_github_commit_fallback(void) {
+    github_auth_lock();
+    bool has = g_github_token[0] != '\0' ||
+               (g_github_author_name[0] != '\0' && g_github_author_email[0] != '\0');
+    github_auth_unlock();
+    return has;
+}
+
 static bool git_commit_missing_identity(const char *out) {
     return out && (str_contains_icase(out, "author identity unknown") ||
                    str_contains_icase(out, "tell me who you are") ||
-                   str_contains_icase(out, "unable to auto-detect email"));
+                   str_contains_icase(out, "unable to auto-detect email") ||
+                   str_contains_icase(out, "auto-detection is disabled"));
 }
 
 static bool git_resolve_github_commit_identity(char *name_out, size_t name_cap,
@@ -1102,38 +1111,52 @@ bool mcode_git_commit_staged(const char *workdir, const char *message,
     bool has_env = mcode_git_auth_env_build(&aenv, NULL, -1, true, false, true);
     const char *const *envp = has_env ? aenv.ptrs : NULL;
 
-    const char *argv_commit[] = { "git", "commit", "-m", message, NULL };
+    /* Prevent git from silently auto-detecting user@host.local instead of using GitHub fallback */
+    bool has_gh_fallback = git_has_github_commit_fallback();
+    const char *argv_commit[8];
+    int cn = 0;
+    argv_commit[cn++] = "git";
+    if (has_gh_fallback) {
+        argv_commit[cn++] = "-c";
+        argv_commit[cn++] = "user.useConfigOnly=true";
+    }
+    argv_commit[cn++] = "commit";
+    argv_commit[cn++] = "-m";
+    argv_commit[cn++] = message;
+    argv_commit[cn] = NULL;
     int rc = -1;
     char *out = NULL;
     bool ran = mcode_proc_run_capture_env(argv_commit, workdir, envp, true, &rc, &out, NULL);
 
-    if ((!ran || rc != 0) && git_commit_missing_identity(out)) {
+    if ((!ran || rc != 0) && has_gh_fallback && git_commit_missing_identity(out)) {
         char gh_name[128] = "", gh_email[192] = "";
         if (git_resolve_github_commit_identity(gh_name, sizeof gh_name, gh_email, sizeof gh_email)) {
             bool need_name = !git_config_has_key(workdir, "user.name");
             bool need_email = !git_config_has_key(workdir, "user.email");
-            char c_name[160], c_email[224];
-            const char *retry_argv[12];
-            int n = 0;
-            retry_argv[n++] = "git";
-            if (need_name && gh_name[0]) {
-                snprintf(c_name, sizeof c_name, "user.name=%s", gh_name);
-                retry_argv[n++] = "-c";
-                retry_argv[n++] = c_name;
+            if ((need_name && gh_name[0]) || (need_email && gh_email[0])) {
+                char c_name[160], c_email[224];
+                const char *retry_argv[12];
+                int n = 0;
+                retry_argv[n++] = "git";
+                if (need_name && gh_name[0]) {
+                    snprintf(c_name, sizeof c_name, "user.name=%s", gh_name);
+                    retry_argv[n++] = "-c";
+                    retry_argv[n++] = c_name;
+                }
+                if (need_email && gh_email[0]) {
+                    snprintf(c_email, sizeof c_email, "user.email=%s", gh_email);
+                    retry_argv[n++] = "-c";
+                    retry_argv[n++] = c_email;
+                }
+                retry_argv[n++] = "commit";
+                retry_argv[n++] = "-m";
+                retry_argv[n++] = message;
+                retry_argv[n] = NULL;
+                free(out);
+                out = NULL;
+                rc = -1;
+                ran = mcode_proc_run_capture_env(retry_argv, workdir, envp, true, &rc, &out, NULL);
             }
-            if (need_email && gh_email[0]) {
-                snprintf(c_email, sizeof c_email, "user.email=%s", gh_email);
-                retry_argv[n++] = "-c";
-                retry_argv[n++] = c_email;
-            }
-            retry_argv[n++] = "commit";
-            retry_argv[n++] = "-m";
-            retry_argv[n++] = message;
-            retry_argv[n] = NULL;
-            free(out);
-            out = NULL;
-            rc = -1;
-            ran = mcode_proc_run_capture_env(retry_argv, workdir, envp, true, &rc, &out, NULL);
         }
     }
     mcode_git_auth_env_free(&aenv);

@@ -116,13 +116,28 @@ static const mcode_project *find_project_const(const mcode_store *store, const c
     return NULL;
 }
 
+static bool store_paths_equal(const char *a, const char *b) {
+#ifdef _WIN32
+    while (*a && *b) {
+        char ca = (*a == '/') ? '\\' : *a;
+        char cb = (*b == '/') ? '\\' : *b;
+        if (ca != cb) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+#else
+    return strcmp(a, b) == 0;
+#endif
+}
+
 mcode_project *mcode_store_find_project_by_path(mcode_store *store, const char *path) {
     if (!store || !path || !path[0]) return NULL;
     char norm[MCODE_PATH_MAX];
     mcode_normalize_path(norm, sizeof norm, path);
     if (!norm[0]) return NULL;
     for (int i = 0; i < store->project_count; ++i) {
-        if (strcmp(store->projects[i].path, norm) == 0) return &store->projects[i];
+        if (store_paths_equal(store->projects[i].path, norm)) return &store->projects[i];
     }
     return NULL;
 }
