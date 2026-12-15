@@ -126,11 +126,7 @@ bool mcode_ui_start_clone(mcode_app *app, cui_ctx *ui, const char *url,
                           const char *parent_dir, const char *folder_name);
 void mcode_ui_cancel_clone(mcode_app *app);
 void mcode_ui_github_refresh(mcode_app *app);
-bool mcode_ui_github_start_install(mcode_app *app, cui_ctx *ui);
-void mcode_ui_github_cancel_install(mcode_app *app);
-bool mcode_ui_github_start_login(mcode_app *app);
-void mcode_ui_github_cancel_login(mcode_app *app);
-bool mcode_ui_github_logout(mcode_app *app);
+void mcode_ui_open_github_token_settings(mcode_app *app, cui_ctx *ui);
 bool mcode_ui_start_github_clone(mcode_app *app, cui_ctx *ui,
                                  const mcode_github_repo *repo,
                                  const char *parent_dir);

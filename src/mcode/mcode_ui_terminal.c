@@ -153,7 +153,16 @@ bool mcode_ui_add_terminal_tab_cmd(mcode_app *app, const char *cwd, const char *
     cui_vterm_desc desc = make_term_desc(cwd);
     if (exe && exe[0]) desc.shell = exe;
     if (argv && argv[0]) desc.argv = argv;
+    mcode_git_auth_env ga;
+    memset(&ga, 0, sizeof ga);
+    if (app->chrome && app->chrome->settings.mcode.github_token[0]) {
+        if (mcode_git_auth_env_build(&ga, app->chrome->settings.mcode.github_token,
+                                     -1, false, false, true)) {
+            desc.env = ga.ptrs;
+        }
+    }
     cui_vterm_session *sess = cui_vterm_create(&desc);
+    mcode_git_auth_env_free(&ga);
     if (!sess) return false;
 
     int idx = app->term_count++;

@@ -927,6 +927,212 @@ bool app_http_download_file(const char *url, const char *dest_path, size_t max_b
     return false;
 }
 
+static bool linux_write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        off += (size_t)w;
+    }
+    return true;
+}
+
+bool app_http_https_request(const char *method,
+                            const char *url,
+                            const char *bearer_token,
+                            const char *accept_header,
+                            const char *content_type,
+                            const char *req_body,
+                            size_t req_body_len,
+                            size_t max_response_bytes,
+                            app_updater_abort_fn should_abort,
+                            void *abort_user,
+                            app_http_response *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (!method || (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0) ||
+        !url || strncasecmp(url, "https://", 8) != 0) {
+        linux_set_err(out->error, sizeof out->error, "Invalid HTTPS request.");
+        return false;
+    }
+    if (!app_url_is_public_http(url)) {
+        linux_set_err(out->error, sizeof out->error, "Refused request to a private or local network address.");
+        return false;
+    }
+    if ((bearer_token && bearer_token[0] && !app_http_token_safe(bearer_token)) ||
+        !app_http_header_value_safe(accept_header) ||
+        !app_http_header_value_safe(content_type) ||
+        req_body_len > 4 * 1024 * 1024) {
+        linux_set_err(out->error, sizeof out->error, "Invalid HTTP request parameters.");
+        return false;
+    }
+    if (should_abort && should_abort(abort_user)) {
+        linux_set_err(out->error, sizeof out->error, "Request cancelled.");
+        return false;
+    }
+    if (max_response_bytes == 0) max_response_bytes = 4 * 1024 * 1024;
+
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+    char cfg_path[PATH_MAX] = "";
+    char body_path[PATH_MAX] = "";
+    char req_path[PATH_MAX] = "";
+    bool has_cfg = false, has_body = false, has_req = false;
+
+    int bfd = -1;
+    if (snprintf(body_path, sizeof body_path, "%s/mcode-http-body-XXXXXX", tmp) >= (int)sizeof body_path ||
+        (bfd = mkstemp(body_path)) < 0) {
+        linux_set_err(out->error, sizeof out->error, "Could not create temporary file.");
+        return false;
+    }
+    close(bfd);
+    has_body = true;
+
+    if (bearer_token && bearer_token[0]) {
+        int cfd = -1;
+        if (snprintf(cfg_path, sizeof cfg_path, "%s/mcode-http-cfg-XXXXXX", tmp) >= (int)sizeof cfg_path ||
+            (cfd = mkstemp(cfg_path)) < 0) {
+            (void)unlink(body_path);
+            linux_set_err(out->error, sizeof out->error, "Could not create temporary config file.");
+            return false;
+        }
+        has_cfg = true;
+        char cfg_line[1024];
+        int n = snprintf(cfg_line, sizeof cfg_line, "header = \"Authorization: Bearer %s\"\n", bearer_token);
+        bool wrote = (n > 0 && (size_t)n < sizeof cfg_line && linux_write_all(cfd, cfg_line, (size_t)n));
+        memset(cfg_line, 0, sizeof cfg_line);
+        close(cfd);
+        if (!wrote) {
+            (void)unlink(cfg_path);
+            (void)unlink(body_path);
+            linux_set_err(out->error, sizeof out->error, "Could not write HTTP auth config.");
+            return false;
+        }
+    }
+
+    if (req_body && req_body_len > 0) {
+        int rfd = -1;
+        if (snprintf(req_path, sizeof req_path, "%s/mcode-http-req-XXXXXX", tmp) >= (int)sizeof req_path ||
+            (rfd = mkstemp(req_path)) < 0) {
+            if (has_cfg) (void)unlink(cfg_path);
+            (void)unlink(body_path);
+            linux_set_err(out->error, sizeof out->error, "Could not create temporary request file.");
+            return false;
+        }
+        has_req = true;
+        bool wrote = linux_write_all(rfd, req_body, req_body_len);
+        close(rfd);
+        if (!wrote) {
+            (void)unlink(req_path);
+            if (has_cfg) (void)unlink(cfg_path);
+            (void)unlink(body_path);
+            linux_set_err(out->error, sizeof out->error, "Could not write HTTP request body.");
+            return false;
+        }
+    }
+
+    char ua[128], max_fs[32], h_accept[256], h_ctype[256], data_arg[PATH_MAX + 2];
+    snprintf(ua, sizeof ua, "%s/%s", APP_NAME, APP_VERSION);
+    snprintf(max_fs, sizeof max_fs, "%zu", max_response_bytes);
+
+    char *argv[40];
+    int argc = 0;
+    argv[argc++] = "curl";
+    argv[argc++] = "-sS";
+    argv[argc++] = "-L";
+    argv[argc++] = "--max-redirs";
+    argv[argc++] = "5";
+    argv[argc++] = "--proto";
+    argv[argc++] = "=https";
+    argv[argc++] = "--proto-redir";
+    argv[argc++] = "=https";
+    argv[argc++] = "--tlsv1.2";
+    argv[argc++] = "--connect-timeout";
+    argv[argc++] = "10";
+    argv[argc++] = "--max-time";
+    argv[argc++] = "25";
+    argv[argc++] = "--max-filesize";
+    argv[argc++] = max_fs;
+    argv[argc++] = "-X";
+    argv[argc++] = (char *)method;
+    argv[argc++] = "-A";
+    argv[argc++] = ua;
+    if (has_cfg) {
+        argv[argc++] = "-K";
+        argv[argc++] = cfg_path;
+    }
+    if (accept_header && accept_header[0]) {
+        snprintf(h_accept, sizeof h_accept, "Accept: %s", accept_header);
+        argv[argc++] = "-H";
+        argv[argc++] = h_accept;
+    }
+    if (content_type && content_type[0]) {
+        snprintf(h_ctype, sizeof h_ctype, "Content-Type: %s", content_type);
+        argv[argc++] = "-H";
+        argv[argc++] = h_ctype;
+    }
+    if (strncasecmp(url, "https://api.github.com/", 23) == 0) {
+        argv[argc++] = "-H";
+        argv[argc++] = "X-GitHub-Api-Version: 2022-11-28";
+    }
+    if (has_req) {
+        snprintf(data_arg, sizeof data_arg, "@%s", req_path);
+        argv[argc++] = "--data-binary";
+        argv[argc++] = data_arg;
+    }
+    argv[argc++] = "-o";
+    argv[argc++] = body_path;
+    argv[argc++] = "-w";
+    argv[argc++] = "%{http_code}";
+    argv[argc++] = "--";
+    argv[argc++] = (char *)url;
+    argv[argc] = NULL;
+
+    char code_buf[32] = "";
+    bool ran = linux_run_process(argv, code_buf, sizeof code_buf, should_abort, abort_user,
+                                 "Request cancelled.",
+                                 "Could not connect to server (check network connection and curl).",
+                                 out->error, sizeof out->error);
+    if (has_cfg) (void)unlink(cfg_path);
+    if (has_req) (void)unlink(req_path);
+
+    bool ok = false;
+    if (ran) {
+        int code = atoi(code_buf);
+        if (code >= 100 && code <= 599) {
+            struct stat st;
+            if (stat(body_path, &st) == 0 && st.st_size >= 0 &&
+                (size_t)st.st_size <= max_response_bytes) {
+                size_t blen = (size_t)st.st_size;
+                char *buf = (char *)malloc(blen + 1);
+                FILE *f = buf ? fopen(body_path, "rb") : NULL;
+                size_t got = (f && blen > 0) ? fread(buf, 1, blen, f) : 0;
+                if (f) fclose(f);
+                if (buf && got == blen) {
+                    buf[blen] = '\0';
+                    out->status_code = code;
+                    out->body = buf;
+                    out->body_len = blen;
+                    out->error[0] = '\0';
+                    ok = true;
+                } else {
+                    free(buf);
+                    linux_set_err(out->error, sizeof out->error, "Could not read HTTP response.");
+                }
+            } else {
+                linux_set_err(out->error, sizeof out->error, "Response exceeded maximum allowed size.");
+            }
+        } else {
+            linux_set_err(out->error, sizeof out->error, "No HTTP response received.");
+        }
+    }
+    if (has_body) (void)unlink(body_path);
+    return ok;
+}
+
 typedef struct {
     bool initialized;
     bool available;

@@ -1,7 +1,19 @@
 #include "chrome_internal.h"
 #include "platform.h"
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
+
+static void trim_token_inplace(char *s) {
+    if (!s || !s[0]) return;
+    const char *a = s;
+    while (*a && isspace((unsigned char)*a)) ++a;
+    size_t len = strlen(a);
+    while (len > 0 && isspace((unsigned char)a[len - 1])) --len;
+    if (a != s && len > 0) memmove(s, a, len);
+    s[len] = '\0';
+}
 
 static void setting_row_begin(cui_ctx *ui, const char *label, bool compact, bool center) {
     cui_box_begin(ui, &(cui_box){
@@ -126,6 +138,47 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
         }
     }
     cui_box_end(ui);
+
+    cui_separator(ui);
+    cui_text(ui, "GitHub", .font = CUI_FONT_MEDIUM);
+
+    setting_row_begin(ui, "GitHub token", compact, true);
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+        int f_gh = cui_input(ui, "github-token", chrome->settings.mcode.github_token,
+                             sizeof chrome->settings.mcode.github_token,
+                             .placeholder = "ghp_... or github_pat_...",
+                             .password = true,
+                             .clearable = true,
+                             .width = CUI_FILL);
+        cui_id gh_id = cui_last_id(ui);
+        if (chrome->focus_github_token && gh_id != 0) {
+            cui_set_focus(ui, gh_id);
+            cui_rect field = cui_get_rect(ui, gh_id);
+            cui_rect view = cui_get_rect(ui, cui_make_id(ui, "settings-page"));
+            cui_rect content = cui_get_rect(ui, cui_make_id(ui, "settings-page-content"));
+            if (view.h > 0.0f && field.h > 0.0f && content.h > 0.0f) {
+                if (field.y < view.y || field.y + field.h > view.y + view.h) {
+                    cui_scroll_to(ui, "settings-page", fmaxf(0.0f, field.y - content.y - 48.0f));
+                }
+                chrome->focus_github_token = false;
+            }
+            cui_request_redraw(ui);
+        }
+        if (f_gh & CUI_CHANGED) chrome->settings_dirty = true;
+        if (chrome->settings_dirty && (f_gh & (CUI_SUBMITTED | CUI_BLURRED))) {
+            trim_token_inplace(chrome->settings.mcode.github_token);
+            changed = true;
+        }
+        if (cui_button(ui, "Create Token", .variant = CUI_BUTTON_SECONDARY,
+                       .size = CUI_SIZE_SM, .icon = CUI_ICON_EXTERNAL_LINK,
+                       .tooltip = "Open GitHub token settings in your browser")) {
+            if (!cui_app_open_url("https://github.com/settings/tokens")) {
+                app_chrome_notify(chrome, ui, "Couldn’t open GitHub token page.", CUI_TONE_DANGER);
+            }
+        }
+    }
+    cui_box_end(ui);
+    cui_muted(ui, "Personal access token used for GitHub repositories, Pull Requests, and Git push, pull, and clone.");
 
     cui_separator(ui);
     cui_text(ui, "Background Text Generation", .font = CUI_FONT_MEDIUM);
@@ -732,17 +785,26 @@ void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui) {
                                              .badge = badge,
                                              .selected = chrome->settings_section == i,
                                              .group = "settings-sections")) {
+                                if (i != chrome->settings_section && chrome->settings_dirty) {
+                                    trim_token_inplace(chrome->settings.mcode.github_token);
+                                    chrome_save_settings(chrome, ui);
+                                }
                                 chrome->settings_section = i;
                             }
                         }
                     }
                 }
                 cui_separator(ui);
+                if (chrome->last_settings_section_p1 != chrome->settings_section + 1) {
+                    cui_scroll_to(ui, "settings-page", 0.0f);
+                    chrome->last_settings_section_p1 = chrome->settings_section + 1;
+                }
+                bool fill = chrome->settings_section == SETTINGS_SECTION_KEYBINDINGS ||
+                            chrome->settings_section == SETTINGS_SECTION_SKILLS;
                 cui_column(ui, .id = "settings-page", .width = CUI_FILL, .height = CUI_FILL,
-                           .scroll_y = chrome->settings_section != SETTINGS_SECTION_SKILLS) {
-                    bool fill = chrome->settings_section == SETTINGS_SECTION_KEYBINDINGS ||
-                                chrome->settings_section == SETTINGS_SECTION_SKILLS;
-                    cui_column(ui, .height = fill ? CUI_FILL : CUI_FIT, .gap = 12) {
+                           .scroll_y = !fill) {
+                    cui_column(ui, .id = "settings-page-content",
+                               .height = fill ? CUI_FILL : CUI_FIT, .gap = 12) {
                         bool changed = false;
                         cui_heading(ui, chrome_section_labels[chrome->settings_section], 4);
                         switch (chrome->settings_section) {
@@ -777,8 +839,12 @@ void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui) {
         }
         cui_dialog_end(ui);
     }
-    if (!chrome->settings_open && chrome->settings_dirty) {
-        chrome_save_settings(chrome, ui);
+    if (!chrome->settings_open) {
+        chrome->focus_github_token = false;
+        if (chrome->settings_dirty) {
+            trim_token_inplace(chrome->settings.mcode.github_token);
+            chrome_save_settings(chrome, ui);
+        }
     }
     if (chrome->update_auto_checked &&
         (!chrome->settings_open || chrome->settings_section != SETTINGS_SECTION_ABOUT)) {

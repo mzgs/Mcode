@@ -736,6 +736,220 @@ bool app_http_download_file(const char *url, const char *dest_path, size_t max_b
     return ok;
 }
 
+bool app_http_https_request(const char *method,
+                            const char *url,
+                            const char *bearer_token,
+                            const char *accept_header,
+                            const char *content_type,
+                            const char *req_body,
+                            size_t req_body_len,
+                            size_t max_response_bytes,
+                            app_updater_abort_fn should_abort,
+                            void *abort_user,
+                            app_http_response *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (!method || (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0) ||
+        !url || _strnicmp(url, "https://", 8) != 0) {
+        win32_set_err(out->error, sizeof out->error, "Invalid HTTPS request.");
+        return false;
+    }
+    if (!app_url_is_public_http(url)) {
+        win32_set_err(out->error, sizeof out->error, "Refused request to a private or local network address.");
+        return false;
+    }
+    if ((bearer_token && bearer_token[0] && !app_http_token_safe(bearer_token)) ||
+        !app_http_header_value_safe(accept_header) ||
+        !app_http_header_value_safe(content_type) ||
+        req_body_len > 4 * 1024 * 1024) {
+        win32_set_err(out->error, sizeof out->error, "Invalid HTTP request parameters.");
+        return false;
+    }
+    if (should_abort && should_abort(abort_user)) {
+        win32_set_err(out->error, sizeof out->error, "Request cancelled.");
+        return false;
+    }
+    if (max_response_bytes == 0) max_response_bytes = 4 * 1024 * 1024;
+
+    wchar_t wide_url[2048], host[256] = { 0 }, path[2048] = { 0 };
+    if (MultiByteToWideChar(CP_UTF8, 0, url, -1, wide_url, 2048) <= 0) {
+        win32_set_err(out->error, sizeof out->error, "Invalid HTTPS URL.");
+        return false;
+    }
+    URL_COMPONENTSW parts = {
+        .dwStructSize = sizeof parts,
+        .lpszHostName = host, .dwHostNameLength = 256,
+        .lpszUrlPath = path, .dwUrlPathLength = 2048,
+    };
+    if (!WinHttpCrackUrl(wide_url, 0, 0, &parts) || !host[0] ||
+        parts.nScheme != INTERNET_SCHEME_HTTPS) {
+        win32_set_err(out->error, sizeof out->error, "Invalid HTTPS URL.");
+        return false;
+    }
+
+    wchar_t ua_buf[256];
+    const wchar_t *user_agent =
+        MultiByteToWideChar(CP_UTF8, 0, APP_NAME "/" APP_VERSION, -1,
+                            ua_buf, (int)(sizeof ua_buf / sizeof ua_buf[0])) > 0
+            ? ua_buf : L"Mcode";
+#ifdef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    HINTERNET session = WinHttpOpen(user_agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session && GetLastError() == ERROR_INVALID_PARAMETER) {
+        session = WinHttpOpen(user_agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+#else
+    HINTERNET session = WinHttpOpen(user_agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                    WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+#endif
+    HINTERNET connect = NULL, request = NULL;
+    char *body = NULL;
+    char hdr_u8[2048] = "";
+    wchar_t hdr_w[2048] = { 0 };
+    bool ok = false;
+
+    do {
+        if (!session) {
+            win32_set_err(out->error, sizeof out->error, "Could not initialize HTTP client.");
+            break;
+        }
+        WinHttpSetTimeouts(session, 10000, 10000, 15000, 30000);
+        connect = WinHttpConnect(session, host, parts.nPort, 0);
+        if (!connect) {
+            win32_set_err(out->error, sizeof out->error, "Could not connect to server.");
+            break;
+        }
+        const wchar_t *wmethod = (strcmp(method, "POST") == 0) ? L"POST" : L"GET";
+        request = WinHttpOpenRequest(connect, wmethod, path[0] ? path : L"/",
+                                     NULL, WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (!request) {
+            win32_set_err(out->error, sizeof out->error, "Could not create HTTPS request.");
+            break;
+        }
+        DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        (void)WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof policy);
+
+        size_t hlen = 0;
+        if (accept_header && accept_header[0]) {
+            int n = snprintf(hdr_u8 + hlen, sizeof hdr_u8 - hlen, "Accept: %s\r\n", accept_header);
+            if (n > 0 && (size_t)n < sizeof hdr_u8 - hlen) hlen += (size_t)n;
+        }
+        if (content_type && content_type[0]) {
+            int n = snprintf(hdr_u8 + hlen, sizeof hdr_u8 - hlen, "Content-Type: %s\r\n", content_type);
+            if (n > 0 && (size_t)n < sizeof hdr_u8 - hlen) hlen += (size_t)n;
+        }
+        if (bearer_token && bearer_token[0]) {
+            int n = snprintf(hdr_u8 + hlen, sizeof hdr_u8 - hlen, "Authorization: Bearer %s\r\n", bearer_token);
+            if (n > 0 && (size_t)n < sizeof hdr_u8 - hlen) hlen += (size_t)n;
+        }
+        if (_wcsicmp(host, L"api.github.com") == 0) {
+            int n = snprintf(hdr_u8 + hlen, sizeof hdr_u8 - hlen, "X-GitHub-Api-Version: 2022-11-28\r\n");
+            if (n > 0 && (size_t)n < sizeof hdr_u8 - hlen) hlen += (size_t)n;
+        }
+        if (hlen > 0) {
+            if (MultiByteToWideChar(CP_UTF8, 0, hdr_u8, -1, hdr_w, 2048) <= 0 ||
+                !WinHttpAddRequestHeaders(request, hdr_w, (DWORD)-1L,
+                                          WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE)) {
+                win32_set_err(out->error, sizeof out->error, "Could not set HTTP headers.");
+                break;
+            }
+        }
+        if (should_abort && should_abort(abort_user)) {
+            win32_set_err(out->error, sizeof out->error, "Request cancelled.");
+            break;
+        }
+        if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                (LPVOID)(req_body && req_body_len > 0 ? req_body : WINHTTP_NO_REQUEST_DATA),
+                                (DWORD)req_body_len, (DWORD)req_body_len, 0) ||
+            !WinHttpReceiveResponse(request, NULL)) {
+            win32_set_err(out->error, sizeof out->error, "Could not reach server.");
+            break;
+        }
+        wchar_t final_w[2048] = { 0 };
+        DWORD final_sz = (DWORD)sizeof final_w;
+        if (WinHttpQueryOption(request, WINHTTP_OPTION_URL, final_w, &final_sz)) {
+            char final_u8[2048] = "";
+            if (WideCharToMultiByte(CP_UTF8, 0, final_w, -1, final_u8, (int)sizeof final_u8, NULL, NULL) <= 0 ||
+                _strnicmp(final_u8, "https://", 8) != 0 ||
+                !app_url_is_public_http(final_u8)) {
+                win32_set_err(out->error, sizeof out->error, "Refused insecure or private redirect.");
+                break;
+            }
+        }
+
+        DWORD status = 0, ssz = sizeof status;
+        if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &ssz, WINHTTP_NO_HEADER_INDEX) ||
+            status == 0) {
+            win32_set_err(out->error, sizeof out->error, "Could not read HTTP status.");
+            break;
+        }
+
+        size_t cap = 4096, len = 0;
+        body = (char *)malloc(cap);
+        if (!body) {
+            win32_set_err(out->error, sizeof out->error, "Out of memory.");
+            break;
+        }
+        bool read_ok = true;
+        for (;;) {
+            if (should_abort && should_abort(abort_user)) {
+                win32_set_err(out->error, sizeof out->error, "Request cancelled.");
+                read_ok = false;
+                break;
+            }
+            DWORD avail = 0, got = 0;
+            if (!WinHttpQueryDataAvailable(request, &avail)) {
+                win32_set_err(out->error, sizeof out->error, "Failed reading HTTP response.");
+                read_ok = false;
+                break;
+            }
+            if (avail == 0) break;
+            if (len + (size_t)avail > max_response_bytes) {
+                win32_set_err(out->error, sizeof out->error, "Response exceeded maximum allowed size.");
+                read_ok = false;
+                break;
+            }
+            if (len + (size_t)avail + 1 > cap) {
+                size_t ncap = cap;
+                while (ncap < len + (size_t)avail + 1) ncap *= 2;
+                char *grown = (char *)realloc(body, ncap);
+                if (!grown) {
+                    win32_set_err(out->error, sizeof out->error, "Out of memory.");
+                    read_ok = false;
+                    break;
+                }
+                body = grown;
+                cap = ncap;
+            }
+            if (!WinHttpReadData(request, body + len, avail, &got)) {
+                win32_set_err(out->error, sizeof out->error, "Failed reading HTTP response.");
+                read_ok = false;
+                break;
+            }
+            if (got == 0) break;
+            len += (size_t)got;
+        }
+        if (!read_ok) break;
+        body[len] = '\0';
+        out->status_code = (int)status;
+        out->body = body;
+        out->body_len = len;
+        body = NULL;
+        ok = true;
+    } while (0);
+
+    SecureZeroMemory(hdr_u8, sizeof hdr_u8);
+    SecureZeroMemory(hdr_w, sizeof hdr_w);
+    free(body);
+    if (request) WinHttpCloseHandle(request);
+    if (connect) WinHttpCloseHandle(connect);
+    if (session) WinHttpCloseHandle(session);
+    return ok;
+}
+
 bool app_image_decode_file_rgba(const char *path, int max_dim,
                                 unsigned char **out_rgba, int *out_w, int *out_h) {
     if (out_rgba) *out_rgba = NULL;

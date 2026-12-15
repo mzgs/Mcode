@@ -252,4 +252,20 @@ static bool app_url_is_public_http(const char *url) {
     return app_host_is_public_network(host);
 }
 
+static bool app_http_header_value_safe(const char *s) {
+    if (!s) return true;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p < 0x20 || *p == 0x7f) return false;
+    }
+    return true;
+}
+
+static bool app_http_token_safe(const char *s) {
+    if (!s || !s[0]) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p < 0x21 || *p >= 0x7f || *p == '"' || *p == '\\') return false;
+    }
+    return true;
+}
+
 #endif

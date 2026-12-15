@@ -47,6 +47,7 @@ static const app_settings k_default_settings = {
         .custom_instructions = "",
         .env_vars = "",
         .mcp_config_path = "",
+        .github_token = "",
         .external_editor = APP_EDITOR_AUTO,
         .external_editor_cmd = "",
         .remote_enabled = false,

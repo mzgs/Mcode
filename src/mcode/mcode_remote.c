@@ -582,13 +582,10 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     snprintf(w->hostname, sizeof w->hostname, "%s", jstr_or(wo, "hostname", w->hostname));
                     snprintf(w->default_project_dir, sizeof w->default_project_dir, "%s",
                              jstr_or(wo, "default_project_dir", ""));
-                    yyjson_val *ghi = yyjson_obj_get(wo, "gh_installed");
-                    w->gh_installed = yyjson_is_bool(ghi) ? yyjson_get_bool(ghi) : false;
-                    yyjson_val *ghing = yyjson_obj_get(wo, "gh_installing");
-                    w->gh_installing = yyjson_is_bool(ghing) ? yyjson_get_bool(ghing) : false;
-                    yyjson_val *gha = yyjson_obj_get(wo, "gh_auth");
-                    w->gh_auth = yyjson_is_int(gha) ? (int8_t)yyjson_get_int(gha) : -1;
-                    snprintf(w->gh_user, sizeof w->gh_user, "%s", jstr_or(wo, "gh_user", ""));
+                    yyjson_val *gha = yyjson_obj_get(wo, "github_auth");
+                    w->github_auth = yyjson_is_int(gha) ? (int8_t)yyjson_get_int(gha) : -1;
+                    snprintf(w->github_user, sizeof w->github_user, "%s",
+                             jstr_or(wo, "github_user", ""));
                     yyjson_val *clis = yyjson_obj_get(wo, "clis");
                     if (yyjson_is_arr(clis)) {
                         for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
@@ -741,21 +738,18 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             }
         } else if (strcmp(type, "auth.login_prompt") == 0 && from[0]) {
             const mcode_remote_worker *w = mcode_remote_find_worker(rc, from);
-            bool is_gh = yyjson_is_bool(yyjson_obj_get(root, "is_github")) &&
-                         yyjson_get_bool(yyjson_obj_get(root, "is_github"));
             yyjson_val *av = yyjson_obj_get(root, "agent");
             int ag = yyjson_is_int(av) ? yyjson_get_int(av) : (int)APP_AGENT_AGY;
-            if (is_gh || (ag >= 0 && ag < APP_AGENT_COUNT)) {
+            if (ag >= 0 && ag < APP_AGENT_COUNT) {
                 rc->auth_prompt.active = true;
-                rc->auth_prompt.is_github = is_gh;
                 snprintf(rc->auth_prompt.worker_id, sizeof rc->auth_prompt.worker_id, "%s", from);
                 snprintf(rc->auth_prompt.worker_name, sizeof rc->auth_prompt.worker_name, "%s",
                          w ? w->name : from);
-                rc->auth_prompt.agent = is_gh ? APP_AGENT_CLAUDE : (app_agent_kind)ag;
+                rc->auth_prompt.agent = (app_agent_kind)ag;
                 snprintf(rc->auth_prompt.url, sizeof rc->auth_prompt.url, "%s", jstr_or(root, "url", ""));
                 snprintf(rc->auth_prompt.code, sizeof rc->auth_prompt.code, "%s", jstr_or(root, "code", ""));
                 yyjson_val *nc = yyjson_obj_get(root, "needs_code");
-                rc->auth_prompt.needs_code = yyjson_is_bool(nc) ? yyjson_get_bool(nc) : !is_gh;
+                rc->auth_prompt.needs_code = yyjson_is_bool(nc) ? yyjson_get_bool(nc) : true;
                 rc->auth_prompt.waiting_url = false;
                 rc->auth_prompt.done = false;
                 rc->auth_prompt.ok = false;
@@ -1299,64 +1293,27 @@ bool mcode_remote_cancel_login(mcode_remote_client *rc, const char *worker_id) {
     return ok;
 }
 
-bool mcode_remote_install_gh(mcode_remote_client *rc, const char *worker_id) {
-    if (!rc || !worker_id || !worker_id[0]) return false;
-    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    yyjson_mut_val *root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
-    yyjson_mut_obj_add_str(doc, root, "type", "gh.install");
-    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
-    bool ok = send_doc(rc, doc);
-    yyjson_mut_doc_free(doc);
-    return ok;
-}
-
-bool mcode_remote_sync_github_auth(mcode_remote_client *rc, const char *worker_id,
-                                   const char *token_override, char *err_out, size_t err_cap) {
+bool mcode_remote_sync_github_token(mcode_remote_client *rc, const char *worker_id,
+                                    const char *token, char *err_out, size_t err_cap) {
     if (err_out && err_cap) err_out[0] = '\0';
     if (!rc || !worker_id || !worker_id[0]) return false;
 
-    char tok[512] = "";
-    if (token_override && token_override[0]) {
-        snprintf(tok, sizeof tok, "%s", token_override);
-    } else {
-        char gh_bin[512] = "";
-        if (!mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
-            if (err_out && err_cap) {
-                snprintf(err_out, err_cap, "GitHub CLI (gh) is not installed on this computer.");
-            }
-            return false;
+    char tok[APP_GITHUB_TOKEN_MAX] = "";
+    if (token && token[0]) {
+        const char *a = token;
+        while (*a && isspace((unsigned char)*a)) ++a;
+        size_t len = strlen(a);
+        while (len > 0 && isspace((unsigned char)a[len - 1])) --len;
+        if (len > 0 && len < sizeof tok) {
+            memcpy(tok, a, len);
+            tok[len] = '\0';
         }
-        const char *argv[] = { gh_bin, "auth", "token", NULL };
-        const char *env[] = { "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1", NULL };
-        int ec = -1;
-        char *out = NULL;
-        size_t olen = 0;
-        bool ran = mcode_proc_run_capture_env(argv, NULL, env, false, &ec, &out, &olen);
-        if (!ran || ec != 0 || !out || olen == 0) {
-            if (out) { memset(out, 0, olen); free(out); }
-            if (err_out && err_cap) {
-                snprintf(err_out, err_cap, "Not signed in to GitHub CLI on this computer. Sign in locally first.");
-            }
-            return false;
+    }
+    if (!tok[0]) {
+        if (err_out && err_cap) {
+            snprintf(err_out, err_cap, "Set your GitHub token in Settings first.");
         }
-        const char *a = out;
-        const char *b = out + olen;
-        while (a < b && isspace((unsigned char)*a)) ++a;
-        while (b > a && isspace((unsigned char)b[-1])) --b;
-        size_t tlen = (size_t)(b - a);
-        if (tlen > 0 && tlen < sizeof tok) {
-            memcpy(tok, a, tlen);
-            tok[tlen] = '\0';
-        }
-        memset(out, 0, olen);
-        free(out);
-        if (!tok[0]) {
-            if (err_out && err_cap) {
-                snprintf(err_out, err_cap, "Could not read GitHub token from local gh CLI.");
-            }
-            return false;
-        }
+        return false;
     }
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -1372,33 +1329,6 @@ bool mcode_remote_sync_github_auth(mcode_remote_client *rc, const char *worker_i
         snprintf(err_out, err_cap, "Remote relay is not connected.");
     }
     return ok;
-}
-
-bool mcode_remote_start_github_login(mcode_remote_client *rc, const char *worker_id) {
-    if (!rc || !worker_id || !worker_id[0]) return false;
-    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    yyjson_mut_val *root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
-    yyjson_mut_obj_add_str(doc, root, "type", "auth.github_login_start");
-    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
-    bool ok = send_doc(rc, doc);
-    yyjson_mut_doc_free(doc);
-    if (ok) {
-        const mcode_remote_worker *w = mcode_remote_find_worker(rc, worker_id);
-        memset(&rc->auth_prompt, 0, sizeof rc->auth_prompt);
-        rc->auth_prompt.active = true;
-        rc->auth_prompt.is_github = true;
-        rc->auth_prompt.waiting_url = true;
-        rc->auth_prompt.needs_code = false;
-        snprintf(rc->auth_prompt.worker_id, sizeof rc->auth_prompt.worker_id, "%s", worker_id);
-        snprintf(rc->auth_prompt.worker_name, sizeof rc->auth_prompt.worker_name, "%s",
-                 w ? w->name : worker_id);
-    }
-    return ok;
-}
-
-bool mcode_remote_cancel_github_login(mcode_remote_client *rc, const char *worker_id) {
-    return mcode_remote_cancel_login(rc, worker_id);
 }
 
 const mcode_remote_auth_prompt *mcode_remote_auth_prompt_get(const mcode_remote_client *rc) {

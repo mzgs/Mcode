@@ -4,6 +4,7 @@
 
 #include "mcode_agent.h"
 #include "mcode_files.h"
+#include "mcode_git.h"
 #include "mcode_proc.h"
 #include "mcode_thread.h"
 #include "app_log.h"
@@ -9909,7 +9910,7 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     if (raw_mcp[0]) expand_leading_tilde(raw_mcp, mcp_path_buf, sizeof mcp_path_buf);
     const char *mcp_path = mcp_path_buf;
 
-    char *env_owned[66];
+    char *env_owned[82];
     int env_count = 0;
     if (settings && settings->mcode.env_vars[0]) {
         parse_env_block(settings->mcode.env_vars, env_owned, &env_count, 64);
@@ -9925,7 +9926,31 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
             env_owned[env_count++] = me;
         }
     }
-    const char *env_ptrs[67];
+    if (settings && settings->mcode.github_token[0]) {
+        bool has_gh_tok_override = false;
+        int base_cfg_count = -1;
+        for (int i = 0; i < env_count; ++i) {
+            if (strncmp(env_owned[i], "GITHUB_TOKEN=", 13) == 0) {
+                has_gh_tok_override = true;
+            } else if (strncmp(env_owned[i], "GIT_CONFIG_COUNT=", 17) == 0) {
+                char *end = NULL;
+                long v = strtol(env_owned[i] + 17, &end, 10);
+                if (end && end > env_owned[i] + 17 && v >= 0 && v <= 1000) {
+                    base_cfg_count = (int)v;
+                }
+            }
+        }
+        mcode_git_auth_env ga;
+        if (mcode_git_auth_env_build(&ga, settings->mcode.github_token, base_cfg_count,
+                                     true, false, !has_gh_tok_override)) {
+            for (int i = 0; i < ga.count && env_count < 82; ++i) {
+                env_owned[env_count++] = ga.owned[i];
+                ga.owned[i] = NULL;
+            }
+            mcode_git_auth_env_free(&ga);
+        }
+    }
+    const char *env_ptrs[83];
     for (int i = 0; i < env_count; ++i) env_ptrs[i] = env_owned[i];
     env_ptrs[env_count] = NULL;
 

@@ -19,6 +19,7 @@ enum {
     APP_KEYBINDING_ID_MAX = 64,
     APP_KEYBINDING_LABEL_MAX = 96,
     APP_CLI_PATH_MAX = 512,
+    APP_GITHUB_TOKEN_MAX = 512,
     APP_MODEL_NAME_MAX = 96,
     APP_EFFORT_NAME_MAX = 32,
 };
@@ -133,6 +134,7 @@ typedef struct {
         char custom_instructions[2048];
         char env_vars[2048];
         char mcp_config_path[APP_CLI_PATH_MAX];
+        char github_token[APP_GITHUB_TOKEN_MAX];
         app_external_editor external_editor;
         char external_editor_cmd[APP_CLI_PATH_MAX];
         bool remote_enabled;

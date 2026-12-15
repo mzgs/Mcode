@@ -1044,6 +1044,224 @@ bool app_http_download_file(const char *url, const char *dest_path, size_t max_b
     }
 }
 
+@interface McodeApiFetchDelegate : NSObject <NSURLSessionDataDelegate, NSURLSessionTaskDelegate>
+@property (nonatomic, copy) NSString *origHost;
+@property (nonatomic, assign) uint64_t maxBytes;
+@property (nonatomic, strong) NSMutableData *buf;
+@property (nonatomic, assign) NSInteger statusCode;
+@property (nonatomic, copy) NSString *errMsg;
+@property (nonatomic, strong) dispatch_semaphore_t sem;
+@end
+
+@implementation McodeApiFetchDelegate
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    (void)session;
+    (void)response;
+    NSURL *nextUrl = request.URL;
+    NSString *nextScheme = nextUrl.scheme.lowercaseString;
+    if (![nextScheme isEqualToString:@"https"]) {
+        self.errMsg = @"Refused insecure redirect from HTTPS.";
+        completionHandler(nil);
+        [task cancel];
+        return;
+    }
+    const char *u8 = nextUrl.absoluteString.UTF8String;
+    if (!u8 || !app_url_is_public_http(u8)) {
+        self.errMsg = @"Refused redirect to a private or local network address.";
+        completionHandler(nil);
+        [task cancel];
+        return;
+    }
+    NSString *nextHost = nextUrl.host.lowercaseString;
+    if (self.origHost && (!nextHost || ![nextHost isEqualToString:self.origHost])) {
+        NSMutableURLRequest *mut = [request mutableCopy];
+        [mut setValue:nil forHTTPHeaderField:@"Authorization"];
+        completionHandler(mut);
+        return;
+    }
+    completionHandler(request);
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    (void)session;
+    if (![response isKindOfClass:[NSHTTPURLResponse class]]) {
+        self.errMsg = @"Unexpected server response.";
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+    if (![http.URL.scheme.lowercaseString isEqualToString:@"https"]) {
+        self.errMsg = @"Refused insecure response.";
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    self.statusCode = http.statusCode;
+    if (self.maxBytes > 0 && http.expectedContentLength > 0 &&
+        (uint64_t)http.expectedContentLength > self.maxBytes) {
+        self.errMsg = @"Response exceeded maximum allowed size.";
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    (void)dataTask;
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    (void)session;
+    if (self.errMsg || !data.length) return;
+    if (self.maxBytes > 0 &&
+        ((uint64_t)self.buf.length + (uint64_t)data.length) > self.maxBytes) {
+        self.errMsg = @"Response exceeded maximum allowed size.";
+        [dataTask cancel];
+        return;
+    }
+    [self.buf appendData:data];
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    (void)session;
+    (void)task;
+    if (!self.errMsg && error) {
+        self.errMsg = error.localizedDescription ?: @"Network error.";
+    }
+    dispatch_semaphore_signal(self.sem);
+}
+
+@end
+
+bool app_http_https_request(const char *method,
+                            const char *url,
+                            const char *bearer_token,
+                            const char *accept_header,
+                            const char *content_type,
+                            const char *req_body,
+                            size_t req_body_len,
+                            size_t max_response_bytes,
+                            app_updater_abort_fn should_abort,
+                            void *abort_user,
+                            app_http_response *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (!method || (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0) ||
+        !url || strncasecmp(url, "https://", 8) != 0) {
+        macos_set_err(out->error, sizeof out->error, "Invalid HTTPS request.");
+        return false;
+    }
+    if (!app_url_is_public_http(url)) {
+        macos_set_err(out->error, sizeof out->error, "Refused request to a private or local network address.");
+        return false;
+    }
+    if ((bearer_token && bearer_token[0] && !app_http_token_safe(bearer_token)) ||
+        !app_http_header_value_safe(accept_header) ||
+        !app_http_header_value_safe(content_type)) {
+        macos_set_err(out->error, sizeof out->error, "Invalid HTTP header value.");
+        return false;
+    }
+    if (should_abort && should_abort(abort_user)) {
+        macos_set_err(out->error, sizeof out->error, "Request cancelled.");
+        return false;
+    }
+    if (max_response_bytes == 0) max_response_bytes = 4 * 1024 * 1024;
+
+    @autoreleasepool {
+        NSString *urlStr = [NSString stringWithUTF8String:url];
+        NSURL *nsUrl = urlStr ? [NSURL URLWithString:urlStr] : nil;
+        if (!nsUrl || ![nsUrl.scheme.lowercaseString isEqualToString:@"https"]) {
+            macos_set_err(out->error, sizeof out->error, "Invalid HTTPS URL.");
+            return false;
+        }
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 15.0;
+        cfg.timeoutIntervalForResource = 30.0;
+
+        McodeApiFetchDelegate *del = [[McodeApiFetchDelegate alloc] init];
+        del.origHost = nsUrl.host.lowercaseString;
+        del.maxBytes = (uint64_t)max_response_bytes;
+        del.buf = [NSMutableData data];
+        del.sem = dispatch_semaphore_create(0);
+
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg
+                                                              delegate:del
+                                                         delegateQueue:nil];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:nsUrl];
+        req.HTTPMethod = [NSString stringWithUTF8String:method];
+        req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        [req setValue:[NSString stringWithFormat:@"%s/%s", APP_NAME, APP_VERSION]
+   forHTTPHeaderField:@"User-Agent"];
+        if (accept_header && accept_header[0]) {
+            [req setValue:[NSString stringWithUTF8String:accept_header]
+       forHTTPHeaderField:@"Accept"];
+        }
+        if (content_type && content_type[0]) {
+            [req setValue:[NSString stringWithUTF8String:content_type]
+       forHTTPHeaderField:@"Content-Type"];
+        }
+        if (bearer_token && bearer_token[0]) {
+            [req setValue:[NSString stringWithFormat:@"Bearer %s", bearer_token]
+       forHTTPHeaderField:@"Authorization"];
+        }
+        if ([del.origHost isEqualToString:@"api.github.com"]) {
+            [req setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
+        }
+        if (req_body && req_body_len > 0) {
+            req.HTTPBody = [NSData dataWithBytes:req_body length:req_body_len];
+        }
+
+        NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
+        [task resume];
+
+        bool aborted = false;
+        for (;;) {
+            if (dispatch_semaphore_wait(del.sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC)) == 0) break;
+            if (!aborted && should_abort && should_abort(abort_user)) {
+                aborted = true;
+                [task cancel];
+                [session invalidateAndCancel];
+            }
+        }
+        if (!aborted) [session finishTasksAndInvalidate];
+
+        if (aborted || (should_abort && should_abort(abort_user))) {
+            macos_set_err(out->error, sizeof out->error, "Request cancelled.");
+            return false;
+        }
+        if (del.errMsg) {
+            macos_set_err(out->error, sizeof out->error, del.errMsg.UTF8String);
+            return false;
+        }
+        if (del.statusCode <= 0) {
+            macos_set_err(out->error, sizeof out->error, "No HTTP response received.");
+            return false;
+        }
+
+        size_t len = (size_t)del.buf.length;
+        char *body = (char *)malloc(len + 1);
+        if (!body) {
+            macos_set_err(out->error, sizeof out->error, "Out of memory.");
+            return false;
+        }
+        if (len > 0) memcpy(body, del.buf.bytes, len);
+        body[len] = '\0';
+        out->status_code = (int)del.statusCode;
+        out->body = body;
+        out->body_len = len;
+        return true;
+    }
+}
+
 bool app_image_decode_file_rgba(const char *path, int max_dim,
                                 unsigned char **out_rgba, int *out_w, int *out_h) {
     if (out_rgba) *out_rgba = NULL;

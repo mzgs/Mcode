@@ -65,24 +65,14 @@ typedef enum {
 } mcode_project_dialog_mode;
 
 typedef enum {
-    MCODE_GH_IDLE = 0,
-    MCODE_GH_LOADING,
-    MCODE_GH_NO_CLI,
-    MCODE_GH_INSTALLING_CLI,
-    MCODE_GH_LOGGED_OUT,
-    MCODE_GH_LOGGING_IN,
-    MCODE_GH_READY,
-    MCODE_GH_ERROR,
+    MCODE_GITHUB_IDLE = 0,
+    MCODE_GITHUB_LOADING,
+    MCODE_GITHUB_NO_TOKEN,
+    MCODE_GITHUB_READY,
+    MCODE_GITHUB_ERROR,
 } mcode_github_state;
 
-typedef enum {
-    MCODE_GH_OP_NONE = 0,
-    MCODE_GH_OP_CHECK_USER,
-    MCODE_GH_OP_FETCH_REPOS,
-    MCODE_GH_OP_LOGIN,
-    MCODE_GH_OP_LOGOUT,
-    MCODE_GH_OP_INSTALL_CLI,
-} mcode_github_op_kind;
+typedef struct mcode_github_fetch mcode_github_fetch;
 
 typedef enum {
     MCODE_TAB_DIFF = 0,
@@ -320,29 +310,17 @@ typedef struct {
     int discovered_repo_count;
     char discovered_filter[96];
 
-    /* GitHub tab (auth + repository list) state */
-    mcode_github_state gh_state;
-    mcode_github_op_kind gh_op;
-    mcode_proc *gh_proc;
-    mcode_mutex gh_mu;
-    mcode_str gh_stdout;
-    mcode_str gh_stderr;
-    bool gh_finished;
-    bool gh_killed;
-    int gh_exit_code;
-    char gh_username[96];
-    char gh_login_code[32];
-    char gh_login_url[256];
-    double gh_login_copied_at;
-    mcode_github_install_plan gh_install_plan;
-    char gh_install_status[256];
-    double gh_install_copied_at;
-    char gh_err[256];
-    char gh_filter[96];
-    char gh_cloning_repo[192];
-    mcode_github_repo *gh_repos;
-    int gh_repo_count;
-    int gh_repo_cap;
+    /* GitHub tab (token-authenticated REST API + repository list) state */
+    mcode_github_state github_state;
+    mcode_github_fetch *github_fetch;
+    char github_token_applied[APP_GITHUB_TOKEN_MAX];
+    char github_username[96];
+    char github_err[256];
+    char github_filter[96];
+    char github_cloning_repo[192];
+    mcode_github_repo *github_repos;
+    int github_repo_count;
+    int github_repo_cap;
 
     /* Rename Project dialog state */
     bool rename_project_open;
@@ -564,8 +542,7 @@ typedef struct {
     char remote_clone_url[384];
     char remote_clone_folder[MCODE_NAME_MAX];
     bool remote_clone_folder_edited;
-    char remote_gh_filter[128];
-    double remote_gh_code_copied_at;
+    char remote_github_filter[128];
     char remote_proj_err[256];
     char remote_auth_code[512];
     bool remote_claude_modal_open;

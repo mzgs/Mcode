@@ -74,6 +74,7 @@ int main(void) {
     snprintf(s.mcode.custom_instructions, sizeof s.mcode.custom_instructions, "Be concise.");
     snprintf(s.mcode.env_vars, sizeof s.mcode.env_vars, "DEBUG=1\nFOO=bar");
     snprintf(s.mcode.mcp_config_path, sizeof s.mcode.mcp_config_path, "/etc/mcp.json");
+    snprintf(s.mcode.github_token, sizeof s.mcode.github_token, "ghp_test_token_roundtrip_123");
     s.mcode.external_editor = APP_EDITOR_CURSOR;
     snprintf(s.mcode.external_editor_cmd, sizeof s.mcode.external_editor_cmd, "subl --wait {path}:{line}");
     s.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
@@ -120,6 +121,7 @@ int main(void) {
     CHECK_STR(loaded.mcode.custom_instructions, "Be concise.");
     CHECK_STR(loaded.mcode.env_vars, "DEBUG=1\nFOO=bar");
     CHECK_STR(loaded.mcode.mcp_config_path, "/etc/mcp.json");
+    CHECK_STR(loaded.mcode.github_token, "ghp_test_token_roundtrip_123");
     CHECK(loaded.mcode.external_editor == APP_EDITOR_CURSOR);
     CHECK_STR(loaded.mcode.external_editor_cmd, "subl --wait {path}:{line}");
     CHECK(loaded.appearance.theme_mode == APP_THEME_TOKYO_NIGHT);
@@ -132,6 +134,7 @@ int main(void) {
     memset(&loaded2, 0, sizeof loaded2);
     loaded2.defer_unknown_keybindings = true;
     CHECK(app_settings_load(&loaded2, path));
+    CHECK_STR(loaded2.mcode.github_token, "ghp_test_token_roundtrip_123");
     int r = app_settings_register_keybinding(&loaded2, "search", "Search",
                                              (cui_key_combo){ CUI_MOD_PRIMARY, CUI_KEY_F });
     CHECK(r == 0);

@@ -2,6 +2,7 @@
 #define MCODE_GIT_H
 
 #include "mcode_types.h"
+#include "platform.h"
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -164,6 +165,31 @@ bool mcode_git_restore_tree(const char *workdir, const char *tree_hash,
 /* Push current branch to upstream (or `git push -u <remote> HEAD` if no upstream). */
 bool mcode_git_push(const char *workdir, char *err, size_t err_cap);
 
+/* Configure the active GitHub personal access token used by Git network commands,
+ * Pull Request creation, and GitHub REST API calls (thread-safe). */
+void mcode_git_set_github_token(const char *token);
+bool mcode_git_get_github_token(char *out, size_t cap);
+void mcode_git_set_github_identity(const char *name, const char *email);
+bool mcode_git_get_github_identity(char *name_out, size_t name_cap,
+                                   char *email_out, size_t email_cap);
+
+typedef struct {
+    char *owned[16];
+    const char *ptrs[17];
+    int count;
+} mcode_git_auth_env;
+
+/* Build Git environment overrides using `token_override` (or the configured token if NULL).
+ * Uses GIT_CONFIG_COUNT/KEY/VALUE so tokens are never placed on argv or written into .git/config.
+ * base_config_count: existing GIT_CONFIG_COUNT when merging (-1 = inspect current process env). */
+bool mcode_git_auth_env_build(mcode_git_auth_env *out,
+                              const char *token_override,
+                              int base_config_count,
+                              bool non_interactive,
+                              bool rewrite_ssh,
+                              bool include_github_token);
+void mcode_git_auth_env_free(mcode_git_auth_env *env);
+
 typedef struct {
     bool valid;
     bool is_unborn;      /* true when repository has no commits yet */
@@ -209,16 +235,24 @@ void mcode_git_op_destroy_timeout(mcode_git_op *op, int grace_ms);
 mcode_git_op_kind mcode_git_op_kind_of(const mcode_git_op *op);
 const char *mcode_git_op_workdir(const mcode_git_op *op);
 
-/* Create a PR using `gh pr create` if available, else build a GitHub/GitLab compare URL.
- * If opened via gh, writes PR URL to url_out; if fallback, writes compare URL to url_out and sets *used_gh = false. */
+/* Push current branch and create a PR via GitHub REST API when a GitHub token is configured,
+ * else build a GitHub/GitLab compare URL.
+ * Sets *created_via_api = true if created via API; false when using the browser compare URL fallback. */
 bool mcode_git_create_pr(const char *workdir, const char *title, const char *body,
-                         char *url_out, size_t url_cap, bool *used_gh,
+                         char *url_out, size_t url_cap, bool *created_via_api,
                          char *err, size_t err_cap);
 
 /* Convert a git remote URL (ssh or https) + branch into a web compare URL (GitHub/GitLab). */
 bool mcode_git_build_pr_url(const char *remote_url, const char *base_branch,
                             const char *head_branch, const char *title,
                             char *url_out, size_t url_cap);
+
+typedef struct {
+    char login[96];
+    char name[128];
+    char email[192];
+    int64_t id;
+} mcode_github_user;
 
 typedef struct {
     char name[MCODE_NAME_MAX];
@@ -234,31 +268,43 @@ typedef struct {
     bool is_archived;
 } mcode_github_repo;
 
-/* Parse `gh api user` JSON and extract the GitHub username ("login"). */
+/* Parse GitHub REST API /user JSON (login, name, email, id). */
+bool mcode_github_parse_user_info(const char *json, size_t len, mcode_github_user *out);
+
+/* Parse GitHub REST API /user JSON and extract the GitHub username ("login"). */
 bool mcode_github_parse_user_json(const char *json, size_t len,
                                   char *login_out, size_t login_cap);
 
-/* Parse `gh api user/repos` JSON array into up to `max_count` entries. Returns count parsed. */
+/* Parse GitHub REST API /user/repos JSON array into up to `max_count` entries. Returns count parsed. */
 int mcode_github_parse_repos_json(const char *json, size_t len,
                                   mcode_github_repo *out, int max_count);
 
-/* Extract one-time device code (XXXX-XXXX) and login/device URL from `gh auth login --web` output.
- * Writes to code_out / url_out only when found; returns true if either was found. */
-bool mcode_github_parse_device_login(const char *text,
-                                     char *code_out, size_t code_cap,
-                                     char *url_out, size_t url_cap);
+/* Parse PR html_url from GitHub POST /repos/{owner}/{repo}/pulls JSON response. */
+bool mcode_github_parse_pr_url(const char *json, size_t len,
+                               char *url_out, size_t url_cap);
+
+/* Parse default_branch from GitHub GET /repos/{owner}/{repo} JSON response. */
+bool mcode_github_parse_default_branch(const char *json, size_t len,
+                                       char *branch_out, size_t branch_cap);
+
+/* Format a concise user-facing error from a GitHub API HTTP response / transport error. */
+void mcode_github_format_api_error(int status_code, const char *body, size_t body_len,
+                                   const char *transport_err, char *out, size_t cap);
+
+/* Fetch authenticated GitHub user via GET https://api.github.com/user. */
+bool mcode_github_api_get_user(const char *token,
+                               app_updater_abort_fn should_abort, void *abort_user,
+                               mcode_github_user *out_user,
+                               int *out_status, char *err, size_t err_cap);
+
+/* Fetch accessible GitHub repositories via GET https://api.github.com/user/repos.
+ * Returns count >= 0 on success, or -1 on error (see err / out_status). */
+int mcode_github_api_list_repos(const char *token,
+                                app_updater_abort_fn should_abort, void *abort_user,
+                                mcode_github_repo *out_repos, int max_count,
+                                int *out_status, char *err, size_t err_cap);
 
 /* Extract canonical lowercase "owner/repo" from a GitHub HTTPS or SSH remote URL. */
 bool mcode_github_extract_owner_repo(const char *remote_url, char *out, size_t cap);
-
-typedef struct {
-    char cmd_display[128];
-    char exe_path[512];
-    bool can_run_direct;
-    bool needs_terminal;
-} mcode_github_install_plan;
-
-/* Detect the platform-appropriate command to install GitHub CLI (`gh`). */
-void mcode_github_detect_install_plan(mcode_github_install_plan *out);
 
 #endif

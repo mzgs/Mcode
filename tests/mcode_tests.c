@@ -4038,29 +4038,45 @@ static void test_github_helpers(void) {
     CHECK(repos[1].is_private && repos[1].is_fork && repos[1].is_archived);
     CHECK(mcode_github_parse_repos_json(repos_json, strlen(repos_json), repos, 1) == 1);
 
-    char code[32] = "";
-    char url[256] = "";
-    const char *new_fmt =
-        "! One-time code (24BA-038F) copied to clipboard\n"
-        "Open this URL to continue in your web browser: https://github.com/login/device\n";
-    CHECK(mcode_github_parse_device_login(new_fmt, code, sizeof code, url, sizeof url));
-    CHECK_STR(code, "24BA-038F");
-    CHECK_STR(url, "https://github.com/login/device");
+    mcode_github_user uinfo;
+    memset(&uinfo, 0, sizeof uinfo);
+    const char *full_user_json =
+        "{\"login\":\"OctoCat\",\"id\":12345,\"name\":\"The Octocat\",\"email\":\"octo@github.com\"}";
+    CHECK(mcode_github_parse_user_info(full_user_json, strlen(full_user_json), &uinfo));
+    CHECK_STR(uinfo.login, "OctoCat");
+    CHECK_STR(uinfo.name, "The Octocat");
+    CHECK_STR(uinfo.email, "octo@github.com");
+    CHECK(uinfo.id == 12345);
+    CHECK(mcode_github_parse_user_info(user_json, strlen(user_json), &uinfo));
+    CHECK_STR(uinfo.login, "OctoCat");
+    CHECK_STR(uinfo.name, "");
+    CHECK_STR(uinfo.email, "");
+    CHECK(uinfo.id == 1);
 
-    code[0] = '\0';
-    url[0] = '\0';
-    const char *old_fmt =
-        "! First copy your one-time code: A1B2-C3D4\n"
-        "Press Enter to open https://github.com/login/device in your browser...\n";
-    CHECK(mcode_github_parse_device_login(old_fmt, code, sizeof code, url, sizeof url));
-    CHECK_STR(code, "A1B2-C3D4");
-    CHECK_STR(url, "https://github.com/login/device");
+    char pr_url[256] = "";
+    const char *pr_json = "{\"html_url\":\"https://github.com/mzgs/mcode/pull/77\",\"number\":77}";
+    CHECK(mcode_github_parse_pr_url(pr_json, strlen(pr_json), pr_url, sizeof pr_url));
+    CHECK_STR(pr_url, "https://github.com/mzgs/mcode/pull/77");
+    const char *bad_pr_json = "{\"html_url\":\"http://evil.example/pr\"}";
+    CHECK(!mcode_github_parse_pr_url(bad_pr_json, strlen(bad_pr_json), pr_url, sizeof pr_url));
+    CHECK(!mcode_github_parse_pr_url("{}", 2, pr_url, sizeof pr_url));
 
-    code[0] = '\0';
-    url[0] = '\0';
-    CHECK(!mcode_github_parse_device_login("Version 2026-1214 ready\n",
-                                           code, sizeof code, url, sizeof url));
-    CHECK(code[0] == '\0' && url[0] == '\0');
+    char def_branch[64] = "";
+    const char *main_branch_json = "{\"default_branch\":\"main\"}";
+    CHECK(mcode_github_parse_default_branch(main_branch_json, strlen(main_branch_json), def_branch, sizeof def_branch));
+    CHECK_STR(def_branch, "main");
+    const char *bad_branch_json = "{\"default_branch\":\"bad branch\"}";
+    CHECK(!mcode_github_parse_default_branch(bad_branch_json, strlen(bad_branch_json), def_branch, sizeof def_branch));
+
+    char api_err[256] = "";
+    const char *err401_json = "{\"message\":\"Bad credentials\"}";
+    mcode_github_format_api_error(401, err401_json, strlen(err401_json), NULL, api_err, sizeof api_err);
+    CHECK(strstr(api_err, "Invalid or expired") != NULL);
+    const char *err422_json = "{\"message\":\"Validation Failed\",\"errors\":[{\"message\":\"A pull request already exists\"}]}";
+    mcode_github_format_api_error(422, err422_json, strlen(err422_json), NULL, api_err, sizeof api_err);
+    CHECK(strstr(api_err, "already exists") != NULL);
+    mcode_github_format_api_error(0, NULL, 0, "Connection refused", api_err, sizeof api_err);
+    CHECK(strstr(api_err, "Connection refused") != NULL);
 
     char slug[192] = "";
     CHECK(mcode_github_extract_owner_repo("https://github.com/Mzgs/Mcode.git", slug, sizeof slug));
@@ -4080,10 +4096,117 @@ static void test_github_helpers(void) {
     CHECK(!mcode_github_extract_owner_repo("https://github.com/acme/..", slug, sizeof slug));
     CHECK(!mcode_github_extract_owner_repo("https://github.com/acme/bad name", slug, sizeof slug));
 
-    mcode_github_install_plan plan;
-    mcode_github_detect_install_plan(&plan);
-    CHECK(plan.cmd_display[0] != '\0');
-    CHECK(strstr(plan.cmd_display, "gh") != NULL || strstr(plan.cmd_display, "GitHub.cli") != NULL);
+    /* Token store trimming, validation, and identity cache reset */
+    {
+        char got_tok[128] = "";
+        char id_name[64] = "", id_email[128] = "";
+        mcode_git_set_github_token("  tok123 \r\n");
+        CHECK(mcode_git_get_github_token(got_tok, sizeof got_tok));
+        CHECK_STR(got_tok, "tok123");
+        mcode_git_set_github_identity("Octo Cat", "octo@example.com");
+        CHECK(mcode_git_get_github_identity(id_name, sizeof id_name, id_email, sizeof id_email));
+        CHECK_STR(id_name, "Octo Cat");
+        CHECK_STR(id_email, "octo@example.com");
+
+        /* Unsafe tokens with whitespace or control chars are ignored/cleared */
+        mcode_git_set_github_token("bad token");
+        CHECK(!mcode_git_get_github_token(got_tok, sizeof got_tok));
+        CHECK(!mcode_git_get_github_identity(id_name, sizeof id_name, id_email, sizeof id_email));
+
+        /* Git auth env builds Basic x-access-token extraheader + optional SSH rewrite & GITHUB_TOKEN */
+        mcode_git_auth_env aenv;
+        CHECK(mcode_git_auth_env_build(&aenv, "tok123", 0, true, true, true));
+        bool found_hdr = false, found_ssh = false, found_tok = false, found_prompt = false;
+        for (int i = 0; i < aenv.count; ++i) {
+            if (strstr(aenv.ptrs[i], "Authorization: Basic eC1hY2Nlc3MtdG9rZW46dG9rMTIz")) found_hdr = true;
+            if (strstr(aenv.ptrs[i], "git@github.com:")) found_ssh = true;
+            if (strcmp(aenv.ptrs[i], "GITHUB_TOKEN=tok123") == 0) found_tok = true;
+            if (strcmp(aenv.ptrs[i], "GIT_TERMINAL_PROMPT=0") == 0) found_prompt = true;
+        }
+        CHECK(found_hdr && found_ssh && found_tok && found_prompt);
+
+        /* Verify git itself resolves the extraheader for GitHub URLs without touching .git/config */
+        const char *cfg_argv[] = {
+            "git", "config", "--get-urlmatch", "http.extraheader",
+            "https://github.com/mzgs/Mcode.git", NULL
+        };
+        int cfg_rc = -1;
+        char *cfg_out = NULL;
+        bool cfg_ran = mcode_proc_run_capture_env(cfg_argv, NULL, aenv.ptrs, false,
+                                                  &cfg_rc, &cfg_out, NULL);
+        CHECK(cfg_ran && cfg_rc == 0 && cfg_out != NULL);
+        if (cfg_out) {
+            CHECK(strstr(cfg_out, "Authorization: Basic eC1hY2Nlc3MtdG9rZW46dG9rMTIz") != NULL);
+            free(cfg_out);
+        }
+        mcode_git_auth_env_free(&aenv);
+
+        /* HTTP helper enforces HTTPS-only, public hosts, and safe bearer tokens */
+        app_http_response resp;
+        CHECK(!app_http_https_request("GET", "http://api.github.com/user", "tok123",
+                                      NULL, NULL, NULL, 0, 4096, NULL, NULL, &resp));
+        CHECK(resp.status_code == 0 && resp.error[0] != '\0');
+        free(resp.body);
+        CHECK(!app_http_https_request("GET", "https://127.0.0.1/user", "tok123",
+                                      NULL, NULL, NULL, 0, 4096, NULL, NULL, &resp));
+        CHECK(resp.status_code == 0 && resp.error[0] != '\0');
+        free(resp.body);
+        CHECK(!app_http_https_request("GET", "https://api.github.com/user", "bad\r\nX-Inject: 1",
+                                      NULL, NULL, NULL, 0, 4096, NULL, NULL, &resp));
+        CHECK(resp.status_code == 0 && resp.error[0] != '\0');
+        free(resp.body);
+
+#ifndef _WIN32
+        /* Commit fallback uses cached GitHub identity when git user.name/user.email are missing */
+        {
+            char cdir[MCODE_PATH_MAX];
+            make_temp_dir(cdir, sizeof cdir, "git-commit-gh-id");
+            const char *init_argv[] = { "git", "init", "-q", NULL };
+            int irc = -1;
+            char *iout = NULL;
+            CHECK(mcode_proc_run_capture(init_argv, cdir, true, &irc, &iout, NULL) && irc == 0);
+            free(iout);
+
+            char fpath[MCODE_PATH_MAX];
+            snprintf(fpath, sizeof fpath, "%s/hello.txt", cdir);
+            FILE *hf = fopen(fpath, "wb");
+            CHECK(hf != NULL);
+            if (hf) { fputs("hello\n", hf); fclose(hf); }
+
+            char cerr[256] = "";
+            CHECK(mcode_git_stage_all(cdir, cerr, sizeof cerr));
+
+            const char *old_global = getenv("GIT_CONFIG_GLOBAL");
+            const char *old_nosys = getenv("GIT_CONFIG_NOSYSTEM");
+            char saved_global[MCODE_PATH_MAX] = "";
+            char saved_nosys[64] = "";
+            bool had_global = old_global != NULL;
+            bool had_nosys = old_nosys != NULL;
+            if (had_global) snprintf(saved_global, sizeof saved_global, "%s", old_global);
+            if (had_nosys) snprintf(saved_nosys, sizeof saved_nosys, "%s", old_nosys);
+
+            setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
+            setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+            mcode_git_set_github_identity("Octo Fallback", "42+octo@users.noreply.github.com");
+            CHECK(mcode_git_commit_staged(cdir, "test fallback author", cerr, sizeof cerr));
+            if (had_global) setenv("GIT_CONFIG_GLOBAL", saved_global, 1);
+            else unsetenv("GIT_CONFIG_GLOBAL");
+            if (had_nosys) setenv("GIT_CONFIG_NOSYSTEM", saved_nosys, 1);
+            else unsetenv("GIT_CONFIG_NOSYSTEM");
+
+            const char *log_argv[] = { "git", "log", "-1", "--format=%an <%ae>", NULL };
+            int lrc = -1;
+            char *lout = NULL;
+            CHECK(mcode_proc_run_capture(log_argv, cdir, false, &lrc, &lout, NULL) && lrc == 0 && lout != NULL);
+            if (lout) {
+                CHECK(strstr(lout, "Octo Fallback <42+octo@users.noreply.github.com>") != NULL);
+                free(lout);
+            }
+        }
+#endif
+        mcode_git_set_github_token("");
+        mcode_git_set_github_identity("", "");
+    }
 }
 
 static void test_store_concurrent_project_save(void) {
@@ -4664,33 +4787,27 @@ static void test_remote_relay_serve_and_client(void) {
         }
         CHECK(strstr(dup_err, "already exists") != NULL);
 
-        /* Sync GitHub auth token over encrypted relay */
+        /* Sync GitHub personal access token over encrypted relay */
         {
             char gerr[192] = "";
-            CHECK(mcode_remote_sync_github_auth(rc, "win-pc", "gho_test_sync_token_42",
-                                                gerr, sizeof gerr));
-            bool gh_synced = false;
+            CHECK(mcode_remote_sync_github_token(rc, "win-pc", "ghp_test_sync_token_42",
+                                                 gerr, sizeof gerr));
+            bool github_synced = false;
             for (int i = 0; i < 120; ++i) {
                 (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
                 const mcode_remote_worker *w2 = mcode_remote_find_worker(rc, "win-pc");
-                if (w2 && w2->gh_installed && w2->gh_auth == 1) {
-                    gh_synced = true;
+                if (w2 && w2->github_auth == 1 &&
+                    strcmp(w2->github_user, "remote-github-user") == 0) {
+                    github_synced = true;
                     break;
                 }
                 remote_test_sleep_ms(25);
             }
-            CHECK(gh_synced);
-            char gpath[MCODE_PATH_MAX];
-            snprintf(gpath, sizeof gpath, "%s/.gh_token_test", wk_home);
-            FILE *gf = fopen(gpath, "rb");
-            CHECK(gf != NULL);
-            if (gf) {
-                char gbuf[128] = "";
-                size_t gn = fread(gbuf, 1, sizeof gbuf - 1, gf);
-                fclose(gf);
-                gbuf[gn] = '\0';
-                CHECK_STR(gbuf, "gho_test_sync_token_42");
-            }
+            CHECK(github_synced);
+            app_settings wk_loaded;
+            memset(&wk_loaded, 0, sizeof wk_loaded);
+            CHECK(app_settings_load(&wk_loaded, wk_cfg));
+            CHECK_STR(wk_loaded.mcode.github_token, "ghp_test_sync_token_42");
         }
 
         /* Clone a git repository on the remote worker via project.clone RPC */

@@ -104,6 +104,28 @@ bool app_http_resolve_redirect(const char *url, char *final_url, size_t capacity
 bool app_http_download_file(const char *url, const char *dest_path, size_t max_bytes,
                             app_updater_abort_fn should_abort, void *abort_user);
 
+typedef struct {
+    int status_code;      /* HTTP status code (e.g. 200, 201, 401), or 0 on transport error */
+    char *body;           /* NUL-terminated response body (caller frees with free()) */
+    size_t body_len;
+    char error[256];      /* Transport/validation error message when status_code == 0 */
+} app_http_response;
+
+/* Perform an HTTPS request (GET or POST) with optional Bearer token and request body.
+ * Refuses non-HTTPS URLs, private/local network hosts, HTTPS->HTTP downgrades, and
+ * cross-host Authorization forwarding. Returns true when an HTTP response was received. */
+bool app_http_https_request(const char *method,
+                            const char *url,
+                            const char *bearer_token,
+                            const char *accept_header,
+                            const char *content_type,
+                            const char *req_body,
+                            size_t req_body_len,
+                            size_t max_response_bytes,
+                            app_updater_abort_fn should_abort,
+                            void *abort_user,
+                            app_http_response *out);
+
 /* Decode a local image file (PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, AVIF, ...) into straight
  * RGBA8 pixels (caller frees *out_rgba), scaling down to max_dim when > 0. */
 bool app_image_decode_file_rgba(const char *path, int max_dim,

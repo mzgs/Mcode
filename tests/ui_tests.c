@@ -3447,12 +3447,12 @@ int main(int argc, char **argv) {
             CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CLONE);
             CHECK_STR(h.mcode.new_proj_parent, dev_dir);
 
-            /* GitHub tab: click 4th segment, exercise logged-out, device-login, and repo list states */
+            /* GitHub tab: click 4th segment, exercise missing-token -> Settings flow, error, and repo list states */
             cui_push_id_int(h.ui, (int)dlg_id);
             seg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "proj-dialog-mode"));
             cui_pop_id(h.ui);
             cui_rect gh_seg = { seg_r.x + seg_r.w * 3.0f / 4.0f, seg_r.y, seg_r.w / 4.0f, seg_r.h };
-            h.mcode.gh_state = MCODE_GH_LOGGED_OUT;
+            h.mcode.github_state = MCODE_GITHUB_NO_TOKEN;
             click_rect_center(&h, gh_seg);
             step_frames(&h, 2);
             CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_GITHUB);
@@ -3460,96 +3460,84 @@ int main(int argc, char **argv) {
 
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
             step_frames(&h, 2);
-            save_screenshot(&h, "100_github_tab_logged_out_dark.png");
+            save_screenshot(&h, "100_github_tab_no_token_dark.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
             step_frames(&h, 2);
-            save_screenshot(&h, "101_github_tab_logged_out_light.png");
+            save_screenshot(&h, "101_github_tab_no_token_light.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
             step_frames(&h, 2);
 
-            /* Missing gh CLI state: shows install command + Copy + Install gh button */
-            h.mcode.gh_state = MCODE_GH_NO_CLI;
-            memset(&h.mcode.gh_install_plan, 0, sizeof h.mcode.gh_install_plan);
-            snprintf(h.mcode.gh_install_plan.cmd_display,
-                     sizeof h.mcode.gh_install_plan.cmd_display, "brew install gh");
-            h.mcode.gh_install_plan.can_run_direct = true;
-            h.mcode.gh_install_copied_at = 0.0;
+            /* Clicking Open Settings jumps straight to Settings -> General and focuses GitHub token */
+            cui_push_id_int(h.ui, (int)dlg_id);
+            cui_rect open_set_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Open Settings"));
+            cui_pop_id(h.ui);
+            CHECK(open_set_r.w > 60.0f && open_set_r.h >= 24.0f);
+            if (open_set_r.w > 60.0f) {
+                click_rect_center(&h, open_set_r);
+                step_frames(&h, 4);
+                CHECK(!h.mcode.project_dialog_open);
+                CHECK(h.chrome.settings_open);
+                CHECK(h.chrome.settings_section == SETTINGS_SECTION_GENERAL);
+
+                cui_id set_dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+                cui_push_id_int(h.ui, (int)set_dlg_id);
+                cui_id tok_id = cui_make_id(h.ui, "github-token");
+                cui_pop_id(h.ui);
+                CHECK(cui_is_focused(h.ui, tok_id));
+
+                /* Typing a token with surrounding spaces trims on Enter and syncs to git runtime */
+                type_text(&h, "  ghp_ui_test_token_123  ");
+                press_key(&h, CUI_KEY_ENTER, 0);
+                step_frames(&h, 3);
+                CHECK_STR(h.chrome.settings.mcode.github_token, "ghp_ui_test_token_123");
+                char active_tok[128] = "";
+                CHECK(mcode_git_get_github_token(active_tok, sizeof active_tok));
+                CHECK_STR(active_tok, "ghp_ui_test_token_123");
+
+                /* Capture Settings -> General showing the GitHub token field in dark & light themes */
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 3);
+                save_screenshot(&h, "102_settings_github_token_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "103_settings_github_token_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Clear token and close Settings so test state stays clean */
+                h.chrome.settings.mcode.github_token[0] = '\0';
+                h.chrome.settings_dirty = true;
+                h.chrome.settings_open = false;
+                step_frames(&h, 3);
+                CHECK(!mcode_git_get_github_token(active_tok, sizeof active_tok));
+            }
+
+            /* Re-open Add Project in GitHub mode and test error state */
+            mcode_ui_open_project_dialog(&h.mcode, MCODE_PROJ_DIALOG_GITHUB);
+            h.mcode.github_state = MCODE_GITHUB_ERROR;
+            snprintf(h.mcode.github_err, sizeof h.mcode.github_err,
+                     "GitHub token is invalid or expired. Check your token in Settings.");
             step_frames(&h, 2);
-            save_screenshot(&h, "106_github_tab_no_cli_dark.png");
+            save_screenshot(&h, "106_github_tab_error_dark.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
             step_frames(&h, 2);
-            save_screenshot(&h, "107_github_tab_no_cli_light.png");
+            save_screenshot(&h, "107_github_tab_error_light.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
             step_frames(&h, 2);
 
             cui_push_id_int(h.ui, (int)dlg_id);
-            cui_rect copy_inst_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Copy##gh-copy-install"));
-            cui_rect install_gh_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Install gh"));
+            cui_rect retry_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Retry"));
+            cui_rect err_set_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Open Settings"));
             cui_pop_id(h.ui);
-            CHECK(copy_inst_r.w > 40.0f && install_gh_r.w > 60.0f);
-            if (copy_inst_r.w > 40.0f) {
-                s_fake_clip_set_buf[0] = '\0';
-                click_rect_center(&h, copy_inst_r);
-                step_frames(&h, 2);
-                CHECK_STR(s_fake_clip_set_buf, "brew install gh");
-            }
-
-            /* Installing gh CLI state: shows spinner + status + Cancel Install button */
-            h.mcode.gh_state = MCODE_GH_INSTALLING_CLI;
-            mcode_mutex_lock(&h.mcode.gh_mu);
-            snprintf(h.mcode.gh_install_status, sizeof h.mcode.gh_install_status,
-                     "Running brew install gh...");
-            mcode_mutex_unlock(&h.mcode.gh_mu);
-            step_frames(&h, 2);
-            cui_push_id_int(h.ui, (int)dlg_id);
-            cui_rect cancel_inst_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Cancel Install"));
-            cui_pop_id(h.ui);
-            CHECK(cancel_inst_r.w > 60.0f);
-            if (cancel_inst_r.w > 60.0f) {
-                click_rect_center(&h, cancel_inst_r);
-                step_frames(&h, 2);
-                CHECK(h.mcode.gh_state == MCODE_GH_NO_CLI);
-            }
-
-            /* Device login waiting state: copy one-time code to clipboard & cancel sign-in */
-            h.mcode.gh_state = MCODE_GH_LOGGING_IN;
-            mcode_mutex_lock(&h.mcode.gh_mu);
-            snprintf(h.mcode.gh_login_code, sizeof h.mcode.gh_login_code, "24BA-038F");
-            snprintf(h.mcode.gh_login_url, sizeof h.mcode.gh_login_url, "https://github.com/login/device");
-            mcode_mutex_unlock(&h.mcode.gh_mu);
-            h.mcode.gh_login_copied_at = 0.0;
-            step_frames(&h, 2);
-            save_screenshot(&h, "102_github_tab_login_code_dark.png");
-            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
-            step_frames(&h, 2);
-            save_screenshot(&h, "103_github_tab_login_code_light.png");
-            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
-            step_frames(&h, 2);
-
-            cui_push_id_int(h.ui, (int)dlg_id);
-            cui_rect copy_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Copy Code##gh-copy-code"));
-            cui_rect cancel_signin_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Cancel Sign-in"));
-            cui_pop_id(h.ui);
-            CHECK(copy_r.w > 40.0f && cancel_signin_r.w > 60.0f);
-            if (copy_r.w > 40.0f) {
-                s_fake_clip_set_buf[0] = '\0';
-                click_rect_center(&h, copy_r);
-                step_frames(&h, 2);
-                CHECK_STR(s_fake_clip_set_buf, "24BA-038F");
-            }
-            if (cancel_signin_r.w > 60.0f) {
-                click_rect_center(&h, cancel_signin_r);
-                step_frames(&h, 2);
-                CHECK(h.mcode.gh_state == MCODE_GH_LOGGED_OUT);
-            }
+            CHECK(retry_r.w > 40.0f && err_set_r.w > 60.0f);
 
             /* Ready state: populated GitHub repos, search filter, and clicking an already-added repo */
-            if (!h.mcode.gh_repos) {
-                h.mcode.gh_repos = calloc(8, sizeof *h.mcode.gh_repos);
-                h.mcode.gh_repo_cap = h.mcode.gh_repos ? 8 : 0;
+            if (!h.mcode.github_repos) {
+                h.mcode.github_repos = calloc(8, sizeof *h.mcode.github_repos);
+                h.mcode.github_repo_cap = h.mcode.github_repos ? 8 : 0;
             }
-            CHECK(h.mcode.gh_repos != NULL);
-            if (h.mcode.gh_repos) {
+            CHECK(h.mcode.github_repos != NULL);
+            if (h.mcode.github_repos) {
                 const char *sample_repos =
                     "["
                     "{\"name\":\"mcode\",\"full_name\":\"mzgs/mcode\","
@@ -3565,12 +3553,12 @@ int main(int argc, char **argv) {
                     " \"clone_url\":\"https://github.com/mzgs/legacy-cli.git\","
                     " \"language\":\"Go\",\"private\":false,\"archived\":true}"
                     "]";
-                h.mcode.gh_repo_count = mcode_github_parse_repos_json(
-                    sample_repos, strlen(sample_repos), h.mcode.gh_repos, h.mcode.gh_repo_cap);
-                CHECK(h.mcode.gh_repo_count == 3);
-                snprintf(h.mcode.gh_username, sizeof h.mcode.gh_username, "mzgs");
-                h.mcode.gh_state = MCODE_GH_READY;
-                h.mcode.gh_filter[0] = '\0';
+                h.mcode.github_repo_count = mcode_github_parse_repos_json(
+                    sample_repos, strlen(sample_repos), h.mcode.github_repos, h.mcode.github_repo_cap);
+                CHECK(h.mcode.github_repo_count == 3);
+                snprintf(h.mcode.github_username, sizeof h.mcode.github_username, "mzgs");
+                h.mcode.github_state = MCODE_GITHUB_READY;
+                h.mcode.github_filter[0] = '\0';
                 h.mcode.project_dialog_want_focus = true;
 
                 /* Attach a matching GitHub remote_url to an existing project so "Open" badge renders */
@@ -3595,12 +3583,12 @@ int main(int argc, char **argv) {
 
                 /* Search bar auto-focuses and filters GitHub repos */
                 cui_push_id_int(h.ui, (int)dlg_id);
-                cui_id gh_search_id = cui_make_id(h.ui, "gh-repo-filter");
+                cui_id github_search_id = cui_make_id(h.ui, "github-repo-filter");
                 cui_pop_id(h.ui);
-                CHECK(cui_is_focused(h.ui, gh_search_id));
+                CHECK(cui_is_focused(h.ui, github_search_id));
                 type_text(&h, "private");
                 step_frames(&h, 2);
-                CHECK_STR(h.mcode.gh_filter, "private");
+                CHECK_STR(h.mcode.github_filter, "private");
 
                 /* Clone validation rejects invalid folder names without spawning */
                 mcode_github_repo bad_repo = {0};
@@ -3611,11 +3599,11 @@ int main(int argc, char **argv) {
                 h.mcode.project_dialog_err[0] = '\0';
 
                 /* Clicking an already-added GitHub repo opens it and closes the dialog */
-                h.mcode.gh_filter[0] = '\0';
+                h.mcode.github_filter[0] = '\0';
                 step_frames(&h, 2);
                 cui_push_id_int(h.ui, (int)dlg_id);
                 cui_push_id_int(h.ui, 0);
-                cui_rect first_repo_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ghrepo"));
+                cui_rect first_repo_r = cui_get_rect(h.ui, cui_make_id(h.ui, "githubrepo"));
                 cui_pop_id(h.ui);
                 cui_pop_id(h.ui);
                 CHECK(first_repo_r.w > 120.0f && first_repo_r.h > 20.0f);
@@ -9332,12 +9320,12 @@ int main(int argc, char **argv) {
                     step_frames(&h, 3);
                     save_screenshot(&h, "114_remote_clone_url_dark.png");
 
-                    /* Switch to GitHub tab with seeded repos & remote not-signed-in banner; capture dark & light */
-                    mcode_github_state saved_gh_state = h.mcode.gh_state;
-                    int saved_gh_count = h.mcode.gh_repo_count;
-                    char saved_gh_user[64];
-                    snprintf(saved_gh_user, sizeof saved_gh_user, "%s", h.mcode.gh_username);
-                    mcode_github_repo *saved_gh_repos = h.mcode.gh_repos;
+                    /* Switch to GitHub tab with seeded repos & remote token-not-configured banner; capture dark & light */
+                    mcode_github_state saved_github_state = h.mcode.github_state;
+                    int saved_github_count = h.mcode.github_repo_count;
+                    char saved_github_user[64];
+                    snprintf(saved_github_user, sizeof saved_github_user, "%s", h.mcode.github_username);
+                    mcode_github_repo *saved_github_repos = h.mcode.github_repos;
                     mcode_github_repo mock_repos[3];
                     memset(mock_repos, 0, sizeof mock_repos);
                     snprintf(mock_repos[0].full_name, sizeof mock_repos[0].full_name, "mustafa/mcode-engine");
@@ -9351,21 +9339,20 @@ int main(int argc, char **argv) {
                     snprintf(mock_repos[1].clone_url, sizeof mock_repos[1].clone_url, "https://github.com/mustafa/starter-kit.git");
                     snprintf(mock_repos[1].description, sizeof mock_repos[1].description, "Cross-platform desktop template");
                     snprintf(mock_repos[1].language, sizeof mock_repos[1].language, "TypeScript");
-                    h.mcode.gh_state = MCODE_GH_READY;
-                    snprintf(h.mcode.gh_username, sizeof h.mcode.gh_username, "mustafa");
-                    h.mcode.gh_repos = mock_repos;
-                    h.mcode.gh_repo_count = 2;
+                    h.mcode.github_state = MCODE_GITHUB_READY;
+                    snprintf(h.mcode.github_username, sizeof h.mcode.github_username, "mustafa");
+                    h.mcode.github_repos = mock_repos;
+                    h.mcode.github_repo_count = 2;
                     mcode_remote_worker *wmut2 = (mcode_remote_worker *)mcode_remote_find_worker(h.mcode.remote, "win-pc");
-                    bool saved_gh_inst = wmut2 ? wmut2->gh_installed : false;
-                    int8_t saved_gh_auth = wmut2 ? wmut2->gh_auth : -1;
-                    if (wmut2) { wmut2->gh_installed = true; wmut2->gh_auth = 0; }
+                    int8_t saved_github_auth = wmut2 ? wmut2->github_auth : -1;
+                    if (wmut2) { wmut2->github_auth = 0; }
 
                     cui_push_id_int(h.ui, (int)rem_dlg_id);
                     r_seg = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-proj-mode"));
                     cui_pop_id(h.ui);
                     qw = r_seg.w * 0.25f;
-                    cui_rect r_gh_tab = { r_seg.x + qw * 3.0f, r_seg.y, qw, r_seg.h };
-                    click_rect_center(&h, r_gh_tab);
+                    cui_rect r_github_tab = { r_seg.x + qw * 3.0f, r_seg.y, qw, r_seg.h };
+                    click_rect_center(&h, r_github_tab);
                     step_frames(&h, 3);
                     CHECK(h.mcode.remote_proj_mode == 3);
 
@@ -9380,11 +9367,11 @@ int main(int argc, char **argv) {
                     step_frames(&h, 2);
 
                     /* Restore mocked GitHub state and settle layout before clicking back to New Project */
-                    h.mcode.gh_state = saved_gh_state;
-                    h.mcode.gh_repo_count = saved_gh_count;
-                    h.mcode.gh_repos = saved_gh_repos;
-                    snprintf(h.mcode.gh_username, sizeof h.mcode.gh_username, "%s", saved_gh_user);
-                    if (wmut2) { wmut2->gh_installed = saved_gh_inst; wmut2->gh_auth = saved_gh_auth; }
+                    h.mcode.github_state = saved_github_state;
+                    h.mcode.github_repo_count = saved_github_count;
+                    h.mcode.github_repos = saved_github_repos;
+                    snprintf(h.mcode.github_username, sizeof h.mcode.github_username, "%s", saved_github_user);
+                    if (wmut2) { wmut2->github_auth = saved_github_auth; }
                     step_frames(&h, 2);
 
                     /* Switch back to New Project */

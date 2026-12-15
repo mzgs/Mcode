@@ -51,6 +51,207 @@ static void trim_trailing(char *s) {
     }
 }
 
+/* ---- Thread-safe GitHub token & fallback commit identity store ---- */
+
+#ifdef _WIN32
+static SRWLOCK g_github_auth_lock = SRWLOCK_INIT;
+static void github_auth_lock(void)   { AcquireSRWLockExclusive(&g_github_auth_lock); }
+static void github_auth_unlock(void) { ReleaseSRWLockExclusive(&g_github_auth_lock); }
+#else
+static pthread_mutex_t g_github_auth_lock = PTHREAD_MUTEX_INITIALIZER;
+static void github_auth_lock(void)   { pthread_mutex_lock(&g_github_auth_lock); }
+static void github_auth_unlock(void) { pthread_mutex_unlock(&g_github_auth_lock); }
+#endif
+
+static char g_github_token[APP_GITHUB_TOKEN_MAX];
+static char g_github_author_name[128];
+static char g_github_author_email[192];
+
+static bool github_token_trim_validate(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return false;
+    dst[0] = '\0';
+    if (!src) return false;
+    while (*src && isspace((unsigned char)*src)) ++src;
+    size_t len = strlen(src);
+    while (len > 0 && isspace((unsigned char)src[len - 1])) --len;
+    if (len == 0 || len >= cap) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c < 0x21 || c >= 0x7f || c == '"' || c == '\\') return false;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+    return true;
+}
+
+void mcode_git_set_github_token(const char *token) {
+    char clean[APP_GITHUB_TOKEN_MAX] = "";
+    (void)github_token_trim_validate(token, clean, sizeof clean);
+    github_auth_lock();
+    if (strcmp(g_github_token, clean) != 0) {
+        snprintf(g_github_token, sizeof g_github_token, "%s", clean);
+        g_github_author_name[0] = '\0';
+        g_github_author_email[0] = '\0';
+    }
+    github_auth_unlock();
+    memset(clean, 0, sizeof clean);
+}
+
+bool mcode_git_get_github_token(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    github_auth_lock();
+    bool has = g_github_token[0] != '\0';
+    if (has) snprintf(out, cap, "%s", g_github_token);
+    github_auth_unlock();
+    return has && out[0] != '\0';
+}
+
+void mcode_git_set_github_identity(const char *name, const char *email) {
+    github_auth_lock();
+    snprintf(g_github_author_name, sizeof g_github_author_name, "%s", name ? name : "");
+    snprintf(g_github_author_email, sizeof g_github_author_email, "%s", email ? email : "");
+    github_auth_unlock();
+}
+
+bool mcode_git_get_github_identity(char *name_out, size_t name_cap,
+                                   char *email_out, size_t email_cap) {
+    if (name_out && name_cap) name_out[0] = '\0';
+    if (email_out && email_cap) email_out[0] = '\0';
+    github_auth_lock();
+    bool has = (g_github_author_name[0] != '\0' || g_github_author_email[0] != '\0');
+    if (name_out && name_cap) snprintf(name_out, name_cap, "%s", g_github_author_name);
+    if (email_out && email_cap) snprintf(email_out, email_cap, "%s", g_github_author_email);
+    github_auth_unlock();
+    return has;
+}
+
+static bool git_b64_encode(const unsigned char *src, size_t len, char *dst, size_t cap) {
+    static const char k_b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t need = ((len + 2) / 3) * 4 + 1;
+    if (!dst || cap < need) return false;
+    size_t w = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned int v = ((unsigned int)src[i]) << 16;
+        if (i + 1 < len) v |= ((unsigned int)src[i + 1]) << 8;
+        if (i + 2 < len) v |= (unsigned int)src[i + 2];
+        dst[w++] = k_b64[(v >> 18) & 63];
+        dst[w++] = k_b64[(v >> 12) & 63];
+        dst[w++] = (i + 1 < len) ? k_b64[(v >> 6) & 63] : '=';
+        dst[w++] = (i + 2 < len) ? k_b64[v & 63] : '=';
+    }
+    dst[w] = '\0';
+    return true;
+}
+
+static bool git_auth_env_add(mcode_git_auth_env *env, const char *kv) {
+    if (!env || !kv || env->count >= 16) return false;
+    char *copy = strdup(kv);
+    if (!copy) return false;
+    env->owned[env->count] = copy;
+    env->ptrs[env->count] = copy;
+    env->count++;
+    env->ptrs[env->count] = NULL;
+    return true;
+}
+
+static int git_current_env_config_count(void) {
+    const char *s = getenv("GIT_CONFIG_COUNT");
+    if (!s || !s[0]) return 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (!end || end == s || v < 0 || v > 1000) return 0;
+    return (int)v;
+}
+
+bool mcode_git_auth_env_build(mcode_git_auth_env *out,
+                              const char *token_override,
+                              int base_config_count,
+                              bool non_interactive,
+                              bool rewrite_ssh,
+                              bool include_github_token) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+
+    char tok[APP_GITHUB_TOKEN_MAX] = "";
+    bool has_tok = false;
+    if (token_override != NULL) {
+        has_tok = github_token_trim_validate(token_override, tok, sizeof tok);
+    } else {
+        has_tok = mcode_git_get_github_token(tok, sizeof tok);
+    }
+
+    if (has_tok) {
+        char raw[APP_GITHUB_TOKEN_MAX + 32];
+        char b64[((APP_GITHUB_TOKEN_MAX + 32) * 4) / 3 + 8];
+        int rlen = snprintf(raw, sizeof raw, "x-access-token:%s", tok);
+        if (rlen > 0 && (size_t)rlen < sizeof raw &&
+            git_b64_encode((const unsigned char *)raw, (size_t)rlen, b64, sizeof b64)) {
+            int idx = (base_config_count >= 0) ? base_config_count : git_current_env_config_count();
+            char key_buf[96], val_buf[sizeof b64 + 64];
+
+            snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_KEY_%d=http.https://github.com/.extraheader", idx);
+            snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=Authorization: Basic %s", idx, b64);
+            (void)git_auth_env_add(out, key_buf);
+            (void)git_auth_env_add(out, val_buf);
+            ++idx;
+#ifndef _WIN32
+            snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_KEY_%d=credential.https://github.com.helper", idx);
+            snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=", idx);
+            (void)git_auth_env_add(out, key_buf);
+            (void)git_auth_env_add(out, val_buf);
+            ++idx;
+#endif
+
+            if (rewrite_ssh) {
+                snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_KEY_%d=url.https://github.com/.insteadOf", idx);
+                snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=git@github.com:", idx);
+                (void)git_auth_env_add(out, key_buf);
+                (void)git_auth_env_add(out, val_buf);
+                ++idx;
+
+                snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_KEY_%d=url.https://github.com/.insteadOf", idx);
+                snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=ssh://git@github.com/", idx);
+                (void)git_auth_env_add(out, key_buf);
+                (void)git_auth_env_add(out, val_buf);
+                ++idx;
+            }
+
+            snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_COUNT=%d", idx);
+            (void)git_auth_env_add(out, key_buf);
+
+            if (include_github_token) {
+                char gh_tok_kv[APP_GITHUB_TOKEN_MAX + 16];
+                snprintf(gh_tok_kv, sizeof gh_tok_kv, "GITHUB_TOKEN=%s", tok);
+                (void)git_auth_env_add(out, gh_tok_kv);
+                memset(gh_tok_kv, 0, sizeof gh_tok_kv);
+            }
+            memset(val_buf, 0, sizeof val_buf);
+        }
+        memset(raw, 0, sizeof raw);
+        memset(b64, 0, sizeof b64);
+    }
+
+    if (non_interactive) {
+        (void)git_auth_env_add(out, "GIT_TERMINAL_PROMPT=0");
+    }
+
+    memset(tok, 0, sizeof tok);
+    return out->count > 0;
+}
+
+void mcode_git_auth_env_free(mcode_git_auth_env *env) {
+    if (!env) return;
+    for (int i = 0; i < env->count; ++i) {
+        if (env->owned[i]) {
+            memset(env->owned[i], 0, strlen(env->owned[i]));
+            free(env->owned[i]);
+        }
+    }
+    memset(env, 0, sizeof *env);
+}
+
 static bool git_arg_safe(const char *s) {
     if (!s || !s[0] || s[0] == '-') return false;
     for (const char *p = s; *p; ++p) {
@@ -839,6 +1040,56 @@ const char *mcode_lang_from_path(const char *path) {
     return "text";
 }
 
+static bool str_contains_icase(const char *haystack, const char *needle);
+
+static bool git_config_has_key(const char *workdir, const char *key) {
+    const char *argv[] = { "git", "config", "--get", key, NULL };
+    int rc = -1;
+    char *out = NULL;
+    bool ok = mcode_proc_run_capture(argv, workdir, false, &rc, &out, NULL) && rc == 0 && out;
+    if (ok) {
+        trim_trailing(out);
+        ok = (out[0] != '\0');
+    }
+    free(out);
+    return ok;
+}
+
+static bool git_commit_missing_identity(const char *out) {
+    return out && (str_contains_icase(out, "author identity unknown") ||
+                   str_contains_icase(out, "tell me who you are") ||
+                   str_contains_icase(out, "unable to auto-detect email"));
+}
+
+static bool git_resolve_github_commit_identity(char *name_out, size_t name_cap,
+                                               char *email_out, size_t email_cap) {
+    if (mcode_git_get_github_identity(name_out, name_cap, email_out, email_cap) &&
+        name_out[0] && email_out[0]) {
+        return true;
+    }
+    char tok[APP_GITHUB_TOKEN_MAX] = "";
+    if (!mcode_git_get_github_token(tok, sizeof tok)) return false;
+    mcode_github_user u;
+    memset(&u, 0, sizeof u);
+    bool ok = mcode_github_api_get_user(tok, NULL, NULL, &u, NULL, NULL, 0);
+    memset(tok, 0, sizeof tok);
+    if (!ok || !u.login[0]) return false;
+
+    const char *nm = u.name[0] ? u.name : u.login;
+    char em[192] = "";
+    if (u.email[0]) {
+        snprintf(em, sizeof em, "%s", u.email);
+    } else if (u.id > 0) {
+        snprintf(em, sizeof em, "%lld+%s@users.noreply.github.com", (long long)u.id, u.login);
+    } else {
+        snprintf(em, sizeof em, "%s@users.noreply.github.com", u.login);
+    }
+    mcode_git_set_github_identity(nm, em);
+    snprintf(name_out, name_cap, "%s", nm);
+    snprintf(email_out, email_cap, "%s", em);
+    return name_out[0] && email_out[0];
+}
+
 bool mcode_git_commit_staged(const char *workdir, const char *message,
                              char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
@@ -847,10 +1098,47 @@ bool mcode_git_commit_staged(const char *workdir, const char *message,
         return false;
     }
 
+    mcode_git_auth_env aenv;
+    bool has_env = mcode_git_auth_env_build(&aenv, NULL, -1, true, false, true);
+    const char *const *envp = has_env ? aenv.ptrs : NULL;
+
     const char *argv_commit[] = { "git", "commit", "-m", message, NULL };
     int rc = -1;
     char *out = NULL;
-    if (!mcode_proc_run_capture(argv_commit, workdir, true, &rc, &out, NULL) || rc != 0) {
+    bool ran = mcode_proc_run_capture_env(argv_commit, workdir, envp, true, &rc, &out, NULL);
+
+    if ((!ran || rc != 0) && git_commit_missing_identity(out)) {
+        char gh_name[128] = "", gh_email[192] = "";
+        if (git_resolve_github_commit_identity(gh_name, sizeof gh_name, gh_email, sizeof gh_email)) {
+            bool need_name = !git_config_has_key(workdir, "user.name");
+            bool need_email = !git_config_has_key(workdir, "user.email");
+            char c_name[160], c_email[224];
+            const char *retry_argv[12];
+            int n = 0;
+            retry_argv[n++] = "git";
+            if (need_name && gh_name[0]) {
+                snprintf(c_name, sizeof c_name, "user.name=%s", gh_name);
+                retry_argv[n++] = "-c";
+                retry_argv[n++] = c_name;
+            }
+            if (need_email && gh_email[0]) {
+                snprintf(c_email, sizeof c_email, "user.email=%s", gh_email);
+                retry_argv[n++] = "-c";
+                retry_argv[n++] = c_email;
+            }
+            retry_argv[n++] = "commit";
+            retry_argv[n++] = "-m";
+            retry_argv[n++] = message;
+            retry_argv[n] = NULL;
+            free(out);
+            out = NULL;
+            rc = -1;
+            ran = mcode_proc_run_capture_env(retry_argv, workdir, envp, true, &rc, &out, NULL);
+        }
+    }
+    mcode_git_auth_env_free(&aenv);
+
+    if (!ran || rc != 0) {
         if (err && err_cap) {
             if (out && out[0]) { trim_trailing(out); snprintf(err, err_cap, "%s", out); }
             else snprintf(err, err_cap, "git commit failed.");
@@ -1345,20 +1633,54 @@ static bool git_output_suggests_http1_retry(const char *out) {
            str_contains_icase(out, "connection reset by peer");
 }
 
-static size_t build_git_http1_argv(const char *const *src, const char **dst, size_t dst_cap) {
+static size_t build_git_net_argv(const char *const *src, const char **dst, size_t dst_cap,
+                                 bool reset_github_cred, bool force_http1) {
     if (!src || !dst || !src[0]) return 0;
     size_t src_len = 0;
     while (src[src_len]) ++src_len;
-    if (src_len + 3 > dst_cap) return 0;
+    size_t extra = (reset_github_cred ? 2 : 0) + (force_http1 ? 2 : 0);
+    if (src_len + extra + 1 > dst_cap) return 0;
     size_t n = 0;
     dst[n++] = src[0];
-    dst[n++] = "-c";
-    dst[n++] = "http.version=HTTP/1.1";
+    if (reset_github_cred) {
+        dst[n++] = "-c";
+        dst[n++] = "credential.https://github.com.helper=";
+    }
+    if (force_http1) {
+        dst[n++] = "-c";
+        dst[n++] = "http.version=HTTP/1.1";
+    }
     for (size_t i = 1; i < src_len; ++i) {
         dst[n++] = src[i];
     }
     dst[n] = NULL;
     return n;
+}
+
+static bool git_output_is_ssh_auth_error(const char *out) {
+    if (!out || !out[0]) return false;
+    return str_contains_icase(out, "permission denied (publickey)") ||
+           str_contains_icase(out, "host key verification failed") ||
+           str_contains_icase(out, "could not read from remote repository");
+}
+
+static bool git_workdir_remote_is_github_ssh(const char *workdir, const char *remote) {
+    if (!workdir || !workdir[0]) return false;
+    const char *rem = (remote && git_arg_safe(remote)) ? remote : "origin";
+    const char *argv[] = { "git", "remote", "get-url", "--", rem, NULL };
+    int rc = -1;
+    char *url = NULL;
+    bool is_ssh = false;
+    if (mcode_proc_run_capture(argv, workdir, false, &rc, &url, NULL) && rc == 0 && url) {
+        trim_trailing(url);
+        char slug[192] = "";
+        if ((strncmp(url, "git@", 4) == 0 || strncmp(url, "ssh://", 6) == 0) &&
+            mcode_github_extract_owner_repo(url, slug, sizeof slug)) {
+            is_ssh = true;
+        }
+    }
+    free(url);
+    return is_ssh;
 }
 
 bool mcode_git_push(const char *workdir, char *err, size_t err_cap) {
@@ -1371,23 +1693,50 @@ bool mcode_git_push(const char *workdir, char *err, size_t err_cap) {
 
     const char *argv_upstream[] = { "git", "push", NULL };
     const char *argv_publish[] = { "git", "push", "-u", "--", remote, "HEAD", NULL };
-    const char *const *argv = (has_st && st.has_upstream) ? argv_upstream : argv_publish;
+    const char *const *base_argv = (has_st && st.has_upstream) ? argv_upstream : argv_publish;
+
+    char tok[APP_GITHUB_TOKEN_MAX] = "";
+    bool has_tok = mcode_git_get_github_token(tok, sizeof tok);
+    mcode_git_auth_env aenv;
+    (void)mcode_git_auth_env_build(&aenv, tok, -1, true, false, false);
+
+    const char *eff_argv[20];
+    const char *const *argv = (has_tok && build_git_net_argv(base_argv, eff_argv, 20, true, false) > 0)
+        ? eff_argv : base_argv;
 
     int rc = -1;
     char *out = NULL;
-    bool ran = mcode_proc_run_capture(argv, workdir, true, &rc, &out, NULL);
+    bool ran = mcode_proc_run_capture_env(argv, workdir, aenv.count ? aenv.ptrs : NULL,
+                                          true, &rc, &out, NULL);
+
+    if (ran && rc != 0 && has_tok && git_output_is_ssh_auth_error(out) &&
+        git_workdir_remote_is_github_ssh(workdir, remote)) {
+        app_log_info("Retrying git push in %s via HTTPS using configured GitHub token", workdir);
+        mcode_git_auth_env_free(&aenv);
+        (void)mcode_git_auth_env_build(&aenv, tok, -1, true, true, false);
+        free(out);
+        out = NULL;
+        rc = -1;
+        ran = mcode_proc_run_capture_env(argv, workdir, aenv.count ? aenv.ptrs : NULL,
+                                         true, &rc, &out, NULL);
+    }
+
     if (ran && rc != 0 && git_output_is_transient_net_error(out)) {
-        const char *retry_argv[16];
+        const char *retry_argv[20];
         bool use_http1 = git_output_suggests_http1_retry(out) &&
-                         build_git_http1_argv(argv, retry_argv,
-                                              sizeof retry_argv / sizeof retry_argv[0]) > 0;
+                         build_git_net_argv(base_argv, retry_argv, 20, has_tok, true) > 0;
         app_log_info("Retrying git push in %s after transient network error (attempt 2/2%s)",
                      workdir, use_http1 ? ", HTTP/1.1" : "");
         free(out);
         out = NULL;
         rc = -1;
-        ran = mcode_proc_run_capture(use_http1 ? retry_argv : argv, workdir, true, &rc, &out, NULL);
+        ran = mcode_proc_run_capture_env(use_http1 ? retry_argv : argv, workdir,
+                                         aenv.count ? aenv.ptrs : NULL, true, &rc, &out, NULL);
     }
+
+    mcode_git_auth_env_free(&aenv);
+    memset(tok, 0, sizeof tok);
+
     if (!ran || rc != 0) {
         if (err && err_cap) {
             if (out && out[0]) {
@@ -1407,6 +1756,7 @@ struct mcode_git_op {
     char workdir[MCODE_PATH_MAX];
     char remote[64];
     bool has_upstream;
+    char github_token[APP_GITHUB_TOKEN_MAX];
 
     mcode_thread_handle thread;
     bool thread_started;
@@ -1451,8 +1801,9 @@ static void git_op_cmd_on_exit(int exit_code, bool killed, void *user) {
     mcode_mutex_unlock(&ctx->mu);
 }
 
-static bool git_op_run_cmd(mcode_git_op *op, const char *const *argv,
-                           int *out_exit, char **out_buf) {
+static bool git_op_run_cmd_env(mcode_git_op *op, const char *const *argv,
+                               const char *const *env,
+                               int *out_exit, char **out_buf) {
     if (out_exit) *out_exit = -1;
     if (out_buf) *out_buf = NULL;
 
@@ -1471,6 +1822,7 @@ static bool git_op_run_cmd(mcode_git_op *op, const char *const *argv,
     mcode_proc *proc = mcode_proc_spawn(&(mcode_proc_desc){
         .argv = argv,
         .cwd = op->workdir,
+        .env = env,
         .merge_stderr = true,
         .on_bytes = git_op_cmd_on_bytes,
         .on_exit = git_op_cmd_on_exit,
@@ -1524,6 +1876,11 @@ static bool git_op_run_cmd(mcode_git_op *op, const char *const *argv,
     return !killed;
 }
 
+static bool git_op_run_cmd(mcode_git_op *op, const char *const *argv,
+                           int *out_exit, char **out_buf) {
+    return git_op_run_cmd_env(op, argv, NULL, out_exit, out_buf);
+}
+
 static bool git_op_sleep_ms(mcode_git_op *op, int ms) {
     if (!op || ms <= 0) return true;
     mcode_mutex_lock(&op->mu);
@@ -1539,8 +1896,19 @@ static bool git_op_run_net_cmd(mcode_git_op *op, const char *label,
                                const char *const *argv,
                                int *out_exit, char **out_buf) {
     static const int k_retry_delays_ms[2] = { 500, 1200 };
-    const char *retry_argv[16];
-    const char *const *cur_argv = argv;
+    bool has_tok = (op->github_token[0] != '\0');
+    bool is_git = (argv && argv[0] && strcmp(argv[0], "git") == 0);
+    bool rewrite_ssh = false;
+    bool ssh_retried = false;
+
+    mcode_git_auth_env aenv;
+    (void)mcode_git_auth_env_build(&aenv, op->github_token, -1, true, false, false);
+
+    const char *base_eff_argv[20];
+    const char *retry_argv[20];
+    const char *const *eff_argv = (is_git && has_tok && build_git_net_argv(argv, base_eff_argv, 20, true, false) > 0)
+        ? base_eff_argv : argv;
+    const char *const *cur_argv = eff_argv;
     int rc = -1;
     char *out = NULL;
     bool ran = false;
@@ -1549,14 +1917,26 @@ static bool git_op_run_net_cmd(mcode_git_op *op, const char *label,
         free(out);
         out = NULL;
         rc = -1;
-        ran = git_op_run_cmd(op, cur_argv, &rc, &out);
+        ran = git_op_run_cmd_env(op, cur_argv, aenv.count ? aenv.ptrs : NULL, &rc, &out);
         if (!ran || rc == 0) break;
+
+        if (!ssh_retried && has_tok && is_git && git_output_is_ssh_auth_error(out) &&
+            git_workdir_remote_is_github_ssh(op->workdir, op->remote)) {
+            ssh_retried = true;
+            rewrite_ssh = true;
+            app_log_info("Retrying %s in %s via HTTPS using configured GitHub token",
+                         label ? label : "git", op->workdir);
+            mcode_git_auth_env_free(&aenv);
+            (void)mcode_git_auth_env_build(&aenv, op->github_token, -1, true, rewrite_ssh, false);
+            --attempt;
+            continue;
+        }
+
         if (attempt >= 2 || !git_output_is_transient_net_error(out)) break;
 
-        bool use_http1 = (argv && argv[0] && strcmp(argv[0], "git") == 0 &&
+        bool use_http1 = (is_git &&
                           git_output_suggests_http1_retry(out) &&
-                          build_git_http1_argv(argv, retry_argv,
-                                               sizeof retry_argv / sizeof retry_argv[0]) > 0);
+                          build_git_net_argv(argv, retry_argv, 20, has_tok, true) > 0);
         app_log_info("Retrying %s in %s after transient network error (attempt %d/3%s)",
                      label ? label : "git", op->workdir, attempt + 2,
                      use_http1 ? ", HTTP/1.1" : "");
@@ -1564,8 +1944,10 @@ static bool git_op_run_net_cmd(mcode_git_op *op, const char *label,
             ran = false;
             break;
         }
-        cur_argv = use_http1 ? retry_argv : argv;
+        cur_argv = use_http1 ? retry_argv : eff_argv;
     }
+
+    mcode_git_auth_env_free(&aenv);
 
     if (out_exit) *out_exit = rc;
     if (out_buf) {
@@ -1986,6 +2368,7 @@ mcode_git_op *mcode_git_op_start(mcode_git_op_kind kind, const char *workdir,
     snprintf(op->remote, sizeof op->remote, "%s",
              (remote && remote[0]) ? remote : "origin");
     op->has_upstream = has_upstream;
+    (void)mcode_git_get_github_token(op->github_token, sizeof op->github_token);
     mcode_mutex_init(&op->mu);
     mcode_cond_init(&op->done_cond);
 
@@ -2059,6 +2442,7 @@ void mcode_git_op_destroy_timeout(mcode_git_op *op, int grace_ms) {
     }
     mcode_cond_destroy(&op->done_cond);
     mcode_mutex_destroy(&op->mu);
+    memset(op->github_token, 0, sizeof op->github_token);
     free(op);
 }
 
@@ -2132,41 +2516,55 @@ bool mcode_git_build_pr_url(const char *remote_url, const char *base_branch,
     return ok;
 }
 
+static bool git_detect_default_base_branch(const char *workdir, const char *remote_name,
+                                           const char *gh_slug, const char *token,
+                                           char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+
+    const char *rem = (remote_name && git_arg_safe(remote_name)) ? remote_name : "origin";
+    char symref[128];
+    snprintf(symref, sizeof symref, "refs/remotes/%s/HEAD", rem);
+    const char *argv[] = { "git", "symbolic-ref", "--quiet", "--short", symref, NULL };
+    int rc = -1;
+    char *text = NULL;
+    if (mcode_proc_run_capture(argv, workdir, false, &rc, &text, NULL) && rc == 0 && text) {
+        trim_trailing(text);
+        char prefix[80];
+        snprintf(prefix, sizeof prefix, "%s/", rem);
+        size_t plen = strlen(prefix);
+        const char *br = (strncmp(text, prefix, plen) == 0) ? (text + plen) : text;
+        if (br[0]) snprintf(out, cap, "%s", br);
+    }
+    free(text);
+    if (out[0]) return true;
+
+    if (gh_slug && gh_slug[0] && token && token[0]) {
+        char api_url[320];
+        snprintf(api_url, sizeof api_url, "https://api.github.com/repos/%s", gh_slug);
+        app_http_response resp;
+        if (app_http_https_request("GET", api_url, token, "application/vnd.github+json",
+                                   NULL, NULL, 0, 256 * 1024, NULL, NULL, &resp)) {
+            if (resp.status_code == 200 && resp.body) {
+                (void)mcode_github_parse_default_branch(resp.body, resp.body_len, out, cap);
+            }
+            free(resp.body);
+        }
+    }
+    if (!out[0]) snprintf(out, cap, "main");
+    return out[0] != '\0';
+}
+
 bool mcode_git_create_pr(const char *workdir, const char *title, const char *body,
-                         char *url_out, size_t url_cap, bool *used_gh,
+                         char *url_out, size_t url_cap, bool *created_via_api,
                          char *err, size_t err_cap) {
     if (url_out && url_cap) url_out[0] = '\0';
-    if (used_gh) *used_gh = false;
+    if (created_via_api) *created_via_api = false;
     if (err && err_cap) err[0] = '\0';
 
     /* Push branch first so PR creation succeeds */
     if (!mcode_git_push(workdir, err, err_cap)) return false;
 
-    char gh_bin[512];
-    if (mcode_find_executable("gh", gh_bin, sizeof gh_bin)) {
-        const char *argv[] = {
-            gh_bin, "pr", "create",
-            "--title", (title && title[0]) ? title : "Mcode changes",
-            "--body", (body && body[0]) ? body : "Created with Mcode.",
-            NULL
-        };
-        int rc = -1;
-        char *out = NULL;
-        if (mcode_proc_run_capture(argv, workdir, true, &rc, &out, NULL) && rc == 0 && out) {
-            trim_trailing(out);
-            const char *http = strstr(out, "https://");
-            if (!http) http = strstr(out, "http://");
-            if (http && url_out && url_cap) {
-                snprintf(url_out, url_cap, "%s", http);
-            }
-            if (used_gh) *used_gh = true;
-            free(out);
-            return true;
-        }
-        free(out);
-    }
-
-    /* Fallback: build compare URL */
     bool is_repo = false;
     char branch[MCODE_BRANCH_MAX] = "";
     char remote[512] = "";
@@ -2174,6 +2572,64 @@ bool mcode_git_create_pr(const char *workdir, const char *title, const char *bod
         if (err && err_cap) snprintf(err, err_cap, "Could not determine Git origin URL for PR.");
         return false;
     }
+
+    char slug[192] = "";
+    char tok[APP_GITHUB_TOKEN_MAX] = "";
+    if (branch[0] && mcode_github_extract_owner_repo(remote, slug, sizeof slug) &&
+        mcode_git_get_github_token(tok, sizeof tok)) {
+        char base_branch[MCODE_BRANCH_MAX] = "";
+        git_detect_default_base_branch(workdir, "origin", slug, tok,
+                                       base_branch, sizeof base_branch);
+        if (base_branch[0] && strcmp(base_branch, branch) != 0) {
+            yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+            yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
+            if (doc && root) {
+                yyjson_mut_doc_set_root(doc, root);
+                yyjson_mut_obj_add_str(doc, root, "title",
+                                       (title && title[0]) ? title : "Mcode changes");
+                yyjson_mut_obj_add_str(doc, root, "body",
+                                       (body && body[0]) ? body : "Created with Mcode.");
+                yyjson_mut_obj_add_str(doc, root, "head", branch);
+                yyjson_mut_obj_add_str(doc, root, "base", base_branch);
+                size_t req_len = 0;
+                char *req_json = yyjson_mut_write(doc, 0, &req_len);
+                yyjson_mut_doc_free(doc);
+
+                if (req_json) {
+                    char api_url[320];
+                    snprintf(api_url, sizeof api_url, "https://api.github.com/repos/%s/pulls", slug);
+                    app_http_response resp;
+                    if (app_http_https_request("POST", api_url, tok,
+                                               "application/vnd.github+json",
+                                               "application/json",
+                                               req_json, req_len,
+                                               512 * 1024, NULL, NULL, &resp)) {
+                        if (resp.status_code == 201 && resp.body &&
+                            mcode_github_parse_pr_url(resp.body, resp.body_len, url_out, url_cap)) {
+                            if (created_via_api) *created_via_api = true;
+                            free(resp.body);
+                            free(req_json);
+                            memset(tok, 0, sizeof tok);
+                            return true;
+                        }
+                        char api_err[256] = "";
+                        mcode_github_format_api_error(resp.status_code, resp.body, resp.body_len,
+                                                      resp.error, api_err, sizeof api_err);
+                        app_log_warn("GitHub PR API fallback to compare URL (%s): %s", slug, api_err);
+                        free(resp.body);
+                    } else if (resp.error[0]) {
+                        app_log_warn("GitHub PR API request failed (%s): %s", slug, resp.error);
+                    }
+                    free(req_json);
+                }
+            } else {
+                yyjson_mut_doc_free(doc);
+            }
+        }
+        memset(tok, 0, sizeof tok);
+    }
+
+    /* Fallback: build web compare URL */
     if (!mcode_git_build_pr_url(remote, "", branch, title, url_out, url_cap)) {
         if (err && err_cap) snprintf(err, err_cap, "Unsupported Git remote URL format.");
         return false;
@@ -3136,7 +3592,7 @@ bool mcode_git_restore_tree(const char *workdir, const char *tree_hash,
     return ok;
 }
 
-static void gh_copy_single_line(const char *src, char *dst, size_t cap) {
+static void github_copy_single_line(const char *src, char *dst, size_t cap) {
     if (!dst || cap == 0) return;
     dst[0] = '\0';
     if (!src) return;
@@ -3158,10 +3614,10 @@ static void gh_copy_single_line(const char *src, char *dst, size_t cap) {
     dst[j] = '\0';
 }
 
-bool mcode_github_parse_user_json(const char *json, size_t len,
-                                  char *login_out, size_t login_cap) {
-    if (login_out && login_cap) login_out[0] = '\0';
-    if (!json || len == 0 || !login_out || login_cap == 0) return false;
+bool mcode_github_parse_user_info(const char *json, size_t len, mcode_github_user *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (!json || len == 0) return false;
     yyjson_doc *doc = yyjson_read(json, len, 0);
     if (!doc) return false;
     yyjson_val *root = yyjson_doc_get_root(doc);
@@ -3171,13 +3627,35 @@ bool mcode_github_parse_user_json(const char *json, size_t len,
         if (yyjson_is_str(v)) {
             const char *s = yyjson_get_str(v);
             if (s && s[0]) {
-                gh_copy_single_line(s, login_out, login_cap);
-                ok = login_out[0] != '\0';
+                github_copy_single_line(s, out->login, sizeof out->login);
+                ok = out->login[0] != '\0';
             }
+        }
+        yyjson_val *v_name = yyjson_obj_get(root, "name");
+        if (yyjson_is_str(v_name)) {
+            github_copy_single_line(yyjson_get_str(v_name), out->name, sizeof out->name);
+        }
+        yyjson_val *v_email = yyjson_obj_get(root, "email");
+        if (yyjson_is_str(v_email)) {
+            github_copy_single_line(yyjson_get_str(v_email), out->email, sizeof out->email);
+        }
+        yyjson_val *v_id = yyjson_obj_get(root, "id");
+        if (yyjson_is_int(v_id)) {
+            out->id = yyjson_get_sint(v_id);
         }
     }
     yyjson_doc_free(doc);
     return ok;
+}
+
+bool mcode_github_parse_user_json(const char *json, size_t len,
+                                  char *login_out, size_t login_cap) {
+    if (login_out && login_cap) login_out[0] = '\0';
+    if (!login_out || login_cap == 0) return false;
+    mcode_github_user u;
+    if (!mcode_github_parse_user_info(json, len, &u)) return false;
+    snprintf(login_out, login_cap, "%s", u.login);
+    return login_out[0] != '\0';
 }
 
 int mcode_github_parse_repos_json(const char *json, size_t len,
@@ -3202,28 +3680,28 @@ int mcode_github_parse_repos_json(const char *json, size_t len,
 
             mcode_github_repo *r = &out[count];
             memset(r, 0, sizeof *r);
-            gh_copy_single_line(name, r->name, sizeof r->name);
-            gh_copy_single_line(full_name, r->full_name, sizeof r->full_name);
+            github_copy_single_line(name, r->name, sizeof r->name);
+            github_copy_single_line(full_name, r->full_name, sizeof r->full_name);
 
             yyjson_val *v_desc = yyjson_obj_get(item, "description");
             if (yyjson_is_str(v_desc)) {
-                gh_copy_single_line(yyjson_get_str(v_desc), r->description, sizeof r->description);
+                github_copy_single_line(yyjson_get_str(v_desc), r->description, sizeof r->description);
             }
             yyjson_val *v_clone = yyjson_obj_get(item, "clone_url");
             if (yyjson_is_str(v_clone)) {
-                gh_copy_single_line(yyjson_get_str(v_clone), r->clone_url, sizeof r->clone_url);
+                github_copy_single_line(yyjson_get_str(v_clone), r->clone_url, sizeof r->clone_url);
             }
             yyjson_val *v_ssh = yyjson_obj_get(item, "ssh_url");
             if (yyjson_is_str(v_ssh)) {
-                gh_copy_single_line(yyjson_get_str(v_ssh), r->ssh_url, sizeof r->ssh_url);
+                github_copy_single_line(yyjson_get_str(v_ssh), r->ssh_url, sizeof r->ssh_url);
             }
             yyjson_val *v_lang = yyjson_obj_get(item, "language");
             if (yyjson_is_str(v_lang)) {
-                gh_copy_single_line(yyjson_get_str(v_lang), r->language, sizeof r->language);
+                github_copy_single_line(yyjson_get_str(v_lang), r->language, sizeof r->language);
             }
             yyjson_val *v_pushed = yyjson_obj_get(item, "pushed_at");
             if (yyjson_is_str(v_pushed)) {
-                gh_copy_single_line(yyjson_get_str(v_pushed), r->pushed_at, sizeof r->pushed_at);
+                github_copy_single_line(yyjson_get_str(v_pushed), r->pushed_at, sizeof r->pushed_at);
             }
             yyjson_val *v_stars = yyjson_obj_get(item, "stargazers_count");
             if (yyjson_is_int(v_stars)) r->stars = (int)yyjson_get_int(v_stars);
@@ -3240,87 +3718,193 @@ int mcode_github_parse_repos_json(const char *json, size_t len,
     return count;
 }
 
-static bool gh_is_code_char(unsigned char c) {
-    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-}
-
-static bool gh_line_has_code_word(const char *line, size_t len) {
-    if (len < 4) return false;
-    for (size_t i = 0; i + 4 <= len; ++i) {
-        if (tolower((unsigned char)line[i]) == 'c' &&
-            tolower((unsigned char)line[i + 1]) == 'o' &&
-            tolower((unsigned char)line[i + 2]) == 'd' &&
-            tolower((unsigned char)line[i + 3]) == 'e') {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool mcode_github_parse_device_login(const char *text,
-                                     char *code_out, size_t code_cap,
-                                     char *url_out, size_t url_cap) {
-    if (!text || !text[0]) return false;
-    bool found = false;
-
-    const char *p = text;
-    while (*p) {
-        const char *eol = p;
-        while (*eol && *eol != '\n' && *eol != '\r') ++eol;
-        size_t llen = (size_t)(eol - p);
-
-        if (code_out && code_cap > 9 && llen >= 9 && gh_line_has_code_word(p, llen)) {
-            for (size_t i = 0; i + 9 <= llen; ++i) {
-                if (p[i + 4] != '-') continue;
-                bool ok = true;
-                for (size_t k = 0; k < 4; ++k) {
-                    if (!gh_is_code_char((unsigned char)p[i + k]) ||
-                        !gh_is_code_char((unsigned char)p[i + 5 + k])) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if (!ok) continue;
-                if (i > 0 && isalnum((unsigned char)p[i - 1])) continue;
-                if (i + 9 < llen && isalnum((unsigned char)p[i + 9])) continue;
-                memcpy(code_out, p + i, 9);
-                code_out[9] = '\0';
-                found = true;
-                break;
+bool mcode_github_parse_pr_url(const char *json, size_t len,
+                               char *url_out, size_t url_cap) {
+    if (url_out && url_cap) url_out[0] = '\0';
+    if (!json || len == 0 || !url_out || url_cap == 0) return false;
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return false;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool ok = false;
+    if (yyjson_is_obj(root)) {
+        yyjson_val *v = yyjson_obj_get(root, "html_url");
+        if (yyjson_is_str(v)) {
+            const char *s = yyjson_get_str(v);
+            if (s && strncmp(s, "https://", 8) == 0) {
+                github_copy_single_line(s, url_out, url_cap);
+                ok = url_out[0] != '\0';
             }
         }
+    }
+    yyjson_doc_free(doc);
+    return ok;
+}
 
-        if (url_out && url_cap > 1) {
-            const char *cur = p;
-            while (cur < eol) {
-                const char *h = strstr(cur, "https://");
-                if (!h || h >= eol) break;
-                const char *uend = h;
-                while (uend < eol && !isspace((unsigned char)*uend) &&
-                       *uend != ')' && *uend != ']' && *uend != '"' && *uend != '\'') {
-                    ++uend;
-                }
-                while (uend > h && (uend[-1] == '.' || uend[-1] == ',')) --uend;
-                size_t ulen = (size_t)(uend - h);
-                if (ulen < url_cap && ulen < 256) {
-                    char tmp[256];
-                    memcpy(tmp, h, ulen);
-                    tmp[ulen] = '\0';
-                    if (strstr(tmp, "/login/device") != NULL) {
-                        snprintf(url_out, url_cap, "%s", tmp);
-                        found = true;
-                        break;
-                    }
-                }
-                cur = uend;
+static bool github_branch_name_valid(const char *s) {
+    if (!s || !s[0] || !git_arg_safe(s)) return false;
+    if (s[0] == '/' || s[0] == '.') return false;
+    size_t len = strlen(s);
+    if (len >= 256 || s[len - 1] == '/' || s[len - 1] == '.') return false;
+    if (strstr(s, "..") || strstr(s, "//") || strstr(s, "@{")) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20 || c == 0x7f || c == '~' || c == '^' || c == ':' ||
+            c == '?' || c == '*' || c == '[' || c == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool mcode_github_parse_default_branch(const char *json, size_t len,
+                                       char *branch_out, size_t branch_cap) {
+    if (branch_out && branch_cap) branch_out[0] = '\0';
+    if (!json || len == 0 || !branch_out || branch_cap == 0) return false;
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) return false;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool ok = false;
+    if (yyjson_is_obj(root)) {
+        yyjson_val *v = yyjson_obj_get(root, "default_branch");
+        if (yyjson_is_str(v)) {
+            const char *s = yyjson_get_str(v);
+            if (github_branch_name_valid(s)) {
+                github_copy_single_line(s, branch_out, branch_cap);
+                ok = branch_out[0] != '\0';
             }
         }
+    }
+    yyjson_doc_free(doc);
+    return ok;
+}
 
-        p = eol;
-        while (*p == '\r' || *p == '\n') ++p;
+void mcode_github_format_api_error(int status_code, const char *body, size_t body_len,
+                                   const char *transport_err, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (status_code == 401) {
+        snprintf(out, cap, "Invalid or expired GitHub token. Update it in Settings.");
+        return;
+    }
+    char api_msg[192] = "";
+    char detail_msg[192] = "";
+    if (body && body_len > 0) {
+        yyjson_doc *doc = yyjson_read(body, body_len, 0);
+        if (doc) {
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            if (yyjson_is_obj(root)) {
+                yyjson_val *mv = yyjson_obj_get(root, "message");
+                if (yyjson_is_str(mv)) {
+                    github_copy_single_line(yyjson_get_str(mv), api_msg, sizeof api_msg);
+                }
+                yyjson_val *errs = yyjson_obj_get(root, "errors");
+                if (yyjson_is_arr(errs) && yyjson_arr_size(errs) > 0) {
+                    yyjson_val *e0 = yyjson_arr_get_first(errs);
+                    if (yyjson_is_obj(e0)) {
+                        yyjson_val *em = yyjson_obj_get(e0, "message");
+                        if (yyjson_is_str(em)) {
+                            github_copy_single_line(yyjson_get_str(em), detail_msg, sizeof detail_msg);
+                        }
+                    } else if (yyjson_is_str(e0)) {
+                        github_copy_single_line(yyjson_get_str(e0), detail_msg, sizeof detail_msg);
+                    }
+                }
+            }
+            yyjson_doc_free(doc);
+        }
+    }
+    if (detail_msg[0]) {
+        if (status_code > 0) {
+            snprintf(out, cap, "GitHub API error (%d): %s", status_code, detail_msg);
+        } else {
+            snprintf(out, cap, "%s", detail_msg);
+        }
+    } else if (api_msg[0]) {
+        if (status_code > 0) {
+            snprintf(out, cap, "GitHub API error (%d): %s", status_code, api_msg);
+        } else {
+            snprintf(out, cap, "%s", api_msg);
+        }
+    } else if (status_code > 0) {
+        snprintf(out, cap, "GitHub API returned HTTP %d.", status_code);
+    } else if (transport_err && transport_err[0]) {
+        snprintf(out, cap, "%s", transport_err);
+    } else {
+        snprintf(out, cap, "Could not connect to GitHub.");
+    }
+}
+
+bool mcode_github_api_get_user(const char *token,
+                               app_updater_abort_fn should_abort, void *abort_user,
+                               mcode_github_user *out_user,
+                               int *out_status, char *err, size_t err_cap) {
+    if (out_user) memset(out_user, 0, sizeof *out_user);
+    if (out_status) *out_status = 0;
+    if (err && err_cap) err[0] = '\0';
+
+    char tok[APP_GITHUB_TOKEN_MAX] = "";
+    if (!github_token_trim_validate(token, tok, sizeof tok)) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid GitHub token.");
+        return false;
     }
 
-    return found;
+    app_http_response resp;
+    bool got = app_http_https_request("GET", "https://api.github.com/user", tok,
+                                      "application/vnd.github+json", NULL, NULL, 0,
+                                      256 * 1024, should_abort, abort_user, &resp);
+    memset(tok, 0, sizeof tok);
+    if (out_status) *out_status = resp.status_code;
+    if (!got || resp.status_code != 200) {
+        mcode_github_format_api_error(resp.status_code, resp.body, resp.body_len,
+                                      resp.error, err, err_cap);
+        free(resp.body);
+        return false;
+    }
+
+    mcode_github_user parsed;
+    bool ok = resp.body && mcode_github_parse_user_info(resp.body, resp.body_len, &parsed);
+    free(resp.body);
+    if (!ok) {
+        if (err && err_cap) snprintf(err, err_cap, "Unexpected response from GitHub API.");
+        return false;
+    }
+    if (out_user) *out_user = parsed;
+    return true;
+}
+
+int mcode_github_api_list_repos(const char *token,
+                                app_updater_abort_fn should_abort, void *abort_user,
+                                mcode_github_repo *out_repos, int max_count,
+                                int *out_status, char *err, size_t err_cap) {
+    if (out_status) *out_status = 0;
+    if (err && err_cap) err[0] = '\0';
+    if (!out_repos || max_count <= 0) return -1;
+
+    char tok[APP_GITHUB_TOKEN_MAX] = "";
+    if (!github_token_trim_validate(token, tok, sizeof tok)) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid GitHub token.");
+        return -1;
+    }
+
+    static const char *k_url =
+        "https://api.github.com/user/repos?sort=pushed&direction=desc&per_page=100"
+        "&affiliation=owner,collaborator,organization_member";
+    app_http_response resp;
+    bool got = app_http_https_request("GET", k_url, tok,
+                                      "application/vnd.github+json", NULL, NULL, 0,
+                                      4 * 1024 * 1024, should_abort, abort_user, &resp);
+    memset(tok, 0, sizeof tok);
+    if (out_status) *out_status = resp.status_code;
+    if (!got || resp.status_code != 200) {
+        mcode_github_format_api_error(resp.status_code, resp.body, resp.body_len,
+                                      resp.error, err, err_cap);
+        free(resp.body);
+        return -1;
+    }
+
+    int count = resp.body ? mcode_github_parse_repos_json(resp.body, resp.body_len, out_repos, max_count) : 0;
+    free(resp.body);
+    return count;
 }
 
 bool mcode_github_extract_owner_repo(const char *remote_url, char *out, size_t cap) {
@@ -3401,49 +3985,4 @@ bool mcode_github_extract_owner_repo(const char *remote_url, char *out, size_t c
     }
     out[rlen] = '\0';
     return true;
-}
-
-void mcode_github_detect_install_plan(mcode_github_install_plan *out) {
-    if (!out) return;
-    memset(out, 0, sizeof *out);
-#if defined(__APPLE__)
-    if (mcode_find_executable("brew", out->exe_path, sizeof out->exe_path)) {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "brew install gh");
-        out->can_run_direct = true;
-    } else if (mcode_find_executable("port", out->exe_path, sizeof out->exe_path)) {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "sudo port install gh");
-        out->needs_terminal = true;
-    } else {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "brew install gh");
-    }
-#elif defined(_WIN32)
-    if (mcode_find_executable("winget", out->exe_path, sizeof out->exe_path)) {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "winget install --id GitHub.cli");
-        out->can_run_direct = true;
-    } else if (mcode_find_executable("scoop", out->exe_path, sizeof out->exe_path)) {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "scoop install gh");
-        out->can_run_direct = true;
-    } else if (mcode_find_executable("choco", out->exe_path, sizeof out->exe_path)) {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "choco install gh -y");
-        out->needs_terminal = true;
-    } else {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "winget install --id GitHub.cli");
-    }
-#else
-    if (mcode_find_executable("brew", out->exe_path, sizeof out->exe_path)) {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "brew install gh");
-        out->can_run_direct = true;
-    } else if (mcode_find_executable("apt-get", out->exe_path, sizeof out->exe_path)) {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "sudo apt install gh");
-        out->needs_terminal = true;
-    } else if (mcode_find_executable("dnf", out->exe_path, sizeof out->exe_path)) {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "sudo dnf install gh");
-        out->needs_terminal = true;
-    } else if (mcode_find_executable("pacman", out->exe_path, sizeof out->exe_path)) {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "sudo pacman -S gh");
-        out->needs_terminal = true;
-    } else {
-        snprintf(out->cmd_display, sizeof out->cmd_display, "sudo apt install gh");
-    }
-#endif
 }

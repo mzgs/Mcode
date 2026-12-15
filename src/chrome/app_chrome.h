@@ -95,9 +95,11 @@ typedef struct {
 
     /* Chrome UI state */
     bool settings_open;
+    bool focus_github_token;
     bool palette_open;
     bool app_modal_open;
     int settings_section;
+    int last_settings_section_p1;
     char keybinding_filter[128];
 
     /* Registered app actions & dynamic Command Palette provider */
