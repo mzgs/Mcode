@@ -207,9 +207,21 @@ EOF
     SERVICE_RUNNING=1
 fi
 
-PUBLIC_IP="$(curl -fsSL --max-time 3 https://api.ipify.org 2>/dev/null || true)"
+PUBLIC_IP="${PUBLIC_IP:-}"
 if [ -z "$PUBLIC_IP" ]; then
-    PUBLIC_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    PUBLIC_IP="$(curl -fsSL -4 --max-time 3 https://api.ipify.org 2>/dev/null | tr -d ' \t\r\n' || true)"
+    case "$PUBLIC_IP" in
+        *[!0-9.]*|'') PUBLIC_IP="" ;;
+    esac
+fi
+if [ -z "$PUBLIC_IP" ]; then
+    PUBLIC_IP="$(curl -fsSL -4 --max-time 3 https://ifconfig.me/ip 2>/dev/null | tr -d ' \t\r\n' || true)"
+    case "$PUBLIC_IP" in
+        *[!0-9.]*|'') PUBLIC_IP="" ;;
+    esac
+fi
+if [ -z "$PUBLIC_IP" ]; then
+    PUBLIC_IP="$(hostname -I 2>/dev/null | awk '{print $1}' | tr -d ' \t\r\n' || true)"
 fi
 if [ -z "$PUBLIC_IP" ]; then
     PUBLIC_IP="<your-vps-ip>"
@@ -228,14 +240,14 @@ echo "  Relay Address : ${PUBLIC_IP}:${PORT}"
 echo "  Auth Key      : ${AUTH_KEY}"
 echo "  Key File      : ${KEY_FILE}"
 echo ""
-echo "  1. Connect a Windows PC (auto-installs Mcode + auto-starts at logon):"
-echo "     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/$REPO/$REF/install-worker.ps1))) -Relay ${PUBLIC_IP}:${PORT} -Key ${AUTH_KEY} -Name win-pc"
+echo "  Install & connect on Windows (PowerShell):"
+echo "    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/$REPO/$REF/install-worker.ps1))) -Relay ${PUBLIC_IP}:${PORT} -Key ${AUTH_KEY} -Name win-pc"
 echo ""
-echo "  2. Connect a macOS / Linux machine (auto-installs Mcode + auto-starts):"
-echo "     curl -fsSL https://raw.githubusercontent.com/$REPO/$REF/install-worker.sh | sh -s -- --relay ${PUBLIC_IP}:${PORT} --key ${AUTH_KEY} --name dev-box"
+echo "  Install & connect on macOS / Linux:"
+echo "    curl -fsSL https://raw.githubusercontent.com/$REPO/$REF/install-worker.sh | sh -s -- --relay ${PUBLIC_IP}:${PORT} --key ${AUTH_KEY} --name dev-box"
 echo ""
-echo "  3. Manage from Mcode desktop (Mac / Windows / Linux):"
-echo "     Open Settings -> Remote -> enable Relay -> paste Address + Auth Key."
+echo "  Manage from Mcode desktop (Mac / Windows / Linux):"
+echo "    Open Settings -> Remote -> enable Relay -> paste Address + Auth Key."
 echo ""
 if [ "$SERVICE_RUNNING" != "1" ]; then
     echo "  Start manually (systemd not detected):"
