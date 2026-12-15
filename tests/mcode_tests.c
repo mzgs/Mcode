@@ -4065,9 +4065,14 @@ static void test_github_helpers(void) {
     CHECK_STR(slug, "acme/secret-app");
     CHECK(mcode_github_extract_owner_repo("ssh://git@github.com/Acme/Secret-App.git", slug, sizeof slug));
     CHECK_STR(slug, "acme/secret-app");
+    CHECK(mcode_github_extract_owner_repo("https://github.com/org_1/repo.js.git", slug, sizeof slug));
+    CHECK_STR(slug, "org_1/repo.js");
     CHECK(!mcode_github_extract_owner_repo("https://gitlab.com/acme/repo.git", slug, sizeof slug));
     CHECK(!mcode_github_extract_owner_repo("https://github.com/only-owner", slug, sizeof slug));
     CHECK(!mcode_github_extract_owner_repo("https://github.com/a/b/extra", slug, sizeof slug));
+    CHECK(!mcode_github_extract_owner_repo("https://github.com/acme/repo?tab=readme", slug, sizeof slug));
+    CHECK(!mcode_github_extract_owner_repo("https://github.com/acme/..", slug, sizeof slug));
+    CHECK(!mcode_github_extract_owner_repo("https://github.com/acme/bad name", slug, sizeof slug));
 
     mcode_github_install_plan plan;
     mcode_github_detect_install_plan(&plan);

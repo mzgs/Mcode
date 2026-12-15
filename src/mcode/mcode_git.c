@@ -3364,8 +3364,22 @@ bool mcode_github_extract_owner_repo(const char *remote_url, char *out, size_t c
     if (!sep || sep == rest || sep == rest + rlen - 1) return false;
     if (memchr(sep + 1, '/', (size_t)((rest + rlen) - (sep + 1))) != NULL) return false;
 
+    size_t owner_len = (size_t)(sep - rest);
+    const char *repo = sep + 1;
+    size_t repo_len = rlen - owner_len - 1;
+    if ((owner_len == 1 && rest[0] == '.') ||
+        (owner_len == 2 && rest[0] == '.' && rest[1] == '.') ||
+        (repo_len == 1 && repo[0] == '.') ||
+        (repo_len == 2 && repo[0] == '.' && repo[1] == '.')) {
+        return false;
+    }
+
     for (size_t i = 0; i < rlen; ++i) {
-        out[i] = (char)tolower((unsigned char)rest[i]);
+        unsigned char c = (unsigned char)rest[i];
+        if (rest + i != sep && !(isalnum(c) || c == '-' || c == '_' || c == '.')) {
+            return false;
+        }
+        out[i] = (char)tolower(c);
     }
     out[rlen] = '\0';
     return true;

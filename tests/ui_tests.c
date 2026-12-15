@@ -7802,13 +7802,19 @@ int main(int argc, char **argv) {
         mcode_ui_close_inspector(&h.mcode);
         step_frames(&h, 2);
 
-        /* 36f. Left Sidebar Project context menu (pmenu): Copy Path */
+        /* 36f. Left Sidebar Project context menu (pmenu): Copy Path + conditional Open in GitHub */
         if (h.mcode.store.project_count > 0) {
-            const mcode_project *proj = &h.mcode.store.projects[0];
+            mcode_project *proj = &h.mcode.store.projects[0];
             char proj_id[MCODE_ID_MAX];
             char proj_path[MCODE_PATH_MAX];
+            char saved_remote[sizeof proj->remote_url];
             snprintf(proj_id, sizeof proj_id, "%s", proj->id);
             snprintf(proj_path, sizeof proj_path, "%s", proj->path);
+            snprintf(saved_remote, sizeof saved_remote, "%s", proj->remote_url);
+
+            snprintf(proj->remote_url, sizeof proj->remote_url, "%s",
+                     "https://gitlab.com/acme/repo.git");
+            step_frames(&h, 2);
 
             cui_push_id(h.ui, proj_id);
             cui_rect phdr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
@@ -7822,9 +7828,11 @@ int main(int argc, char **argv) {
                 cui_id pmenu_pid = cui_make_id(h.ui, "pmenu") ^ 0xC7Cu;
                 cui_push_id_int(h.ui, (int)pmenu_pid);
                 cui_rect pcopy_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Copy Path"));
+                cui_rect pgh_missing_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Open in GitHub"));
                 cui_pop_id(h.ui);
                 cui_pop_id(h.ui);
                 CHECK(pcopy_r.w > 80.0f && pcopy_r.h >= 20.0f);
+                CHECK(pgh_missing_r.w <= 0.0f);
 
                 h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
                 step_frames(&h, 4);
@@ -7839,6 +7847,44 @@ int main(int argc, char **argv) {
                 click_rect_center(&h, pcopy_r);
                 step_frames(&h, 12);
                 CHECK_STR(s_fake_clip_set_buf, proj_path);
+
+                /* GitHub remote adds "Open in GitHub" above "Copy Path" */
+                mcode_project *cur_p = mcode_store_find_project(&h.mcode.store, proj_id);
+                CHECK(cur_p != NULL);
+                if (cur_p) {
+                    snprintf(cur_p->remote_url, sizeof cur_p->remote_url, "%s",
+                             "git@github.com:Mzgs/Mcode.git");
+                    step_frames(&h, 2);
+
+                    right_click_point(&h, phdr_r.x + phdr_r.w * 0.4f, phdr_r.y + phdr_r.h * 0.5f);
+                    step_frames(&h, 12);
+
+                    cui_push_id(h.ui, proj_id);
+                    cui_push_id_int(h.ui, (int)pmenu_pid);
+                    cui_rect pgh_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Open in GitHub"));
+                    cui_rect pcopy_gh_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Copy Path"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(pgh_r.w > 80.0f && pgh_r.h >= 20.0f);
+                    CHECK(pcopy_gh_r.w > 80.0f && pgh_r.y + pgh_r.h <= pcopy_gh_r.y + 1.0f);
+
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "36_project_ctx_github_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 4);
+                    save_screenshot(&h, "36_project_ctx_github_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 4);
+
+                    press_key(&h, CUI_KEY_ESCAPE, 0);
+                    step_frames(&h, 4);
+                }
+            }
+
+            mcode_project *restore_p = mcode_store_find_project(&h.mcode.store, proj_id);
+            if (restore_p) {
+                snprintf(restore_p->remote_url, sizeof restore_p->remote_url, "%s", saved_remote);
             }
         }
         CHECK(h.chrome.last_notify_seq == copy_notify_seq);

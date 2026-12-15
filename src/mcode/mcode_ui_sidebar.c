@@ -562,6 +562,19 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                         }
                     }
                 }
+                {
+                    mcode_project *cur_gh = mcode_store_find_project(&app->store, proj_id);
+                    char gh_slug[256];
+                    if (cur_gh &&
+                        mcode_github_extract_owner_repo(cur_gh->remote_url, gh_slug, sizeof gh_slug) &&
+                        cui_menu_item(ui, "Open in GitHub", .icon = CUI_ICON_EXTERNAL_LINK)) {
+                        char gh_url[320];
+                        snprintf(gh_url, sizeof gh_url, "https://github.com/%s", gh_slug);
+                        if (!cui_app_open_url(gh_url)) {
+                            app_chrome_notify(app->chrome, ui, "Could not open GitHub.", CUI_TONE_DANGER);
+                        }
+                    }
+                }
                 if (cui_menu_item(ui, "Copy Path", .icon = CUI_ICON_COPY)) {
                     mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                     if (cur && cur->path[0]) {
