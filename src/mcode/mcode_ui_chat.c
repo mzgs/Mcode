@@ -174,10 +174,16 @@ static void open_markdown_link(mcode_app *app, cui_ctx *ui, const mcode_thread *
 
     char resolved[MCODE_PATH_MAX] = "";
     const char *workdir = (thread && thread->workdir[0]) ? thread->workdir : NULL;
+    if (!workdir && app && app->git_workdir[0]) workdir = app->git_workdir;
     if (mcode_ui_resolve_local_path(raw_link, workdir, true, resolved, sizeof resolved)) {
         if (app && ui && mcode_image_has_supported_ext(resolved) &&
             mcode_ui_image_get(app, ui, resolved) != NULL) {
             mcode_ui_open_image_lightbox(app, resolved, NULL);
+        } else if (app && ui) {
+            int line = parse_link_line_number(raw_link);
+            if (!mcode_ui_open_chat_file(app, ui, resolved, workdir, line)) {
+                cui_app_open_url(resolved);
+            }
         } else {
             cui_app_open_url(resolved);
         }
@@ -201,6 +207,7 @@ static void open_markdown_link_context_menu(mcode_app *app, cui_ctx *ui, const m
 
     char resolved[MCODE_PATH_MAX] = "";
     const char *workdir = (thread && thread->workdir[0]) ? thread->workdir : NULL;
+    if (!workdir && app->git_workdir[0]) workdir = app->git_workdir;
     if (mcode_ui_resolve_local_path(raw_link, workdir, true, resolved, sizeof resolved)) {
         int line = parse_link_line_number(raw_link);
         bool is_img = mcode_image_has_supported_ext(resolved) &&

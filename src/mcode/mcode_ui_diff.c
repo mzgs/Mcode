@@ -410,21 +410,21 @@ static bool extract_rel_under_workdir(const char *full_path, const char *workdir
     return false;
 }
 
-bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,
-                                          const char *full_path, const char *workdir,
-                                          int line, bool is_image, const char *label) {
-    if (!app || !ui || !full_path || !full_path[0]) return false;
+static bool resolve_chat_file_target(mcode_app *app, const char *full_path, const char *workdir,
+                                     char *norm_full, size_t norm_full_cap,
+                                     char *norm_wd, size_t norm_wd_cap,
+                                     char *rel, size_t rel_cap, bool *out_is_dir) {
+    if (!app || !full_path || !full_path[0]) return false;
 
-    char norm_full[MCODE_PATH_MAX];
-    mcode_normalize_path(norm_full, sizeof norm_full, full_path);
+    mcode_normalize_path(norm_full, norm_full_cap, full_path);
 #ifdef _WIN32
     struct _stat64 st;
     if (_stat64(norm_full, &st) != 0) return false;
-    bool is_dir = (st.st_mode & _S_IFMT) == _S_IFDIR;
+    if (out_is_dir) *out_is_dir = (st.st_mode & _S_IFMT) == _S_IFDIR;
 #else
     struct stat st;
     if (stat(norm_full, &st) != 0) return false;
-    bool is_dir = S_ISDIR(st.st_mode);
+    if (out_is_dir) *out_is_dir = S_ISDIR(st.st_mode);
 #endif
 
     const char *wd = (workdir && workdir[0]) ? workdir : NULL;
@@ -433,20 +433,12 @@ bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,
         if (t && t->workdir[0]) wd = t->workdir;
         else if (app->git_workdir[0]) wd = app->git_workdir;
     }
-    char norm_wd[MCODE_PATH_MAX] = "";
-    char rel[512] = "";
+    norm_wd[0] = '\0';
+    rel[0] = '\0';
     if (wd && wd[0]) {
-        mcode_normalize_path(norm_wd, sizeof norm_wd, wd);
-        (void)extract_rel_under_workdir(norm_full, norm_wd, rel, sizeof rel);
+        mcode_normalize_path(norm_wd, norm_wd_cap, wd);
+        (void)extract_rel_under_workdir(norm_full, norm_wd, rel, rel_cap);
     }
-
-    open_file_context_menu(app, ui, MCODE_FILE_CTX_CHAT,
-                           -1, is_dir, false, false, false, false, false,
-                           rel[0] ? norm_wd : "", rel);
-    app->file_ctx_is_image = !is_dir && is_image;
-    app->file_ctx_line = line > 0 ? line : 0;
-    snprintf(app->file_ctx_full_path, sizeof app->file_ctx_full_path, "%s", norm_full);
-    snprintf(app->file_ctx_label, sizeof app->file_ctx_label, "%s", label ? label : "");
     return true;
 }
 
@@ -468,6 +460,8 @@ static void open_chat_file_in_editor(mcode_app *app, cui_ctx *ui,
     char dir[MCODE_PATH_MAX];
     if (sep == full_path) {
         snprintf(dir, sizeof dir, "/");
+    } else if (sep == full_path + 2 && isalpha((unsigned char)full_path[0]) && full_path[1] == ':') {
+        snprintf(dir, sizeof dir, "%c:/", full_path[0]);
     } else {
         size_t dlen = (size_t)(sep - full_path);
         if (dlen >= sizeof dir) dlen = sizeof dir - 1;
@@ -475,6 +469,53 @@ static void open_chat_file_in_editor(mcode_app *app, cui_ctx *ui,
         dir[dlen] = '\0';
     }
     mcode_ui_open_file_at_line(app, ui, dir, sep + 1, line);
+}
+
+bool mcode_ui_open_chat_file(mcode_app *app, cui_ctx *ui,
+                             const char *full_path, const char *workdir, int line) {
+    if (!app || !ui || !full_path || !full_path[0]) return false;
+    char norm_full[MCODE_PATH_MAX];
+    char norm_wd[MCODE_PATH_MAX];
+    char rel[512];
+    bool is_dir = false;
+    if (!resolve_chat_file_target(app, full_path, workdir,
+                                  norm_full, sizeof norm_full,
+                                  norm_wd, sizeof norm_wd,
+                                  rel, sizeof rel, &is_dir)) {
+        return false;
+    }
+    if (is_dir) {
+        cui_app_open_url(norm_full);
+        return true;
+    }
+    open_chat_file_in_editor(app, ui, norm_full, rel[0] ? norm_wd : "", rel, line);
+    return true;
+}
+
+bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,
+                                          const char *full_path, const char *workdir,
+                                          int line, bool is_image, const char *label) {
+    if (!app || !ui || !full_path || !full_path[0]) return false;
+
+    char norm_full[MCODE_PATH_MAX];
+    char norm_wd[MCODE_PATH_MAX];
+    char rel[512];
+    bool is_dir = false;
+    if (!resolve_chat_file_target(app, full_path, workdir,
+                                  norm_full, sizeof norm_full,
+                                  norm_wd, sizeof norm_wd,
+                                  rel, sizeof rel, &is_dir)) {
+        return false;
+    }
+
+    open_file_context_menu(app, ui, MCODE_FILE_CTX_CHAT,
+                           -1, is_dir, false, false, false, false, false,
+                           rel[0] ? norm_wd : "", rel);
+    app->file_ctx_is_image = !is_dir && is_image;
+    app->file_ctx_line = line > 0 ? line : 0;
+    snprintf(app->file_ctx_full_path, sizeof app->file_ctx_full_path, "%s", norm_full);
+    snprintf(app->file_ctx_label, sizeof app->file_ctx_label, "%s", label ? label : "");
+    return true;
 }
 
 static void promote_project_for_workdir(mcode_app *app, const char *workdir) {
@@ -3127,8 +3168,14 @@ static cui_code_editor_result draw_code_editor_pane(mcode_app *app, cui_ctx *ui,
     cui_push_id_int(ui, tab->id ? tab->id : 1);
     cui_push_id_int(ui, tab->reload_gen);
     if (tab->pending_goto_line > 0) {
-        cui_code_editor_goto(ui, id, tab->pending_goto_line, 1);
-        tab->pending_goto_line = 0;
+        /* Wait until the editor has a measured viewport so goto centers in the real height. */
+        cui_rect prev_r = cui_get_rect(ui, cui_make_id(ui, id));
+        if (prev_r.w > 0.0f && prev_r.h > 0.0f) {
+            cui_code_editor_goto(ui, id, tab->pending_goto_line, 1);
+            tab->pending_goto_line = 0;
+        } else {
+            cui_request_redraw(ui);
+        }
     }
     cui_code_editor_result er = cui_code_editor(
         ui, id, buf, cap, .lang = lang, .read_only = read_only, .height = -1, .size = font_size);

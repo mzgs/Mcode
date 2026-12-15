@@ -2928,6 +2928,154 @@ int main(int argc, char **argv) {
             right_click_point(&h, md3_r.x + 24.0f, md3_r.y + md3_r.h * 0.5f);
             CHECK(!h.mcode.file_ctx_open);
 #undef REFRESH_CHAT_CTX_RECTS
+
+            /* 16j. Left-clicking code file links opens them inside Mcode and navigates to the line */
+            {
+                char go_file[MCODE_PATH_MAX];
+                char go_dir[MCODE_PATH_MAX];
+                snprintf(go_dir, sizeof go_dir, "%s/internal/backup", repo_dir);
+                char mk_err[256] = "";
+                CHECK(mcode_dir_create(repo_dir, "internal", mk_err, sizeof mk_err));
+                CHECK(mcode_dir_create(repo_dir, "internal/backup", mk_err, sizeof mk_err));
+                snprintf(go_file, sizeof go_file, "%s/service.go", go_dir);
+                FILE *gf = fopen(go_file, "wb");
+                CHECK(gf != NULL);
+                if (gf) {
+                    fprintf(gf, "package backup\n\n");
+                    for (int ln = 3; ln <= 220; ++ln) {
+                        if (ln == 42) {
+                            fprintf(gf, "func earlierTarget() int { return 42 } // line 42\n");
+                        } else if (ln == 125) {
+                            fprintf(gf, "func backupMissingDir() error { return nil } // TARGET_LINE_125\n");
+                        } else {
+                            fprintf(gf, "var backupLine%d = %d\n", ln, ln);
+                        }
+                    }
+                    fclose(gf);
+                }
+
+                mcode_ui_close_inspector(&h.mcode);
+                mcode_thread *lt = mcode_store_add_thread(&h.mcode.store, p0, "Chat file link nav",
+                                                          APP_AGENT_CLAUDE, "", false, p0->path, "main");
+                CHECK(lt != NULL);
+                if (lt) {
+                    lt->is_draft = false;
+                    mcode_turn *ltr = mcode_thread_add_turn(lt, "Inspect backup warning");
+                    CHECK(ltr != NULL);
+                    if (ltr) {
+                        ltr->running = false;
+                        mcode_block *lb0 = mcode_turn_add_block(ltr, MCODE_BLOCK_TEXT);
+                        if (lb0) {
+                            mcode_str_set(&lb0->text,
+                                          "[Code](internal/backup/service.go#L125)");
+                        }
+                        mcode_block *lb1 = mcode_turn_add_block(ltr, MCODE_BLOCK_TEXT);
+                        if (lb1) {
+                            mcode_str_set(&lb1->text,
+                                          "[Earlier](internal/backup/service.go:42:5)");
+                        }
+                        mcode_block *lb2 = mcode_turn_add_block(ltr, MCODE_BLOCK_TEXT);
+                        char lmd2[MCODE_PATH_MAX + 128];
+                        snprintf(lmd2, sizeof lmd2, "[Outside](%s:2)", outside_file);
+                        if (lb2) mcode_str_set(&lb2->text, lmd2);
+
+                        mcode_block *lb3 = mcode_turn_add_block(ltr, MCODE_BLOCK_TEXT);
+                        char lmd3[MCODE_PATH_MAX + 128];
+                        snprintf(lmd3, sizeof lmd3, "[Needle](file://%s#L2-L4)", repo_file_abs);
+                        if (lb3) mcode_str_set(&lb3->text, lmd3);
+                    }
+
+                    mcode_ui_select_thread(&h.mcode, lt->id);
+                    h.mcode.active_tab = -1;
+                    step_frames(&h, 6);
+
+                    cui_rect l0_r, l1_r, l2_r, l3_r;
+#define REFRESH_CHAT_NAV_RECTS() do { \
+                        cui_push_id(h.ui, "thread-transcript"); \
+                        cui_push_id(h.ui, lt->id); \
+                        cui_push_id_int(h.ui, 0); \
+                        l0_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0")); \
+                        l1_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-1")); \
+                        l2_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-2")); \
+                        l3_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-3")); \
+                        cui_pop_id(h.ui); \
+                        cui_pop_id(h.ui); \
+                        cui_pop_id(h.ui); \
+                    } while (0)
+
+                    REFRESH_CHAT_NAV_RECTS();
+                    CHECK(l0_r.w > 20.0f && l0_r.h > 10.0f);
+
+                    /* Left-click relative link with #L125 -> opens in Mcode at line 125 */
+                    click_rect_center(&h, (cui_rect){ l0_r.x + 12.0f, l0_r.y + l0_r.h * 0.5f, 4.0f, 4.0f });
+                    step_frames(&h, 4);
+                    CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+                    if (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count) {
+                        const mcode_inspector_tab *tb = &h.mcode.tabs[h.mcode.active_tab];
+                        CHECK(tb->kind == MCODE_TAB_FILE);
+                        CHECK_STR(tb->rel_path, "internal/backup/service.go");
+                        CHECK(tb->pending_goto_line == 0);
+                        CHECK(tb->editor_line == 125);
+                    }
+                    int tabs_after_first = h.mcode.tab_count;
+
+                    /* Visual inspection of opened file scrolled to line 125 (dark & light) */
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+                    save_screenshot(&h, "108_chat_link_goto_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 2);
+                    save_screenshot(&h, "109_chat_link_goto_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+
+                    /* Left-click :42:5 link to same file -> reuses tab and navigates to line 42 */
+                    h.mcode.active_tab = -1;
+                    step_frames(&h, 3);
+                    REFRESH_CHAT_NAV_RECTS();
+                    click_rect_center(&h, (cui_rect){ l1_r.x + 12.0f, l1_r.y + l1_r.h * 0.5f, 4.0f, 4.0f });
+                    step_frames(&h, 4);
+                    CHECK(h.mcode.tab_count == tabs_after_first);
+                    CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+                    if (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count) {
+                        const mcode_inspector_tab *tb = &h.mcode.tabs[h.mcode.active_tab];
+                        CHECK_STR(tb->rel_path, "internal/backup/service.go");
+                        CHECK(tb->pending_goto_line == 0);
+                        CHECK(tb->editor_line == 42);
+                    }
+
+                    /* Left-click outside-workspace file link with :2 -> opens in Mcode at line 2 */
+                    h.mcode.active_tab = -1;
+                    step_frames(&h, 3);
+                    REFRESH_CHAT_NAV_RECTS();
+                    click_rect_center(&h, (cui_rect){ l2_r.x + 12.0f, l2_r.y + l2_r.h * 0.5f, 4.0f, 4.0f });
+                    step_frames(&h, 4);
+                    CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+                    if (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count) {
+                        const mcode_inspector_tab *tb = &h.mcode.tabs[h.mcode.active_tab];
+                        CHECK(tb->kind == MCODE_TAB_FILE);
+                        CHECK_STR(tb->rel_path, "outside_note.txt");
+                        CHECK(tb->pending_goto_line == 0);
+                        CHECK(tb->editor_line == 2);
+                    }
+
+                    /* Left-click file:// URI link with #L2-L4 -> opens workspace file at line 2 */
+                    h.mcode.active_tab = -1;
+                    step_frames(&h, 3);
+                    REFRESH_CHAT_NAV_RECTS();
+                    click_rect_center(&h, (cui_rect){ l3_r.x + 12.0f, l3_r.y + l3_r.h * 0.5f, 4.0f, 4.0f });
+                    step_frames(&h, 4);
+                    CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+                    if (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count) {
+                        const mcode_inspector_tab *tb = &h.mcode.tabs[h.mcode.active_tab];
+                        CHECK(tb->kind == MCODE_TAB_FILE);
+                        CHECK_STR(tb->rel_path, "src/z_target_needle.c");
+                        CHECK(tb->pending_goto_line == 0);
+                        CHECK(tb->editor_line == 2);
+                    }
+#undef REFRESH_CHAT_NAV_RECTS
+                }
+            }
         }
     }
 
