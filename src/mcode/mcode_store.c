@@ -2156,6 +2156,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
     }
 
     sqlite3_stmt *st_app = NULL;
+    sqlite3_stmt *st_del_proj = NULL;
     sqlite3_stmt *st_proj = NULL;
     sqlite3_stmt *st_del_proj_thr = NULL;
     sqlite3_stmt *st_del_thr = NULL;
@@ -2215,13 +2216,52 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         goto cleanup;
     }
 
-    if (!exec_sql(db, "DELETE FROM projects;")) goto cleanup;
+    /* Apply explicit tombstones so concurrent instances and unloaded paginated
+     * threads in SQLite stay intact. */
+    if (sqlite3_prepare_v2(db, "DELETE FROM projects WHERE id = ?1;",
+                           -1, &st_del_proj, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "DELETE FROM threads WHERE project_id = ?1;",
+                           -1, &st_del_proj_thr, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, "DELETE FROM threads WHERE id = ?1;",
+                           -1, &st_del_thr, NULL) != SQLITE_OK) {
+        goto cleanup;
+    }
+    for (int i = 0; i < store->deleted_project_count; ++i) {
+        sqlite3_reset(st_del_proj);
+        sqlite3_clear_bindings(st_del_proj);
+        sqlite3_bind_text(st_del_proj, 1, store->deleted_project_ids[i], -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st_del_proj) != SQLITE_DONE) goto cleanup;
+
+        sqlite3_reset(st_del_proj_thr);
+        sqlite3_clear_bindings(st_del_proj_thr);
+        sqlite3_bind_text(st_del_proj_thr, 1, store->deleted_project_ids[i], -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st_del_proj_thr) != SQLITE_DONE) goto cleanup;
+    }
+    for (int i = 0; i < store->deleted_thread_count; ++i) {
+        sqlite3_reset(st_del_thr);
+        sqlite3_clear_bindings(st_del_thr);
+        sqlite3_bind_text(st_del_thr, 1, store->deleted_thread_ids[i], -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st_del_thr) != SQLITE_DONE) goto cleanup;
+    }
+
     if (sqlite3_prepare_v2(
             db,
             "INSERT INTO projects ("
             "  id, position, name, path, default_branch, remote_url, is_git_repo,"
             "  collapsed, custom_instructions, env_vars, mcp_config_path, actions_json"
-            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);",
+            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+            " ON CONFLICT(id) DO UPDATE SET"
+            "  position=excluded.position,"
+            "  name=excluded.name,"
+            "  path=excluded.path,"
+            "  default_branch=excluded.default_branch,"
+            "  remote_url=excluded.remote_url,"
+            "  is_git_repo=excluded.is_git_repo,"
+            "  collapsed=excluded.collapsed,"
+            "  custom_instructions=excluded.custom_instructions,"
+            "  env_vars=excluded.env_vars,"
+            "  mcp_config_path=excluded.mcp_config_path,"
+            "  actions_json=excluded.actions_json;",
             -1, &st_proj, NULL) != SQLITE_OK) {
         app_log_error("SQLite prepare save projects failed: %s", sqlite3_errmsg(db));
         goto cleanup;
@@ -2251,26 +2291,6 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             app_log_error("SQLite save project %s failed: %s", p->id, sqlite3_errmsg(db));
             goto cleanup;
         }
-    }
-
-    /* Apply explicit tombstones so unloaded paginated threads in SQLite stay intact */
-    if (sqlite3_prepare_v2(db, "DELETE FROM threads WHERE project_id = ?1;",
-                           -1, &st_del_proj_thr, NULL) != SQLITE_OK ||
-        sqlite3_prepare_v2(db, "DELETE FROM threads WHERE id = ?1;",
-                           -1, &st_del_thr, NULL) != SQLITE_OK) {
-        goto cleanup;
-    }
-    for (int i = 0; i < store->deleted_project_count; ++i) {
-        sqlite3_reset(st_del_proj_thr);
-        sqlite3_clear_bindings(st_del_proj_thr);
-        sqlite3_bind_text(st_del_proj_thr, 1, store->deleted_project_ids[i], -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(st_del_proj_thr) != SQLITE_DONE) goto cleanup;
-    }
-    for (int i = 0; i < store->deleted_thread_count; ++i) {
-        sqlite3_reset(st_del_thr);
-        sqlite3_clear_bindings(st_del_thr);
-        sqlite3_bind_text(st_del_thr, 1, store->deleted_thread_ids[i], -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(st_del_thr) != SQLITE_DONE) goto cleanup;
     }
 
     if (sqlite3_prepare_v2(db, "SELECT 1 FROM threads WHERE id = ?1;",
@@ -2335,6 +2355,10 @@ bool mcode_store_save(mcode_store *store, const char *path) {
     for (int i = 0; i < store->thread_count; ++i) {
         mcode_thread *t = &store->threads[i];
         if (t->is_draft) continue;
+        if (id_list_contains(store->deleted_project_ids, store->deleted_project_count,
+                             t->project_id)) {
+            continue;
+        }
 
         sqlite3_reset(st_exists);
         sqlite3_clear_bindings(st_exists);
@@ -2448,11 +2472,13 @@ bool mcode_store_save(mcode_store *store, const char *path) {
     if (!exec_sql(db, "COMMIT;")) goto cleanup;
     in_tx = false;
 
-    store->deleted_thread_count = 0;
-    store->deleted_project_count = 0;
     for (int i = 0; i < store->thread_count; ++i) {
         mcode_thread *t = &store->threads[i];
         if (t->is_draft) continue;
+        if (id_list_contains(store->deleted_project_ids, store->deleted_project_count,
+                             t->project_id)) {
+            continue;
+        }
         t->in_db = true;
         t->db_state = t->state;
         if (t->turns_loaded) {
@@ -2461,12 +2487,15 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         }
         t->turns_dirty = false;
     }
+    store->deleted_thread_count = 0;
+    store->deleted_project_count = 0;
     (void)refresh_db_counts(store, db);
     store->revision++;
     ok = true;
 
 cleanup:
     sqlite3_finalize(st_app);
+    sqlite3_finalize(st_del_proj);
     sqlite3_finalize(st_proj);
     sqlite3_finalize(st_del_proj_thr);
     sqlite3_finalize(st_del_thr);

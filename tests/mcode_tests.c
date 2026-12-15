@@ -3999,6 +3999,84 @@ static void test_github_helpers(void) {
     CHECK(strstr(plan.cmd_display, "gh") != NULL || strstr(plan.cmd_display, "GitHub.cli") != NULL);
 }
 
+static void test_store_concurrent_project_save(void) {
+    char dir[MCODE_PATH_MAX], p1_dir[MCODE_PATH_MAX], p2_dir[MCODE_PATH_MAX], db_path[MCODE_PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "store-concurrent-proj");
+    snprintf(p1_dir, sizeof p1_dir, "%s/Alpha", dir);
+    snprintf(p2_dir, sizeof p2_dir, "%s/COMPUTER", dir);
+    snprintf(db_path, sizeof db_path, "%s/mcode.db", dir);
+#ifdef _WIN32
+    (void)_mkdir(p1_dir);
+    (void)_mkdir(p2_dir);
+#else
+    (void)mkdir(p1_dir, 0755);
+    (void)mkdir(p2_dir, 0755);
+#endif
+
+    /* Seed DB with one project */
+    mcode_store seed;
+    mcode_store_init(&seed);
+    mcode_project *p1 = mcode_store_add_project(&seed, p1_dir, "Alpha");
+    CHECK(p1 != NULL);
+    CHECK(mcode_store_save(&seed, db_path));
+    char p1_id[MCODE_ID_MAX] = "";
+    if (p1) snprintf(p1_id, sizeof p1_id, "%s", p1->id);
+    mcode_store_free(&seed);
+
+    /* Two concurrent instances load the same DB */
+    mcode_store inst_a, inst_b;
+    mcode_store_init(&inst_a);
+    mcode_store_init(&inst_b);
+    CHECK(mcode_store_load(&inst_a, db_path));
+    CHECK(mcode_store_load(&inst_b, db_path));
+
+    /* Instance B creates a new project and starts a thread, then saves */
+    mcode_project *p2 = mcode_store_add_project(&inst_b, p2_dir, "COMPUTER");
+    CHECK(p2 != NULL);
+    char p2_id[MCODE_ID_MAX] = "";
+    char t2_id[MCODE_ID_MAX] = "";
+    if (p2) {
+        snprintf(p2_id, sizeof p2_id, "%s", p2->id);
+        mcode_thread *t2 = mcode_store_add_thread(&inst_b, p2, "SSH Check",
+                                                  APP_AGENT_CLAUDE, "", false, p2_dir, "");
+        CHECK(t2 != NULL);
+        if (t2) {
+            snprintf(t2_id, sizeof t2_id, "%s", t2->id);
+            (void)mcode_thread_add_turn(t2, "check server");
+        }
+    }
+    CHECK(mcode_store_save(&inst_b, db_path));
+
+    /* Stale Instance A (which never saw COMPUTER) saves on shutdown:
+     * must NOT wipe projects created by Instance B. */
+    CHECK(mcode_store_save(&inst_a, db_path));
+    mcode_store_free(&inst_a);
+    mcode_store_free(&inst_b);
+
+    /* Fresh load must see BOTH Alpha and COMPUTER with its thread */
+    mcode_store inst_c;
+    mcode_store_init(&inst_c);
+    CHECK(mcode_store_load(&inst_c, db_path));
+    CHECK(inst_c.project_count == 2);
+    CHECK(mcode_store_find_project(&inst_c, p1_id) != NULL);
+    CHECK(mcode_store_find_project(&inst_c, p2_id) != NULL);
+    CHECK(mcode_store_find_thread(&inst_c, t2_id) != NULL);
+
+    /* Explicit removal must still delete the project and its threads */
+    CHECK(mcode_store_remove_project(&inst_c, p2_id));
+    CHECK(mcode_store_save(&inst_c, db_path));
+    mcode_store_free(&inst_c);
+
+    mcode_store after_del;
+    mcode_store_init(&after_del);
+    CHECK(mcode_store_load(&after_del, db_path));
+    CHECK(after_del.project_count == 1);
+    CHECK(mcode_store_find_project(&after_del, p1_id) != NULL);
+    CHECK(mcode_store_find_project(&after_del, p2_id) == NULL);
+    CHECK(mcode_store_find_thread(&after_del, t2_id) == NULL);
+    mcode_store_free(&after_del);
+}
+
 int main(void) {
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
@@ -4011,6 +4089,7 @@ int main(void) {
 #endif
     test_cli_updates_helpers();
     test_store_sqlite();
+    test_store_concurrent_project_save();
     test_store_pagination_lazy_fts_and_usage();
     test_files_crud_and_search();
     test_search_replace_large_files_and_fs_watch();
