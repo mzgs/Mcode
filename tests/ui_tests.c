@@ -6142,6 +6142,56 @@ int main(int argc, char **argv) {
                 step_frames(&h, 3);
                 CHECK(h.mcode.active_tab >= 0 &&
                       h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_DIFF);
+
+                /* Drag-select text in the Git Changes diff view and copy via Primary+C */
+                if (h.mcode.active_tab >= 0 &&
+                    h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_DIFF) {
+                    int tab_id = h.mcode.tabs[h.mcode.active_tab].id;
+                    cui_push_id_int(h.ui, tab_id ? tab_id : 1);
+                    cui_rect dvr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-diff-view"));
+                    cui_pop_id(h.ui);
+                    CHECK(dvr.w > 200.0f && dvr.h > 100.0f);
+                    if (dvr.w > 200.0f && dvr.h > 100.0f) {
+                        float row_h = roundf(12.0f * 1.75f);
+                        float body_y = dvr.y + 1.0f + 32.0f + 4.0f;
+                        /* Drag across rows 0..4 on the right (new) side of the split diff (skipping fillers) */
+                        float x0 = dvr.x + dvr.w * 0.54f;
+                        float y0 = body_y + row_h * 0.5f;
+                        float x1 = dvr.x + dvr.w * 0.92f;
+                        float y1 = body_y + row_h * 4.5f;
+                        cui_input_mouse_move(h.ui, x0, y0);
+                        step_frame(&h);
+                        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+                        step_frame(&h);
+                        cui_input_mouse_move(h.ui, x1, y1);
+                        step_frame(&h);
+                        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+                        step_frames(&h, 2);
+
+                        s_fake_clip_set_buf[0] = '\0';
+                        press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
+                        CHECK(strstr(s_fake_clip_set_buf, "int z_target_needle(int x) {") != NULL);
+                        CHECK(strstr(s_fake_clip_set_buf, "return x + 99;") != NULL);
+                        CHECK(strstr(s_fake_clip_set_buf, "#include <stdio.h>") == NULL);
+
+                        app_theme_mode prev_tm = h.chrome.settings.appearance.theme_mode;
+                        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                        step_frames(&h, 2);
+                        save_screenshot(&h, "26d_diff_selection_dark.png");
+                        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                        step_frames(&h, 2);
+                        save_screenshot(&h, "26d_diff_selection_light.png");
+                        h.chrome.settings.appearance.theme_mode = prev_tm;
+                        step_frames(&h, 1);
+
+                        /* Escape clears text selection without closing the tab */
+                        press_key(&h, CUI_KEY_ESCAPE, 0);
+                        s_fake_clip_set_buf[0] = '\0';
+                        press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
+                        CHECK(s_fake_clip_set_buf[0] == '\0');
+                    }
+                }
+
                 press_key(&h, CUI_KEY_L, CUI_MOD_PRIMARY);
                 step_frames(&h, 2);
                 CHECK(h.mcode.active_tab == -1);
