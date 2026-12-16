@@ -131,6 +131,13 @@ typedef struct {
 
     /* Commit state (MCODE_TAB_COMMIT) */
     char commit_hash[48];
+
+    /* Remote workspace backing (when remote.worker_id[0] != '\0') */
+    mcode_remote_ws_ref remote;
+    bool remote_loading;
+    bool remote_saving;
+    char remote_req_id[32];
+    char remote_save_req_id[32];
 } mcode_inspector_tab;
 
 typedef struct {
@@ -360,6 +367,9 @@ typedef struct {
     bool git_tools_open;
     int git_tools_tab;
     char git_tools_workdir[MCODE_PATH_MAX];
+    mcode_remote_ws_ref git_tools_remote;
+    bool git_tools_loading;
+    char git_tools_req[32];
     mcode_git_branch git_branches[MCODE_MAX_GIT_BRANCHES];
     int git_branch_count;
     char new_branch_name[MCODE_BRANCH_MAX];
@@ -378,6 +388,9 @@ typedef struct {
     bool fs_modal_want_focus;
     mcode_fs_modal_kind fs_modal_kind;
     char fs_modal_workdir[MCODE_PATH_MAX];
+    mcode_remote_ws_ref fs_modal_remote;
+    bool fs_modal_busy;
+    char fs_modal_req[32];
     char fs_modal_target[512];
     char fs_modal_input[512];
     char fs_modal_err[256];
@@ -386,6 +399,9 @@ typedef struct {
     char (*cached_project_files)[512];
     int cached_project_file_count;
     char cached_project_files_root[MCODE_PATH_MAX];
+    mcode_remote_ws_ref cached_project_files_remote;
+    bool cached_project_files_loading;
+    char cached_project_files_req[32];
 
     bool quick_open_open;
     bool quick_open_want_focus;
@@ -395,6 +411,9 @@ typedef struct {
     bool project_search_open;
     bool project_search_want_focus;
     char project_search_root[MCODE_PATH_MAX];
+    mcode_remote_ws_ref project_search_remote;
+    bool project_search_loading;
+    char project_search_req[32];
     char project_search_query[160];
     char project_search_replace[160];
     char project_search_include[160];
@@ -429,11 +448,14 @@ typedef struct {
     char commit_msg[512];
     char pr_title[160];
     char pr_body[2048];
+    char remote_commit_req[32];
+    bool remote_commit_from_dialog;
 
     /* Discard / Drop confirmation dialog state */
     bool discard_dialog_open;
     mcode_discard_kind discard_dialog_kind;
     char discard_dialog_workdir[MCODE_PATH_MAX];
+    mcode_remote_ws_ref discard_dialog_remote;
     char discard_dialog_target[512];
     bool discard_dialog_untracked;
     int discard_dialog_tracked_count;
@@ -446,11 +468,27 @@ typedef struct {
     int unsaved_tab_id;
     int unsaved_nav_idx;
     char unsaved_target_id[MCODE_ID_MAX];
+    mcode_unsaved_action pending_unsaved_action;
+    int pending_unsaved_tab_id;
+    int pending_unsaved_nav_idx;
+    char pending_unsaved_target_id[MCODE_ID_MAX];
 
     /* Right sidebar (Source Control + Project Files Tree) & Center Multi-Tab Inspector */
     mcode_file_tree file_tree;
     mcode_file_drag file_drag;
     char git_workdir[MCODE_PATH_MAX];
+    mcode_remote_ws_ref git_remote;
+    bool git_remote_loading;
+    bool git_remote_loaded;
+    char git_remote_status_req[32];
+    double last_remote_ws_poll_at;
+    bool remote_git_op_active;
+    mcode_git_op_kind remote_git_op_kind;
+    mcode_remote_ws_ref remote_git_op_ws;
+    char remote_git_op_req[32];
+    bool remote_git_op_was_commit_followup;
+    bool remote_pr_busy;
+    char remote_pr_req[32];
     mcode_diff_file *git_files;
     int git_file_count;
     int git_total_added;
@@ -478,6 +516,8 @@ typedef struct {
     mcode_commit_gen_target commit_gen_target;
     char commit_gen_workdir[MCODE_PATH_MAX];
     mcode_commit_gen_target commit_gen_focus_target;
+    bool commit_gen_remote_pending;
+    char commit_gen_remote_req[32];
 
     mcode_inspector_tab tabs[MCODE_MAX_INSPECTOR_TABS];
     int tab_count;
@@ -502,6 +542,7 @@ typedef struct {
     bool file_ctx_is_untracked;
     bool file_ctx_is_conflicted;
     char file_ctx_workdir[MCODE_PATH_MAX];
+    mcode_remote_ws_ref file_ctx_remote;
     char file_ctx_rel_path[512];
     char file_ctx_full_path[MCODE_PATH_MAX];
     char file_ctx_label[160];

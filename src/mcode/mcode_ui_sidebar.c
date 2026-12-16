@@ -546,19 +546,21 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                     mcode_ui_open_provider_test(app, mcode_store_find_project(&app->store, proj_id));
                 }
                 cui_menu_separator(ui);
-                if (cui_menu_item(ui, app_open_folder_label(), .icon = CUI_ICON_FOLDER_OPEN)) {
-                    mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
-                    if (cur && cur->path[0] && !cui_app_open_url(cur->path)) {
-                        app_chrome_notify(app->chrome, ui, "Could not open folder.", CUI_TONE_DANGER);
-                    }
-                }
-                {
-                    char ed_lbl[64];
-                    mcode_ui_editor_action_label(app, ed_lbl, sizeof ed_lbl);
-                    if (cui_menu_item(ui, ed_lbl, .icon = CUI_ICON_CODE)) {
+                if (!mcode_project_is_remote(p)) {
+                    if (cui_menu_item(ui, app_open_folder_label(), .icon = CUI_ICON_FOLDER_OPEN)) {
                         mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
-                        if (cur && cur->path[0]) {
-                            mcode_ui_open_in_editor(app, ui, cur->path, cur->path, 0, true);
+                        if (cur && cur->path[0] && !cui_app_open_url(cur->path)) {
+                            app_chrome_notify(app->chrome, ui, "Could not open folder.", CUI_TONE_DANGER);
+                        }
+                    }
+                    {
+                        char ed_lbl[64];
+                        mcode_ui_editor_action_label(app, ed_lbl, sizeof ed_lbl);
+                        if (cui_menu_item(ui, ed_lbl, .icon = CUI_ICON_CODE)) {
+                            mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
+                            if (cur && cur->path[0]) {
+                                mcode_ui_open_in_editor(app, ui, cur->path, cur->path, 0, true);
+                            }
                         }
                     }
                 }

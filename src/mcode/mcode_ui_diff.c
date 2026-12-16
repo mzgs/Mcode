@@ -368,6 +368,12 @@ static void open_file_context_menu(mcode_app *app, cui_ctx *ui, mcode_file_ctx_k
     app->file_ctx_is_conflicted = is_conflicted;
     snprintf(app->file_ctx_workdir, sizeof app->file_ctx_workdir, "%s",
              workdir ? workdir : "");
+    if (workdir && workdir[0] && mcode_remote_ws_is_set(&app->git_remote) &&
+        strcmp(app->git_workdir, workdir) == 0) {
+        app->file_ctx_remote = app->git_remote;
+    } else {
+        memset(&app->file_ctx_remote, 0, sizeof app->file_ctx_remote);
+    }
     snprintf(app->file_ctx_rel_path, sizeof app->file_ctx_rel_path, "%s",
              rel_path ? rel_path : "");
     app->file_ctx_full_path[0] = '\0';
@@ -577,6 +583,18 @@ static void perform_sidebar_commit(mcode_app *app, cui_ctx *ui, const char *work
     if (staged_count == 0 && unstaged_count == 0) {
         mcode_ui_refresh_workspace_git(app);
         if (ui) app_chrome_notify(app->chrome, ui, "No changes to commit.", CUI_TONE_INFO);
+        return;
+    }
+
+    if (mcode_remote_ws_is_set(&app->git_remote) && strcmp(app->git_workdir, workdir) == 0) {
+        const char *followup = (post_action == MCODE_POST_COMMIT_PUSH) ? "push"
+                             : (post_action == MCODE_POST_COMMIT_SYNC) ? "sync" : "";
+        if (!mcode_ui_remote_ws_is_ready(app, &app->git_remote) ||
+            !mcode_remote_git_action(app->remote, &app->git_remote, "commit", NULL,
+                                     app->sidebar_commit_msg, followup,
+                                     staged_count > 0, false, NULL, 0)) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Could not commit on remote host.", CUI_TONE_DANGER);
+        }
         return;
     }
 
@@ -867,7 +885,7 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
             const char *btn_icon = CUI_ICON_REFRESH_CW;
 
             if (mode == SC_BTN_BUSY) {
-                mcode_git_op_kind opk = mcode_git_op_kind_of(app->git_op);
+                mcode_git_op_kind opk = mcode_ui_active_git_op_kind(app, workdir);
                 const char *busy_text = "Syncing Changes...";
                 if (opk == MCODE_GIT_OP_PUBLISH) busy_text = "Publishing Branch...";
                 else if (opk == MCODE_GIT_OP_PUSH) busy_text = "Pushing...";
@@ -902,7 +920,7 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
                 }
             }
 
-            bool btn_disabled = (mode == SC_BTN_BUSY) || (app->git_op != NULL);
+            bool btn_disabled = (mode == SC_BTN_BUSY) || (app->git_op != NULL) || app->remote_git_op_active;
             if (cui_button(ui, btn_label,
                            .variant = btn_disabled ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                            .size = CUI_SIZE_SM,
@@ -1024,23 +1042,39 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
                         cui_separator(ui);
                         if (draw_commit_menu_item(ui, "sc-act-stage-all", CUI_ICON_PLUS,
                                                   "Stage All Changes", unstaged_count == 0)) {
-                            char err[256] = "";
-                            if (mcode_git_stage_all(workdir, err, sizeof err)) {
-                                promote_project_for_workdir(app, workdir);
-                                mcode_ui_refresh_workspace_git(app);
-                            } else if (err[0]) {
-                                app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                            if (mcode_remote_ws_is_set(&app->git_remote) &&
+                                strcmp(app->git_workdir, workdir) == 0) {
+                                if (!mcode_remote_git_action(app->remote, &app->git_remote, "stage_all",
+                                                             NULL, NULL, NULL, false, false, NULL, 0)) {
+                                    app_chrome_notify(app->chrome, ui, "Remote machine is not connected.", CUI_TONE_DANGER);
+                                }
+                            } else {
+                                char err[256] = "";
+                                if (mcode_git_stage_all(workdir, err, sizeof err)) {
+                                    promote_project_for_workdir(app, workdir);
+                                    mcode_ui_refresh_workspace_git(app);
+                                } else if (err[0]) {
+                                    app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                                }
                             }
                             close_pop = true;
                         }
                         if (draw_commit_menu_item(ui, "sc-act-unstage-all", CUI_ICON_MINUS,
                                                   "Unstage All Changes", staged_count == 0)) {
-                            char err[256] = "";
-                            if (mcode_git_unstage_all(workdir, err, sizeof err)) {
-                                promote_project_for_workdir(app, workdir);
-                                mcode_ui_refresh_workspace_git(app);
-                            } else if (err[0]) {
-                                app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                            if (mcode_remote_ws_is_set(&app->git_remote) &&
+                                strcmp(app->git_workdir, workdir) == 0) {
+                                if (!mcode_remote_git_action(app->remote, &app->git_remote, "unstage_all",
+                                                             NULL, NULL, NULL, false, false, NULL, 0)) {
+                                    app_chrome_notify(app->chrome, ui, "Remote machine is not connected.", CUI_TONE_DANGER);
+                                }
+                            } else {
+                                char err[256] = "";
+                                if (mcode_git_unstage_all(workdir, err, sizeof err)) {
+                                    promote_project_for_workdir(app, workdir);
+                                    mcode_ui_refresh_workspace_git(app);
+                                } else if (err[0]) {
+                                    app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                                }
                             }
                             close_pop = true;
                         }
@@ -1156,15 +1190,24 @@ static void draw_change_group_header(mcode_app *app, cui_ctx *ui, const char *wo
             cui_card_end(ui);
             cui_tooltip(ui, is_staged_group ? "Unstage All Changes" : "Stage All Changes");
             if (act_clicked) {
-                char err[256] = "";
-                bool ok = is_staged_group
-                    ? mcode_git_unstage_all(workdir, err, sizeof err)
-                    : mcode_git_stage_all(workdir, err, sizeof err);
-                if (ok) {
-                    promote_project_for_workdir(app, workdir);
-                    mcode_ui_refresh_workspace_git(app);
-                } else if (err[0]) {
-                    app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                if (mcode_remote_ws_is_set(&app->git_remote) &&
+                    strcmp(app->git_workdir, workdir) == 0) {
+                    if (!mcode_remote_git_action(app->remote, &app->git_remote,
+                                                 is_staged_group ? "unstage_all" : "stage_all",
+                                                 NULL, NULL, NULL, false, false, NULL, 0)) {
+                        app_chrome_notify(app->chrome, ui, "Remote machine is not connected.", CUI_TONE_DANGER);
+                    }
+                } else {
+                    char err[256] = "";
+                    bool ok = is_staged_group
+                        ? mcode_git_unstage_all(workdir, err, sizeof err)
+                        : mcode_git_stage_all(workdir, err, sizeof err);
+                    if (ok) {
+                        promote_project_for_workdir(app, workdir);
+                        mcode_ui_refresh_workspace_git(app);
+                    } else if (err[0]) {
+                        app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                    }
                 }
             }
         }
@@ -1301,16 +1344,26 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
                                        20.0f, 11.5f, 4.0f, btn_hov, btn_bg, CUI_COLOR_FOREGROUND,
                                        want_staged ? "Unstage Changes" : "Stage Changes") &&
                     !mutated) {
-                    char err[256] = "";
-                    bool ok = want_staged
-                        ? mcode_git_unstage_file(workdir, path_copy, err, sizeof err)
-                        : mcode_git_stage_file(workdir, path_copy, err, sizeof err);
-                    if (ok) {
-                        promote_project_for_workdir(app, workdir);
-                        mcode_ui_refresh_workspace_git(app);
+                    if (mcode_remote_ws_is_set(&app->git_remote) &&
+                        strcmp(app->git_workdir, workdir) == 0) {
+                        if (!mcode_remote_git_action(app->remote, &app->git_remote,
+                                                     want_staged ? "unstage" : "stage",
+                                                     path_copy, NULL, NULL, false, false, NULL, 0)) {
+                            app_chrome_notify(app->chrome, ui, "Remote machine is not connected.", CUI_TONE_DANGER);
+                        }
                         mutated = true;
-                    } else if (err[0]) {
-                        app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                    } else {
+                        char err[256] = "";
+                        bool ok = want_staged
+                            ? mcode_git_unstage_file(workdir, path_copy, err, sizeof err)
+                            : mcode_git_stage_file(workdir, path_copy, err, sizeof err);
+                        if (ok) {
+                            promote_project_for_workdir(app, workdir);
+                            mcode_ui_refresh_workspace_git(app);
+                            mutated = true;
+                        } else if (err[0]) {
+                            app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                        }
                     }
                 }
             }
@@ -1398,6 +1451,17 @@ static void close_tabs_for_deleted_path(mcode_app *app, const char *workdir, con
 static void delete_file_tree_paths(mcode_app *app, cui_ctx *ui, const char *workdir,
                                    char (*paths)[512], int count) {
     if (!app || !workdir || !workdir[0] || !paths || count <= 0) return;
+
+    if (mcode_remote_ws_is_set(&app->git_remote) && strcmp(app->git_workdir, workdir) == 0) {
+        if (!mcode_ui_remote_ws_is_ready(app, &app->git_remote) ||
+            !mcode_remote_fs_delete(app->remote, &app->git_remote,
+                                    (const char (*)[512])paths, count, NULL, 0)) {
+            if (ui && app->chrome) {
+                app_chrome_notify(app->chrome, ui, "Could not delete on remote host.", CUI_TONE_DANGER);
+            }
+        }
+        return;
+    }
 
     int deleted = 0;
     int failed = 0;
@@ -1530,6 +1594,25 @@ static bool can_drop_files(const mcode_file_tree *tree, int target) {
 static void move_selected_files(mcode_app *app, cui_ctx *ui, const char *workdir, int target) {
     mcode_file_tree *tree = &app->file_tree;
     const char *dir = target >= 0 ? tree->nodes[target].rel_path : "";
+    if (mcode_remote_ws_is_set(&app->git_remote) && strcmp(app->git_workdir, workdir) == 0) {
+        int sent = 0;
+        for (int i = 0; i < tree->count; ++i) {
+            mcode_fs_node *node = &tree->nodes[i];
+            if (!node->selected || node->parent_idx == target ||
+                selected_ancestor(tree, node->parent_idx)) continue;
+            char dest[512];
+            int n = snprintf(dest, sizeof dest, "%s%s%s", dir, dir[0] ? "/" : "", node->name);
+            if (n < 0 || (size_t)n >= sizeof dest) continue;
+            if (mcode_remote_fs_rename(app->remote, &app->git_remote, node->rel_path, dest, NULL, 0)) {
+                ++sent;
+            }
+        }
+        if (sent > 0 && target >= 0) tree->nodes[target].expanded = true;
+        if (sent == 0 && ui) {
+            app_chrome_notify(app->chrome, ui, "Could not move remote item.", CUI_TONE_DANGER);
+        }
+        return;
+    }
     int moved = 0, failed = 0;
     char first_err[256] = "";
     for (int i = 0; i < tree->count; ++i) {
@@ -1812,7 +1895,7 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
             } else {
                 mcode_file_tree_select_only(&app->file_tree, idx);
                 if (node.is_dir) {
-                    mcode_file_tree_toggle(&app->file_tree, idx);
+                    mcode_ui_toggle_file_tree_node(app, idx);
                 } else {
                     mcode_ui_open_file_preview(app, ui, workdir, node.rel_path);
                 }
@@ -1823,11 +1906,18 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
 
         if (idx < app->file_tree.count &&
             app->file_tree.nodes[idx].is_dir &&
-            app->file_tree.nodes[idx].expanded &&
-            app->file_tree.nodes[idx].first_child >= 0) {
-            draw_file_tree_nodes(app, ui, workdir,
-                                 app->file_tree.nodes[idx].first_child, depth + 1,
-                                 tree_focused);
+            app->file_tree.nodes[idx].expanded) {
+            if (app->file_tree.nodes[idx].first_child >= 0) {
+                draw_file_tree_nodes(app, ui, workdir,
+                                     app->file_tree.nodes[idx].first_child, depth + 1,
+                                     tree_focused);
+            } else if (!app->file_tree.nodes[idx].children_loaded && app->file_tree.is_remote) {
+                cui_row(ui, .width = CUI_FILL, .pad_left = 8.0f + (float)(node.depth + 1) * 14.0f + 16.0f,
+                        .pad_y = 3, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    cui_spinner(ui, 11.0f);
+                    cui_text(ui, "Loading...", .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                }
+            }
         }
 
         idx = next_sib;
@@ -1837,6 +1927,16 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
 static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdir) {
     cui_color bg = right_sidebar_bg(ui);
     if (app->file_tree.first_root < 0) {
+        if (mcode_remote_ws_is_set(&app->git_remote) &&
+            app->git_remote_loading && !app->git_remote_loaded) {
+            cui_row(ui, .width = CUI_FILL, .pad_x = 16, .pad_y = 12, .gap = 8,
+                    .align = CUI_ALIGN_CENTER) {
+                cui_spinner(ui, 13.0f);
+                cui_text(ui, "Loading remote files...", .size = 12.5f,
+                         .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+            }
+            return;
+        }
         cui_column(ui, .width = CUI_FILL, .pad_x = 16, .pad_y = 10) {
             cui_text(ui, "Empty folder", .size = 13.0f, .color = CUI_COLOR_TEXT_MUTED);
         }
@@ -1919,38 +2019,51 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
 /* ---- Right Sidebar (VS Code-style Changes + Project Files Tree) ---- */
 
 void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
-    mcode_project *proj = thread ? mcode_store_find_project(&app->store, thread->project_id) : NULL;
-    if (!proj && app->store.selected_project_id[0]) {
-        proj = mcode_store_find_project(&app->store, app->store.selected_project_id);
-    }
-    if (!proj && app->store.project_count > 0) {
-        proj = &app->store.projects[0];
-    }
+    mcode_project *proj = NULL;
+    mcode_thread *act_thread = NULL;
+    char workdir[MCODE_PATH_MAX] = "";
+    bool ws_is_git = false;
+    mcode_remote_ws_ref rem;
+    memset(&rem, 0, sizeof rem);
+    (void)mcode_ui_active_workspace(app, workdir, sizeof workdir, &ws_is_git, &rem, &proj, &act_thread);
+    if (thread) act_thread = thread;
     char proj_id[MCODE_ID_MAX] = "";
     if (proj) snprintf(proj_id, sizeof proj_id, "%s", proj->id);
-    char workdir[MCODE_PATH_MAX] = "";
-    if (thread && thread->workdir[0]) {
-        mcode_normalize_path(workdir, sizeof workdir, thread->workdir);
-    } else if (proj && proj->path[0]) {
-        mcode_normalize_path(workdir, sizeof workdir, proj->path);
-    }
     char proj_name[MCODE_NAME_MAX];
     snprintf(proj_name, sizeof proj_name, "%s", proj ? proj->name : "Project");
+
+    bool is_remote = mcode_remote_ws_is_set(&rem);
+    const mcode_remote_worker *rem_worker = (is_remote && app->remote)
+        ? mcode_remote_find_worker(app->remote, rem.worker_id) : NULL;
+    bool rem_offline = is_remote && (!rem_worker || !rem_worker->online);
+    bool rem_connecting = is_remote && rem_worker && rem_worker->online && !rem_worker->state_synced;
+    bool rem_legacy = is_remote && rem_worker && rem_worker->online && rem_worker->state_synced &&
+                      !rem_worker->supports_workspace_rpc;
 
     cui_color bg = right_sidebar_bg(ui);
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
-        if ((thread && mcode_thread_is_remote(thread)) || (proj && mcode_project_is_remote(proj))) {
-            const char *wname = (thread && thread->remote_worker_name[0]) ? thread->remote_worker_name
+        if (rem_offline || rem_connecting || rem_legacy) {
+            const char *wname = (act_thread && act_thread->remote_worker_name[0]) ? act_thread->remote_worker_name
                               : (proj && proj->remote_worker_name[0]) ? proj->remote_worker_name
-                                                                      : "remote machine";
-            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                              : (rem_worker && rem_worker->name[0]) ? rem_worker->name
+                                                                    : "remote machine";
+            const char *msg = rem_offline
+                ? "Remote machine is offline. Reconnect the worker to browse Git & files."
+                : rem_connecting
+                    ? "Connecting to remote host..."
+                    : "Update Mcode on this remote machine to enable Remote Git & file explorer.";
+            cui_column(ui, .id = "remote-ws-placeholder", .width = CUI_FILL, .height = CUI_FILL,
                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
                        .pad = 24, .gap = 8) {
-                cui_icon(ui, CUI_ICON_MONITOR, 22, CUI_COLOR_TEXT_MUTED);
+                if (rem_connecting) {
+                    cui_spinner(ui, 20.0f);
+                } else {
+                    cui_icon(ui, CUI_ICON_MONITOR, 22, CUI_COLOR_TEXT_MUTED);
+                }
                 cui_text(ui, wname, .font = CUI_FONT_MEDIUM, .size = 13.5f,
                          .color = CUI_COLOR_TEXT_SECONDARY);
-                cui_text(ui, "Remote Git & file explorer are not enabled yet. Agent chat and approvals run live on this host.",
+                cui_text(ui, msg,
                          .size = 12.0f, .color = CUI_COLOR_TEXT_MUTED,
                          .align = CUI_TEXT_CENTER);
             }
@@ -1964,8 +2077,13 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             }
         } else {
             /* Keep both Git changes and file tree synced with the active project */
-            if (strcmp(app->git_workdir, workdir) != 0 ||
-                strcmp(app->file_tree.root_path, workdir) != 0) {
+            bool ws_mismatch = (strcmp(app->git_workdir, workdir) != 0) ||
+                               (is_remote != mcode_remote_ws_is_set(&app->git_remote)) ||
+                               (is_remote && !mcode_remote_ws_eq(&app->git_remote, &rem)) ||
+                               (!is_remote && (app->file_tree.is_remote ||
+                                               strcmp(app->file_tree.root_path, workdir) != 0)) ||
+                               (is_remote && !app->git_remote_loaded && !app->git_remote_loading);
+            if (ws_mismatch) {
                 mcode_ui_refresh_workspace_git(app);
             }
 
@@ -2207,8 +2325,15 @@ static void join_ctx_path(char *out, size_t cap, const char *workdir, const char
         return;
     }
     size_t wlen = strlen(workdir);
+    bool win_style = (strchr(workdir, '\\') != NULL && strchr(workdir, '/') == NULL);
     bool has_sep = (workdir[wlen - 1] == '/' || workdir[wlen - 1] == '\\');
-    snprintf(out, cap, has_sep ? "%s%s" : "%s/%s", workdir, rel_path);
+    int n = snprintf(out, cap, has_sep ? "%s%s" : (win_style ? "%s\\%s" : "%s/%s"), workdir, rel_path);
+    if (win_style && n > 0) {
+        size_t start = has_sep ? wlen : (wlen + 1);
+        for (size_t i = start; out[i]; ++i) {
+            if (out[i] == '/') out[i] = '\\';
+        }
+    }
 }
 
 static void append_selected_tree_paths_rec(const mcode_file_tree *tree, int first_idx, int depth,
@@ -2285,6 +2410,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     const char *workdir = app->file_ctx_workdir;
     const char *rel_path = app->file_ctx_rel_path;
     const char *full_path = app->file_ctx_full_path;
+    bool ctx_remote = mcode_remote_ws_is_set(&app->file_ctx_remote);
     bool has_workdir = (workdir[0] != '\0');
     bool has_rel = (has_workdir && rel_path[0] != '\0');
     int tree_diff_idx = -1;
@@ -2334,7 +2460,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
         bool deleted = (t->kind == MCODE_TAB_FILE) ? t->disk_deleted
                      : (t->kind == MCODE_TAB_DIFF ? (strcmp(t->diff_status, "D") == 0) : true);
         tab_ctx_has_path = is_file_or_diff && has_rel;
-        tab_ctx_can_reveal = tab_ctx_has_path && !deleted;
+        tab_ctx_can_reveal = tab_ctx_has_path && !deleted && !ctx_remote;
     }
 
     bool tree_matches_wd = has_workdir && app->file_tree.root_path[0] &&
@@ -2361,8 +2487,8 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
             item_count = (app->file_ctx_is_dir ? (has_workdir ? 3 : 1)
                                                : (tree_diff_idx >= 0 ? 2 : 1)) + 1;
             if (has_workdir) {
-                item_count += 5 + (has_rel ? 2 : 0);
-                sep_count = 2 + (has_rel ? 1 : 0);
+                item_count += 2 + (ctx_remote ? 0 : 3) + (has_rel ? 2 : 0);
+                sep_count = 1 + (ctx_remote ? 0 : 1) + (has_rel ? 1 : 0);
             }
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHANGE) {
@@ -2371,11 +2497,11 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
             sep_count = 1 + (has_rel ? 1 : 0);
             item_count += 1 + (!app->file_ctx_is_staged ? 1 : 0) +
                           (app->file_ctx_is_conflicted ? 2 : 0) +
-                          (!app->file_ctx_is_deleted ? 3 : 0) +
+                          (!app->file_ctx_is_deleted && !ctx_remote ? 3 : 0) +
                           (has_rel ? 2 : 0);
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_FILES_HDR) {
-        item_count = 2 + (has_workdir ? 5 : 0);
+        item_count = 2 + (has_workdir ? (ctx_remote ? 3 : 5) : 0);
         sep_count = has_workdir ? 1 : 0;
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT) {
         if (!app->file_ctx_is_dir) {
@@ -2389,8 +2515,11 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR) {
         item_count = 1 + (editor_ctx_has_sel ? 1 : 0);
         if (editor_ctx_tab->kind == MCODE_TAB_FILE && has_workdir) {
-            sep_count = 1;
-            item_count += 1 + (has_rel ? 2 : 0);
+            int extra = (ctx_remote ? 0 : 1) + (has_rel ? 2 : 0);
+            if (extra > 0) {
+                sep_count = 1;
+                item_count += extra;
+            }
         } else if (editor_ctx_tab->kind == MCODE_TAB_COMMIT && editor_ctx_tab->commit_hash[0]) {
             sep_count = 1;
             item_count += 1;
@@ -2528,7 +2657,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 int idx = app->file_ctx_index;
                                 if (idx >= 0 && idx < app->file_tree.count &&
                                     strcmp(app->file_tree.nodes[idx].rel_path, rel_path) == 0) {
-                                    mcode_file_tree_toggle(&app->file_tree, idx);
+                                    mcode_ui_toggle_file_tree_node(app, idx);
                                 }
                                 close_now = true;
                             }
@@ -2558,12 +2687,12 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                             }
                         }
                         {
-                            bool is_img = !app->file_ctx_is_dir && mcode_image_has_supported_ext(rel_path);
+                            bool is_img = !ctx_remote && !app->file_ctx_is_dir && mcode_image_has_supported_ext(rel_path);
                             if (draw_context_menu_item(ui, "fs-send-chat", CUI_ICON_MESSAGE_SQUARE,
                                                        is_img ? "Attach to Chat" : "Mention in Chat",
                                                        false)) {
                                 char full[MCODE_PATH_MAX + 512];
-                                if (has_workdir) snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                                if (has_workdir && !ctx_remote) snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
                                 else snprintf(full, sizeof full, "%s", rel_path);
                                 mcode_ui_send_path_to_chat(app, ui, full, 0, app->file_ctx_is_dir);
                                 close_now = true;
@@ -2583,27 +2712,29 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 delete_file_tree_paths(app, ui, workdir, target, 1);
                                 close_now = true;
                             }
-                            draw_context_menu_sep(ui);
-                            if (draw_context_menu_item(ui, "fs-reveal", CUI_ICON_FOLDER_OPEN,
-                                                       app_reveal_in_file_manager_label(), false)) {
-                                char full[MCODE_PATH_MAX + 512];
-                                snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
-                                reveal_in_file_manager(app, ui, full);
-                                close_now = true;
-                            }
-                            if (draw_context_menu_item(ui, "fs-editor", CUI_ICON_CODE,
-                                                       ed_lbl, false)) {
-                                char full[MCODE_PATH_MAX + 512];
-                                snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
-                                mcode_ui_open_in_editor(app, ui, full, workdir, 0, app->file_ctx_is_dir);
-                                close_now = true;
-                            }
-                            if (draw_context_menu_item(ui, "fs-ext", CUI_ICON_EXTERNAL_LINK,
-                                                       "Open Externally", false)) {
-                                char full[MCODE_PATH_MAX + 512];
-                                snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
-                                cui_app_open_url(full);
-                                close_now = true;
+                            if (!ctx_remote) {
+                                draw_context_menu_sep(ui);
+                                if (draw_context_menu_item(ui, "fs-reveal", CUI_ICON_FOLDER_OPEN,
+                                                           app_reveal_in_file_manager_label(), false)) {
+                                    char full[MCODE_PATH_MAX + 512];
+                                    snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                                    reveal_in_file_manager(app, ui, full);
+                                    close_now = true;
+                                }
+                                if (draw_context_menu_item(ui, "fs-editor", CUI_ICON_CODE,
+                                                           ed_lbl, false)) {
+                                    char full[MCODE_PATH_MAX + 512];
+                                    snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                                    mcode_ui_open_in_editor(app, ui, full, workdir, 0, app->file_ctx_is_dir);
+                                    close_now = true;
+                                }
+                                if (draw_context_menu_item(ui, "fs-ext", CUI_ICON_EXTERNAL_LINK,
+                                                           "Open Externally", false)) {
+                                    char full[MCODE_PATH_MAX + 512];
+                                    snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                                    cui_app_open_url(full);
+                                    close_now = true;
+                                }
                             }
                             if (has_rel) {
                                 draw_context_menu_sep(ui);
@@ -2636,12 +2767,12 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         }
                     }
                     {
-                        bool is_img = !app->file_ctx_is_deleted && mcode_image_has_supported_ext(rel_path);
+                        bool is_img = !ctx_remote && !app->file_ctx_is_deleted && mcode_image_has_supported_ext(rel_path);
                         if (draw_context_menu_item(ui, "chg-send-chat", CUI_ICON_MESSAGE_SQUARE,
                                                    is_img ? "Attach to Chat" : "Mention in Chat",
                                                    false)) {
                             char target[MCODE_PATH_MAX + 512];
-                            if (has_workdir && !app->file_ctx_is_deleted) {
+                            if (has_workdir && !ctx_remote && !app->file_ctx_is_deleted) {
                                 snprintf(target, sizeof target, "%s/%s", workdir, rel_path);
                             } else {
                                 snprintf(target, sizeof target, "%s", rel_path);
@@ -2655,23 +2786,35 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         if (app->file_ctx_is_conflicted) {
                             if (draw_context_menu_item(ui, "chg-ours", CUI_ICON_CHECK,
                                                        "Resolve Using Ours", false)) {
-                                char err[256] = "";
-                                if (mcode_git_resolve_conflict(workdir, rel_path, true, err, sizeof err)) {
-                                    mcode_ui_refresh_workspace_git(app);
-                                    app_chrome_notify(app->chrome, ui, "Resolved conflict using ours.", CUI_TONE_SUCCESS);
-                                } else if (err[0]) {
-                                    app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                                if (ctx_remote) {
+                                    (void)mcode_remote_git_action(app->remote, &app->file_ctx_remote,
+                                                                  "resolve_conflict", rel_path,
+                                                                  NULL, NULL, true, false, NULL, 0);
+                                } else {
+                                    char err[256] = "";
+                                    if (mcode_git_resolve_conflict(workdir, rel_path, true, err, sizeof err)) {
+                                        mcode_ui_refresh_workspace_git(app);
+                                        app_chrome_notify(app->chrome, ui, "Resolved conflict using ours.", CUI_TONE_SUCCESS);
+                                    } else if (err[0]) {
+                                        app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                                    }
                                 }
                                 close_now = true;
                             }
                             if (draw_context_menu_item(ui, "chg-theirs", CUI_ICON_CHECK,
                                                        "Resolve Using Theirs", false)) {
-                                char err[256] = "";
-                                if (mcode_git_resolve_conflict(workdir, rel_path, false, err, sizeof err)) {
-                                    mcode_ui_refresh_workspace_git(app);
-                                    app_chrome_notify(app->chrome, ui, "Resolved conflict using theirs.", CUI_TONE_SUCCESS);
-                                } else if (err[0]) {
-                                    app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                                if (ctx_remote) {
+                                    (void)mcode_remote_git_action(app->remote, &app->file_ctx_remote,
+                                                                  "resolve_conflict", rel_path,
+                                                                  NULL, NULL, false, false, NULL, 0);
+                                } else {
+                                    char err[256] = "";
+                                    if (mcode_git_resolve_conflict(workdir, rel_path, false, err, sizeof err)) {
+                                        mcode_ui_refresh_workspace_git(app);
+                                        app_chrome_notify(app->chrome, ui, "Resolved conflict using theirs.", CUI_TONE_SUCCESS);
+                                    } else if (err[0]) {
+                                        app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                                    }
                                 }
                                 close_now = true;
                             }
@@ -2680,15 +2823,21 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                                    app->file_ctx_is_staged ? CUI_ICON_MINUS : CUI_ICON_PLUS,
                                                    app->file_ctx_is_staged ? "Unstage Changes" : "Stage Changes",
                                                    false)) {
-                            char err[256] = "";
-                            bool ok = app->file_ctx_is_staged
-                                ? mcode_git_unstage_file(workdir, rel_path, err, sizeof err)
-                                : mcode_git_stage_file(workdir, rel_path, err, sizeof err);
-                            if (ok) {
-                                promote_project_for_workdir(app, workdir);
-                                mcode_ui_refresh_workspace_git(app);
-                            } else if (err[0]) {
-                                app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                            if (ctx_remote) {
+                                (void)mcode_remote_git_action(app->remote, &app->file_ctx_remote,
+                                                              app->file_ctx_is_staged ? "unstage" : "stage",
+                                                              rel_path, NULL, NULL, false, false, NULL, 0);
+                            } else {
+                                char err[256] = "";
+                                bool ok = app->file_ctx_is_staged
+                                    ? mcode_git_unstage_file(workdir, rel_path, err, sizeof err)
+                                    : mcode_git_stage_file(workdir, rel_path, err, sizeof err);
+                                if (ok) {
+                                    promote_project_for_workdir(app, workdir);
+                                    mcode_ui_refresh_workspace_git(app);
+                                } else if (err[0]) {
+                                    app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                                }
                             }
                             close_now = true;
                         }
@@ -2702,7 +2851,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 close_now = true;
                             }
                         }
-                        if (!app->file_ctx_is_deleted) {
+                        if (!app->file_ctx_is_deleted && !ctx_remote) {
                             if (draw_context_menu_item(ui, "chg-reveal", CUI_ICON_FOLDER_OPEN,
                                                        app_reveal_in_file_manager_label(), false)) {
                                 char full[MCODE_PATH_MAX + 512];
@@ -2753,15 +2902,17 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                             mcode_ui_open_fs_modal(app, MCODE_FS_MODAL_NEW_FOLDER, workdir, "");
                             close_now = true;
                         }
-                        if (draw_context_menu_item(ui, "exp-hdr-reveal", CUI_ICON_FOLDER_OPEN,
-                                                   app_reveal_in_file_manager_label(), false)) {
-                            reveal_in_file_manager(app, ui, workdir);
-                            close_now = true;
-                        }
-                        if (draw_context_menu_item(ui, "exp-hdr-editor", CUI_ICON_CODE,
-                                                   ed_lbl, false)) {
-                            mcode_ui_open_in_editor(app, ui, workdir, workdir, 0, true);
-                            close_now = true;
+                        if (!ctx_remote) {
+                            if (draw_context_menu_item(ui, "exp-hdr-reveal", CUI_ICON_FOLDER_OPEN,
+                                                       app_reveal_in_file_manager_label(), false)) {
+                                reveal_in_file_manager(app, ui, workdir);
+                                close_now = true;
+                            }
+                            if (draw_context_menu_item(ui, "exp-hdr-editor", CUI_ICON_CODE,
+                                                       ed_lbl, false)) {
+                                mcode_ui_open_in_editor(app, ui, workdir, workdir, 0, true);
+                                close_now = true;
+                            }
                         }
                         if (draw_context_menu_item(ui, "exp-hdr-copy-path", CUI_ICON_COPY,
                                                    "Copy Path", false)) {
@@ -2867,9 +3018,10 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         if (editor_ctx_tab) copy_editor_selection_to_clipboard(ui, editor_ctx_tab);
                         close_now = true;
                     }
-                    if (ed_kind == MCODE_TAB_FILE && has_workdir) {
+                    if (ed_kind == MCODE_TAB_FILE && has_workdir && (!ctx_remote || has_rel)) {
                         draw_context_menu_sep(ui);
-                        if (draw_context_menu_item(ui, "ed-open-ext", CUI_ICON_CODE,
+                        if (!ctx_remote &&
+                            draw_context_menu_item(ui, "ed-open-ext", CUI_ICON_CODE,
                                                    ed_lbl, false)) {
                             char full[MCODE_PATH_MAX + 512];
                             join_ctx_path(full, sizeof full, workdir, rel_path);
@@ -3209,6 +3361,7 @@ static cui_code_editor_result draw_code_editor_pane(mcode_app *app, cui_ctx *ui,
         open_file_context_menu(app, ui, MCODE_FILE_CTX_EDITOR, tab->id,
                                false, false, false, false, false, false,
                                tab->workdir, tab->rel_path);
+        app->file_ctx_remote = tab->remote;
     }
     /* Primary+F opens editor Find unless another text input or the terminal owns focus */
     if (!mcode_ui_any_modal_open(app) &&
@@ -3375,6 +3528,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                                     open_file_context_menu(app, ui, MCODE_FILE_CTX_TAB, tab->id,
                                                            false, false, tab->staged, false,
                                                            false, false, tab->workdir, tab->rel_path);
+                                    app->file_ctx_remote = tab->remote;
                                 }
                             }
                         }
@@ -3455,13 +3609,14 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                                             .variant = CUI_BUTTON_GHOST,
                                             .tooltip = "Open / Edit Full File")) {
                             char wd[MCODE_PATH_MAX], rp[512];
+                            mcode_remote_ws_ref rem = cur->remote;
                             snprintf(wd, sizeof wd, "%s", cur->workdir);
                             snprintf(rp, sizeof rp, "%s", cur->rel_path);
-                            mcode_ui_open_file_preview(app, ui, wd, rp);
+                            mcode_ui_open_file_at_line_ex(app, ui, wd, &rem, rp, 0);
                             cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
                                 ? &app->tabs[app->active_tab] : NULL;
                         }
-                        if (cur && cur->workdir[0]) {
+                        if (cur && cur->workdir[0] && !mcode_remote_ws_is_set(&cur->remote)) {
                             char ed_tip[64];
                             mcode_ui_editor_action_label(app, ed_tip, sizeof ed_tip);
                             if (cui_icon_button(ui, CUI_ICON_CODE, .size = CUI_SIZE_SM,
@@ -3491,16 +3646,18 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         mcode_app_action_refresh_diff(ui, app);
                     }
                 } else if (cur->kind == MCODE_TAB_FILE) {
-                    if (!cur->is_binary && !cur->truncated) {
+                    bool cur_is_rem = mcode_remote_ws_is_set(&cur->remote);
+                    if (!cur->is_binary && !cur->truncated && !cur->remote_loading) {
                         if (cui_button(ui, "Save", .variant = cur->dirty ? CUI_BUTTON_PRIMARY : CUI_BUTTON_GHOST,
-                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_SAVE,
-                                       .disabled = !cur->dirty,
+                                       .size = CUI_SIZE_SM, .icon = cur->remote_saving ? NULL : CUI_ICON_SAVE,
+                                       .disabled = !cur->dirty || cur->remote_saving,
+                                       .loading = cur->remote_saving,
                                        .tooltip = "Save File (" MCODE_MOD_LABEL "+S)")) {
                             mcode_ui_save_inspector_tab(app, ui, app->active_tab);
                             cur = (app->active_tab >= 0 && app->active_tab < app->tab_count)
                                 ? &app->tabs[app->active_tab] : NULL;
                         }
-                        if (cur && cur->kind == MCODE_TAB_FILE && cur->dirty) {
+                        if (cur && cur->kind == MCODE_TAB_FILE && cur->dirty && !cur->remote_saving) {
                             if (cui_icon_button(ui, CUI_ICON_UNDO_2, .size = CUI_SIZE_SM,
                                                 .variant = CUI_BUTTON_GHOST,
                                                 .tooltip = "Revert Unsaved Changes")) {
@@ -3511,7 +3668,9 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         }
                     }
                     if (cur && cur->kind == MCODE_TAB_FILE &&
-                        app->git_workdir[0] && strcmp(cur->workdir, app->git_workdir) == 0) {
+                        app->git_workdir[0] && strcmp(cur->workdir, app->git_workdir) == 0 &&
+                        (cur_is_rem == mcode_remote_ws_is_set(&app->git_remote)) &&
+                        (!cur_is_rem || mcode_remote_ws_eq(&cur->remote, &app->git_remote))) {
                         int diff_idx = find_diff_index_for_path(app, cur->rel_path);
                         if (diff_idx >= 0) {
                             if (cui_button(ui, "Diff", .variant = CUI_BUTTON_GHOST,
@@ -3538,7 +3697,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                     if (cur && cur->kind == MCODE_TAB_FILE) {
                         cui_copy_button(ui, "ws-copy-path", cur->rel_path);
                         cui_tooltip(ui, "Copy Relative Path");
-                        if (cur->workdir[0]) {
+                        if (cur->workdir[0] && !cur_is_rem) {
                             char ed_tip[64];
                             mcode_ui_editor_action_label(app, ed_tip, sizeof ed_tip);
                             if (cui_icon_button(ui, CUI_ICON_CODE, .size = CUI_SIZE_SM,
@@ -3600,16 +3759,22 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         if (cui_button(ui, ours ? "Use Ours" : "Use Theirs",
                                        .variant = CUI_BUTTON_SECONDARY,
                                        .size = CUI_SIZE_SM, .icon = CUI_ICON_CHECK)) {
-                            char err[256] = "";
-                            if (mcode_git_resolve_conflict(c_wd, c_rp, ours, err, sizeof err)) {
-                                mcode_ui_refresh_workspace_git(app);
-                                app_chrome_notify(app->chrome, ui,
-                                                  ours ? "Resolved conflict using ours."
-                                                       : "Resolved conflict using theirs.",
-                                                  CUI_TONE_SUCCESS);
-                                resolved_conflict = true;
-                            } else if (err[0]) {
-                                app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                            if (mcode_remote_ws_is_set(&cur->remote)) {
+                                (void)mcode_remote_git_action(app->remote, &cur->remote,
+                                                              "resolve_conflict", c_rp,
+                                                              NULL, NULL, ours, false, NULL, 0);
+                            } else {
+                                char err[256] = "";
+                                if (mcode_git_resolve_conflict(c_wd, c_rp, ours, err, sizeof err)) {
+                                    mcode_ui_refresh_workspace_git(app);
+                                    app_chrome_notify(app->chrome, ui,
+                                                      ours ? "Resolved conflict using ours."
+                                                           : "Resolved conflict using theirs.",
+                                                      CUI_TONE_SUCCESS);
+                                    resolved_conflict = true;
+                                } else if (err[0]) {
+                                    app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                                }
                             }
                         }
                     }
@@ -3624,8 +3789,25 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
 
             if (!cur) {
                 mcode_ui_draw_chat(app, ui, thread);
+            } else if (cur->remote_loading && !cur->diff_old && !cur->diff_new) {
+                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                           .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
+                           .pad = 24, .gap = 10) {
+                    cui_spinner(ui, 18.0f);
+                    cui_muted(ui, "Loading remote diff...");
+                }
             } else if (mcode_image_has_supported_ext(cur->rel_path)) {
-                draw_visual_image_diff(app, ui, cur);
+                if (mcode_remote_ws_is_set(&cur->remote)) {
+                    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                               .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
+                               .pad = 24, .gap = 10) {
+                        cui_icon(ui, CUI_ICON_IMAGE, 28, CUI_COLOR_TEXT_MUTED);
+                        cui_text(ui, cur->title, .font = CUI_FONT_MEDIUM, .size = 14.0f);
+                        cui_muted(ui, "Visual image diff is not available for remote files yet.");
+                    }
+                } else {
+                    draw_visual_image_diff(app, ui, cur);
+                }
             } else {
                 const char *old_t = cur->diff_old ? cur->diff_old : "";
                 const char *new_t = cur->diff_new ? cur->diff_new : "";
@@ -3660,10 +3842,18 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                 }
             }
         } else if (cur->kind == MCODE_TAB_FILE) {
-            if (cur->is_binary) {
+            bool cur_is_rem = mcode_remote_ws_is_set(&cur->remote);
+            if (cur->remote_loading && !cur->text) {
+                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                           .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
+                           .pad = 24, .gap = 10) {
+                    cui_spinner(ui, 18.0f);
+                    cui_muted(ui, "Loading remote file...");
+                }
+            } else if (cur->is_binary) {
                 char full_img[MCODE_PATH_MAX] = "";
                 const mcode_image_cache_entry *pimg = NULL;
-                if (cur->workdir[0] && mcode_image_has_supported_ext(cur->rel_path)) {
+                if (!cur_is_rem && cur->workdir[0] && mcode_image_has_supported_ext(cur->rel_path)) {
                     int n = snprintf(full_img, sizeof full_img, "%s/%s", cur->workdir, cur->rel_path);
                     if (n > 0 && (size_t)n < sizeof full_img) {
                         pimg = mcode_ui_image_get(app, ui, full_img);
@@ -3705,7 +3895,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         cui_icon(ui, CUI_ICON_FILE, 28, CUI_COLOR_TEXT_MUTED);
                         cui_text(ui, cur->title, .font = CUI_FONT_MEDIUM, .size = 14.0f);
                         cui_muted(ui, desc);
-                        if (cur->workdir[0] &&
+                        if (!cur_is_rem && cur->workdir[0] &&
                             cui_button(ui, "Open Externally", .variant = CUI_BUTTON_SECONDARY,
                                        .size = CUI_SIZE_SM, .icon = CUI_ICON_EXTERNAL_LINK)) {
                             char full[MCODE_PATH_MAX + 512];
@@ -3767,8 +3957,12 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         if (cur->truncated) {
                             char sz_buf[32], msg[192];
                             mcode_ui_format_file_size(cur->file_size, sz_buf, sizeof sz_buf);
-                            bool can_load_full = (cur->file_size <= (int64_t)MCODE_FS_FULL_MAX_BYTES);
-                            if (can_load_full) {
+                            bool can_load_full = !cur_is_rem && (cur->file_size <= (int64_t)MCODE_FS_FULL_MAX_BYTES);
+                            if (cur_is_rem) {
+                                snprintf(msg, sizeof msg,
+                                         "Showing remote preview of %s (read-only; exceeds 1.5 MB remote limit).",
+                                         sz_buf);
+                            } else if (can_load_full) {
                                 snprintf(msg, sizeof msg, "Showing first 4 MB of %s (read-only).", sz_buf);
                             } else {
                                 snprintf(msg, sizeof msg,
@@ -3813,10 +4007,19 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                 }
             }
         } else if (cur->kind == MCODE_TAB_COMMIT) {
-            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 8, .gap = 6) {
-                cui_code_editor_result er = draw_code_editor_pane(
-                    app, ui, cur, "mcode-commit-diff", "diff", true, 12.0f);
-                if (er.focused) editor_focused = true;
+            if (cur->remote_loading && !cur->text) {
+                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                           .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
+                           .pad = 24, .gap = 10) {
+                    cui_spinner(ui, 18.0f);
+                    cui_muted(ui, "Loading remote commit diff...");
+                }
+            } else {
+                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 8, .gap = 6) {
+                    cui_code_editor_result er = draw_code_editor_pane(
+                        app, ui, cur, "mcode-commit-diff", "diff", true, 12.0f);
+                    if (er.focused) editor_focused = true;
+                }
             }
         }
 

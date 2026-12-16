@@ -1066,7 +1066,7 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
             if (cui_button(ui, "Cancel")) {
                 app->git_dialog_open = false;
             }
-            bool git_busy = t && mcode_ui_is_git_op_running(app, t->workdir);
+            bool git_busy = t && (mcode_ui_is_git_op_running(app, t->workdir) || app->remote_pr_busy);
             bool msg_blank = mcode_ui_str_is_blank(app->commit_msg);
             int staged_count = 0;
             if (t && strcmp(app->git_workdir, t->workdir) == 0) {
@@ -1074,22 +1074,42 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
                     if (app->git_files[gi].staged) staged_count++;
                 }
             }
+            mcode_remote_ws_ref dlg_rem;
+            memset(&dlg_rem, 0, sizeof dlg_rem);
+            if (t && mcode_thread_is_remote(t)) {
+                const mcode_project *tp = mcode_store_find_project(&app->store, t->project_id);
+                snprintf(dlg_rem.worker_id, sizeof dlg_rem.worker_id, "%s", t->remote_worker_id);
+                if (tp) snprintf(dlg_rem.project_id, sizeof dlg_rem.project_id, "%s", tp->remote_project_id);
+                if (!t->is_draft) snprintf(dlg_rem.thread_id, sizeof dlg_rem.thread_id, "%s", t->remote_thread_id);
+            }
+            bool dlg_is_rem = mcode_remote_ws_is_set(&dlg_rem);
             if (t && !app->git_dialog_is_pr) {
                 if (cui_button(ui, "Commit", .variant = CUI_BUTTON_SECONDARY,
                                .disabled = git_busy || msg_blank || t->diff_file_count == 0)) {
-                    char err[256] = "";
-                    bool ok = (staged_count > 0)
-                        ? mcode_git_commit_staged(t->workdir, app->commit_msg, err, sizeof err)
-                        : mcode_git_commit_all(t->workdir, app->commit_msg, err, sizeof err);
-                    if (ok) {
-                        app->commit_msg[0] = '\0';
-                        mcode_ui_promote_project(app, t->project_id);
-                        mcode_ui_refresh_workspace_git(app);
-                        app_chrome_notify(app->chrome, ui, "Changes committed.", CUI_TONE_SUCCESS);
-                        app->git_dialog_open = false;
+                    if (dlg_is_rem) {
+                        if (mcode_ui_remote_ws_is_ready(app, &dlg_rem) &&
+                            mcode_remote_git_action(app->remote, &dlg_rem, "commit", NULL,
+                                                    app->commit_msg, "", staged_count > 0, false,
+                                                    app->remote_commit_req, sizeof app->remote_commit_req)) {
+                            app->remote_commit_from_dialog = true;
+                        } else {
+                            app_chrome_notify(app->chrome, ui, "Could not commit on remote host.", CUI_TONE_DANGER);
+                        }
                     } else {
-                        mcode_ui_refresh_workspace_git(app);
-                        app_chrome_notify(app->chrome, ui, err[0] ? err : "Commit failed.", CUI_TONE_DANGER);
+                        char err[256] = "";
+                        bool ok = (staged_count > 0)
+                            ? mcode_git_commit_staged(t->workdir, app->commit_msg, err, sizeof err)
+                            : mcode_git_commit_all(t->workdir, app->commit_msg, err, sizeof err);
+                        if (ok) {
+                            app->commit_msg[0] = '\0';
+                            mcode_ui_promote_project(app, t->project_id);
+                            mcode_ui_refresh_workspace_git(app);
+                            app_chrome_notify(app->chrome, ui, "Changes committed.", CUI_TONE_SUCCESS);
+                            app->git_dialog_open = false;
+                        } else {
+                            mcode_ui_refresh_workspace_git(app);
+                            app_chrome_notify(app->chrome, ui, err[0] ? err : "Commit failed.", CUI_TONE_DANGER);
+                        }
                     }
                 }
                 bool push_dis = git_busy || (t->diff_file_count > 0 && msg_blank);
@@ -1097,68 +1117,98 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
                                .variant = push_dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                                .icon = CUI_ICON_UPLOAD,
                                .disabled = push_dis)) {
-                    char err[256] = "";
-                    bool ok = true;
-                    bool committed = false;
-                    if (t->diff_file_count > 0) {
-                        ok = (staged_count > 0)
-                            ? mcode_git_commit_staged(t->workdir, app->commit_msg, err, sizeof err)
-                            : mcode_git_commit_all(t->workdir, app->commit_msg, err, sizeof err);
-                        if (ok) {
-                            committed = true;
-                            app->commit_msg[0] = '\0';
-                            mcode_ui_promote_project(app, t->project_id);
-                            mcode_ui_refresh_workspace_git(app);
+                    if (dlg_is_rem) {
+                        if (t->diff_file_count > 0) {
+                            if (mcode_ui_remote_ws_is_ready(app, &dlg_rem) &&
+                                mcode_remote_git_action(app->remote, &dlg_rem, "commit", NULL,
+                                                        app->commit_msg, "push", staged_count > 0, false,
+                                                        app->remote_commit_req, sizeof app->remote_commit_req)) {
+                                app->remote_commit_from_dialog = true;
+                            } else {
+                                app_chrome_notify(app->chrome, ui, "Could not commit & push on remote host.", CUI_TONE_DANGER);
+                            }
+                        } else if (mcode_ui_start_git_op(app, ui, MCODE_GIT_OP_PUSH, t->workdir, false)) {
+                            app->git_dialog_open = false;
                         }
-                    }
-                    if (ok) ok = mcode_git_push(t->workdir, err, sizeof err);
-                    if (ok) {
-                        if (!committed) mcode_ui_promote_project(app, t->project_id);
-                        mcode_ui_refresh_workspace_git(app);
-                        app_chrome_notify(app->chrome, ui,
-                                          committed ? "Committed and pushed." : "Pushed.",
-                                          CUI_TONE_SUCCESS);
-                        app->git_dialog_open = false;
                     } else {
-                        mcode_ui_refresh_workspace_git(app);
-                        app_chrome_notify(app->chrome, ui, err[0] ? err : "Push failed.", CUI_TONE_DANGER);
+                        char err[256] = "";
+                        bool ok = true;
+                        bool committed = false;
+                        if (t->diff_file_count > 0) {
+                            ok = (staged_count > 0)
+                                ? mcode_git_commit_staged(t->workdir, app->commit_msg, err, sizeof err)
+                                : mcode_git_commit_all(t->workdir, app->commit_msg, err, sizeof err);
+                            if (ok) {
+                                committed = true;
+                                app->commit_msg[0] = '\0';
+                                mcode_ui_promote_project(app, t->project_id);
+                                mcode_ui_refresh_workspace_git(app);
+                            }
+                        }
+                        if (ok) ok = mcode_git_push(t->workdir, err, sizeof err);
+                        if (ok) {
+                            if (!committed) mcode_ui_promote_project(app, t->project_id);
+                            mcode_ui_refresh_workspace_git(app);
+                            app_chrome_notify(app->chrome, ui,
+                                              committed ? "Committed and pushed." : "Pushed.",
+                                              CUI_TONE_SUCCESS);
+                            app->git_dialog_open = false;
+                        } else {
+                            mcode_ui_refresh_workspace_git(app);
+                            app_chrome_notify(app->chrome, ui, err[0] ? err : "Push failed.", CUI_TONE_DANGER);
+                        }
                     }
                 }
             } else if (t && app->git_dialog_is_pr) {
                 if (cui_button(ui, "Push & Open PR", .variant = CUI_BUTTON_PRIMARY,
-                               .icon = CUI_ICON_EXTERNAL_LINK, .disabled = git_busy)) {
-                    char err[256] = "";
-                    bool ok = true;
-                    bool committed = false;
-                    if (t->diff_file_count > 0 && !msg_blank) {
-                        ok = (staged_count > 0)
-                            ? mcode_git_commit_staged(t->workdir, app->commit_msg, err, sizeof err)
-                            : mcode_git_commit_all(t->workdir, app->commit_msg, err, sizeof err);
-                        if (ok) {
-                            committed = true;
-                            app->commit_msg[0] = '\0';
-                            mcode_ui_promote_project(app, t->project_id);
-                            mcode_ui_refresh_workspace_git(app);
+                               .icon = app->remote_pr_busy ? NULL : CUI_ICON_EXTERNAL_LINK,
+                               .loading = app->remote_pr_busy,
+                               .disabled = git_busy)) {
+                    if (dlg_is_rem) {
+                        const char *cmsg = (t->diff_file_count > 0 && !msg_blank) ? app->commit_msg : "";
+                        if (mcode_ui_remote_ws_is_ready(app, &dlg_rem) &&
+                            mcode_remote_git_create_pr(app->remote, &dlg_rem,
+                                                       app->pr_title, app->pr_body,
+                                                       cmsg, staged_count > 0,
+                                                       app->remote_pr_req, sizeof app->remote_pr_req)) {
+                            app->remote_pr_busy = true;
+                        } else {
+                            app_chrome_notify(app->chrome, ui, "Could not create PR on remote host.", CUI_TONE_DANGER);
                         }
-                    }
-                    char url[1024] = "";
-                    bool created_via_api = false;
-                    if (ok) {
-                        ok = mcode_git_create_pr(t->workdir, app->pr_title, app->pr_body,
-                                                 url, sizeof url, &created_via_api, err, sizeof err);
-                    }
-                    if (ok) {
-                        if (!committed) mcode_ui_promote_project(app, t->project_id);
-                        mcode_ui_refresh_workspace_git(app);
-                        if (url[0]) cui_app_open_url(url);
-                        app_chrome_notify(app->chrome, ui,
-                                          created_via_api ? "Pull Request created and opened."
-                                                          : "Branch pushed — opened PR page in browser.",
-                                          CUI_TONE_SUCCESS);
-                        app->git_dialog_open = false;
                     } else {
-                        mcode_ui_refresh_workspace_git(app);
-                        app_chrome_notify(app->chrome, ui, err[0] ? err : "Could not create PR.", CUI_TONE_DANGER);
+                        char err[256] = "";
+                        bool ok = true;
+                        bool committed = false;
+                        if (t->diff_file_count > 0 && !msg_blank) {
+                            ok = (staged_count > 0)
+                                ? mcode_git_commit_staged(t->workdir, app->commit_msg, err, sizeof err)
+                                : mcode_git_commit_all(t->workdir, app->commit_msg, err, sizeof err);
+                            if (ok) {
+                                committed = true;
+                                app->commit_msg[0] = '\0';
+                                mcode_ui_promote_project(app, t->project_id);
+                                mcode_ui_refresh_workspace_git(app);
+                            }
+                        }
+                        char url[1024] = "";
+                        bool created_via_api = false;
+                        if (ok) {
+                            ok = mcode_git_create_pr(t->workdir, app->pr_title, app->pr_body,
+                                                     url, sizeof url, &created_via_api, err, sizeof err);
+                        }
+                        if (ok) {
+                            if (!committed) mcode_ui_promote_project(app, t->project_id);
+                            mcode_ui_refresh_workspace_git(app);
+                            if (url[0]) cui_app_open_url(url);
+                            app_chrome_notify(app->chrome, ui,
+                                              created_via_api ? "Pull Request created and opened."
+                                                              : "Branch pushed — opened PR page in browser.",
+                                              CUI_TONE_SUCCESS);
+                            app->git_dialog_open = false;
+                        } else {
+                            mcode_ui_refresh_workspace_git(app);
+                            app_chrome_notify(app->chrome, ui, err[0] ? err : "Could not create PR.", CUI_TONE_DANGER);
+                        }
                     }
                 }
             }
@@ -1643,6 +1693,7 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
         if (app->git_tools_err[0]) cui_alert(ui, app->git_tools_err, .tone = CUI_TONE_DANGER);
 
         const char *wd = app->git_tools_workdir;
+        bool gt_rem = mcode_remote_ws_is_set(&app->git_tools_remote);
         char err[256] = "";
 
         if (app->git_tools_tab == 0) {
@@ -1656,17 +1707,30 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
                                .variant = br_dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                                .icon = CUI_ICON_PLUS, .disabled = br_dis);
                 if (do_create) {
-                    bool ok = mcode_git_create_branch(wd, app->new_branch_name, NULL, err, sizeof err);
-                    if (ok) app->new_branch_name[0] = '\0';
-                    git_tools_finish(app, ui, ok, err, "Could not create branch.",
-                                     "Created and switched branch.", CUI_TONE_SUCCESS, true, true);
+                    if (gt_rem) {
+                        (void)mcode_remote_git_action(app->remote, &app->git_tools_remote,
+                                                      "branch_create", NULL, app->new_branch_name, NULL,
+                                                      false, false, NULL, 0);
+                    } else {
+                        bool ok = mcode_git_create_branch(wd, app->new_branch_name, NULL, err, sizeof err);
+                        if (ok) app->new_branch_name[0] = '\0';
+                        git_tools_finish(app, ui, ok, err, "Could not create branch.",
+                                         "Created and switched branch.", CUI_TONE_SUCCESS, true, true);
+                    }
                 }
             }
 
             char checkout_name[MCODE_BRANCH_MAX] = "", delete_name[MCODE_BRANCH_MAX] = "";
             cui_scroll(ui, .id = "gt-branches-scroll", .width = CUI_FILL, .height = CUI_PX(280), .gap = 4) {
                 if (app->git_branch_count == 0) {
-                    cui_muted(ui, "No local branches found (repository may have no commits yet).");
+                    if (app->git_tools_loading) {
+                        cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                            cui_spinner(ui, 13.0f);
+                            cui_muted(ui, "Loading remote branches...");
+                        }
+                    } else {
+                        cui_muted(ui, "No local branches found (repository may have no commits yet).");
+                    }
                 }
                 for (int i = 0; i < app->git_branch_count; ++i) {
                     const mcode_git_branch *b = &app->git_branches[i];
@@ -1698,11 +1762,23 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
                 }
             }
             if (checkout_name[0]) {
-                bool ok = mcode_git_checkout_branch(wd, checkout_name, err, sizeof err);
-                git_tools_finish(app, ui, ok, err, "Checkout failed.", "Switched branch.", CUI_TONE_SUCCESS, true, true);
+                if (gt_rem) {
+                    (void)mcode_remote_git_action(app->remote, &app->git_tools_remote,
+                                                  "branch_checkout", NULL, checkout_name, NULL,
+                                                  false, false, NULL, 0);
+                } else {
+                    bool ok = mcode_git_checkout_branch(wd, checkout_name, err, sizeof err);
+                    git_tools_finish(app, ui, ok, err, "Checkout failed.", "Switched branch.", CUI_TONE_SUCCESS, true, true);
+                }
             } else if (delete_name[0]) {
-                bool ok = mcode_git_delete_branch(wd, delete_name, false, err, sizeof err);
-                git_tools_finish(app, ui, ok, err, "Could not delete branch.", "Branch deleted.", CUI_TONE_INFO, true, false);
+                if (gt_rem) {
+                    (void)mcode_remote_git_action(app->remote, &app->git_tools_remote,
+                                                  "branch_delete", NULL, delete_name, NULL,
+                                                  false, false, NULL, 0);
+                } else {
+                    bool ok = mcode_git_delete_branch(wd, delete_name, false, err, sizeof err);
+                    git_tools_finish(app, ui, ok, err, "Could not delete branch.", "Branch deleted.", CUI_TONE_INFO, true, false);
+                }
             }
         } else if (app->git_tools_tab == 1) {
             cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_END) {
@@ -1712,10 +1788,16 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
                 bool do_stash = ((sfl & CUI_SUBMITTED) != 0) ||
                     cui_button(ui, "Stash Push", .variant = CUI_BUTTON_PRIMARY, .icon = CUI_ICON_ARCHIVE);
                 if (do_stash) {
-                    bool ok = mcode_git_stash_push(wd, app->new_stash_msg, app->new_stash_untracked, err, sizeof err);
-                    if (ok) app->new_stash_msg[0] = '\0';
-                    git_tools_finish(app, ui, ok, err, "Nothing to stash.",
-                                     "Saved changes to stash.", CUI_TONE_SUCCESS, true, true);
+                    if (gt_rem) {
+                        (void)mcode_remote_git_action(app->remote, &app->git_tools_remote,
+                                                      "stash_push", NULL, app->new_stash_msg, NULL,
+                                                      app->new_stash_untracked, false, NULL, 0);
+                    } else {
+                        bool ok = mcode_git_stash_push(wd, app->new_stash_msg, app->new_stash_untracked, err, sizeof err);
+                        if (ok) app->new_stash_msg[0] = '\0';
+                        git_tools_finish(app, ui, ok, err, "Nothing to stash.",
+                                         "Saved changes to stash.", CUI_TONE_SUCCESS, true, true);
+                    }
                 }
             }
             cui_checkbox(ui, "Include untracked files (-u)", &app->new_stash_untracked);
@@ -1746,11 +1828,23 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
                 }
             }
             if (stash_op == 1 && stash_ref[0]) {
-                bool ok = mcode_git_stash_pop(wd, stash_ref, err, sizeof err);
-                git_tools_finish(app, ui, ok, err, "Could not pop stash.", "Popped stash.", CUI_TONE_SUCCESS, true, true);
+                if (gt_rem) {
+                    (void)mcode_remote_git_action(app->remote, &app->git_tools_remote,
+                                                  "stash_pop", NULL, stash_ref, NULL,
+                                                  false, false, NULL, 0);
+                } else {
+                    bool ok = mcode_git_stash_pop(wd, stash_ref, err, sizeof err);
+                    git_tools_finish(app, ui, ok, err, "Could not pop stash.", "Popped stash.", CUI_TONE_SUCCESS, true, true);
+                }
             } else if (stash_op == 2 && stash_ref[0]) {
-                bool ok = mcode_git_stash_apply(wd, stash_ref, err, sizeof err);
-                git_tools_finish(app, ui, ok, err, "Could not apply stash.", "Applied stash.", CUI_TONE_SUCCESS, false, true);
+                if (gt_rem) {
+                    (void)mcode_remote_git_action(app->remote, &app->git_tools_remote,
+                                                  "stash_apply", NULL, stash_ref, NULL,
+                                                  false, false, NULL, 0);
+                } else {
+                    bool ok = mcode_git_stash_apply(wd, stash_ref, err, sizeof err);
+                    git_tools_finish(app, ui, ok, err, "Could not apply stash.", "Applied stash.", CUI_TONE_SUCCESS, false, true);
+                }
             } else if (stash_op == 3 && stash_ref[0]) {
                 mcode_ui_open_drop_stash_dialog(app, wd, stash_ref);
             }
@@ -1820,9 +1914,15 @@ static void draw_git_tools_dialog(mcode_app *app, cui_ctx *ui) {
                 }
             }
             if (remove_wt_path[0]) {
-                bool ok = mcode_git_worktree_remove(wd, remove_wt_path, false, err, sizeof err);
-                git_tools_finish(app, ui, ok, err, "Could not remove worktree.",
-                                 "Worktree removed.", CUI_TONE_INFO, true, false);
+                if (gt_rem) {
+                    (void)mcode_remote_git_action(app->remote, &app->git_tools_remote,
+                                                  "worktree_remove", NULL, remove_wt_path, NULL,
+                                                  false, false, NULL, 0);
+                } else {
+                    bool ok = mcode_git_worktree_remove(wd, remove_wt_path, false, err, sizeof err);
+                    git_tools_finish(app, ui, ok, err, "Could not remove worktree.",
+                                     "Worktree removed.", CUI_TONE_INFO, true, false);
+                }
             }
         }
 
@@ -1856,32 +1956,52 @@ static void draw_fs_modal_dialog(mcode_app *app, cui_ctx *ui) {
 
         cui_dialog_footer(ui) {
             if (cui_button(ui, "Cancel")) app->fs_modal_open = false;
-            bool dis = !app->fs_modal_input[0];
+            bool dis = !app->fs_modal_input[0] || app->fs_modal_busy;
             cui_button_variant var = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY;
-            if (cui_button(ui, btn_lbl, .variant = var, .disabled = dis)) {
+            if (cui_button(ui, btn_lbl, .variant = var, .disabled = dis, .loading = app->fs_modal_busy)) {
                 submit = true;
             }
         }
 
-        if (submit) {
-            char err[256] = "";
-            bool ok = false;
-            if (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FILE) {
-                ok = mcode_file_create(app->fs_modal_workdir, app->fs_modal_input, err, sizeof err);
-                if (ok) {
-                    mcode_ui_refresh_workspace_git(app);
-                    mcode_ui_open_file_preview(app, ui, app->fs_modal_workdir, app->fs_modal_input);
+        if (submit && !app->fs_modal_busy) {
+            if (mcode_remote_ws_is_set(&app->fs_modal_remote)) {
+                app->fs_modal_err[0] = '\0';
+                bool sent = false;
+                if (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FILE) {
+                    sent = mcode_remote_fs_create(app->remote, &app->fs_modal_remote,
+                                                  app->fs_modal_input, false,
+                                                  app->fs_modal_req, sizeof app->fs_modal_req);
+                } else if (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FOLDER) {
+                    sent = mcode_remote_fs_create(app->remote, &app->fs_modal_remote,
+                                                  app->fs_modal_input, true,
+                                                  app->fs_modal_req, sizeof app->fs_modal_req);
+                } else if (app->fs_modal_kind == MCODE_FS_MODAL_RENAME) {
+                    sent = mcode_remote_fs_rename(app->remote, &app->fs_modal_remote,
+                                                  app->fs_modal_target, app->fs_modal_input,
+                                                  app->fs_modal_req, sizeof app->fs_modal_req);
                 }
-            } else if (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FOLDER) {
-                ok = mcode_dir_create(app->fs_modal_workdir, app->fs_modal_input, err, sizeof err);
-                if (ok) mcode_ui_refresh_workspace_git(app);
-            } else if (app->fs_modal_kind == MCODE_FS_MODAL_RENAME) {
-                ok = mcode_ui_rename_path(app, app->fs_modal_workdir, app->fs_modal_target,
-                                          app->fs_modal_input, err, sizeof err);
-                if (ok) mcode_ui_refresh_workspace_git(app);
+                if (sent) app->fs_modal_busy = true;
+                else snprintf(app->fs_modal_err, sizeof app->fs_modal_err, "Remote machine is not connected.");
+            } else {
+                char err[256] = "";
+                bool ok = false;
+                if (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FILE) {
+                    ok = mcode_file_create(app->fs_modal_workdir, app->fs_modal_input, err, sizeof err);
+                    if (ok) {
+                        mcode_ui_refresh_workspace_git(app);
+                        mcode_ui_open_file_preview(app, ui, app->fs_modal_workdir, app->fs_modal_input);
+                    }
+                } else if (app->fs_modal_kind == MCODE_FS_MODAL_NEW_FOLDER) {
+                    ok = mcode_dir_create(app->fs_modal_workdir, app->fs_modal_input, err, sizeof err);
+                    if (ok) mcode_ui_refresh_workspace_git(app);
+                } else if (app->fs_modal_kind == MCODE_FS_MODAL_RENAME) {
+                    ok = mcode_ui_rename_path(app, app->fs_modal_workdir, app->fs_modal_target,
+                                              app->fs_modal_input, err, sizeof err);
+                    if (ok) mcode_ui_refresh_workspace_git(app);
+                }
+                if (ok) app->fs_modal_open = false;
+                else snprintf(app->fs_modal_err, sizeof app->fs_modal_err, "%s", err[0] ? err : "Operation failed.");
             }
-            if (ok) app->fs_modal_open = false;
-            else snprintf(app->fs_modal_err, sizeof app->fs_modal_err, "%s", err[0] ? err : "Operation failed.");
         }
     }
 }
@@ -1941,7 +2061,16 @@ static void draw_quick_open_dialog(mcode_app *app, cui_ctx *ui) {
         cui_color sel_bdr = cui_alpha(sel_tint, dark ? 0.42f : 0.26f);
 
         cui_scroll(ui, .id = "qo-list", .width = CUI_FILL, .height = CUI_PX(320), .gap = 2) {
-            if (mcount == 0) cui_muted(ui, "No matching files.");
+            if (mcount == 0) {
+                if (app->cached_project_files_loading) {
+                    cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                        cui_spinner(ui, 13.0f);
+                        cui_muted(ui, "Loading remote project files...");
+                    }
+                } else {
+                    cui_muted(ui, "No matching files.");
+                }
+            }
             for (int i = 0; i < mcount; ++i) {
                 const char *rel = app->cached_project_files[matches[i].idx];
                 bool sel = (i == app->quick_open_selected);
@@ -1964,14 +2093,16 @@ static void draw_quick_open_dialog(mcode_app *app, cui_ctx *ui) {
         }
 
         if (open_idx >= 0 && open_idx < app->cached_project_file_count) {
-            mcode_ui_open_file_preview(app, ui, app->cached_project_files_root,
-                                       app->cached_project_files[open_idx]);
+            mcode_ui_open_file_at_line_ex(app, ui, app->cached_project_files_root,
+                                          &app->cached_project_files_remote,
+                                          app->cached_project_files[open_idx], 0);
             app->quick_open_open = false;
         }
     }
 }
 
-static void run_project_search_now(mcode_app *app, const char *root, bool is_git) {
+static void run_project_search_now(mcode_app *app, const char *root, bool is_git,
+                                   const mcode_remote_ws_ref *rem) {
     if (!app || !root || !root[0] || !app->project_search_query[0]) return;
     mcode_search_opts opts = {
         .case_sensitive = app->project_search_case,
@@ -1980,33 +2111,47 @@ static void run_project_search_now(mcode_app *app, const char *root, bool is_git
         .exclude_glob = app->project_search_exclude,
     };
     app->project_search_err[0] = '\0';
+    snprintf(app->project_search_root, sizeof app->project_search_root, "%s", root);
+    if (rem && mcode_remote_ws_is_set(rem)) {
+        app->project_search_remote = *rem;
+        if (mcode_ui_remote_ws_is_ready(app, rem) &&
+            mcode_remote_fs_search(app->remote, rem, app->project_search_query, &opts,
+                                   app->project_search_req, sizeof app->project_search_req)) {
+            app->project_search_loading = true;
+        } else {
+            snprintf(app->project_search_err, sizeof app->project_search_err,
+                     "Remote machine is not connected.");
+        }
+        return;
+    }
     int n = mcode_project_search_text_ex(
         root, is_git, app->project_search_query, &opts,
         app->project_search_hits, MCODE_MAX_SEARCH_HITS,
         app->project_search_err, sizeof app->project_search_err);
     app->project_search_hit_count = n < 0 ? 0 : n;
-    snprintf(app->project_search_root, sizeof app->project_search_root, "%s", root);
     snprintf(app->project_search_last_query, sizeof app->project_search_last_query,
              "%s", app->project_search_query);
 }
 
 static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
-    mcode_thread *sel = mcode_store_selected_thread(&app->store);
-    mcode_project *proj = sel ? mcode_store_find_project(&app->store, sel->project_id) : NULL;
-    if (!proj && app->store.selected_project_id[0]) {
-        proj = mcode_store_find_project(&app->store, app->store.selected_project_id);
-    }
-    if (!proj && app->store.project_count > 0) proj = &app->store.projects[0];
-    const char *root = (sel && sel->workdir[0]) ? sel->workdir : (proj ? proj->path : "");
-    bool is_git = proj ? proj->is_git_repo : false;
+    char root[MCODE_PATH_MAX] = "";
+    bool is_git = false;
+    mcode_remote_ws_ref rem;
+    memset(&rem, 0, sizeof rem);
+    (void)mcode_ui_active_workspace(app, root, sizeof root, &is_git, &rem, NULL, NULL);
+    bool ps_is_rem = mcode_remote_ws_is_set(&rem);
 
-    if (strcmp(app->project_search_root, root) != 0) {
+    if (strcmp(app->project_search_root, root) != 0 ||
+        !mcode_remote_ws_eq(&app->project_search_remote, &rem)) {
         snprintf(app->project_search_root, sizeof app->project_search_root, "%s", root);
+        app->project_search_remote = rem;
         app->project_search_hit_count = 0;
         app->project_search_last_query[0] = '\0';
         app->project_search_err[0] = '\0';
         app->project_search_status[0] = '\0';
         app->project_search_confirm_replace = false;
+        app->project_search_loading = false;
+        app->project_search_req[0] = '\0';
     }
 
     cui_dialog(ui, "Search in Project", &app->project_search_open, .width = 700) {
@@ -2050,9 +2195,13 @@ static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
                                           .disabled = q_empty || !root[0]);
             if (req_replace && root[0] && !q_empty) {
                 app->project_search_status[0] = '\0';
-                run_project_search_now(app, root, is_git);
-                app->project_search_confirm_replace =
-                    (app->project_search_err[0] == '\0' && app->project_search_hit_count > 0);
+                if (ps_is_rem) {
+                    app->project_search_confirm_replace = true;
+                } else {
+                    run_project_search_now(app, root, is_git, &rem);
+                    app->project_search_confirm_replace =
+                        (app->project_search_err[0] == '\0' && app->project_search_hit_count > 0);
+                }
             }
         }
 
@@ -2077,7 +2226,7 @@ static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
         if (run_now && root[0] && !q_empty) {
             app->project_search_confirm_replace = false;
             app->project_search_status[0] = '\0';
-            run_project_search_now(app, root, is_git);
+            run_project_search_now(app, root, is_git, &rem);
         }
 
         /* Inline Replace All confirmation bar */
@@ -2103,7 +2252,20 @@ static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
                         mcode_replace_result rres;
                         app->project_search_err[0] = '\0';
                         app->project_search_confirm_replace = false;
-                        if (mcode_project_replace_text(root, is_git,
+                        if (ps_is_rem) {
+                            if (mcode_ui_remote_ws_is_ready(app, &rem) &&
+                                mcode_remote_fs_replace(app->remote, &rem,
+                                                        app->project_search_query,
+                                                        app->project_search_replace,
+                                                        &opts,
+                                                        app->project_search_req,
+                                                        sizeof app->project_search_req)) {
+                                app->project_search_loading = true;
+                            } else {
+                                snprintf(app->project_search_err, sizeof app->project_search_err,
+                                         "Remote machine is not connected.");
+                            }
+                        } else if (mcode_project_replace_text(root, is_git,
                                                        app->project_search_query,
                                                        app->project_search_replace,
                                                        &opts, &rres,
@@ -2116,7 +2278,7 @@ static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
                                      rres.files_skipped > 0 ? " (some large/binary files skipped)" : "");
                             mcode_ui_sync_open_file_tabs(app, root);
                             mcode_ui_refresh_workspace_git(app);
-                            run_project_search_now(app, root, is_git);
+                            run_project_search_now(app, root, is_git, &rem);
                             app_chrome_notify(app->chrome, ui, app->project_search_status,
                                               rres.files_changed > 0 ? CUI_TONE_SUCCESS : CUI_TONE_INFO);
                         }
@@ -2157,7 +2319,12 @@ static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
         }
 
         cui_scroll(ui, .id = "ps-hits", .width = CUI_FILL, .height = CUI_PX(300), .gap = 4) {
-            if (app->project_search_hit_count == 0 && !app->project_search_err[0]) {
+            if (app->project_search_loading) {
+                cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_spinner(ui, 13.0f);
+                    cui_muted(ui, "Searching remote project...");
+                }
+            } else if (app->project_search_hit_count == 0 && !app->project_search_err[0]) {
                 cui_muted(ui, app->project_search_last_query[0]
                     ? "No matches found."
                     : "Enter text or regex and press Enter to search across project files.");
@@ -2178,7 +2345,7 @@ static void draw_project_search_dialog(mcode_app *app, cui_ctx *ui) {
                          .color = CUI_COLOR_TEXT_SECONDARY, .nowrap = true);
                 cui_card_end(ui);
                 if (clk && root[0]) {
-                    mcode_ui_open_file_at_line(app, ui, root, h->rel_path, h->line);
+                    mcode_ui_open_file_at_line_ex(app, ui, root, &rem, h->rel_path, h->line);
                     app->project_search_open = false;
                 }
                 cui_pop_id(ui);

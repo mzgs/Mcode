@@ -175,6 +175,55 @@ static void open_markdown_link(mcode_app *app, cui_ctx *ui, const mcode_thread *
     char resolved[MCODE_PATH_MAX] = "";
     const char *workdir = (thread && thread->workdir[0]) ? thread->workdir : NULL;
     if (!workdir && app && app->git_workdir[0]) workdir = app->git_workdir;
+    if (thread && mcode_thread_is_remote(thread) && app && ui && workdir && workdir[0]) {
+        const mcode_project *rp = mcode_store_find_project(&app->store, thread->project_id);
+        if (rp && rp->remote_project_id[0]) {
+            char stripped[MCODE_PATH_MAX];
+            snprintf(stripped, sizeof stripped, "%s", raw_link);
+            int line = parse_link_line_number(stripped);
+            /* Strip trailing :line or :line-line suffix */
+            for (;;) {
+                char *colon = strrchr(stripped, ':');
+                if (!colon) break;
+                if (colon == stripped + 1 && isalpha((unsigned char)stripped[0])) break;
+                if (!is_line_range_suffix(colon + 1)) break;
+                *colon = '\0';
+            }
+            for (char *p = stripped; *p; ++p) if (*p == '\\') *p = '/';
+            char wd_norm[MCODE_PATH_MAX];
+            mcode_normalize_path(wd_norm, sizeof wd_norm, workdir);
+            for (char *p = wd_norm; *p; ++p) if (*p == '\\') *p = '/';
+            const char *rel = stripped;
+            size_t wlen = strlen(wd_norm);
+            bool prefix_match = (wlen > 0 && stripped[wlen] == '/');
+            if (prefix_match) {
+                for (size_t i = 0; i < wlen; ++i) {
+                    char a = stripped[i], b = wd_norm[i];
+                    if (i == 0 && wlen >= 2 && wd_norm[1] == ':' && stripped[1] == ':') {
+                        a = (char)tolower((unsigned char)a);
+                        b = (char)tolower((unsigned char)b);
+                    }
+                    if (a != b) { prefix_match = false; break; }
+                }
+            }
+            if (prefix_match) {
+                rel = stripped + wlen + 1;
+            }
+            if (mcode_rel_path_is_safe(rel)) {
+                mcode_remote_ws_ref rem;
+                memset(&rem, 0, sizeof rem);
+                snprintf(rem.worker_id, sizeof rem.worker_id, "%s", thread->remote_worker_id);
+                snprintf(rem.project_id, sizeof rem.project_id, "%s", rp->remote_project_id);
+                if (!thread->is_draft) {
+                    snprintf(rem.thread_id, sizeof rem.thread_id, "%s", thread->remote_thread_id);
+                }
+                mcode_ui_open_file_at_line_ex(app, ui, workdir, &rem, rel, line);
+                return;
+            }
+        }
+        app_chrome_notify(app->chrome, ui, "Remote file path is outside this project.", CUI_TONE_WARNING);
+        return;
+    }
     if (mcode_ui_resolve_local_path(raw_link, workdir, true, resolved, sizeof resolved)) {
         if (app && ui && mcode_image_has_supported_ext(resolved) &&
             mcode_ui_image_get(app, ui, resolved) != NULL) {
@@ -202,6 +251,10 @@ static void open_markdown_link_context_menu(mcode_app *app, cui_ctx *ui, const m
 
     bool is_file_uri = link_starts_with_icase(raw_link, "file://");
     if (!is_file_uri && has_non_file_uri_scheme(raw_link)) {
+        return;
+    }
+
+    if (thread && mcode_thread_is_remote(thread)) {
         return;
     }
 

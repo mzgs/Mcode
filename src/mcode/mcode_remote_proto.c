@@ -85,6 +85,7 @@ yyjson_mut_val *mcode_remote_json_project(yyjson_mut_doc *doc, const mcode_proje
     yyjson_mut_obj_add_strcpy(doc, o, "name", p->name);
     yyjson_mut_obj_add_strcpy(doc, o, "path", p->path);
     yyjson_mut_obj_add_strcpy(doc, o, "default_branch", p->default_branch);
+    yyjson_mut_obj_add_strcpy(doc, o, "remote_url", p->remote_url);
     yyjson_mut_obj_add_bool(doc, o, "is_git_repo", p->is_git_repo);
     return o;
 }
@@ -256,6 +257,7 @@ void mcode_remote_apply_project(mcode_project *dst, yyjson_val *obj,
     snprintf(dst->name, sizeof dst->name, "%s", jstr(obj, "name", "Project"));
     snprintf(dst->path, sizeof dst->path, "%s", jstr(obj, "path", ""));
     snprintf(dst->default_branch, sizeof dst->default_branch, "%s", jstr(obj, "default_branch", ""));
+    snprintf(dst->remote_url, sizeof dst->remote_url, "%s", jstr(obj, "remote_url", ""));
     dst->is_git_repo = jbool(obj, "is_git_repo", false);
     dst->open_cursor_exhausted = true;
 }
@@ -468,6 +470,245 @@ void mcode_remote_apply_question_answers(mcode_pending_question *pq, yyjson_val 
         snprintf(pq->items[target].other_text, sizeof pq->items[target].other_text,
                  "%s", jstr(av, "other_text", ""));
     }
+}
+
+yyjson_mut_val *mcode_remote_json_diff_file(yyjson_mut_doc *doc, const mcode_diff_file *f) {
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    if (!o || !f) return o;
+    yyjson_mut_obj_add_strcpy(doc, o, "path", f->path);
+    yyjson_mut_obj_add_strcpy(doc, o, "status", f->status);
+    yyjson_mut_obj_add_int(doc, o, "added", f->added);
+    yyjson_mut_obj_add_int(doc, o, "removed", f->removed);
+    yyjson_mut_obj_add_bool(doc, o, "untracked", f->untracked);
+    yyjson_mut_obj_add_bool(doc, o, "staged", f->staged);
+    yyjson_mut_obj_add_bool(doc, o, "unstaged", f->unstaged);
+    yyjson_mut_obj_add_bool(doc, o, "conflicted", f->conflicted);
+    return o;
+}
+
+bool mcode_remote_parse_diff_file(yyjson_val *obj, mcode_diff_file *out) {
+    if (!yyjson_is_obj(obj) || !out) return false;
+    const char *p = jstr(obj, "path", "");
+    if (!p[0]) return false;
+    memset(out, 0, sizeof *out);
+    snprintf(out->path, sizeof out->path, "%s", p);
+    snprintf(out->status, sizeof out->status, "%s", jstr(obj, "status", "M"));
+    out->added = (int)ji64(obj, "added", 0);
+    out->removed = (int)ji64(obj, "removed", 0);
+    out->untracked = jbool(obj, "untracked", false);
+    out->staged = jbool(obj, "staged", false);
+    out->unstaged = jbool(obj, "unstaged", false);
+    out->conflicted = jbool(obj, "conflicted", false);
+    return true;
+}
+
+yyjson_mut_val *mcode_remote_json_sync_status(yyjson_mut_doc *doc, const mcode_git_sync_status *st) {
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    if (!o || !st) return o;
+    yyjson_mut_obj_add_bool(doc, o, "valid", st->valid);
+    yyjson_mut_obj_add_bool(doc, o, "is_unborn", st->is_unborn);
+    yyjson_mut_obj_add_bool(doc, o, "is_detached", st->is_detached);
+    yyjson_mut_obj_add_bool(doc, o, "has_remote", st->has_remote);
+    yyjson_mut_obj_add_bool(doc, o, "has_upstream", st->has_upstream);
+    yyjson_mut_obj_add_bool(doc, o, "upstream_gone", st->upstream_gone);
+    yyjson_mut_obj_add_strcpy(doc, o, "branch", st->branch);
+    yyjson_mut_obj_add_strcpy(doc, o, "upstream", st->upstream);
+    yyjson_mut_obj_add_strcpy(doc, o, "remote", st->remote);
+    yyjson_mut_obj_add_int(doc, o, "ahead", st->ahead);
+    yyjson_mut_obj_add_int(doc, o, "behind", st->behind);
+    return o;
+}
+
+void mcode_remote_parse_sync_status(yyjson_val *obj, mcode_git_sync_status *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!yyjson_is_obj(obj)) return;
+    out->valid = jbool(obj, "valid", false);
+    out->is_unborn = jbool(obj, "is_unborn", false);
+    out->is_detached = jbool(obj, "is_detached", false);
+    out->has_remote = jbool(obj, "has_remote", false);
+    out->has_upstream = jbool(obj, "has_upstream", false);
+    out->upstream_gone = jbool(obj, "upstream_gone", false);
+    snprintf(out->branch, sizeof out->branch, "%s", jstr(obj, "branch", ""));
+    snprintf(out->upstream, sizeof out->upstream, "%s", jstr(obj, "upstream", ""));
+    snprintf(out->remote, sizeof out->remote, "%s", jstr(obj, "remote", ""));
+    out->ahead = (int)ji64(obj, "ahead", 0);
+    out->behind = (int)ji64(obj, "behind", 0);
+}
+
+yyjson_mut_val *mcode_remote_json_dir_entries(yyjson_mut_doc *doc,
+                                             const mcode_dir_entry *entries, int count) {
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    if (!arr || !entries || count <= 0) return arr;
+    for (int i = 0; i < count; ++i) {
+        yyjson_mut_val *o = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, o, "name", entries[i].name);
+        yyjson_mut_obj_add_bool(doc, o, "dir", entries[i].is_dir);
+        yyjson_mut_arr_append(arr, o);
+    }
+    return arr;
+}
+
+int mcode_remote_parse_dir_entries(yyjson_val *arr, mcode_dir_entry **out_entries) {
+    if (out_entries) *out_entries = NULL;
+    if (!yyjson_is_arr(arr) || !out_entries) return 0;
+    size_t n = yyjson_arr_size(arr);
+    if (n == 0) return 0;
+    if (n > 2048) n = 2048;
+    mcode_dir_entry *list = malloc(n * sizeof *list);
+    if (!list) return 0;
+    int count = 0;
+    size_t i = 0, max = 0;
+    yyjson_val *v = NULL;
+    yyjson_arr_foreach(arr, i, max, v) {
+        if ((size_t)count >= n) break;
+        if (!yyjson_is_obj(v)) continue;
+        const char *name = jstr(v, "name", "");
+        if (!name[0]) continue;
+        memset(&list[count], 0, sizeof list[count]);
+        snprintf(list[count].name, sizeof list[count].name, "%s", name);
+        list[count].is_dir = jbool(v, "dir", false);
+        count++;
+    }
+    if (count == 0) {
+        free(list);
+        return 0;
+    }
+    *out_entries = list;
+    return count;
+}
+
+yyjson_mut_val *mcode_remote_json_git_branch(yyjson_mut_doc *doc, const mcode_git_branch *b) {
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    if (!o || !b) return o;
+    yyjson_mut_obj_add_strcpy(doc, o, "name", b->name);
+    yyjson_mut_obj_add_bool(doc, o, "is_current", b->is_current);
+    yyjson_mut_obj_add_bool(doc, o, "is_remote", b->is_remote);
+    yyjson_mut_obj_add_strcpy(doc, o, "upstream", b->upstream);
+    return o;
+}
+
+bool mcode_remote_parse_git_branch(yyjson_val *obj, mcode_git_branch *out) {
+    if (!yyjson_is_obj(obj) || !out) return false;
+    const char *n = jstr(obj, "name", "");
+    if (!n[0]) return false;
+    memset(out, 0, sizeof *out);
+    snprintf(out->name, sizeof out->name, "%s", n);
+    out->is_current = jbool(obj, "is_current", false);
+    out->is_remote = jbool(obj, "is_remote", false);
+    snprintf(out->upstream, sizeof out->upstream, "%s", jstr(obj, "upstream", ""));
+    return true;
+}
+
+yyjson_mut_val *mcode_remote_json_git_stash(yyjson_mut_doc *doc, const mcode_git_stash_entry *s) {
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    if (!o || !s) return o;
+    yyjson_mut_obj_add_strcpy(doc, o, "ref", s->ref);
+    yyjson_mut_obj_add_strcpy(doc, o, "message", s->message);
+    yyjson_mut_obj_add_strcpy(doc, o, "date", s->date);
+    return o;
+}
+
+bool mcode_remote_parse_git_stash(yyjson_val *obj, mcode_git_stash_entry *out) {
+    if (!yyjson_is_obj(obj) || !out) return false;
+    const char *r = jstr(obj, "ref", "");
+    if (!r[0]) return false;
+    memset(out, 0, sizeof *out);
+    snprintf(out->ref, sizeof out->ref, "%s", r);
+    snprintf(out->message, sizeof out->message, "%s", jstr(obj, "message", ""));
+    snprintf(out->date, sizeof out->date, "%s", jstr(obj, "date", ""));
+    return true;
+}
+
+yyjson_mut_val *mcode_remote_json_git_commit(yyjson_mut_doc *doc, const mcode_git_commit *c) {
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    if (!o || !c) return o;
+    yyjson_mut_obj_add_strcpy(doc, o, "hash", c->hash);
+    yyjson_mut_obj_add_strcpy(doc, o, "short_hash", c->short_hash);
+    yyjson_mut_obj_add_strcpy(doc, o, "subject", c->subject);
+    yyjson_mut_obj_add_strcpy(doc, o, "author", c->author);
+    yyjson_mut_obj_add_strcpy(doc, o, "date", c->date);
+    return o;
+}
+
+bool mcode_remote_parse_git_commit(yyjson_val *obj, mcode_git_commit *out) {
+    if (!yyjson_is_obj(obj) || !out) return false;
+    const char *h = jstr(obj, "hash", "");
+    if (!h[0]) return false;
+    memset(out, 0, sizeof *out);
+    snprintf(out->hash, sizeof out->hash, "%s", h);
+    snprintf(out->short_hash, sizeof out->short_hash, "%s", jstr(obj, "short_hash", ""));
+    snprintf(out->subject, sizeof out->subject, "%s", jstr(obj, "subject", ""));
+    snprintf(out->author, sizeof out->author, "%s", jstr(obj, "author", ""));
+    snprintf(out->date, sizeof out->date, "%s", jstr(obj, "date", ""));
+    return true;
+}
+
+yyjson_mut_val *mcode_remote_json_git_worktree(yyjson_mut_doc *doc, const mcode_git_worktree *w) {
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    if (!o || !w) return o;
+    yyjson_mut_obj_add_strcpy(doc, o, "path", w->path);
+    yyjson_mut_obj_add_strcpy(doc, o, "branch", w->branch);
+    yyjson_mut_obj_add_strcpy(doc, o, "head", w->head);
+    yyjson_mut_obj_add_bool(doc, o, "is_main", w->is_main);
+    yyjson_mut_obj_add_bool(doc, o, "is_bare", w->is_bare);
+    return o;
+}
+
+bool mcode_remote_parse_git_worktree(yyjson_val *obj, mcode_git_worktree *out) {
+    if (!yyjson_is_obj(obj) || !out) return false;
+    const char *p = jstr(obj, "path", "");
+    if (!p[0]) return false;
+    memset(out, 0, sizeof *out);
+    snprintf(out->path, sizeof out->path, "%s", p);
+    snprintf(out->branch, sizeof out->branch, "%s", jstr(obj, "branch", ""));
+    snprintf(out->head, sizeof out->head, "%s", jstr(obj, "head", ""));
+    out->is_main = jbool(obj, "is_main", false);
+    out->is_bare = jbool(obj, "is_bare", false);
+    return true;
+}
+
+yyjson_mut_val *mcode_remote_json_search_hit(yyjson_mut_doc *doc, const mcode_search_hit *h) {
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    if (!o || !h) return o;
+    yyjson_mut_obj_add_strcpy(doc, o, "rel_path", h->rel_path);
+    yyjson_mut_obj_add_int(doc, o, "line", h->line);
+    yyjson_mut_obj_add_int(doc, o, "col", h->col);
+    yyjson_mut_obj_add_strcpy(doc, o, "snippet", h->snippet);
+    return o;
+}
+
+bool mcode_remote_parse_search_hit(yyjson_val *obj, mcode_search_hit *out) {
+    if (!yyjson_is_obj(obj) || !out) return false;
+    const char *p = jstr(obj, "rel_path", "");
+    if (!p[0]) return false;
+    memset(out, 0, sizeof *out);
+    snprintf(out->rel_path, sizeof out->rel_path, "%s", p);
+    out->line = (int)ji64(obj, "line", 1);
+    out->col = (int)ji64(obj, "col", 1);
+    snprintf(out->snippet, sizeof out->snippet, "%s", jstr(obj, "snippet", ""));
+    return true;
+}
+
+const char *mcode_remote_git_op_name(mcode_git_op_kind kind) {
+    switch (kind) {
+    case MCODE_GIT_OP_SYNC:    return "sync";
+    case MCODE_GIT_OP_PUBLISH: return "publish";
+    case MCODE_GIT_OP_PUSH:    return "push";
+    case MCODE_GIT_OP_PULL:    return "pull";
+    case MCODE_GIT_OP_FETCH:   return "fetch";
+    default:                   return "";
+    }
+}
+
+mcode_git_op_kind mcode_remote_git_op_from_name(const char *name) {
+    if (!name || !name[0]) return MCODE_GIT_OP_NONE;
+    if (strcmp(name, "sync") == 0)    return MCODE_GIT_OP_SYNC;
+    if (strcmp(name, "publish") == 0) return MCODE_GIT_OP_PUBLISH;
+    if (strcmp(name, "push") == 0)    return MCODE_GIT_OP_PUSH;
+    if (strcmp(name, "pull") == 0)    return MCODE_GIT_OP_PULL;
+    if (strcmp(name, "fetch") == 0)   return MCODE_GIT_OP_FETCH;
+    return MCODE_GIT_OP_NONE;
 }
 
 /* =========================================================================

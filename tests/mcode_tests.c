@@ -4567,8 +4567,10 @@ static void test_remote_relay_serve_and_client(void) {
     mcode_store_init(&cl_store);
 
     /* Wait up to 4s for worker + client to connect and sync */
-    for (int i = 0; i < 160 && mcode_remote_worker_count(rc) == 0; ++i) {
+    for (int i = 0; i < 160; ++i) {
         (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "win-pc");
+        if (ww && ww->online && ww->state_synced) break;
         remote_test_sleep_ms(25);
     }
     CHECK(mcode_serve_is_connected(srv));
@@ -5162,9 +5164,407 @@ static void test_remote_relay_serve_and_client(void) {
     mcode_relay_stop(relay);
 }
 
+static bool wait_ws_event(mcode_remote_client *rc, mcode_store *store,
+                          mcode_remote_ws_event_kind kind, const char *req_id,
+                          mcode_remote_ws_event *out) {
+    memset(out, 0, sizeof *out);
+    for (int i = 0; i < 200; ++i) {
+        (void)mcode_remote_poll(rc, store, NULL, 0, NULL, 0);
+        mcode_remote_ws_event ev;
+        while (mcode_remote_take_ws_event(rc, &ev)) {
+            bool match = (ev.kind == kind) &&
+                         (!req_id || !req_id[0] || !ev.req_id[0] ||
+                          strcmp(ev.req_id, req_id) == 0);
+            if (match) {
+                *out = ev;
+                return true;
+            }
+            mcode_remote_ws_event_free(&ev);
+        }
+        remote_test_sleep_ms(20);
+    }
+    return false;
+}
+
+static void test_remote_workspace_git_and_files(void) {
+    char key[80];
+    CHECK(mcode_relay_gen_key(key, sizeof key));
+
+    int relay_port = 0;
+    char err[256] = "";
+    mcode_relay *relay = mcode_relay_start("127.0.0.1", 0, key, false, &relay_port, err, sizeof err);
+    CHECK(relay != NULL && relay_port > 0);
+    if (!relay) return;
+
+    char tmp[MCODE_PATH_MAX];
+    make_temp_dir(tmp, sizeof tmp, "remote_ws");
+
+    char wk_home[MCODE_PATH_MAX], wk_db[MCODE_PATH_MAX], wk_cfg[MCODE_PATH_MAX];
+    char bare_dir[MCODE_PATH_MAX], repo_dir[MCODE_PATH_MAX], outside_dir[MCODE_PATH_MAX];
+    snprintf(wk_home, sizeof wk_home, "%s/wk_home", tmp);
+    snprintf(wk_db, sizeof wk_db, "%s/worker.db", tmp);
+    snprintf(wk_cfg, sizeof wk_cfg, "%s/worker-settings.json", tmp);
+    snprintf(bare_dir, sizeof bare_dir, "%s/origin.git", tmp);
+    snprintf(repo_dir, sizeof repo_dir, "%s/repo", tmp);
+    snprintf(outside_dir, sizeof outside_dir, "%s/outside", tmp);
+    CHECK(mcode_mkdir_p(wk_home));
+    CHECK(mcode_mkdir_p(bare_dir));
+    CHECK(mcode_mkdir_p(repo_dir));
+    CHECK(mcode_mkdir_p(outside_dir));
+
+    /* Set up a real local bare origin + git repo with tracked, modified, untracked, and ignored files */
+    const char *init_bare[] = { "git", "init", "--bare", NULL };
+    CHECK(run_git_cmd(bare_dir, init_bare));
+    CHECK(mcode_git_init_repo(repo_dir, err, sizeof err));
+    const char *set_main[] = { "git", "checkout", "-B", "main", NULL };
+    const char *cfg_name[] = { "git", "config", "user.name", "Remote Test", NULL };
+    const char *cfg_mail[] = { "git", "config", "user.email", "remote@mcode.local", NULL };
+    const char *cfg_rebase[] = { "git", "config", "pull.rebase", "false", NULL };
+    const char *add_origin[] = { "git", "remote", "add", "origin", bare_dir, NULL };
+    CHECK(run_git_cmd(repo_dir, set_main));
+    CHECK(run_git_cmd(repo_dir, cfg_name));
+    CHECK(run_git_cmd(repo_dir, cfg_mail));
+    CHECK(run_git_cmd(repo_dir, cfg_rebase));
+    CHECK(run_git_cmd(repo_dir, add_origin));
+
+    CHECK(mcode_file_write(repo_dir, ".gitignore", "ignored.log\n", 12, err, sizeof err));
+    CHECK(mcode_file_write(repo_dir, "README.md", "# Remote Repo\nhello line\n", 25, err, sizeof err));
+    CHECK(mcode_dir_create(repo_dir, "src", err, sizeof err));
+    CHECK(mcode_file_write(repo_dir, "src/app.c", "int hello(void) { return 1; }\n", 30, err, sizeof err));
+    CHECK(mcode_git_commit_all(repo_dir, "initial commit", err, sizeof err));
+    const char *push_init[] = { "git", "push", "-u", "origin", "main", NULL };
+    CHECK(run_git_cmd(repo_dir, push_init));
+
+    /* Working-tree edits + untracked + ignored + outside secret for boundary tests */
+    CHECK(mcode_file_write(repo_dir, "src/app.c", "int hello(void) { return 42; }\n", 31, err, sizeof err));
+    CHECK(mcode_file_write(repo_dir, "notes.txt", "todo: remote\n", 13, err, sizeof err));
+    CHECK(mcode_file_write(repo_dir, "ignored.log", "noise\n", 6, err, sizeof err));
+    CHECK(mcode_file_write(outside_dir, "secret.txt", "TOP-SECRET\n", 11, err, sizeof err));
+#ifndef _WIN32
+    char link_path[MCODE_PATH_MAX];
+    snprintf(link_path, sizeof link_path, "%s/escape_link", repo_dir);
+    CHECK(symlink(outside_dir, link_path) == 0);
+#endif
+
+    mcode_serve_opts sopts;
+    memset(&sopts, 0, sizeof sopts);
+    snprintf(sopts.relay_addr, sizeof sopts.relay_addr, "127.0.0.1:%d", relay_port);
+    snprintf(sopts.auth_key, sizeof sopts.auth_key, "%s", key);
+    snprintf(sopts.worker_name, sizeof sopts.worker_name, "ws-pc");
+    snprintf(sopts.worker_id, sizeof sopts.worker_id, "ws-pc");
+    snprintf(sopts.settings_path, sizeof sopts.settings_path, "%s", wk_cfg);
+    snprintf(sopts.db_path, sizeof sopts.db_path, "%s", wk_db);
+    snprintf(sopts.home_override, sizeof sopts.home_override, "%s", wk_home);
+    sopts.skip_update_check = true;
+
+    mcode_serve *srv = mcode_serve_start(&sopts, err, sizeof err);
+    CHECK(srv != NULL);
+    mcode_remote_client *rc = mcode_remote_create();
+    CHECK(rc != NULL);
+    mcode_remote_configure(rc, true, sopts.relay_addr, key);
+
+    mcode_store cl_store;
+    mcode_store_init(&cl_store);
+
+    for (int i = 0; i < 160; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "ws-pc");
+        if (ww && ww->online && ww->state_synced) break;
+        remote_test_sleep_ms(25);
+    }
+    CHECK(mcode_remote_worker_count(rc) == 1);
+    const mcode_remote_worker *w = mcode_remote_find_worker(rc, "ws-pc");
+    CHECK(w != NULL && w->online && w->state_synced && w->supports_workspace_rpc);
+
+    CHECK(mcode_remote_add_project(rc, "ws-pc", repo_dir, "RemoteGitRepo"));
+    for (int i = 0; i < 120 && cl_store.project_count == 0; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        remote_test_sleep_ms(25);
+    }
+    CHECK(cl_store.project_count == 1);
+    if (cl_store.project_count == 1) {
+        mcode_remote_ws_ref ws;
+        memset(&ws, 0, sizeof ws);
+        snprintf(ws.worker_id, sizeof ws.worker_id, "ws-pc");
+        snprintf(ws.project_id, sizeof ws.project_id, "%s", cl_store.projects[0].remote_project_id);
+
+        /* 1. ws.status + remote file tree hydration */
+        char req[64] = "";
+        mcode_remote_ws_event ev;
+        CHECK(mcode_remote_ws_status(rc, &ws, NULL, 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_STATUS, req, &ev));
+        CHECK(ev.ok && ev.is_git_repo && ev.sync.valid);
+        CHECK_STR(ev.sync.branch, "main");
+        CHECK(ev.file_count >= 2);
+        CHECK(ev.ignored_count >= 1);
+        CHECK(ev.dir_count >= 1);
+
+        mcode_file_tree tree;
+        mcode_file_tree_init(&tree);
+        mcode_file_tree_refresh_remote(&tree, repo_dir, "ws-pc", ev.is_git_repo,
+                                       ev.files, ev.file_count,
+                                       ev.ignored_paths, ev.ignored_count,
+                                       ev.dirs, ev.dir_count);
+        CHECK(tree.is_remote);
+        CHECK(mcode_file_tree_find_node(&tree, "README.md") >= 0);
+        CHECK(mcode_file_tree_find_node(&tree, "notes.txt") >= 0);
+        int src_idx = mcode_file_tree_find_node(&tree, "src");
+        CHECK(src_idx >= 0 && tree.nodes[src_idx].is_dir && !tree.nodes[src_idx].children_loaded);
+        int ign_idx = mcode_file_tree_find_node(&tree, "ignored.log");
+        CHECK(ign_idx >= 0 && tree.nodes[ign_idx].git_ignored);
+        mcode_remote_ws_event_free(&ev);
+
+        /* 2. Lazy fs.list_dir for src/ */
+        CHECK(mcode_remote_fs_list_dir(rc, &ws, "src", req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_LIST_DIR, req, &ev));
+        CHECK(ev.ok && ev.entry_count == 1);
+        CHECK(mcode_file_tree_apply_dir(&tree, "src", ev.entries, ev.entry_count));
+        CHECK(mcode_file_tree_find_node(&tree, "src/app.c") >= 0);
+        mcode_remote_ws_event_free(&ev);
+        mcode_file_tree_free(&tree);
+
+        /* 3. fs.read + fs.write + optimistic conflict check + force overwrite */
+        CHECK(mcode_remote_fs_read(rc, &ws, "src/app.c", 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FILE_READ, req, &ev));
+        CHECK(ev.ok && !ev.is_binary && !ev.truncated && ev.text != NULL);
+        CHECK(strstr(ev.text, "return 42;") != NULL);
+        int64_t sz0 = ev.file_size, ms0 = ev.mtime_sec, mns0 = ev.mtime_nsec;
+        mcode_remote_ws_event_free(&ev);
+
+        const char *v2 = "int hello(void) { return 99; }\n";
+        CHECK(mcode_remote_fs_write(rc, &ws, "src/app.c", v2, strlen(v2), false, true,
+                                    sz0, ms0, mns0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FILE_WRITE, req, &ev));
+        CHECK(ev.ok && !ev.conflict);
+        int64_t sz1 = ev.file_size, ms1 = ev.mtime_sec, mns1 = ev.mtime_nsec;
+        mcode_remote_ws_event_free(&ev);
+
+        /* External modification on worker -> stale save must report conflict */
+        const char *ext_v = "int hello(void) { return 12345; }\n";
+        CHECK(mcode_file_write(repo_dir, "src/app.c", ext_v, strlen(ext_v), err, sizeof err));
+        const char *v3 = "int hello(void) { return 777; }\n";
+        CHECK(mcode_remote_fs_write(rc, &ws, "src/app.c", v3, strlen(v3), false, true,
+                                    sz1, ms1, mns1, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FILE_WRITE, req, &ev));
+        CHECK(!ev.ok && ev.conflict && !ev.deleted);
+        mcode_remote_ws_event_free(&ev);
+
+        /* Force overwrite succeeds */
+        CHECK(mcode_remote_fs_write(rc, &ws, "src/app.c", v3, strlen(v3), true, false,
+                                    0, 0, 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FILE_WRITE, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        /* 4. fs.mkdir, fs.create, fs.rename, fs.delete */
+        CHECK(mcode_remote_fs_create(rc, &ws, "docs", true, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FS_OP, req, &ev));
+        CHECK(ev.ok && strcmp(ev.op, "mkdir") == 0);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_fs_create(rc, &ws, "docs/guide.md", false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FS_OP, req, &ev));
+        CHECK(ev.ok && strcmp(ev.op, "create") == 0);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_fs_rename(rc, &ws, "docs/guide.md", "docs/manual.md", req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FS_OP, req, &ev));
+        CHECK(ev.ok && strcmp(ev.op, "rename") == 0);
+        mcode_remote_ws_event_free(&ev);
+
+        char del_paths[1][512];
+        snprintf(del_paths[0], sizeof del_paths[0], "docs");
+        CHECK(mcode_remote_fs_delete(rc, &ws, (const char (*)[512])del_paths, 1, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FS_OP, req, &ev));
+        CHECK(ev.ok && ev.deleted_count == 1 && ev.failed_count == 0);
+        mcode_remote_ws_event_free(&ev);
+
+        /* 5. fs.list_files, fs.search, fs.replace */
+        CHECK(mcode_remote_fs_list_files(rc, &ws, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_LIST_FILES, req, &ev));
+        CHECK(ev.ok && ev.path_count >= 3);
+        bool saw_app_c = false;
+        for (int i = 0; i < ev.path_count; ++i) {
+            if (strcmp(ev.paths[i], "src/app.c") == 0) saw_app_c = true;
+        }
+        CHECK(saw_app_c);
+        mcode_remote_ws_event_free(&ev);
+
+        mcode_search_opts sopts_s;
+        memset(&sopts_s, 0, sizeof sopts_s);
+        CHECK(mcode_remote_fs_search(rc, &ws, "hello", &sopts_s, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_SEARCH, req, &ev));
+        CHECK(ev.ok && ev.hit_count >= 2);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_fs_replace(rc, &ws, "777", "888", &sopts_s, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_REPLACE, req, &ev));
+        CHECK(ev.ok && ev.replace_res.files_changed == 1 && ev.replace_res.replacements == 1);
+        mcode_remote_ws_event_free(&ev);
+
+        /* 6. git.diff, git.commit_ctx, stage/unstage/stage_all/commit + async git.op(PUSH) */
+        mcode_diff_file df;
+        memset(&df, 0, sizeof df);
+        snprintf(df.path, sizeof df.path, "src/app.c");
+        snprintf(df.status, sizeof df.status, "M");
+        CHECK(mcode_remote_git_diff(rc, &ws, &df, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_DIFF, req, &ev));
+        CHECK(ev.ok && ev.old_text && ev.new_text);
+        CHECK(strstr(ev.old_text, "return 1;") != NULL);
+        CHECK(strstr(ev.new_text, "return 888;") != NULL);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_commit_ctx(rc, &ws, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_COMMIT_CTX, req, &ev));
+        CHECK(ev.ok && ev.context && strstr(ev.context, "src/app.c") != NULL);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_action(rc, &ws, "stage", "src/app.c", NULL, NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_action(rc, &ws, "unstage", "src/app.c", NULL, NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_action(rc, &ws, "stage", "src/app.c", NULL, NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_action(rc, &ws, "commit", NULL, "Remote test commit", "",
+                                      true, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok && !ev.started_op);
+        mcode_remote_ws_event_free(&ev);
+
+        /* Push to bare origin via async git.op */
+        CHECK(mcode_remote_git_op(rc, &ws, MCODE_GIT_OP_PUSH, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_OP_DONE, req, &ev));
+        CHECK(ev.ok && ev.op_kind == MCODE_GIT_OP_PUSH);
+        mcode_remote_ws_event_free(&ev);
+
+        /* 7. git.tools + git.show_commit + branch create/checkout/delete + stash push/pop + discard */
+        CHECK(mcode_remote_git_action(rc, &ws, "branch_create", NULL, "feat-remote", NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_tools(rc, &ws, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_TOOLS, req, &ev));
+        CHECK(ev.ok && ev.branch_count >= 2 && ev.commit_count >= 2);
+        bool on_feat = false;
+        for (int i = 0; i < ev.branch_count; ++i) {
+            if (strcmp(ev.branches[i].name, "feat-remote") == 0 && ev.branches[i].is_current) {
+                on_feat = true;
+            }
+        }
+        CHECK(on_feat);
+        char head_hash[48] = "";
+        if (ev.commit_count > 0) snprintf(head_hash, sizeof head_hash, "%s", ev.commits[0].hash);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(head_hash[0] != '\0');
+        CHECK(mcode_remote_git_show_commit(rc, &ws, head_hash, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_SHOW_COMMIT, req, &ev));
+        CHECK(ev.ok && ev.patch && strstr(ev.patch, "Remote test commit") != NULL);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_action(rc, &ws, "branch_checkout", NULL, "main", NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_action(rc, &ws, "branch_delete", NULL, "feat-remote", NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_file_write(repo_dir, "README.md", "# Stash Me\n", 11, err, sizeof err));
+        CHECK(mcode_remote_git_action(rc, &ws, "stash_push", NULL, "wip remote", NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_action(rc, &ws, "stash_pop", NULL, "stash@{0}", NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_action(rc, &ws, "discard", "README.md", NULL, NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        /* 8. Trust-boundary & path traversal rejections */
+        CHECK(mcode_remote_fs_read(rc, &ws, "../outside/secret.txt", 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FILE_READ, req, &ev));
+        CHECK(!ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_fs_list_dir(rc, &ws, "..", req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_LIST_DIR, req, &ev));
+        CHECK(!ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_fs_write(rc, &ws, "/tmp/mcode-bad.txt", "x", 1, true, false,
+                                    0, 0, 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FILE_WRITE, req, &ev));
+        CHECK(!ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+#ifndef _WIN32
+        CHECK(mcode_remote_fs_read(rc, &ws, "escape_link/secret.txt", 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FILE_READ, req, &ev));
+        CHECK(!ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_fs_list_dir(rc, &ws, "escape_link", req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_LIST_DIR, req, &ev));
+        CHECK(!ev.ok);
+        mcode_remote_ws_event_free(&ev);
+#endif
+
+        CHECK(mcode_remote_git_show_commit(rc, &ws, "--all", req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_SHOW_COMMIT, req, &ev));
+        CHECK(!ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_git_action(rc, &ws, "worktree_remove", NULL, outside_dir, NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(!ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        mcode_remote_ws_ref bad_ws = ws;
+        snprintf(bad_ws.project_id, sizeof bad_ws.project_id, "missing-proj-id");
+        CHECK(mcode_remote_ws_status(rc, &bad_ws, NULL, 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_STATUS, req, &ev));
+        CHECK(!ev.ok);
+        mcode_remote_ws_event_free(&ev);
+    }
+
+    mcode_remote_destroy(rc);
+    mcode_store_free(&cl_store);
+    mcode_serve_stop(srv);
+    mcode_relay_stop(relay);
+}
+
 int main(void) {
     test_remote_crypto_and_net();
     test_remote_relay_serve_and_client();
+    test_remote_workspace_git_and_files();
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
     test_prior_context_after_fork_and_rewind();

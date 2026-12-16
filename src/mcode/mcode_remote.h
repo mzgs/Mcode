@@ -1,6 +1,8 @@
 #ifndef MCODE_REMOTE_H
 #define MCODE_REMOTE_H
 
+#include "mcode_files.h"
+#include "mcode_git.h"
 #include "mcode_store.h"
 #include "mcode_types.h"
 #include <stdbool.h>
@@ -34,9 +36,131 @@ typedef struct {
     char default_project_dir[MCODE_PATH_MAX];
     bool online;
     bool state_synced;
+    bool supports_workspace_rpc;
     bool has_projects_order;
     uint64_t projects_order_hash;
 } mcode_remote_worker;
+
+typedef struct {
+    char worker_id[MCODE_ID_MAX];
+    char project_id[MCODE_ID_MAX]; /* remote project_id on worker */
+    char thread_id[MCODE_ID_MAX];  /* optional remote thread_id on worker */
+} mcode_remote_ws_ref;
+
+static inline bool mcode_remote_ws_is_set(const mcode_remote_ws_ref *ws) {
+    return ws && ws->worker_id[0] != '\0' && ws->project_id[0] != '\0';
+}
+
+static inline bool mcode_remote_ws_eq(const mcode_remote_ws_ref *a, const mcode_remote_ws_ref *b) {
+    if (!a || !b) return false;
+    return strcmp(a->worker_id, b->worker_id) == 0 &&
+           strcmp(a->project_id, b->project_id) == 0 &&
+           strcmp(a->thread_id, b->thread_id) == 0;
+}
+
+typedef enum {
+    MCODE_REM_WS_NONE = 0,
+    MCODE_REM_WS_STATUS,
+    MCODE_REM_WS_LIST_DIR,
+    MCODE_REM_WS_FILE_READ,
+    MCODE_REM_WS_FILE_WRITE,
+    MCODE_REM_WS_FS_OP,
+    MCODE_REM_WS_LIST_FILES,
+    MCODE_REM_WS_SEARCH,
+    MCODE_REM_WS_REPLACE,
+    MCODE_REM_WS_GIT_DIFF,
+    MCODE_REM_WS_GIT_ACTION,
+    MCODE_REM_WS_GIT_OP_DONE,
+    MCODE_REM_WS_GIT_TOOLS,
+    MCODE_REM_WS_GIT_SHOW_COMMIT,
+    MCODE_REM_WS_GIT_COMMIT_CTX,
+    MCODE_REM_WS_GIT_CREATE_PR,
+    MCODE_REM_WS_ERROR,
+    MCODE_REM_WS_TURN_FINISHED,
+} mcode_remote_ws_event_kind;
+
+typedef struct {
+    mcode_remote_ws_event_kind kind;
+    mcode_remote_ws_ref ws;
+    char req_id[32];
+    bool ok;
+    char error[256];
+    char message[256];
+
+    /* WS_STATUS */
+    bool is_git_repo;
+    mcode_diff_file *files;
+    int file_count;
+    int total_added;
+    int total_removed;
+    mcode_git_sync_status sync;
+    char (*ignored_paths)[512];
+    int ignored_count;
+    mcode_dir_listing *dirs;
+    int dir_count;
+
+    /* LIST_DIR / FILE_READ / FILE_WRITE / FS_OP / GIT_DIFF / GIT_ACTION */
+    char rel_path[512];
+    char new_path[512];
+    char op[32];
+    mcode_dir_entry *entries;
+    int entry_count;
+
+    char *text;
+    size_t text_len;
+    bool is_binary;
+    bool truncated;
+    bool conflict;
+    bool deleted;
+    int64_t file_size;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+
+    char (*deleted_paths)[512];
+    int deleted_count;
+    int failed_count;
+
+    /* LIST_FILES */
+    char (*paths)[512];
+    int path_count;
+
+    /* SEARCH / REPLACE */
+    char query[160];
+    mcode_search_hit *hits;
+    int hit_count;
+    mcode_replace_result replace_res;
+
+    /* GIT_DIFF */
+    bool staged;
+    char *old_text;
+    char *new_text;
+
+    /* GIT_ACTION / GIT_OP_DONE */
+    bool started_op;
+    mcode_git_op_kind op_kind;
+
+    /* GIT_TOOLS */
+    mcode_git_branch *branches;
+    int branch_count;
+    mcode_git_stash_entry *stashes;
+    int stash_count;
+    mcode_git_commit *commits;
+    int commit_count;
+    mcode_git_worktree *worktrees;
+    int worktree_count;
+
+    /* GIT_SHOW_COMMIT */
+    char commit_hash[48];
+    char *patch;
+
+    /* GIT_COMMIT_CTX */
+    char *context;
+    bool staged_only;
+
+    /* GIT_CREATE_PR */
+    char url[1024];
+    bool created_via_api;
+} mcode_remote_ws_event;
 
 typedef struct {
     bool active;
@@ -148,5 +272,65 @@ const mcode_remote_auth_prompt *mcode_remote_auth_prompt_get(const mcode_remote_
 void mcode_remote_auth_prompt_clear(mcode_remote_client *rc);
 bool mcode_remote_take_notice(mcode_remote_client *rc, char *msg_out, size_t msg_cap,
                               cui_tone *tone_out);
+
+/* Remote Workspace (Git & File Explorer) RPCs */
+bool mcode_remote_take_ws_event(mcode_remote_client *rc, mcode_remote_ws_event *out);
+void mcode_remote_ws_event_free(mcode_remote_ws_event *ev);
+
+bool mcode_remote_ws_status(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            const char *const *expanded_dirs, int expanded_count,
+                            char *req_id_out, size_t req_id_cap);
+bool mcode_remote_fs_list_dir(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                              const char *rel_path, char *req_id_out, size_t req_id_cap);
+bool mcode_remote_fs_read(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                          const char *rel_path, size_t max_bytes,
+                          char *req_id_out, size_t req_id_cap);
+bool mcode_remote_fs_write(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                           const char *rel_path, const char *text, size_t text_len,
+                           bool force, bool has_expected_stat,
+                           int64_t expected_size, int64_t expected_mtime_sec,
+                           int64_t expected_mtime_nsec,
+                           char *req_id_out, size_t req_id_cap);
+bool mcode_remote_fs_create(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            const char *rel_path, bool is_dir,
+                            char *req_id_out, size_t req_id_cap);
+bool mcode_remote_fs_rename(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            const char *old_path, const char *new_path,
+                            char *req_id_out, size_t req_id_cap);
+bool mcode_remote_fs_delete(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            const char (*paths)[512], int path_count,
+                            char *req_id_out, size_t req_id_cap);
+bool mcode_remote_fs_list_files(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                char *req_id_out, size_t req_id_cap);
+bool mcode_remote_fs_search(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            const char *query, const mcode_search_opts *opts,
+                            char *req_id_out, size_t req_id_cap);
+bool mcode_remote_fs_replace(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                             const char *query, const char *replacement,
+                             const mcode_search_opts *opts,
+                             char *req_id_out, size_t req_id_cap);
+bool mcode_remote_git_diff(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                           const mcode_diff_file *file,
+                           char *req_id_out, size_t req_id_cap);
+bool mcode_remote_git_action(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                             const char *action, const char *rel_path,
+                             const char *arg1, const char *arg2,
+                             bool flag1, bool flag2,
+                             char *req_id_out, size_t req_id_cap);
+bool mcode_remote_git_op(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                         mcode_git_op_kind kind,
+                         char *req_id_out, size_t req_id_cap);
+bool mcode_remote_git_tools(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            char *req_id_out, size_t req_id_cap);
+bool mcode_remote_git_show_commit(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                  const char *hash,
+                                  char *req_id_out, size_t req_id_cap);
+bool mcode_remote_git_commit_ctx(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                 bool staged_only,
+                                 char *req_id_out, size_t req_id_cap);
+bool mcode_remote_git_create_pr(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                const char *title, const char *body,
+                                const char *commit_msg, bool staged_only,
+                                char *req_id_out, size_t req_id_cap);
 
 #endif /* MCODE_REMOTE_H */

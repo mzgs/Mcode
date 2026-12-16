@@ -1,6 +1,8 @@
 #ifndef MCODE_REMOTE_PROTO_H
 #define MCODE_REMOTE_PROTO_H
 
+#include "mcode_files.h"
+#include "mcode_git.h"
 #include "mcode_types.h"
 #include <yyjson.h>
 #include <stdbool.h>
@@ -44,6 +46,35 @@ void mcode_remote_apply_thread_full(mcode_thread *dst, yyjson_val *obj,
 
 /* Apply client-submitted question answers into a worker's `pending_question`. */
 void mcode_remote_apply_question_answers(mcode_pending_question *pq, yyjson_val *answers_arr);
+
+/* Workspace (Git & File Explorer) JSON codecs */
+yyjson_mut_val *mcode_remote_json_diff_file(yyjson_mut_doc *doc, const mcode_diff_file *f);
+bool mcode_remote_parse_diff_file(yyjson_val *obj, mcode_diff_file *out);
+
+yyjson_mut_val *mcode_remote_json_sync_status(yyjson_mut_doc *doc, const mcode_git_sync_status *st);
+void mcode_remote_parse_sync_status(yyjson_val *obj, mcode_git_sync_status *out);
+
+yyjson_mut_val *mcode_remote_json_dir_entries(yyjson_mut_doc *doc,
+                                             const mcode_dir_entry *entries, int count);
+int mcode_remote_parse_dir_entries(yyjson_val *arr, mcode_dir_entry **out_entries);
+
+yyjson_mut_val *mcode_remote_json_git_branch(yyjson_mut_doc *doc, const mcode_git_branch *b);
+bool mcode_remote_parse_git_branch(yyjson_val *obj, mcode_git_branch *out);
+
+yyjson_mut_val *mcode_remote_json_git_stash(yyjson_mut_doc *doc, const mcode_git_stash_entry *s);
+bool mcode_remote_parse_git_stash(yyjson_val *obj, mcode_git_stash_entry *out);
+
+yyjson_mut_val *mcode_remote_json_git_commit(yyjson_mut_doc *doc, const mcode_git_commit *c);
+bool mcode_remote_parse_git_commit(yyjson_val *obj, mcode_git_commit *out);
+
+yyjson_mut_val *mcode_remote_json_git_worktree(yyjson_mut_doc *doc, const mcode_git_worktree *w);
+bool mcode_remote_parse_git_worktree(yyjson_val *obj, mcode_git_worktree *out);
+
+yyjson_mut_val *mcode_remote_json_search_hit(yyjson_mut_doc *doc, const mcode_search_hit *h);
+bool mcode_remote_parse_search_hit(yyjson_val *obj, mcode_search_hit *out);
+
+const char *mcode_remote_git_op_name(mcode_git_op_kind kind);
+mcode_git_op_kind mcode_remote_git_op_from_name(const char *name);
 
 /* Cross-OS Antigravity (go-keyring `gemini`/`antigravity`) credential helpers.
  * Wire format is canonical "go-keyring-base64:<base64>" (or "go-keyring-encoded:<hex>"). */

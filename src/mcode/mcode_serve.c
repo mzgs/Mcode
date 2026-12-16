@@ -95,6 +95,27 @@ struct mcode_serve {
     bool clone_canceled;
     double last_clone_push_mono;
 
+    /* Active async remote Git network op (sync / publish / push / pull / fetch) */
+    mcode_git_op *git_op;
+    char git_op_requester[64];
+    char git_op_project_id[MCODE_ID_MAX];
+    char git_op_thread_id[MCODE_ID_MAX];
+    char git_op_req_id[32];
+
+    /* Active async remote PR creation */
+    mcode_thread_handle pr_thread;
+    bool pr_thread_joinable;
+    bool pr_running;
+    bool pr_done;
+    bool pr_ok;
+    bool pr_created_via_api;
+    char pr_requester[64];
+    char pr_project_id[MCODE_ID_MAX];
+    char pr_thread_id[MCODE_ID_MAX];
+    char pr_req_id[32];
+    char pr_url[1024];
+    char pr_err[256];
+
     mcode_model_catalog models;
     mcode_command_catalog commands;
     mcode_usage_tracker usage;
@@ -348,6 +369,17 @@ static void *auth_check_thread_fn(void *arg) {
             if (mcode_github_api_get_user(a->github_token, NULL, NULL, &u, &status, NULL, 0)) {
                 github_auth = 1;
                 snprintf(github_user, sizeof github_user, "%s", u.login);
+                const char *id_name = u.name[0] ? u.name : u.login;
+                char id_email[192] = "";
+                if (u.email[0]) {
+                    snprintf(id_email, sizeof id_email, "%s", u.email);
+                } else if (u.id > 0 && u.login[0]) {
+                    snprintf(id_email, sizeof id_email, "%lld+%s@users.noreply.github.com",
+                             (long long)u.id, u.login);
+                } else if (u.login[0]) {
+                    snprintf(id_email, sizeof id_email, "%s@users.noreply.github.com", u.login);
+                }
+                mcode_git_set_github_identity(id_name, id_email);
             } else if (status == 401) {
                 github_auth = 0;
             } else {
@@ -580,6 +612,7 @@ static void serve_send_state(mcode_serve *s, const char *to, const char *req_id)
     yyjson_mut_obj_add_strcpy(doc, wk, "default_project_dir", def_dir);
     yyjson_mut_obj_add_int(doc, wk, "github_auth", (int)s->github_auth);
     yyjson_mut_obj_add_strcpy(doc, wk, "github_user", s->github_user);
+    yyjson_mut_obj_add_bool(doc, wk, "workspace_rpc", true);
     yyjson_mut_obj_add_val(doc, root, "worker", wk);
 
     yyjson_mut_val *projs = yyjson_mut_arr(doc);
@@ -673,6 +706,172 @@ static bool serve_start_turn(mcode_serve *s, mcode_thread *t, const char *prompt
 static const char *jstr_or(yyjson_val *o, const char *k, const char *def) {
     yyjson_val *v = yyjson_obj_get(o, k);
     return yyjson_is_str(v) ? yyjson_get_str(v) : def;
+}
+
+static bool jbool_or(yyjson_val *o, const char *k, bool def) {
+    yyjson_val *v = yyjson_obj_get(o, k);
+    return yyjson_is_bool(v) ? yyjson_get_bool(v) : def;
+}
+
+static int64_t ji64_or(yyjson_val *o, const char *k, int64_t def) {
+    yyjson_val *v = yyjson_obj_get(o, k);
+    if (yyjson_is_sint(v)) return yyjson_get_sint(v);
+    if (yyjson_is_uint(v)) return (int64_t)yyjson_get_uint(v);
+    return def;
+}
+
+enum {
+    SERVE_REMOTE_FILE_MAX_BYTES = 1536 * 1024,
+    SERVE_REMOTE_DIFF_SIDE_MAX  = 1024 * 1024,
+    SERVE_REMOTE_WRITE_MAX_BYTES = 2 * 1024 * 1024,
+    SERVE_REMOTE_MAX_EXPANDED_DIRS = 64,
+};
+
+static bool serve_resolve_ws_dir(mcode_serve *s, yyjson_val *root,
+                                 char *out_dir, size_t out_cap,
+                                 bool *out_is_git, mcode_project **out_proj,
+                                 char *out_pid, size_t pid_cap,
+                                 char *out_tid, size_t tid_cap) {
+    if (out_dir && out_cap) out_dir[0] = '\0';
+    if (out_is_git) *out_is_git = false;
+    if (out_proj) *out_proj = NULL;
+    if (out_pid && pid_cap) out_pid[0] = '\0';
+    if (out_tid && tid_cap) out_tid[0] = '\0';
+    if (!s || !root) return false;
+
+    const char *pid = jstr_or(root, "project_id", "");
+    const char *tid = jstr_or(root, "thread_id", "");
+    if (!pid[0]) return false;
+
+    mcode_project *p = mcode_store_find_project(&s->store, pid);
+    if (!p || !p->path[0]) return false;
+
+    const char *wd = p->path;
+    bool is_git = p->is_git_repo;
+    if (tid[0]) {
+        mcode_thread *t = mcode_store_find_or_load_thread(&s->store, tid);
+        if (t && strcmp(t->project_id, p->id) == 0 && t->workdir[0]) {
+            wd = t->workdir;
+            if (t->is_worktree) is_git = true;
+            if (out_tid && tid_cap) snprintf(out_tid, tid_cap, "%s", t->id);
+        }
+    }
+    if (out_dir && out_cap) mcode_normalize_path(out_dir, out_cap, wd);
+    if (out_is_git) *out_is_git = is_git;
+    if (out_proj) *out_proj = p;
+    if (out_pid && pid_cap) snprintf(out_pid, pid_cap, "%s", p->id);
+    return out_dir ? (out_dir[0] != '\0') : true;
+}
+
+static yyjson_mut_val *serve_ws_doc_begin(yyjson_mut_doc **out_doc, const char *type,
+                                          const char *to, const char *req_id,
+                                          const char *pid, const char *tid) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", type);
+    yyjson_mut_obj_add_strcpy(doc, root, "to", (to && to[0]) ? to : "*");
+    if (req_id && req_id[0]) yyjson_mut_obj_add_strcpy(doc, root, "req_id", req_id);
+    if (pid && pid[0]) yyjson_mut_obj_add_strcpy(doc, root, "project_id", pid);
+    if (tid && tid[0]) yyjson_mut_obj_add_strcpy(doc, root, "thread_id", tid);
+    *out_doc = doc;
+    return root;
+}
+
+static void serve_truncate_utf8_cap(char *s, size_t max_bytes, const char *suffix) {
+    if (!s) return;
+    size_t len = strlen(s);
+    if (len <= max_bytes) return;
+    size_t slen = suffix ? strlen(suffix) : 0;
+    size_t cut = max_bytes > slen ? (max_bytes - slen) : 0;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) --cut;
+    if (suffix && slen > 0) {
+        memcpy(s + cut, suffix, slen);
+        s[cut + slen] = '\0';
+    } else {
+        s[cut] = '\0';
+    }
+}
+
+static bool serve_start_git_op(mcode_serve *s, const char *from, const char *req_id,
+                               const char *pid, const char *tid,
+                               const char *workdir, mcode_git_op_kind kind,
+                               char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!s || !workdir || !workdir[0] || kind == MCODE_GIT_OP_NONE) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid Git operation.");
+        return false;
+    }
+    if (s->git_op) {
+        if (err && err_cap) snprintf(err, err_cap, "A Git operation is already in progress on this machine.");
+        return false;
+    }
+    mcode_git_sync_status st;
+    memset(&st, 0, sizeof st);
+    (void)mcode_git_get_sync_status(workdir, &st);
+    const char *remote = st.remote[0] ? st.remote : "origin";
+    mcode_git_op *op = mcode_git_op_start(kind, workdir, remote, st.has_upstream);
+    if (!op) {
+        if (err && err_cap) snprintf(err, err_cap, "Could not start Git operation.");
+        return false;
+    }
+    s->git_op = op;
+    snprintf(s->git_op_requester, sizeof s->git_op_requester, "%s", from ? from : "");
+    snprintf(s->git_op_project_id, sizeof s->git_op_project_id, "%s", pid ? pid : "");
+    snprintf(s->git_op_thread_id, sizeof s->git_op_thread_id, "%s", tid ? tid : "");
+    snprintf(s->git_op_req_id, sizeof s->git_op_req_id, "%s", req_id ? req_id : "");
+    return true;
+}
+
+typedef struct {
+    mcode_serve *srv;
+    char workdir[MCODE_PATH_MAX];
+    char title[160];
+    char body[2048];
+    char commit_msg[512];
+    bool staged_only;
+} serve_pr_arg;
+
+static void *serve_pr_thread_fn(void *arg) {
+    serve_pr_arg *a = (serve_pr_arg *)arg;
+    mcode_serve *s = a->srv;
+    char err[256] = "";
+    char url[1024] = "";
+    bool created_via_api = false;
+    bool ok = true;
+
+    if (a->commit_msg[0]) {
+        ok = a->staged_only
+            ? mcode_git_commit_staged(a->workdir, a->commit_msg, err, sizeof err)
+            : mcode_git_commit_all(a->workdir, a->commit_msg, err, sizeof err);
+    }
+    if (ok) {
+        ok = mcode_git_create_pr(a->workdir, a->title, a->body,
+                                 url, sizeof url, &created_via_api, err, sizeof err);
+    }
+
+    mcode_mutex_lock(&s->mu);
+    s->pr_ok = ok;
+    s->pr_created_via_api = created_via_api;
+    snprintf(s->pr_url, sizeof s->pr_url, "%s", url);
+    snprintf(s->pr_err, sizeof s->pr_err, "%s", err);
+    s->pr_done = true;
+    mcode_mutex_unlock(&s->mu);
+    free(a);
+    return NULL;
+}
+
+static bool serve_commit_hash_safe(const char *h) {
+    if (!h || !h[0] || h[0] == '-') return false;
+    size_t len = strlen(h);
+    if (len > 48) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)h[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
@@ -909,6 +1108,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             if (!app_settings_save(&s->settings, spath)) {
                 serve_send_error(s, from, req_id, "Failed to save GitHub token on remote host.");
             } else {
+                mcode_git_set_github_token(s->settings.mcode.github_token);
                 s->github_auth = 1;
                 if (s->opts.home_override[0]) {
                     snprintf(s->github_user, sizeof s->github_user, "remote-github-user");
@@ -1380,6 +1580,800 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             serve_send_thread_snapshot(s, t, "*", req_id);
             serve_send_state(s, "*", NULL);
         }
+    } else if (strcmp(type, "ws.status") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool is_git = false;
+        mcode_project *proj = NULL;
+        if (!serve_resolve_ws_dir(s, root, wd, sizeof wd, &is_git, &proj,
+                                  pid, sizeof pid, tid, sizeof tid)) {
+            yyjson_mut_doc *rdoc = NULL;
+            yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "ws.status_result", from, req_id, pid, tid);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+            (void)serve_send_doc(s, rdoc);
+            yyjson_mut_doc_free(rdoc);
+        } else {
+            bool repo_now = false;
+            char br[MCODE_BRANCH_MAX] = "", rem[512] = "";
+            (void)mcode_git_inspect_repo(wd, &repo_now, br, sizeof br, rem, sizeof rem);
+            if (proj && strcmp(wd, proj->path) == 0) {
+                bool meta_changed = (proj->is_git_repo != repo_now) ||
+                                    (br[0] && strcmp(proj->default_branch, br) != 0) ||
+                                    (rem[0] && strcmp(proj->remote_url, rem) != 0);
+                if (meta_changed) {
+                    proj->is_git_repo = repo_now;
+                    if (br[0]) snprintf(proj->default_branch, sizeof proj->default_branch, "%s", br);
+                    if (rem[0]) snprintf(proj->remote_url, sizeof proj->remote_url, "%s", rem);
+                    s->store_dirty = true;
+                    serve_send_state(s, "*", NULL);
+                }
+            }
+            is_git = repo_now;
+
+            mcode_diff_file *files = NULL;
+            int file_count = 0, total_add = 0, total_rem = 0;
+            if (is_git && !mcode_git_list_changes(wd, &files, &file_count, &total_add, &total_rem)) {
+                free(files);
+                files = NULL;
+                file_count = total_add = total_rem = 0;
+            }
+            mcode_git_sync_status sync;
+            memset(&sync, 0, sizeof sync);
+            if (is_git && !mcode_git_get_sync_status(wd, &sync)) {
+                memset(&sync, 0, sizeof sync);
+            }
+            char (*ignored)[512] = NULL;
+            int ignored_count = mcode_fs_list_ignored(wd, is_git, &ignored);
+
+            yyjson_mut_doc *rdoc = NULL;
+            yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "ws.status_result", from, req_id, pid, tid);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "is_git_repo", is_git);
+            yyjson_mut_obj_add_int(rdoc, rroot, "total_added", total_add);
+            yyjson_mut_obj_add_int(rdoc, rroot, "total_removed", total_rem);
+            yyjson_mut_obj_add_val(rdoc, rroot, "sync", mcode_remote_json_sync_status(rdoc, &sync));
+
+            yyjson_mut_val *farr = yyjson_mut_arr(rdoc);
+            for (int i = 0; i < file_count; ++i) {
+                yyjson_mut_arr_append(farr, mcode_remote_json_diff_file(rdoc, &files[i]));
+            }
+            yyjson_mut_obj_add_val(rdoc, rroot, "files", farr);
+
+            yyjson_mut_val *igarr = yyjson_mut_arr(rdoc);
+            int ig_cap = ignored_count > 2048 ? 2048 : ignored_count;
+            for (int i = 0; i < ig_cap; ++i) {
+                yyjson_mut_arr_add_strcpy(rdoc, igarr, ignored[i]);
+            }
+            yyjson_mut_obj_add_val(rdoc, rroot, "ignored", igarr);
+
+            yyjson_mut_val *darr = yyjson_mut_arr(rdoc);
+            {
+                mcode_dir_entry *root_ents = NULL;
+                int root_cnt = mcode_fs_list_dir(wd, "", &root_ents);
+                if (root_cnt < 0) root_cnt = 0;
+                yyjson_mut_val *do0 = yyjson_mut_obj(rdoc);
+                yyjson_mut_obj_add_str(rdoc, do0, "path", "");
+                yyjson_mut_obj_add_val(rdoc, do0, "entries",
+                                       mcode_remote_json_dir_entries(rdoc, root_ents, root_cnt));
+                yyjson_mut_arr_append(darr, do0);
+                free(root_ents);
+            }
+            yyjson_val *exp_arr = yyjson_obj_get(root, "expanded_dirs");
+            if (yyjson_is_arr(exp_arr)) {
+                size_t ei = 0, emax = 0;
+                yyjson_val *ev = NULL;
+                int added = 0;
+                yyjson_arr_foreach(exp_arr, ei, emax, ev) {
+                    if (added >= SERVE_REMOTE_MAX_EXPANDED_DIRS) break;
+                    if (!yyjson_is_str(ev)) continue;
+                    const char *ep = yyjson_get_str(ev);
+                    if (!ep || !ep[0] || !mcode_rel_path_is_safe(ep)) continue;
+                    mcode_dir_entry *ents = NULL;
+                    int ecnt = mcode_fs_list_dir(wd, ep, &ents);
+                    if (ecnt < 0) {
+                        free(ents);
+                        continue;
+                    }
+                    yyjson_mut_val *do_i = yyjson_mut_obj(rdoc);
+                    yyjson_mut_obj_add_strcpy(rdoc, do_i, "path", ep);
+                    yyjson_mut_obj_add_val(rdoc, do_i, "entries",
+                                           mcode_remote_json_dir_entries(rdoc, ents, ecnt));
+                    yyjson_mut_arr_append(darr, do_i);
+                    free(ents);
+                    ++added;
+                }
+            }
+            yyjson_mut_obj_add_val(rdoc, rroot, "dirs", darr);
+
+            (void)serve_send_doc(s, rdoc);
+            yyjson_mut_doc_free(rdoc);
+            free(files);
+            free(ignored);
+        }
+    } else if (strcmp(type, "fs.list_dir") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        const char *rel = jstr_or(root, "rel_path", "");
+        yyjson_mut_doc *rdoc = NULL;
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "fs.list_dir_result", from, req_id, pid, tid);
+        yyjson_mut_obj_add_strcpy(rdoc, rroot, "rel_path", rel);
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else if (rel[0] && !mcode_rel_path_is_safe(rel)) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Invalid relative path.");
+        } else {
+            mcode_dir_entry *ents = NULL;
+            int cnt = mcode_fs_list_dir(wd, rel, &ents);
+            if (cnt < 0) {
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+                yyjson_mut_obj_add_str(rdoc, rroot, "error", "Directory is invalid or cannot be read.");
+            } else {
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+                yyjson_mut_obj_add_val(rdoc, rroot, "entries",
+                                       mcode_remote_json_dir_entries(rdoc, ents, cnt));
+            }
+            free(ents);
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "fs.read") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        const char *rel = jstr_or(root, "rel_path", "");
+        int64_t req_max = ji64_or(root, "max_bytes", SERVE_REMOTE_FILE_MAX_BYTES);
+        if (req_max <= 0 || req_max > SERVE_REMOTE_FILE_MAX_BYTES) {
+            req_max = SERVE_REMOTE_FILE_MAX_BYTES;
+        }
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "fs.read_result", from, req_id, pid, tid);
+        yyjson_mut_obj_add_strcpy(rdoc, rroot, "rel_path", rel);
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else if (!mcode_rel_path_is_safe(rel)) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Invalid file path.");
+        } else {
+            char *buf = NULL;
+            size_t cap = 0;
+            bool is_bin = false, trunc = false;
+            int64_t fsz = 0;
+            if (!mcode_file_read_preview_ex(wd, rel, (size_t)req_max,
+                                            &buf, &cap, &is_bin, &trunc, &fsz)) {
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+                yyjson_mut_obj_add_str(rdoc, rroot, "error", "Could not read file on remote host.");
+            } else {
+                int64_t ssz = fsz, msec = 0, mnsec = 0;
+                (void)mcode_file_stat(wd, rel, &ssz, &msec, &mnsec);
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+                yyjson_mut_obj_add_bool(rdoc, rroot, "is_binary", is_bin);
+                yyjson_mut_obj_add_bool(rdoc, rroot, "truncated", trunc);
+                yyjson_mut_obj_add_sint(rdoc, rroot, "file_size", fsz);
+                yyjson_mut_obj_add_sint(rdoc, rroot, "mtime_sec", msec);
+                yyjson_mut_obj_add_sint(rdoc, rroot, "mtime_nsec", mnsec);
+                if (!is_bin && buf) {
+                    yyjson_mut_obj_add_strcpy(rdoc, rroot, "text", buf);
+                } else {
+                    yyjson_mut_obj_add_str(rdoc, rroot, "text", "");
+                }
+                free(buf);
+            }
+        }
+        if (!serve_send_doc(s, rdoc)) {
+            /* Fallback if heavy JSON escaping exceeded 4 MiB frame cap: retry truncated at 512 KB. */
+            yyjson_mut_doc_free(rdoc);
+            rdoc = NULL;
+            if (ok_ws && mcode_rel_path_is_safe(rel)) {
+                char *buf = NULL;
+                size_t cap = 0;
+                bool is_bin = false, trunc = false;
+                int64_t fsz = 0, ssz = 0, msec = 0, mnsec = 0;
+                if (mcode_file_read_preview_ex(wd, rel, 512 * 1024,
+                                               &buf, &cap, &is_bin, &trunc, &fsz)) {
+                    (void)mcode_file_stat(wd, rel, &ssz, &msec, &mnsec);
+                    rroot = serve_ws_doc_begin(&rdoc, "fs.read_result", from, req_id, pid, tid);
+                    yyjson_mut_obj_add_strcpy(rdoc, rroot, "rel_path", rel);
+                    yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+                    yyjson_mut_obj_add_bool(rdoc, rroot, "is_binary", is_bin);
+                    yyjson_mut_obj_add_bool(rdoc, rroot, "truncated", true);
+                    yyjson_mut_obj_add_sint(rdoc, rroot, "file_size", fsz);
+                    yyjson_mut_obj_add_sint(rdoc, rroot, "mtime_sec", msec);
+                    yyjson_mut_obj_add_sint(rdoc, rroot, "mtime_nsec", mnsec);
+                    yyjson_mut_obj_add_strcpy(rdoc, rroot, "text", (!is_bin && buf) ? buf : "");
+                    (void)serve_send_doc(s, rdoc);
+                    free(buf);
+                }
+            }
+        }
+        if (rdoc) yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "fs.write") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        const char *rel = jstr_or(root, "rel_path", "");
+        yyjson_val *tv = yyjson_obj_get(root, "text");
+        const char *text = yyjson_is_str(tv) ? yyjson_get_str(tv) : NULL;
+        size_t tlen = yyjson_is_str(tv) ? yyjson_get_len(tv) : 0;
+        bool force = jbool_or(root, "force", false);
+        bool has_stat = jbool_or(root, "has_expected_stat", false);
+        int64_t exp_sz = ji64_or(root, "expected_size", 0);
+        int64_t exp_sec = ji64_or(root, "expected_mtime_sec", 0);
+        int64_t exp_nsec = ji64_or(root, "expected_mtime_nsec", 0);
+
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "fs.write_result", from, req_id, pid, tid);
+        yyjson_mut_obj_add_strcpy(rdoc, rroot, "rel_path", rel);
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else if (!mcode_rel_path_is_safe(rel) || !text) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Invalid file write request.");
+        } else if (tlen > SERVE_REMOTE_WRITE_MAX_BYTES) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "File exceeds remote save limit (2 MB).");
+        } else {
+            bool conflict = false, deleted = false;
+            if (!force && has_stat) {
+                int64_t csz = 0, csec = 0, cnsec = 0;
+                if (!mcode_file_stat(wd, rel, &csz, &csec, &cnsec)) {
+                    conflict = true;
+                    deleted = true;
+                } else if (csz != exp_sz || csec != exp_sec || cnsec != exp_nsec) {
+                    conflict = true;
+                }
+            }
+            if (conflict) {
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+                yyjson_mut_obj_add_bool(rdoc, rroot, "conflict", true);
+                yyjson_mut_obj_add_bool(rdoc, rroot, "deleted", deleted);
+                yyjson_mut_obj_add_str(rdoc, rroot, "error",
+                                       deleted ? "File was deleted on remote host."
+                                               : "File changed on remote host.");
+            } else {
+                char err[256] = "";
+                if (!mcode_file_write(wd, rel, text, tlen, err, sizeof err)) {
+                    yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+                    yyjson_mut_obj_add_strcpy(rdoc, rroot, "error",
+                                              err[0] ? err : "Could not save file on remote host.");
+                } else {
+                    int64_t nsz = (int64_t)tlen, nsec = 0, nnsec = 0;
+                    (void)mcode_file_stat(wd, rel, &nsz, &nsec, &nnsec);
+                    yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+                    yyjson_mut_obj_add_sint(rdoc, rroot, "file_size", nsz);
+                    yyjson_mut_obj_add_sint(rdoc, rroot, "mtime_sec", nsec);
+                    yyjson_mut_obj_add_sint(rdoc, rroot, "mtime_nsec", nnsec);
+                }
+            }
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "fs.create") == 0 || strcmp(type, "fs.mkdir") == 0 ||
+               strcmp(type, "fs.rename") == 0 || strcmp(type, "fs.delete") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        const char *op = (strcmp(type, "fs.create") == 0) ? "create"
+                       : (strcmp(type, "fs.mkdir") == 0)  ? "mkdir"
+                       : (strcmp(type, "fs.rename") == 0) ? "rename" : "delete";
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "fs.op_result", from, req_id, pid, tid);
+        yyjson_mut_obj_add_str(rdoc, rroot, "op", op);
+
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else if (strcmp(op, "create") == 0 || strcmp(op, "mkdir") == 0) {
+            const char *rel = jstr_or(root, "rel_path", "");
+            char err[256] = "";
+            bool ok = (strcmp(op, "create") == 0)
+                ? mcode_file_create(wd, rel, err, sizeof err)
+                : mcode_dir_create(wd, rel, err, sizeof err);
+            yyjson_mut_obj_add_strcpy(rdoc, rroot, "rel_path", rel);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", ok);
+            if (!ok) yyjson_mut_obj_add_strcpy(rdoc, rroot, "error", err[0] ? err : "Operation failed.");
+        } else if (strcmp(op, "rename") == 0) {
+            const char *old_rel = jstr_or(root, "old_path", "");
+            const char *new_rel = jstr_or(root, "new_path", "");
+            char err[256] = "";
+            bool ok = mcode_file_rename(wd, old_rel, new_rel, err, sizeof err);
+            yyjson_mut_obj_add_strcpy(rdoc, rroot, "rel_path", old_rel);
+            yyjson_mut_obj_add_strcpy(rdoc, rroot, "new_path", new_rel);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", ok);
+            if (!ok) yyjson_mut_obj_add_strcpy(rdoc, rroot, "error", err[0] ? err : "Rename failed.");
+        } else {
+            yyjson_val *parr = yyjson_obj_get(root, "paths");
+            int n = yyjson_is_arr(parr) ? (int)yyjson_arr_size(parr) : 0;
+            if (n > 256) n = 256;
+            char (*paths)[512] = (n > 0) ? calloc((size_t)n, sizeof *paths) : NULL;
+            int pcnt = 0;
+            if (paths) {
+                size_t i = 0, max = 0;
+                yyjson_val *pv = NULL;
+                yyjson_arr_foreach(parr, i, max, pv) {
+                    if (pcnt >= n) break;
+                    if (!yyjson_is_str(pv)) continue;
+                    const char *ps = yyjson_get_str(pv);
+                    if (ps && ps[0]) {
+                        snprintf(paths[pcnt], sizeof paths[pcnt], "%s", ps);
+                        pcnt++;
+                    }
+                }
+            }
+            yyjson_mut_val *del_arr = yyjson_mut_arr(rdoc);
+            int deleted = 0, failed = 0;
+            char first_err[256] = "";
+            for (int i = 0; i < pcnt; ++i) {
+                bool covered = false;
+                for (int j = 0; j < pcnt; ++j) {
+                    if (i == j) continue;
+                    size_t alen = strlen(paths[j]);
+                    while (alen > 0 && paths[j][alen - 1] == '/') --alen;
+                    if (alen > 0 && strncmp(paths[i], paths[j], alen) == 0 && paths[i][alen] == '/') {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (covered) continue;
+                char err[256] = "";
+                if (mcode_file_delete(wd, paths[i], err, sizeof err)) {
+                    yyjson_mut_arr_add_strcpy(rdoc, del_arr, paths[i]);
+                    deleted++;
+                } else {
+                    if (!first_err[0]) {
+                        snprintf(first_err, sizeof first_err, "%s", err[0] ? err : "Delete failed.");
+                    }
+                    failed++;
+                }
+            }
+            free(paths);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", failed == 0 && deleted > 0);
+            yyjson_mut_obj_add_int(rdoc, rroot, "deleted_count", deleted);
+            yyjson_mut_obj_add_int(rdoc, rroot, "failed_count", failed);
+            yyjson_mut_obj_add_val(rdoc, rroot, "deleted_paths", del_arr);
+            if (first_err[0]) yyjson_mut_obj_add_strcpy(rdoc, rroot, "error", first_err);
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "fs.list_files") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool is_git = false;
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, &is_git, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "fs.list_files_result", from, req_id, pid, tid);
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else {
+            char (*paths)[512] = NULL;
+            int cnt = mcode_project_list_files(wd, is_git, &paths, 4096);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+            yyjson_mut_val *arr = yyjson_mut_arr(rdoc);
+            for (int i = 0; i < cnt; ++i) {
+                yyjson_mut_arr_add_strcpy(rdoc, arr, paths[i]);
+            }
+            yyjson_mut_obj_add_val(rdoc, rroot, "files", arr);
+            free(paths);
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "fs.search") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool is_git = false;
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, &is_git, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        const char *query = jstr_or(root, "query", "");
+        mcode_search_opts sopts = {
+            .case_sensitive = jbool_or(root, "case_sensitive", false),
+            .use_regex = jbool_or(root, "use_regex", false),
+            .include_glob = jstr_or(root, "include_glob", ""),
+            .exclude_glob = jstr_or(root, "exclude_glob", ""),
+        };
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "fs.search_result", from, req_id, pid, tid);
+        yyjson_mut_obj_add_strcpy(rdoc, rroot, "query", query);
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else {
+            mcode_search_hit *hits = calloc(200, sizeof *hits);
+            char err[192] = "";
+            int n = hits ? mcode_project_search_text_ex(wd, is_git, query, &sopts,
+                                                        hits, 200, err, sizeof err) : -1;
+            if (n < 0) {
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+                yyjson_mut_obj_add_strcpy(rdoc, rroot, "error", err[0] ? err : "Search failed.");
+            } else {
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+                yyjson_mut_val *arr = yyjson_mut_arr(rdoc);
+                for (int i = 0; i < n; ++i) {
+                    yyjson_mut_arr_append(arr, mcode_remote_json_search_hit(rdoc, &hits[i]));
+                }
+                yyjson_mut_obj_add_val(rdoc, rroot, "hits", arr);
+            }
+            free(hits);
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "fs.replace") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool is_git = false;
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, &is_git, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        const char *query = jstr_or(root, "query", "");
+        const char *replacement = jstr_or(root, "replacement", "");
+        mcode_search_opts sopts = {
+            .case_sensitive = jbool_or(root, "case_sensitive", false),
+            .use_regex = jbool_or(root, "use_regex", false),
+            .include_glob = jstr_or(root, "include_glob", ""),
+            .exclude_glob = jstr_or(root, "exclude_glob", ""),
+        };
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "fs.replace_result", from, req_id, pid, tid);
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else {
+            mcode_replace_result rres;
+            memset(&rres, 0, sizeof rres);
+            char err[192] = "";
+            bool ok = mcode_project_replace_text(wd, is_git, query, replacement, &sopts,
+                                                 &rres, err, sizeof err);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", ok);
+            yyjson_mut_obj_add_int(rdoc, rroot, "files_changed", rres.files_changed);
+            yyjson_mut_obj_add_int(rdoc, rroot, "replacements", rres.replacements);
+            yyjson_mut_obj_add_int(rdoc, rroot, "files_skipped", rres.files_skipped);
+            if (!ok) yyjson_mut_obj_add_strcpy(rdoc, rroot, "error", err[0] ? err : "Replace failed.");
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "git.diff") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        const char *rel = jstr_or(root, "rel_path", "");
+        bool staged = jbool_or(root, "staged", false);
+        bool untracked = jbool_or(root, "untracked", false);
+        const char *status = jstr_or(root, "status", "M");
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "git.diff_result", from, req_id, pid, tid);
+        yyjson_mut_obj_add_strcpy(rdoc, rroot, "rel_path", rel);
+        yyjson_mut_obj_add_bool(rdoc, rroot, "staged", staged);
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else if (!mcode_rel_path_is_safe(rel)) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Invalid relative path.");
+        } else {
+            mcode_diff_file df;
+            memset(&df, 0, sizeof df);
+            snprintf(df.path, sizeof df.path, "%s", rel);
+            snprintf(df.status, sizeof df.status, "%s", status);
+            df.staged = staged;
+            df.unstaged = !staged;
+            df.untracked = untracked;
+            char *old_t = NULL, *new_t = NULL;
+            if (!mcode_git_load_file_diff(wd, &df, &old_t, &new_t)) {
+                free(old_t);
+                free(new_t);
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+                yyjson_mut_obj_add_str(rdoc, rroot, "error", "Could not load file diff on remote host.");
+            } else {
+                serve_truncate_utf8_cap(old_t, SERVE_REMOTE_DIFF_SIDE_MAX,
+                                        "\n... [truncated for remote diff] ...\n");
+                serve_truncate_utf8_cap(new_t, SERVE_REMOTE_DIFF_SIDE_MAX,
+                                        "\n... [truncated for remote diff] ...\n");
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+                yyjson_mut_obj_add_strcpy(rdoc, rroot, "old_text", old_t ? old_t : "");
+                yyjson_mut_obj_add_strcpy(rdoc, rroot, "new_text", new_t ? new_t : "");
+                free(old_t);
+                free(new_t);
+            }
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "git.action") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        mcode_project *proj = NULL;
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, &proj,
+                                          pid, sizeof pid, tid, sizeof tid);
+        const char *action = jstr_or(root, "action", "");
+        const char *rel = jstr_or(root, "rel_path", "");
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "git.action_result", from, req_id, pid, tid);
+        yyjson_mut_obj_add_strcpy(rdoc, rroot, "action", action);
+        if (rel[0]) yyjson_mut_obj_add_strcpy(rdoc, rroot, "rel_path", rel);
+
+        char err[256] = "";
+        char ok_msg[192] = "";
+        bool ok = false;
+        bool started_op = false;
+        mcode_git_op_kind op_kind = MCODE_GIT_OP_NONE;
+
+        if (!ok_ws) {
+            snprintf(err, sizeof err, "Project not found on remote host.");
+        } else if (strcmp(action, "init") == 0) {
+            ok = mcode_git_init_repo(wd, err, sizeof err);
+            if (ok && proj) {
+                (void)mcode_git_inspect_repo(proj->path, &proj->is_git_repo,
+                                             proj->default_branch, sizeof proj->default_branch,
+                                             proj->remote_url, sizeof proj->remote_url);
+                s->store_dirty = true;
+                serve_save_store(s, true);
+                serve_send_state(s, "*", NULL);
+                snprintf(ok_msg, sizeof ok_msg, "Initialized Git repository.");
+            }
+        } else if (strcmp(action, "stage") == 0) {
+            ok = mcode_rel_path_is_safe(rel) && mcode_git_stage_file(wd, rel, err, sizeof err);
+        } else if (strcmp(action, "unstage") == 0) {
+            ok = mcode_rel_path_is_safe(rel) && mcode_git_unstage_file(wd, rel, err, sizeof err);
+        } else if (strcmp(action, "stage_all") == 0) {
+            ok = mcode_git_stage_all(wd, err, sizeof err);
+        } else if (strcmp(action, "unstage_all") == 0) {
+            ok = mcode_git_unstage_all(wd, err, sizeof err);
+        } else if (strcmp(action, "discard") == 0) {
+            bool untracked = jbool_or(root, "untracked", false);
+            ok = mcode_rel_path_is_safe(rel) && mcode_git_discard_file(wd, rel, untracked, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "%s",
+                             untracked ? "Deleted untracked file." : "Discarded file changes.");
+        } else if (strcmp(action, "discard_all") == 0) {
+            ok = mcode_git_discard_all(wd, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "Discarded all unstaged changes.");
+        } else if (strcmp(action, "resolve_conflict") == 0) {
+            bool use_ours = jbool_or(root, "use_ours", true);
+            ok = mcode_rel_path_is_safe(rel) && mcode_git_resolve_conflict(wd, rel, use_ours, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "%s",
+                             use_ours ? "Resolved conflict using ours." : "Resolved conflict using theirs.");
+        } else if (strcmp(action, "commit") == 0) {
+            const char *msg = jstr_or(root, "message", "");
+            bool staged_only = jbool_or(root, "staged_only", false);
+            const char *followup = jstr_or(root, "followup", "");
+            ok = staged_only ? mcode_git_commit_staged(wd, msg, err, sizeof err)
+                             : mcode_git_commit_all(wd, msg, err, sizeof err);
+            if (ok) {
+                snprintf(ok_msg, sizeof ok_msg, "Changes committed.");
+                if (strcmp(followup, "push") == 0 || strcmp(followup, "sync") == 0) {
+                    mcode_git_sync_status st;
+                    memset(&st, 0, sizeof st);
+                    (void)mcode_git_get_sync_status(wd, &st);
+                    bool need_pub = (st.valid && !st.has_upstream && !st.is_unborn &&
+                                     !st.is_detached && st.has_remote);
+                    op_kind = need_pub ? MCODE_GIT_OP_PUBLISH
+                            : (strcmp(followup, "sync") == 0 ? MCODE_GIT_OP_SYNC : MCODE_GIT_OP_PUSH);
+                    char op_err[192] = "";
+                    started_op = serve_start_git_op(s, from, req_id, pid, tid, wd, op_kind,
+                                                    op_err, sizeof op_err);
+                }
+            }
+        } else if (strcmp(action, "branch_create") == 0) {
+            const char *br = jstr_or(root, "branch", "");
+            ok = mcode_git_create_branch(wd, br, NULL, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "Created and switched branch.");
+        } else if (strcmp(action, "branch_checkout") == 0) {
+            const char *br = jstr_or(root, "branch", "");
+            ok = mcode_git_checkout_branch(wd, br, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "Switched branch.");
+        } else if (strcmp(action, "branch_delete") == 0) {
+            const char *br = jstr_or(root, "branch", "");
+            bool force = jbool_or(root, "force", false);
+            ok = mcode_git_delete_branch(wd, br, force, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "Branch deleted.");
+        } else if (strcmp(action, "stash_push") == 0) {
+            const char *msg = jstr_or(root, "message", "");
+            bool incl = jbool_or(root, "include_untracked", true);
+            ok = mcode_git_stash_push(wd, msg, incl, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "Saved changes to stash.");
+        } else if (strcmp(action, "stash_pop") == 0) {
+            const char *ref = jstr_or(root, "ref", "");
+            ok = mcode_git_stash_pop(wd, ref, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "Popped stash.");
+        } else if (strcmp(action, "stash_apply") == 0) {
+            const char *ref = jstr_or(root, "ref", "");
+            ok = mcode_git_stash_apply(wd, ref, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "Applied stash.");
+        } else if (strcmp(action, "stash_drop") == 0) {
+            const char *ref = jstr_or(root, "ref", "");
+            ok = mcode_git_stash_drop(wd, ref, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "Dropped stash.");
+        } else if (strcmp(action, "worktree_remove") == 0) {
+            const char *wt_path = jstr_or(root, "wt_path", "");
+            bool force = jbool_or(root, "force", false);
+            /* Trust boundary: only remove a non-main worktree actually listed for this repo. */
+            mcode_git_worktree wts[32];
+            int wcnt = mcode_git_list_worktrees(wd, wts, 32);
+            const char *matched_wt = NULL;
+            for (int i = 0; i < wcnt; ++i) {
+                if (!wts[i].is_main && strcmp(wts[i].path, wt_path) == 0) {
+                    matched_wt = wts[i].path;
+                    break;
+                }
+            }
+            if (!matched_wt) {
+                snprintf(err, sizeof err, "Worktree not found in this repository.");
+            } else {
+                ok = mcode_git_worktree_remove(wd, matched_wt, force, err, sizeof err);
+                if (ok) snprintf(ok_msg, sizeof ok_msg, "Worktree removed.");
+            }
+        } else {
+            snprintf(err, sizeof err, "Unknown Git action.");
+        }
+
+        yyjson_mut_obj_add_bool(rdoc, rroot, "ok", ok);
+        if (ok_msg[0]) yyjson_mut_obj_add_strcpy(rdoc, rroot, "message", ok_msg);
+        if (!ok) yyjson_mut_obj_add_strcpy(rdoc, rroot, "error", err[0] ? err : "Git action failed.");
+        if (started_op) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "started_op", true);
+            yyjson_mut_obj_add_str(rdoc, rroot, "op", mcode_remote_git_op_name(op_kind));
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "git.op") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        const char *op_name = jstr_or(root, "op", "");
+        mcode_git_op_kind kind = mcode_remote_git_op_from_name(op_name);
+        char err[256] = "";
+        if (!ok_ws || !serve_start_git_op(s, from, req_id, pid, tid, wd, kind, err, sizeof err)) {
+            yyjson_mut_doc *rdoc = NULL;
+            yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "git.op_done", from, req_id, pid, tid);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_strcpy(rdoc, rroot, "op", op_name);
+            yyjson_mut_obj_add_strcpy(rdoc, rroot, "error",
+                                      !ok_ws ? "Project not found on remote host."
+                                             : (err[0] ? err : "Could not start Git operation."));
+            (void)serve_send_doc(s, rdoc);
+            yyjson_mut_doc_free(rdoc);
+        }
+    } else if (strcmp(type, "git.tools") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "git.tools_result", from, req_id, pid, tid);
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else {
+            mcode_git_branch branches[64];
+            mcode_git_stash_entry stashes[32];
+            mcode_git_commit commits[40];
+            mcode_git_worktree wts[32];
+            int bc = mcode_git_list_branches(wd, branches, 64);
+            int sc = mcode_git_stash_list(wd, stashes, 32);
+            int cc = mcode_git_log(wd, 40, commits);
+            int wc = mcode_git_list_worktrees(wd, wts, 32);
+
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+            yyjson_mut_val *barr = yyjson_mut_arr(rdoc);
+            for (int i = 0; i < bc; ++i) yyjson_mut_arr_append(barr, mcode_remote_json_git_branch(rdoc, &branches[i]));
+            yyjson_mut_obj_add_val(rdoc, rroot, "branches", barr);
+
+            yyjson_mut_val *sarr = yyjson_mut_arr(rdoc);
+            for (int i = 0; i < sc; ++i) yyjson_mut_arr_append(sarr, mcode_remote_json_git_stash(rdoc, &stashes[i]));
+            yyjson_mut_obj_add_val(rdoc, rroot, "stashes", sarr);
+
+            yyjson_mut_val *carr = yyjson_mut_arr(rdoc);
+            for (int i = 0; i < cc; ++i) yyjson_mut_arr_append(carr, mcode_remote_json_git_commit(rdoc, &commits[i]));
+            yyjson_mut_obj_add_val(rdoc, rroot, "commits", carr);
+
+            yyjson_mut_val *warr = yyjson_mut_arr(rdoc);
+            for (int i = 0; i < wc; ++i) yyjson_mut_arr_append(warr, mcode_remote_json_git_worktree(rdoc, &wts[i]));
+            yyjson_mut_obj_add_val(rdoc, rroot, "worktrees", warr);
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "git.show_commit") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        const char *hash = jstr_or(root, "hash", "");
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "git.show_commit_result", from, req_id, pid, tid);
+        yyjson_mut_obj_add_strcpy(rdoc, rroot, "hash", hash);
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else if (!serve_commit_hash_safe(hash)) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Invalid commit hash.");
+        } else {
+            char *patch = NULL;
+            if (!mcode_git_show_commit(wd, hash, 512 * 1024, &patch) || !patch) {
+                free(patch);
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+                yyjson_mut_obj_add_str(rdoc, rroot, "error", "Could not load commit diff.");
+            } else {
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+                yyjson_mut_obj_add_strcpy(rdoc, rroot, "patch", patch);
+                free(patch);
+            }
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "git.commit_ctx") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        bool staged_only = jbool_or(root, "staged_only", false);
+        yyjson_mut_doc *rdoc = NULL;
+        yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "git.commit_ctx_result", from, req_id, pid, tid);
+        yyjson_mut_obj_add_bool(rdoc, rroot, "staged_only", staged_only);
+        if (!ok_ws) {
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+        } else {
+            char *ctx = NULL;
+            if (!mcode_git_collect_commit_context(wd, staged_only, 8192, &ctx) || !ctx) {
+                free(ctx);
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+                yyjson_mut_obj_add_str(rdoc, rroot, "error",
+                                       staged_only ? "No staged changes to summarize."
+                                                   : "No changes to summarize.");
+            } else {
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+                yyjson_mut_obj_add_strcpy(rdoc, rroot, "context", ctx);
+                free(ctx);
+            }
+        }
+        (void)serve_send_doc(s, rdoc);
+        yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "git.create_pr") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        mcode_mutex_lock(&s->mu);
+        bool busy = s->pr_running;
+        mcode_mutex_unlock(&s->mu);
+        if (!ok_ws || busy) {
+            yyjson_mut_doc *rdoc = NULL;
+            yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "git.create_pr_result", from, req_id, pid, tid);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error",
+                                   !ok_ws ? "Project not found on remote host."
+                                          : "A Pull Request operation is already running on this machine.");
+            (void)serve_send_doc(s, rdoc);
+            yyjson_mut_doc_free(rdoc);
+        } else {
+            if (s->pr_thread_joinable) {
+                mcode_thread_join(s->pr_thread);
+                s->pr_thread_joinable = false;
+            }
+            serve_pr_arg *pa = calloc(1, sizeof *pa);
+            if (!pa) {
+                serve_send_error(s, from, req_id, "Out of memory.");
+            } else {
+                pa->srv = s;
+                snprintf(pa->workdir, sizeof pa->workdir, "%s", wd);
+                snprintf(pa->title, sizeof pa->title, "%s", jstr_or(root, "title", ""));
+                snprintf(pa->body, sizeof pa->body, "%s", jstr_or(root, "body", ""));
+                snprintf(pa->commit_msg, sizeof pa->commit_msg, "%s", jstr_or(root, "commit_msg", ""));
+                pa->staged_only = jbool_or(root, "staged_only", false);
+                mcode_mutex_lock(&s->mu);
+                s->pr_running = true;
+                s->pr_done = false;
+                snprintf(s->pr_requester, sizeof s->pr_requester, "%s", from);
+                snprintf(s->pr_project_id, sizeof s->pr_project_id, "%s", pid);
+                snprintf(s->pr_thread_id, sizeof s->pr_thread_id, "%s", tid);
+                snprintf(s->pr_req_id, sizeof s->pr_req_id, "%s", req_id);
+                mcode_mutex_unlock(&s->mu);
+                if (mcode_thread_create(&s->pr_thread, serve_pr_thread_fn, pa)) {
+                    s->pr_thread_joinable = true;
+                } else {
+                    mcode_mutex_lock(&s->mu);
+                    s->pr_running = false;
+                    mcode_mutex_unlock(&s->mu);
+                    free(pa);
+                    serve_send_error(s, from, req_id, "Could not start PR creation.");
+                }
+            }
+        }
     }
 
     yyjson_doc_free(doc);
@@ -1747,10 +2741,75 @@ static void *serve_work_thread_fn(void *arg) {
             }
         }
 
+        if (s->git_op) {
+            bool op_ok = false;
+            char op_msg[256] = "";
+            if (mcode_git_op_poll(s->git_op, &op_ok, op_msg, sizeof op_msg)) {
+                mcode_git_op_kind opk = mcode_git_op_kind_of(s->git_op);
+                mcode_git_op_destroy(s->git_op);
+                s->git_op = NULL;
+                yyjson_mut_doc *odoc = NULL;
+                yyjson_mut_val *oroot = serve_ws_doc_begin(
+                    &odoc, "git.op_done", s->git_op_requester, s->git_op_req_id,
+                    s->git_op_project_id, s->git_op_thread_id);
+                yyjson_mut_obj_add_bool(odoc, oroot, "ok", op_ok);
+                yyjson_mut_obj_add_str(odoc, oroot, "op", mcode_remote_git_op_name(opk));
+                if (op_ok) {
+                    yyjson_mut_obj_add_strcpy(odoc, oroot, "message",
+                                              op_msg[0] ? op_msg : "Git operation completed.");
+                } else {
+                    yyjson_mut_obj_add_strcpy(odoc, oroot, "error",
+                                              op_msg[0] ? op_msg : "Git operation failed.");
+                }
+                (void)serve_send_doc(s, odoc);
+                yyjson_mut_doc_free(odoc);
+            }
+        }
+
+        {
+            bool pr_ready = false, pr_ok = false, pr_via_api = false;
+            char pr_to[64] = "", pr_pid[MCODE_ID_MAX] = "", pr_tid[MCODE_ID_MAX] = "";
+            char pr_rid[32] = "", pr_url[1024] = "", pr_err[256] = "";
+            mcode_mutex_lock(&s->mu);
+            if (s->pr_done) {
+                pr_ready = true;
+                pr_ok = s->pr_ok;
+                pr_via_api = s->pr_created_via_api;
+                snprintf(pr_to, sizeof pr_to, "%s", s->pr_requester);
+                snprintf(pr_pid, sizeof pr_pid, "%s", s->pr_project_id);
+                snprintf(pr_tid, sizeof pr_tid, "%s", s->pr_thread_id);
+                snprintf(pr_rid, sizeof pr_rid, "%s", s->pr_req_id);
+                snprintf(pr_url, sizeof pr_url, "%s", s->pr_url);
+                snprintf(pr_err, sizeof pr_err, "%s", s->pr_err);
+                s->pr_done = false;
+                s->pr_running = false;
+            }
+            mcode_mutex_unlock(&s->mu);
+            if (pr_ready) {
+                yyjson_mut_doc *pdoc = NULL;
+                yyjson_mut_val *proot = serve_ws_doc_begin(
+                    &pdoc, "git.create_pr_result", pr_to, pr_rid, pr_pid, pr_tid);
+                yyjson_mut_obj_add_bool(pdoc, proot, "ok", pr_ok);
+                yyjson_mut_obj_add_bool(pdoc, proot, "created_via_api", pr_via_api);
+                if (pr_url[0]) yyjson_mut_obj_add_strcpy(pdoc, proot, "url", pr_url);
+                if (!pr_ok) {
+                    yyjson_mut_obj_add_strcpy(pdoc, proot, "error",
+                                              pr_err[0] ? pr_err : "Could not create PR.");
+                }
+                (void)serve_send_doc(s, pdoc);
+                yyjson_mut_doc_free(pdoc);
+            }
+        }
+
         serve_save_store(s, false);
         serve_sleep_ms(25);
     }
 
+    if (s->git_op) {
+        mcode_git_op_stop(s->git_op);
+        mcode_git_op_destroy_timeout(s->git_op, 1000);
+        s->git_op = NULL;
+    }
     serve_stop_clone_proc(s);
     serve_stop_login_proc(s);
     mcode_cli_updates_begin_shutdown(&s->cli_updates);
@@ -1921,6 +2980,9 @@ mcode_serve *mcode_serve_start(const mcode_serve_opts *opts, char *err, size_t e
     for (int i = 0; i < APP_AGENT_COUNT; ++i) s->cli_auth[i] = -1;
     s->cli_auth[APP_AGENT_CODEX] = probe_codex_auth(s);
     s->github_auth = s->settings.mcode.github_token[0] ? 1 : 0;
+    if (s->settings.mcode.github_token[0]) {
+        mcode_git_set_github_token(s->settings.mcode.github_token);
+    }
     mcode_str_init(&s->login_buf);
     mcode_model_catalog_init(&s->models);
     mcode_command_catalog_init(&s->commands);
@@ -1979,6 +3041,10 @@ void mcode_serve_stop(mcode_serve *s) {
     if (s->auth_check_thread_joinable) {
         mcode_thread_join(s->auth_check_thread);
         s->auth_check_thread_joinable = false;
+    }
+    if (s->pr_thread_joinable) {
+        mcode_thread_join(s->pr_thread);
+        s->pr_thread_joinable = false;
     }
 
     serve_msg *m = inbox_pop_all(s);

@@ -33,6 +33,11 @@ typedef struct rem_msg {
     struct rem_msg *next;
 } rem_msg;
 
+typedef struct rem_ws_node {
+    mcode_remote_ws_event ev;
+    struct rem_ws_node *next;
+} rem_ws_node;
+
 struct mcode_remote_client {
     mcode_mutex mu;
     bool enabled;
@@ -66,7 +71,55 @@ struct mcode_remote_client {
     bool has_notice;
     char notice_msg[256];
     cui_tone notice_tone;
+    rem_ws_node *ws_head;
+    rem_ws_node *ws_tail;
 };
+
+static void ws_event_push(mcode_remote_client *rc, const mcode_remote_ws_event *ev) {
+    if (!rc || !ev) return;
+    rem_ws_node *n = calloc(1, sizeof *n);
+    if (!n) return;
+    n->ev = *ev;
+    if (rc->ws_tail) rc->ws_tail->next = n;
+    else rc->ws_head = n;
+    rc->ws_tail = n;
+}
+
+void mcode_remote_ws_event_free(mcode_remote_ws_event *ev) {
+    if (!ev) return;
+    free(ev->files);
+    free(ev->ignored_paths);
+    if (ev->dirs) {
+        for (int i = 0; i < ev->dir_count; ++i) {
+            free(ev->dirs[i].entries);
+        }
+        free(ev->dirs);
+    }
+    free(ev->entries);
+    free(ev->text);
+    free(ev->deleted_paths);
+    free(ev->paths);
+    free(ev->hits);
+    free(ev->old_text);
+    free(ev->new_text);
+    free(ev->branches);
+    free(ev->stashes);
+    free(ev->commits);
+    free(ev->worktrees);
+    free(ev->patch);
+    free(ev->context);
+    memset(ev, 0, sizeof *ev);
+}
+
+bool mcode_remote_take_ws_event(mcode_remote_client *rc, mcode_remote_ws_event *out) {
+    if (!rc || !out || !rc->ws_head) return false;
+    rem_ws_node *n = rc->ws_head;
+    rc->ws_head = n->next;
+    if (!rc->ws_head) rc->ws_tail = NULL;
+    *out = n->ev;
+    free(n);
+    return true;
+}
 
 static void inbox_push(mcode_remote_client *rc, char *json, size_t len) {
     rem_msg *m = (rem_msg *)malloc(sizeof *m);
@@ -287,6 +340,10 @@ void mcode_remote_destroy(mcode_remote_client *rc) {
         free(m->json);
         free(m);
         m = next;
+    }
+    mcode_remote_ws_event wev;
+    while (mcode_remote_take_ws_event(rc, &wev)) {
+        mcode_remote_ws_event_free(&wev);
     }
     mcode_mutex_destroy(&rc->mu);
     free(rc->pending_prompt);
@@ -638,6 +695,8 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     w->github_auth = yyjson_is_int(gha) ? (int8_t)yyjson_get_int(gha) : -1;
                     snprintf(w->github_user, sizeof w->github_user, "%s",
                              jstr_or(wo, "github_user", ""));
+                    yyjson_val *wrpc = yyjson_obj_get(wo, "workspace_rpc");
+                    w->supports_workspace_rpc = yyjson_is_bool(wrpc) && yyjson_get_bool(wrpc);
                     yyjson_val *clis = yyjson_obj_get(wo, "clis");
                     if (yyjson_is_arr(clis)) {
                         for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
@@ -763,7 +822,28 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             const char *wname = w ? w->name : from;
             yyjson_val *tobj = yyjson_obj_get(root, "thread");
             if (yyjson_is_obj(tobj)) {
+                bool was_running = false;
+                const char *rtid = jstr_or(tobj, "id", "");
+                if (rtid[0]) {
+                    char lid[MCODE_ID_MAX];
+                    mcode_remote_make_local_id(from, rtid, lid, sizeof lid);
+                    mcode_thread *prev = mcode_store_find_thread(store, lid);
+                    if (prev) was_running = prev->remote_running;
+                }
                 mcode_thread *mt = upsert_remote_thread(store, tobj, from, wname, true);
+                if (mt && was_running && !mt->remote_running) {
+                    const mcode_project *mp = mcode_store_find_project(store, mt->project_id);
+                    if (mp && mp->remote_project_id[0]) {
+                        mcode_remote_ws_event tev;
+                        memset(&tev, 0, sizeof tev);
+                        tev.kind = MCODE_REM_WS_TURN_FINISHED;
+                        snprintf(tev.ws.worker_id, sizeof tev.ws.worker_id, "%s", from);
+                        snprintf(tev.ws.project_id, sizeof tev.ws.project_id, "%s", mp->remote_project_id);
+                        snprintf(tev.ws.thread_id, sizeof tev.ws.thread_id, "%s", mt->remote_thread_id);
+                        tev.ok = true;
+                        ws_event_push(rc, &tev);
+                    }
+                }
                 if (mt && req_id[0] && strcmp(req_id, rc->pending_select_req) == 0) {
                     /* Fallback for older workers that ignore `prompt` on `thread.create`. */
                     if (rc->pending_prompt && rc->pending_prompt[0] &&
@@ -856,9 +936,457 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 if (canceled) memset(&rc->clone, 0, sizeof rc->clone);
                 changed = true;
             }
+        } else if (strcmp(type, "ws.status_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_STATUS;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            yyjson_val *igv = yyjson_obj_get(root, "is_git_repo");
+            ev.is_git_repo = yyjson_is_bool(igv) && yyjson_get_bool(igv);
+            yyjson_val *tav = yyjson_obj_get(root, "total_added");
+            yyjson_val *trv = yyjson_obj_get(root, "total_removed");
+            ev.total_added = yyjson_is_int(tav) ? yyjson_get_int(tav) : 0;
+            ev.total_removed = yyjson_is_int(trv) ? yyjson_get_int(trv) : 0;
+            mcode_remote_parse_sync_status(yyjson_obj_get(root, "sync"), &ev.sync);
+
+            yyjson_val *farr = yyjson_obj_get(root, "files");
+            if (yyjson_is_arr(farr) && yyjson_arr_size(farr) > 0) {
+                size_t fn = yyjson_arr_size(farr);
+                if (fn > 8192) fn = 8192;
+                ev.files = calloc(fn, sizeof *ev.files);
+                if (ev.files) {
+                    size_t i = 0, max = 0;
+                    yyjson_val *fv = NULL;
+                    yyjson_arr_foreach(farr, i, max, fv) {
+                        if ((size_t)ev.file_count >= fn) break;
+                        if (mcode_remote_parse_diff_file(fv, &ev.files[ev.file_count])) {
+                            ev.file_count++;
+                        }
+                    }
+                }
+            }
+            yyjson_val *igarr = yyjson_obj_get(root, "ignored");
+            if (yyjson_is_arr(igarr) && yyjson_arr_size(igarr) > 0) {
+                size_t in = yyjson_arr_size(igarr);
+                if (in > 4096) in = 4096;
+                ev.ignored_paths = calloc(in, sizeof *ev.ignored_paths);
+                if (ev.ignored_paths) {
+                    size_t i = 0, max = 0;
+                    yyjson_val *iv = NULL;
+                    yyjson_arr_foreach(igarr, i, max, iv) {
+                        if ((size_t)ev.ignored_count >= in) break;
+                        if (!yyjson_is_str(iv)) continue;
+                        snprintf(ev.ignored_paths[ev.ignored_count],
+                                 sizeof ev.ignored_paths[0], "%s", yyjson_get_str(iv));
+                        ev.ignored_count++;
+                    }
+                }
+            }
+            yyjson_val *darr = yyjson_obj_get(root, "dirs");
+            if (yyjson_is_arr(darr) && yyjson_arr_size(darr) > 0) {
+                size_t dn = yyjson_arr_size(darr);
+                if (dn > 128) dn = 128;
+                ev.dirs = calloc(dn, sizeof *ev.dirs);
+                if (ev.dirs) {
+                    size_t i = 0, max = 0;
+                    yyjson_val *dv = NULL;
+                    yyjson_arr_foreach(darr, i, max, dv) {
+                        if ((size_t)ev.dir_count >= dn) break;
+                        if (!yyjson_is_obj(dv)) continue;
+                        mcode_dir_listing *dl = &ev.dirs[ev.dir_count];
+                        snprintf(dl->rel_path, sizeof dl->rel_path, "%s", jstr_or(dv, "path", ""));
+                        dl->entry_count = mcode_remote_parse_dir_entries(
+                            yyjson_obj_get(dv, "entries"), &dl->entries);
+                        ev.dir_count++;
+                    }
+                }
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "fs.list_dir_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_LIST_DIR;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            snprintf(ev.rel_path, sizeof ev.rel_path, "%s", jstr_or(root, "rel_path", ""));
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            if (ev.ok) {
+                ev.entry_count = mcode_remote_parse_dir_entries(
+                    yyjson_obj_get(root, "entries"), &ev.entries);
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "fs.read_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_FILE_READ;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            snprintf(ev.rel_path, sizeof ev.rel_path, "%s", jstr_or(root, "rel_path", ""));
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            yyjson_val *bv = yyjson_obj_get(root, "is_binary");
+            yyjson_val *trv = yyjson_obj_get(root, "truncated");
+            ev.is_binary = yyjson_is_bool(bv) && yyjson_get_bool(bv);
+            ev.truncated = yyjson_is_bool(trv) && yyjson_get_bool(trv);
+            yyjson_val *szv = yyjson_obj_get(root, "file_size");
+            yyjson_val *msv = yyjson_obj_get(root, "mtime_sec");
+            yyjson_val *mnsv = yyjson_obj_get(root, "mtime_nsec");
+            ev.file_size = yyjson_is_sint(szv) ? yyjson_get_sint(szv) : (yyjson_is_uint(szv) ? (int64_t)yyjson_get_uint(szv) : 0);
+            ev.mtime_sec = yyjson_is_sint(msv) ? yyjson_get_sint(msv) : (yyjson_is_uint(msv) ? (int64_t)yyjson_get_uint(msv) : 0);
+            ev.mtime_nsec = yyjson_is_sint(mnsv) ? yyjson_get_sint(mnsv) : (yyjson_is_uint(mnsv) ? (int64_t)yyjson_get_uint(mnsv) : 0);
+            yyjson_val *tv = yyjson_obj_get(root, "text");
+            if (ev.ok && yyjson_is_str(tv)) {
+                size_t tl = yyjson_get_len(tv);
+                ev.text = malloc(tl + 1);
+                if (ev.text) {
+                    memcpy(ev.text, yyjson_get_str(tv), tl);
+                    ev.text[tl] = '\0';
+                    ev.text_len = tl;
+                }
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "fs.write_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_FILE_WRITE;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            snprintf(ev.rel_path, sizeof ev.rel_path, "%s", jstr_or(root, "rel_path", ""));
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            yyjson_val *cfv = yyjson_obj_get(root, "conflict");
+            yyjson_val *dlv = yyjson_obj_get(root, "deleted");
+            ev.conflict = yyjson_is_bool(cfv) && yyjson_get_bool(cfv);
+            ev.deleted = yyjson_is_bool(dlv) && yyjson_get_bool(dlv);
+            yyjson_val *szv = yyjson_obj_get(root, "file_size");
+            yyjson_val *msv = yyjson_obj_get(root, "mtime_sec");
+            yyjson_val *mnsv = yyjson_obj_get(root, "mtime_nsec");
+            ev.file_size = yyjson_is_sint(szv) ? yyjson_get_sint(szv) : (yyjson_is_uint(szv) ? (int64_t)yyjson_get_uint(szv) : 0);
+            ev.mtime_sec = yyjson_is_sint(msv) ? yyjson_get_sint(msv) : (yyjson_is_uint(msv) ? (int64_t)yyjson_get_uint(msv) : 0);
+            ev.mtime_nsec = yyjson_is_sint(mnsv) ? yyjson_get_sint(mnsv) : (yyjson_is_uint(mnsv) ? (int64_t)yyjson_get_uint(mnsv) : 0);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "fs.op_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_FS_OP;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            snprintf(ev.op, sizeof ev.op, "%s", jstr_or(root, "op", ""));
+            snprintf(ev.rel_path, sizeof ev.rel_path, "%s", jstr_or(root, "rel_path", ""));
+            snprintf(ev.new_path, sizeof ev.new_path, "%s", jstr_or(root, "new_path", ""));
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            yyjson_val *fc = yyjson_obj_get(root, "failed_count");
+            ev.failed_count = yyjson_is_int(fc) ? yyjson_get_int(fc) : 0;
+            yyjson_val *darr = yyjson_obj_get(root, "deleted_paths");
+            if (yyjson_is_arr(darr) && yyjson_arr_size(darr) > 0) {
+                size_t dn = yyjson_arr_size(darr);
+                if (dn > 256) dn = 256;
+                ev.deleted_paths = calloc(dn, sizeof *ev.deleted_paths);
+                if (ev.deleted_paths) {
+                    size_t i = 0, max = 0;
+                    yyjson_val *dv = NULL;
+                    yyjson_arr_foreach(darr, i, max, dv) {
+                        if ((size_t)ev.deleted_count >= dn) break;
+                        if (!yyjson_is_str(dv)) continue;
+                        snprintf(ev.deleted_paths[ev.deleted_count],
+                                 sizeof ev.deleted_paths[0], "%s", yyjson_get_str(dv));
+                        ev.deleted_count++;
+                    }
+                }
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "fs.list_files_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_LIST_FILES;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            yyjson_val *farr = yyjson_obj_get(root, "files");
+            if (ev.ok && yyjson_is_arr(farr) && yyjson_arr_size(farr) > 0) {
+                size_t fn = yyjson_arr_size(farr);
+                if (fn > 4096) fn = 4096;
+                ev.paths = calloc(fn, sizeof *ev.paths);
+                if (ev.paths) {
+                    size_t i = 0, max = 0;
+                    yyjson_val *fv = NULL;
+                    yyjson_arr_foreach(farr, i, max, fv) {
+                        if ((size_t)ev.path_count >= fn) break;
+                        if (!yyjson_is_str(fv)) continue;
+                        snprintf(ev.paths[ev.path_count], sizeof ev.paths[0], "%s", yyjson_get_str(fv));
+                        ev.path_count++;
+                    }
+                }
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "fs.search_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_SEARCH;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            snprintf(ev.query, sizeof ev.query, "%s", jstr_or(root, "query", ""));
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            yyjson_val *harr = yyjson_obj_get(root, "hits");
+            if (ev.ok && yyjson_is_arr(harr) && yyjson_arr_size(harr) > 0) {
+                size_t hn = yyjson_arr_size(harr);
+                if (hn > 200) hn = 200;
+                ev.hits = calloc(hn, sizeof *ev.hits);
+                if (ev.hits) {
+                    size_t i = 0, max = 0;
+                    yyjson_val *hv = NULL;
+                    yyjson_arr_foreach(harr, i, max, hv) {
+                        if ((size_t)ev.hit_count >= hn) break;
+                        if (mcode_remote_parse_search_hit(hv, &ev.hits[ev.hit_count])) {
+                            ev.hit_count++;
+                        }
+                    }
+                }
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "fs.replace_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_REPLACE;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            yyjson_val *fc = yyjson_obj_get(root, "files_changed");
+            yyjson_val *rp = yyjson_obj_get(root, "replacements");
+            yyjson_val *sk = yyjson_obj_get(root, "files_skipped");
+            ev.replace_res.files_changed = yyjson_is_int(fc) ? yyjson_get_int(fc) : 0;
+            ev.replace_res.replacements = yyjson_is_int(rp) ? yyjson_get_int(rp) : 0;
+            ev.replace_res.files_skipped = yyjson_is_int(sk) ? yyjson_get_int(sk) : 0;
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "git.diff_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_GIT_DIFF;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            snprintf(ev.rel_path, sizeof ev.rel_path, "%s", jstr_or(root, "rel_path", ""));
+            yyjson_val *sv = yyjson_obj_get(root, "staged");
+            ev.staged = yyjson_is_bool(sv) && yyjson_get_bool(sv);
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            if (ev.ok) {
+                yyjson_val *ov = yyjson_obj_get(root, "old_text");
+                yyjson_val *nv = yyjson_obj_get(root, "new_text");
+                ev.old_text = strdup(yyjson_is_str(ov) ? yyjson_get_str(ov) : "");
+                ev.new_text = strdup(yyjson_is_str(nv) ? yyjson_get_str(nv) : "");
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "git.action_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_GIT_ACTION;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            snprintf(ev.op, sizeof ev.op, "%s", jstr_or(root, "action", ""));
+            snprintf(ev.rel_path, sizeof ev.rel_path, "%s", jstr_or(root, "rel_path", ""));
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.message, sizeof ev.message, "%s", jstr_or(root, "message", ""));
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            yyjson_val *sov = yyjson_obj_get(root, "started_op");
+            ev.started_op = yyjson_is_bool(sov) && yyjson_get_bool(sov);
+            ev.op_kind = mcode_remote_git_op_from_name(jstr_or(root, "op", ""));
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "git.op_done") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_GIT_OP_DONE;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            ev.op_kind = mcode_remote_git_op_from_name(jstr_or(root, "op", ""));
+            snprintf(ev.message, sizeof ev.message, "%s", jstr_or(root, "message", ""));
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "git.tools_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_GIT_TOOLS;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            if (ev.ok) {
+                yyjson_val *barr = yyjson_obj_get(root, "branches");
+                if (yyjson_is_arr(barr) && yyjson_arr_size(barr) > 0) {
+                    size_t bn = yyjson_arr_size(barr);
+                    if (bn > 64) bn = 64;
+                    ev.branches = calloc(bn, sizeof *ev.branches);
+                    if (ev.branches) {
+                        size_t i = 0, max = 0; yyjson_val *v = NULL;
+                        yyjson_arr_foreach(barr, i, max, v) {
+                            if ((size_t)ev.branch_count >= bn) break;
+                            if (mcode_remote_parse_git_branch(v, &ev.branches[ev.branch_count])) ev.branch_count++;
+                        }
+                    }
+                }
+                yyjson_val *sarr = yyjson_obj_get(root, "stashes");
+                if (yyjson_is_arr(sarr) && yyjson_arr_size(sarr) > 0) {
+                    size_t sn = yyjson_arr_size(sarr);
+                    if (sn > 32) sn = 32;
+                    ev.stashes = calloc(sn, sizeof *ev.stashes);
+                    if (ev.stashes) {
+                        size_t i = 0, max = 0; yyjson_val *v = NULL;
+                        yyjson_arr_foreach(sarr, i, max, v) {
+                            if ((size_t)ev.stash_count >= sn) break;
+                            if (mcode_remote_parse_git_stash(v, &ev.stashes[ev.stash_count])) ev.stash_count++;
+                        }
+                    }
+                }
+                yyjson_val *carr = yyjson_obj_get(root, "commits");
+                if (yyjson_is_arr(carr) && yyjson_arr_size(carr) > 0) {
+                    size_t cn = yyjson_arr_size(carr);
+                    if (cn > 40) cn = 40;
+                    ev.commits = calloc(cn, sizeof *ev.commits);
+                    if (ev.commits) {
+                        size_t i = 0, max = 0; yyjson_val *v = NULL;
+                        yyjson_arr_foreach(carr, i, max, v) {
+                            if ((size_t)ev.commit_count >= cn) break;
+                            if (mcode_remote_parse_git_commit(v, &ev.commits[ev.commit_count])) ev.commit_count++;
+                        }
+                    }
+                }
+                yyjson_val *warr = yyjson_obj_get(root, "worktrees");
+                if (yyjson_is_arr(warr) && yyjson_arr_size(warr) > 0) {
+                    size_t wn = yyjson_arr_size(warr);
+                    if (wn > 32) wn = 32;
+                    ev.worktrees = calloc(wn, sizeof *ev.worktrees);
+                    if (ev.worktrees) {
+                        size_t i = 0, max = 0; yyjson_val *v = NULL;
+                        yyjson_arr_foreach(warr, i, max, v) {
+                            if ((size_t)ev.worktree_count >= wn) break;
+                            if (mcode_remote_parse_git_worktree(v, &ev.worktrees[ev.worktree_count])) ev.worktree_count++;
+                        }
+                    }
+                }
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "git.show_commit_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_GIT_SHOW_COMMIT;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            snprintf(ev.commit_hash, sizeof ev.commit_hash, "%s", jstr_or(root, "hash", ""));
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            if (ev.ok) {
+                yyjson_val *pv = yyjson_obj_get(root, "patch");
+                ev.patch = strdup(yyjson_is_str(pv) ? yyjson_get_str(pv) : "");
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "git.commit_ctx_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_GIT_COMMIT_CTX;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            yyjson_val *sv = yyjson_obj_get(root, "staged_only");
+            ev.staged_only = yyjson_is_bool(sv) && yyjson_get_bool(sv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            if (ev.ok) {
+                yyjson_val *cv = yyjson_obj_get(root, "context");
+                ev.context = strdup(yyjson_is_str(cv) ? yyjson_get_str(cv) : "");
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "git.create_pr_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_GIT_CREATE_PR;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            yyjson_val *apiv = yyjson_obj_get(root, "created_via_api");
+            ev.created_via_api = yyjson_is_bool(apiv) && yyjson_get_bool(apiv);
+            snprintf(ev.url, sizeof ev.url, "%s", jstr_or(root, "url", ""));
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            ws_event_push(rc, &ev);
+            changed = true;
         } else if (strcmp(type, "error") == 0) {
             const char *msg = jstr_or(root, "message", "Remote request failed.");
-            if (err_out && err_cap) snprintf(err_out, err_cap, "%s", msg);
+            if (strncmp(req_id, "ws-", 3) == 0) {
+                mcode_remote_ws_event ev;
+                memset(&ev, 0, sizeof ev);
+                ev.kind = MCODE_REM_WS_ERROR;
+                snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+                ev.ok = false;
+                snprintf(ev.error, sizeof ev.error, "%s", msg);
+                ws_event_push(rc, &ev);
+            } else if (err_out && err_cap) {
+                snprintf(err_out, err_cap, "%s", msg);
+            }
             if (req_id[0] && strcmp(req_id, rc->pending_select_req) == 0) {
                 if (rc->pending_draft_id[0]) {
                     mcode_thread *dt = mcode_store_find_thread(store, rc->pending_draft_id);
@@ -1409,4 +1937,320 @@ bool mcode_remote_take_notice(mcode_remote_client *rc, char *msg_out, size_t msg
     rc->has_notice = false;
     rc->notice_msg[0] = '\0';
     return true;
+}
+
+static yyjson_mut_val *ws_req_begin(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                    const char *type, yyjson_mut_doc **out_doc,
+                                    char *req_id_out, size_t req_id_cap) {
+    if (!rc || !mcode_remote_ws_is_set(ws)) return NULL;
+    char req[32];
+    snprintf(req, sizeof req, "ws-%llu", (unsigned long long)++rc->req_seq);
+    if (req_id_out && req_id_cap) snprintf(req_id_out, req_id_cap, "%s", req);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", type);
+    yyjson_mut_obj_add_strcpy(doc, root, "to", ws->worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "req_id", req);
+    yyjson_mut_obj_add_strcpy(doc, root, "project_id", ws->project_id);
+    if (ws->thread_id[0]) yyjson_mut_obj_add_strcpy(doc, root, "thread_id", ws->thread_id);
+    *out_doc = doc;
+    return root;
+}
+
+bool mcode_remote_ws_status(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            const char *const *expanded_dirs, int expanded_count,
+                            char *req_id_out, size_t req_id_cap) {
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "ws.status", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    if (expanded_dirs && expanded_count > 0) {
+        yyjson_mut_val *arr = yyjson_mut_arr(doc);
+        int lim = expanded_count > 64 ? 64 : expanded_count;
+        for (int i = 0; i < lim; ++i) {
+            if (expanded_dirs[i] && expanded_dirs[i][0]) {
+                yyjson_mut_arr_add_strcpy(doc, arr, expanded_dirs[i]);
+            }
+        }
+        yyjson_mut_obj_add_val(doc, root, "expanded_dirs", arr);
+    }
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_fs_list_dir(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                              const char *rel_path, char *req_id_out, size_t req_id_cap) {
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "fs.list_dir", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "rel_path", rel_path ? rel_path : "");
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_fs_read(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                          const char *rel_path, size_t max_bytes,
+                          char *req_id_out, size_t req_id_cap) {
+    if (!rel_path || !rel_path[0]) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "fs.read", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "rel_path", rel_path);
+    if (max_bytes > 0) yyjson_mut_obj_add_uint(doc, root, "max_bytes", (uint64_t)max_bytes);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_fs_write(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                           const char *rel_path, const char *text, size_t text_len,
+                           bool force, bool has_expected_stat,
+                           int64_t expected_size, int64_t expected_mtime_sec,
+                           int64_t expected_mtime_nsec,
+                           char *req_id_out, size_t req_id_cap) {
+    if (!rel_path || !rel_path[0] || !text) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "fs.write", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "rel_path", rel_path);
+    yyjson_mut_obj_add_strncpy(doc, root, "text", text, text_len);
+    yyjson_mut_obj_add_bool(doc, root, "force", force);
+    yyjson_mut_obj_add_bool(doc, root, "has_expected_stat", has_expected_stat);
+    if (has_expected_stat) {
+        yyjson_mut_obj_add_sint(doc, root, "expected_size", expected_size);
+        yyjson_mut_obj_add_sint(doc, root, "expected_mtime_sec", expected_mtime_sec);
+        yyjson_mut_obj_add_sint(doc, root, "expected_mtime_nsec", expected_mtime_nsec);
+    }
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_fs_create(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            const char *rel_path, bool is_dir,
+                            char *req_id_out, size_t req_id_cap) {
+    if (!rel_path || !rel_path[0]) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, is_dir ? "fs.mkdir" : "fs.create",
+                                        &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "rel_path", rel_path);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_fs_rename(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            const char *old_path, const char *new_path,
+                            char *req_id_out, size_t req_id_cap) {
+    if (!old_path || !old_path[0] || !new_path || !new_path[0]) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "fs.rename", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "old_path", old_path);
+    yyjson_mut_obj_add_strcpy(doc, root, "new_path", new_path);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_fs_delete(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            const char (*paths)[512], int path_count,
+                            char *req_id_out, size_t req_id_cap) {
+    if (!paths || path_count <= 0) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "fs.delete", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    int lim = path_count > 256 ? 256 : path_count;
+    for (int i = 0; i < lim; ++i) {
+        if (paths[i][0]) yyjson_mut_arr_add_strcpy(doc, arr, paths[i]);
+    }
+    yyjson_mut_obj_add_val(doc, root, "paths", arr);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_fs_list_files(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                char *req_id_out, size_t req_id_cap) {
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "fs.list_files", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_fs_search(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            const char *query, const mcode_search_opts *opts,
+                            char *req_id_out, size_t req_id_cap) {
+    if (!query || !query[0]) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "fs.search", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "query", query);
+    if (opts) {
+        yyjson_mut_obj_add_bool(doc, root, "case_sensitive", opts->case_sensitive);
+        yyjson_mut_obj_add_bool(doc, root, "use_regex", opts->use_regex);
+        if (opts->include_glob && opts->include_glob[0]) {
+            yyjson_mut_obj_add_strcpy(doc, root, "include_glob", opts->include_glob);
+        }
+        if (opts->exclude_glob && opts->exclude_glob[0]) {
+            yyjson_mut_obj_add_strcpy(doc, root, "exclude_glob", opts->exclude_glob);
+        }
+    }
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_fs_replace(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                             const char *query, const char *replacement,
+                             const mcode_search_opts *opts,
+                             char *req_id_out, size_t req_id_cap) {
+    if (!query || !query[0]) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "fs.replace", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "query", query);
+    yyjson_mut_obj_add_strcpy(doc, root, "replacement", replacement ? replacement : "");
+    if (opts) {
+        yyjson_mut_obj_add_bool(doc, root, "case_sensitive", opts->case_sensitive);
+        yyjson_mut_obj_add_bool(doc, root, "use_regex", opts->use_regex);
+        if (opts->include_glob && opts->include_glob[0]) {
+            yyjson_mut_obj_add_strcpy(doc, root, "include_glob", opts->include_glob);
+        }
+        if (opts->exclude_glob && opts->exclude_glob[0]) {
+            yyjson_mut_obj_add_strcpy(doc, root, "exclude_glob", opts->exclude_glob);
+        }
+    }
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_git_diff(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                           const mcode_diff_file *file,
+                           char *req_id_out, size_t req_id_cap) {
+    if (!file || !file->path[0]) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "git.diff", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "rel_path", file->path);
+    yyjson_mut_obj_add_strcpy(doc, root, "status", file->status);
+    yyjson_mut_obj_add_bool(doc, root, "staged", file->staged);
+    yyjson_mut_obj_add_bool(doc, root, "untracked", file->untracked);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_git_action(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                             const char *action, const char *rel_path,
+                             const char *arg1, const char *arg2,
+                             bool flag1, bool flag2,
+                             char *req_id_out, size_t req_id_cap) {
+    if (!action || !action[0]) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "git.action", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "action", action);
+    if (rel_path && rel_path[0]) yyjson_mut_obj_add_strcpy(doc, root, "rel_path", rel_path);
+
+    if (strcmp(action, "commit") == 0) {
+        yyjson_mut_obj_add_strcpy(doc, root, "message", arg1 ? arg1 : "");
+        yyjson_mut_obj_add_bool(doc, root, "staged_only", flag1);
+        if (arg2 && arg2[0]) yyjson_mut_obj_add_strcpy(doc, root, "followup", arg2);
+    } else if (strcmp(action, "discard") == 0) {
+        yyjson_mut_obj_add_bool(doc, root, "untracked", flag1);
+    } else if (strcmp(action, "resolve_conflict") == 0) {
+        yyjson_mut_obj_add_bool(doc, root, "use_ours", flag1);
+    } else if (strcmp(action, "branch_create") == 0 ||
+               strcmp(action, "branch_checkout") == 0 ||
+               strcmp(action, "branch_delete") == 0) {
+        yyjson_mut_obj_add_strcpy(doc, root, "branch", arg1 ? arg1 : "");
+        yyjson_mut_obj_add_bool(doc, root, "force", flag1);
+    } else if (strcmp(action, "stash_push") == 0) {
+        yyjson_mut_obj_add_strcpy(doc, root, "message", arg1 ? arg1 : "");
+        yyjson_mut_obj_add_bool(doc, root, "include_untracked", flag1);
+    } else if (strcmp(action, "stash_pop") == 0 ||
+               strcmp(action, "stash_apply") == 0 ||
+               strcmp(action, "stash_drop") == 0) {
+        yyjson_mut_obj_add_strcpy(doc, root, "ref", arg1 ? arg1 : "");
+    } else if (strcmp(action, "worktree_remove") == 0) {
+        yyjson_mut_obj_add_strcpy(doc, root, "wt_path", arg1 ? arg1 : "");
+        yyjson_mut_obj_add_bool(doc, root, "force", flag1);
+    }
+    (void)flag2;
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_git_op(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                         mcode_git_op_kind kind,
+                         char *req_id_out, size_t req_id_cap) {
+    const char *op_name = mcode_remote_git_op_name(kind);
+    if (!op_name || !op_name[0]) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "git.op", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_str(doc, root, "op", op_name);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_git_tools(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            char *req_id_out, size_t req_id_cap) {
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "git.tools", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_git_show_commit(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                  const char *hash,
+                                  char *req_id_out, size_t req_id_cap) {
+    if (!hash || !hash[0]) return false;
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "git.show_commit", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "hash", hash);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_git_commit_ctx(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                 bool staged_only,
+                                 char *req_id_out, size_t req_id_cap) {
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "git.commit_ctx", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_bool(doc, root, "staged_only", staged_only);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_git_create_pr(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                const char *title, const char *body,
+                                const char *commit_msg, bool staged_only,
+                                char *req_id_out, size_t req_id_cap) {
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "git.create_pr", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    yyjson_mut_obj_add_strcpy(doc, root, "title", title ? title : "");
+    yyjson_mut_obj_add_strcpy(doc, root, "body", body ? body : "");
+    if (commit_msg && commit_msg[0]) yyjson_mut_obj_add_strcpy(doc, root, "commit_msg", commit_msg);
+    yyjson_mut_obj_add_bool(doc, root, "staged_only", staged_only);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
 }

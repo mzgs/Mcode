@@ -9861,6 +9861,407 @@ int main(int argc, char **argv) {
                 }
             }
 
+            /* 3. Remote Git & File Explorer interactive UI flow + dark/light screenshots */
+            {
+                char rem_ws_dir[MCODE_PATH_MAX], werr[256] = "";
+                snprintf(rem_ws_dir, sizeof rem_ws_dir, "%s/remote-git-explorer", settings_dir);
+                CHECK(mcode_mkdir_p(rem_ws_dir));
+                CHECK(mcode_git_init_repo(rem_ws_dir, werr, sizeof werr));
+                const char *g_main[] = { "git", "checkout", "-B", "main", NULL };
+                const char *g_name[] = { "git", "config", "user.name", "Remote UI", NULL };
+                const char *g_mail[] = { "git", "config", "user.email", "remote-ui@mcode.local", NULL };
+                CHECK(run_git(rem_ws_dir, g_main));
+                CHECK(run_git(rem_ws_dir, g_name));
+                CHECK(run_git(rem_ws_dir, g_mail));
+                CHECK(mcode_file_write(rem_ws_dir, "README.md", "# Remote Explorer\nLive over relay.\n", 35, werr, sizeof werr));
+                CHECK(mcode_dir_create(rem_ws_dir, "src", werr, sizeof werr));
+                CHECK(mcode_file_write(rem_ws_dir, "src/engine.c",
+                                       "int compute(int x) {\n    return x + 1;\n}\n", 41, werr, sizeof werr));
+                CHECK(mcode_git_commit_all(rem_ws_dir, "Initial remote repo", werr, sizeof werr));
+                CHECK(mcode_file_write(rem_ws_dir, "src/engine.c",
+                                       "int compute(int x) {\n    return x * 42;\n}\n", 42, werr, sizeof werr));
+                CHECK(mcode_file_write(rem_ws_dir, "todo.txt", "ship remote git explorer\n", 25, werr, sizeof werr));
+
+                CHECK(mcode_remote_add_project(h.mcode.remote, "win-pc", rem_ws_dir, "RemoteGitExplorer"));
+                int rge_pi = -1;
+                for (int i = 0; i < 120 && rge_pi < 0; ++i) {
+                    step_frames(&h, 1);
+                    for (int pi = 0; pi < h.mcode.store.project_count; ++pi) {
+                        const mcode_project *pp = &h.mcode.store.projects[pi];
+                        if (mcode_project_is_remote(pp) && strcmp(pp->name, "RemoteGitExplorer") == 0) {
+                            rge_pi = pi;
+                            break;
+                        }
+                    }
+#ifdef _WIN32
+                    Sleep(20);
+#else
+                    usleep(20000);
+#endif
+                }
+                CHECK(rge_pi >= 0);
+                if (rge_pi >= 0) {
+                    char rge_rpid[MCODE_ID_MAX];
+                    snprintf(rge_rpid, sizeof rge_rpid, "%s", h.mcode.store.projects[rge_pi].remote_project_id);
+                    CHECK(mcode_remote_create_thread(h.mcode.remote, "win-pc", rge_rpid,
+                                                     "Inspect Remote Changes", APP_AGENT_CLAUDE, "",
+                                                     MCODE_PERM_ACCEPT_EDITS));
+                    char rge_tid[MCODE_ID_MAX] = "";
+                    for (int i = 0; i < 120 && !rge_tid[0]; ++i) {
+                        step_frames(&h, 1);
+                        for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+                            const mcode_thread *tt = &h.mcode.store.threads[ti];
+                            if (mcode_thread_is_remote(tt) && strcmp(tt->title, "Inspect Remote Changes") == 0) {
+                                snprintf(rge_tid, sizeof rge_tid, "%s", tt->id);
+                                break;
+                            }
+                        }
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
+                    }
+                    CHECK(rge_tid[0] != '\0');
+                    if (rge_tid[0]) {
+                        mcode_ui_select_thread(&h.mcode, rge_tid);
+                        h.mcode.store.show_diff_panel = true;
+                        h.mcode.store.changes_expanded = true;
+                        h.mcode.store.files_expanded = true;
+
+                        bool ws_loaded = false;
+                        for (int i = 0; i < 150; ++i) {
+                            step_frames(&h, 1);
+                            if (h.mcode.git_remote_loaded && h.mcode.git_file_count >= 2 &&
+                                h.mcode.file_tree.is_remote && h.mcode.file_tree.count >= 2) {
+                                ws_loaded = true;
+                                break;
+                            }
+#ifdef _WIN32
+                            Sleep(20);
+#else
+                            usleep(20000);
+#endif
+                        }
+                        CHECK(ws_loaded);
+                        CHECK(mcode_file_tree_find_node(&h.mcode.file_tree, "README.md") >= 0);
+                        CHECK(mcode_file_tree_find_node(&h.mcode.file_tree, "src") >= 0);
+
+                        /* Verify Source Control commit box & Explorer header are rendered */
+                        step_frames(&h, 3);
+                        cui_rect r_cbtn = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit###sc-primary-action"));
+                        cui_rect r_exp = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-proj-hdr"));
+                        CHECK(r_cbtn.w > 40.0f && r_cbtn.h >= 20.0f);
+                        CHECK(r_exp.w > 40.0f && r_exp.h >= 16.0f);
+
+                        /* Click remote "src" folder row -> triggers lazy fs.list_dir */
+                        cui_rect r_src = file_tree_row_rect(&h, "src");
+                        CHECK(r_src.w > 40.0f && r_src.h >= 16.0f);
+                        if (r_src.w > 40.0f && r_src.h >= 16.0f) {
+                            click_rect_center(&h, r_src);
+                            bool sub_loaded = false;
+                            for (int i = 0; i < 120; ++i) {
+                                step_frames(&h, 1);
+                                if (mcode_file_tree_find_node(&h.mcode.file_tree, "src/engine.c") >= 0) {
+                                    sub_loaded = true;
+                                    break;
+                                }
+#ifdef _WIN32
+                                Sleep(20);
+#else
+                                usleep(20000);
+#endif
+                            }
+                            CHECK(sub_loaded);
+                        }
+
+                        /* Capture Remote Git & File Explorer screenshots (Dark & Light) */
+                        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                        step_frames(&h, 4);
+                        save_screenshot(&h, "119_remote_git_explorer_dark.png");
+                        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                        step_frames(&h, 4);
+                        save_screenshot(&h, "120_remote_git_explorer_light.png");
+                        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                        step_frames(&h, 2);
+
+                        /* Click changed file src/engine.c -> opens remote MCODE_TAB_DIFF */
+                        int eng_diff_i = -1;
+                        for (int gi = 0; gi < h.mcode.git_file_count; ++gi) {
+                            if (strcmp(h.mcode.git_files[gi].path, "src/engine.c") == 0) {
+                                eng_diff_i = gi;
+                                break;
+                            }
+                        }
+                        CHECK(eng_diff_i >= 0);
+                        if (eng_diff_i >= 0) {
+                            cui_push_id(h.ui, "chg");
+                            cui_push_id_int(h.ui, eng_diff_i);
+                            cui_rect r_chg = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+                            cui_pop_id(h.ui);
+                            cui_pop_id(h.ui);
+                            CHECK(r_chg.w > 40.0f && r_chg.h >= 16.0f);
+                            if (r_chg.w > 40.0f && r_chg.h >= 16.0f) {
+                                click_rect_center(&h, r_chg);
+                                bool diff_loaded = false;
+                                for (int i = 0; i < 120; ++i) {
+                                    step_frames(&h, 1);
+                                    if (h.mcode.active_tab >= 0 &&
+                                        h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_DIFF &&
+                                        !h.mcode.tabs[h.mcode.active_tab].remote_loading &&
+                                        h.mcode.tabs[h.mcode.active_tab].diff_old &&
+                                        h.mcode.tabs[h.mcode.active_tab].diff_new) {
+                                        diff_loaded = true;
+                                        break;
+                                    }
+#ifdef _WIN32
+                                    Sleep(20);
+#else
+                                    usleep(20000);
+#endif
+                                }
+                                CHECK(diff_loaded);
+                                if (diff_loaded) {
+                                    const mcode_inspector_tab *dt = &h.mcode.tabs[h.mcode.active_tab];
+                                    CHECK(strstr(dt->diff_old, "x + 1") != NULL);
+                                    CHECK(strstr(dt->diff_new, "x * 42") != NULL);
+                                    step_frames(&h, 4);
+                                    save_screenshot(&h, "121_remote_diff_tab_dark.png");
+                                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                                    step_frames(&h, 4);
+                                    save_screenshot(&h, "122_remote_diff_tab_light.png");
+                                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                    step_frames(&h, 2);
+                                }
+                            }
+                        }
+
+                        /* Click src/engine.c in remote tree -> open editable tab, edit, Cmd+S save */
+                        cui_rect r_eng_tree = file_tree_row_rect(&h, "src/engine.c");
+                        CHECK(r_eng_tree.w > 40.0f && r_eng_tree.h >= 16.0f);
+                        if (r_eng_tree.w > 40.0f && r_eng_tree.h >= 16.0f) {
+                            click_rect_center(&h, r_eng_tree);
+                            bool file_loaded = false;
+                            for (int i = 0; i < 120; ++i) {
+                                step_frames(&h, 1);
+                                if (h.mcode.active_tab >= 0 &&
+                                    h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_FILE &&
+                                    !h.mcode.tabs[h.mcode.active_tab].remote_loading &&
+                                    h.mcode.tabs[h.mcode.active_tab].text) {
+                                    file_loaded = true;
+                                    break;
+                                }
+#ifdef _WIN32
+                                Sleep(20);
+#else
+                                usleep(20000);
+#endif
+                            }
+                            CHECK(file_loaded);
+                            if (file_loaded) {
+                                mcode_inspector_tab *ft = &h.mcode.tabs[h.mcode.active_tab];
+                                CHECK(strstr(ft->text, "x * 42") != NULL);
+                                snprintf(ft->text, ft->buf_cap,
+                                         "int compute(int x) {\n    return x * 99;\n}\n");
+                                ft->dirty = true;
+                                step_frames(&h, 2);
+                                press_key(&h, CUI_KEY_S, CUI_MOD_PRIMARY);
+                                bool saved = false;
+                                for (int i = 0; i < 120; ++i) {
+                                    step_frames(&h, 1);
+                                    if (!h.mcode.tabs[h.mcode.active_tab].remote_saving &&
+                                        !h.mcode.tabs[h.mcode.active_tab].dirty) {
+                                        saved = true;
+                                        break;
+                                    }
+#ifdef _WIN32
+                                    Sleep(20);
+#else
+                                    usleep(20000);
+#endif
+                                }
+                                CHECK(saved);
+                                char eng_path[MCODE_PATH_MAX];
+                                snprintf(eng_path, sizeof eng_path, "%s/src/engine.c", rem_ws_dir);
+                                FILE *ef = fopen(eng_path, "rb");
+                                CHECK(ef != NULL);
+                                if (ef) {
+                                    char ebuf[256] = "";
+                                    size_t en = fread(ebuf, 1, sizeof ebuf - 1, ef);
+                                    fclose(ef);
+                                    ebuf[en] = '\0';
+                                    CHECK(strstr(ebuf, "x * 99") != NULL);
+                                }
+                            }
+                        }
+
+                        /* Right-click README.md in remote tree -> local-only OS actions must be hidden */
+                        cui_rect r_readme = file_tree_row_rect(&h, "README.md");
+                        CHECK(r_readme.w > 40.0f && r_readme.h >= 16.0f);
+                        if (r_readme.w > 40.0f && r_readme.h >= 16.0f) {
+                            right_click_point(&h, r_readme.x + r_readme.w * 0.5f,
+                                              r_readme.y + r_readme.h * 0.5f);
+                            step_frames(&h, 3);
+                            CHECK(h.mcode.file_ctx_open);
+                            cui_rect r_ren = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-rename"));
+                            cui_rect r_del = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-delete"));
+                            cui_rect r_cpy = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-copy-path"));
+                            cui_rect r_rev = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-reveal"));
+                            cui_rect r_ed  = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-editor"));
+                            cui_rect r_ext = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-ext"));
+                            CHECK(r_ren.w > 40.0f && r_del.w > 40.0f && r_cpy.w > 40.0f);
+                            CHECK(r_rev.w == 0.0f && r_ed.w == 0.0f && r_ext.w == 0.0f);
+                            press_key(&h, CUI_KEY_ESCAPE, 0);
+                            step_frames(&h, 2);
+                            CHECK(!h.mcode.file_ctx_open);
+                        }
+
+                        /* Commit all remote changes from the Source Control sidebar */
+                        snprintf(h.mcode.sidebar_commit_msg, sizeof h.mcode.sidebar_commit_msg,
+                                 "Remote UI commit");
+                        step_frames(&h, 2);
+                        r_cbtn = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit###sc-primary-action"));
+                        CHECK(r_cbtn.w > 40.0f && r_cbtn.h >= 20.0f);
+                        if (r_cbtn.w > 40.0f && r_cbtn.h >= 20.0f) {
+                            click_rect_center(&h, r_cbtn);
+                            bool committed = false;
+                            for (int i = 0; i < 150; ++i) {
+                                step_frames(&h, 1);
+                                if (h.mcode.git_file_count == 0 &&
+                                    h.mcode.sidebar_commit_msg[0] == '\0') {
+                                    committed = true;
+                                    break;
+                                }
+#ifdef _WIN32
+                                Sleep(20);
+#else
+                                usleep(20000);
+#endif
+                            }
+                            CHECK(committed);
+                        }
+
+                        /* Git Tools (History tab) on remote repo -> click latest commit -> MCODE_TAB_COMMIT */
+                        mcode_ui_open_git_tools(&h.mcode, h.ui, 2);
+                        bool gt_loaded = false;
+                        for (int i = 0; i < 120; ++i) {
+                            step_frames(&h, 1);
+                            if (!h.mcode.git_tools_loading && h.mcode.git_commit_count >= 2) {
+                                gt_loaded = true;
+                                break;
+                            }
+#ifdef _WIN32
+                            Sleep(20);
+#else
+                            usleep(20000);
+#endif
+                        }
+                        CHECK(gt_loaded);
+                        if (gt_loaded) {
+                            CHECK(strstr(h.mcode.git_commits[0].subject, "Remote UI commit") != NULL);
+                            step_frames(&h, 2);
+                            cui_id gt_dlg_id = cui_make_id(h.ui, "Git Repository Tools") ^ 0xD1A106u;
+                            cui_push_id_int(h.ui, (int)gt_dlg_id);
+                            cui_push_id_int(h.ui, 0);
+                            cui_rect r_cm = cui_get_rect(h.ui, cui_make_id(h.ui, "gt-commit-row"));
+                            cui_pop_id(h.ui);
+                            cui_pop_id(h.ui);
+                            CHECK(r_cm.w > 80.0f && r_cm.h >= 24.0f);
+                            if (r_cm.w > 80.0f && r_cm.h >= 24.0f) {
+                                click_rect_center(&h, r_cm);
+                                bool patch_loaded = false;
+                                for (int i = 0; i < 120; ++i) {
+                                    step_frames(&h, 1);
+                                    if (h.mcode.active_tab >= 0 &&
+                                        h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_COMMIT &&
+                                        !h.mcode.tabs[h.mcode.active_tab].remote_loading &&
+                                        h.mcode.tabs[h.mcode.active_tab].text) {
+                                        patch_loaded = true;
+                                        break;
+                                    }
+#ifdef _WIN32
+                                    Sleep(20);
+#else
+                                    usleep(20000);
+#endif
+                                }
+                                CHECK(patch_loaded);
+                                if (patch_loaded) {
+                                    CHECK(strstr(h.mcode.tabs[h.mcode.active_tab].text,
+                                                 "Remote UI commit") != NULL);
+                                }
+                            }
+                        }
+                        h.mcode.git_tools_open = false;
+                        step_frames(&h, 2);
+
+                        /* Quick Open on remote repo */
+                        mcode_ui_open_quick_open(&h.mcode, h.ui);
+                        bool qo_loaded = false;
+                        for (int i = 0; i < 120; ++i) {
+                            step_frames(&h, 1);
+                            if (!h.mcode.cached_project_files_loading &&
+                                h.mcode.cached_project_file_count >= 3) {
+                                qo_loaded = true;
+                                break;
+                            }
+#ifdef _WIN32
+                            Sleep(20);
+#else
+                            usleep(20000);
+#endif
+                        }
+                        CHECK(qo_loaded);
+                        press_key(&h, CUI_KEY_ESCAPE, 0);
+                        step_frames(&h, 2);
+                        CHECK(!h.mcode.quick_open_open);
+
+                        /* Project Search on remote repo */
+                        mcode_ui_open_project_search(&h.mcode, h.ui);
+                        snprintf(h.mcode.project_search_query, sizeof h.mcode.project_search_query,
+                                 "compute");
+                        step_frames(&h, 2);
+                        press_key(&h, CUI_KEY_ENTER, 0);
+                        bool ps_loaded = false;
+                        for (int i = 0; i < 120; ++i) {
+                            step_frames(&h, 1);
+                            if (!h.mcode.project_search_loading &&
+                                h.mcode.project_search_hit_count >= 1) {
+                                ps_loaded = true;
+                                break;
+                            }
+#ifdef _WIN32
+                            Sleep(20);
+#else
+                            usleep(20000);
+#endif
+                        }
+                        CHECK(ps_loaded);
+                        if (ps_loaded) {
+                            CHECK_STR(h.mcode.project_search_hits[0].rel_path, "src/engine.c");
+                        }
+                        press_key(&h, CUI_KEY_ESCAPE, 0);
+                        step_frames(&h, 2);
+                        CHECK(!h.mcode.project_search_open);
+
+                        /* Legacy worker fallback: supports_workspace_rpc = false renders update notice cleanly */
+                        mcode_remote_worker *w_leg = (mcode_remote_worker *)mcode_remote_find_worker(
+                            h.mcode.remote, "win-pc");
+                        CHECK(w_leg != NULL);
+                        if (w_leg) {
+                            w_leg->supports_workspace_rpc = false;
+                            step_frames(&h, 3);
+                            cui_rect r_ph = cui_get_rect(
+                                h.ui, cui_make_id(h.ui, "remote-ws-placeholder"));
+                            CHECK(r_ph.w > 100.0f && r_ph.h > 100.0f);
+                            CHECK(!h.mcode.git_remote_loaded && h.mcode.file_tree.count == 0);
+                            w_leg->supports_workspace_rpc = true;
+                            step_frames(&h, 2);
+                        }
+                    }
+                }
+            }
+
             /* Disconnect and clean up */
             h.chrome.settings.mcode.remote_enabled = false;
             mcode_remote_configure(h.mcode.remote, false, "", "");

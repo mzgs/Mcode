@@ -34,11 +34,17 @@ void mcode_ui_count_active_runs(const mcode_store *store, int *out_running, int 
 int mcode_ui_find_next_attention_thread(const mcode_store *store, const char *current_thread_id,
                                         bool on_inspector_tab);
 void mcode_ui_refresh_thread_diff(mcode_thread *thread);
+bool mcode_ui_active_workspace(mcode_app *app, char *workdir_out, size_t workdir_cap,
+                               bool *out_is_git, mcode_remote_ws_ref *out_remote,
+                               mcode_project **out_proj, mcode_thread **out_thread);
+bool mcode_ui_remote_ws_is_ready(const mcode_app *app, const mcode_remote_ws_ref *ws);
 void mcode_ui_refresh_workspace_git(mcode_app *app);
+void mcode_ui_toggle_file_tree_node(mcode_app *app, int node_idx);
 void mcode_ui_load_workspace_diff(mcode_app *app);
 bool mcode_ui_start_git_op(mcode_app *app, cui_ctx *ui, mcode_git_op_kind kind,
                            const char *workdir, bool commit_followup);
 bool mcode_ui_is_git_op_running(const mcode_app *app, const char *workdir);
+mcode_git_op_kind mcode_ui_active_git_op_kind(const mcode_app *app, const char *workdir);
 void mcode_ui_open_discard_all_dialog(mcode_app *app, const char *workdir);
 void mcode_ui_open_discard_file_dialog(mcode_app *app, const char *workdir,
                                        const char *rel_path, bool untracked);
@@ -51,6 +57,9 @@ void mcode_ui_open_file_preview(mcode_app *app, cui_ctx *ui, const char *root_pa
                                 const char *rel_path);
 void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_path,
                                 const char *rel_path, int line);
+void mcode_ui_open_file_at_line_ex(mcode_app *app, cui_ctx *ui, const char *root_path,
+                                   const mcode_remote_ws_ref *remote,
+                                   const char *rel_path, int line);
 void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
                               const char *hash, const char *subject);
 bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);

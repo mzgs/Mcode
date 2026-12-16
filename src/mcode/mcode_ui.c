@@ -117,6 +117,57 @@ void mcode_ui_refresh_thread_diff(mcode_thread *thread) {
     thread->selected_diff_file = next_sel;
 }
 
+bool mcode_ui_active_workspace(mcode_app *app, char *workdir_out, size_t workdir_cap,
+                               bool *out_is_git, mcode_remote_ws_ref *out_remote,
+                               mcode_project **out_proj, mcode_thread **out_thread) {
+    if (workdir_out && workdir_cap) workdir_out[0] = '\0';
+    if (out_is_git) *out_is_git = false;
+    if (out_remote) memset(out_remote, 0, sizeof *out_remote);
+    if (out_proj) *out_proj = NULL;
+    if (out_thread) *out_thread = NULL;
+    if (!app) return false;
+
+    mcode_thread *t = mcode_store_selected_thread(&app->store);
+    mcode_project *p = t ? mcode_store_find_project(&app->store, t->project_id) : NULL;
+    if (!p && app->store.selected_project_id[0]) {
+        p = mcode_store_find_project(&app->store, app->store.selected_project_id);
+    }
+    if (!p && app->store.project_count > 0) {
+        p = &app->store.projects[0];
+    }
+    if (out_proj) *out_proj = p;
+    if (out_thread) *out_thread = t;
+
+    const char *root = (t && t->workdir[0]) ? t->workdir
+                     : (p && p->path[0]) ? p->path
+                     : NULL;
+    if (!root || !root[0]) return false;
+
+    if (workdir_out && workdir_cap) {
+        mcode_normalize_path(workdir_out, workdir_cap, root);
+    }
+    if (out_is_git) *out_is_git = (t && t->is_worktree) || (p && p->is_git_repo);
+
+    if ((t && mcode_thread_is_remote(t)) || (p && mcode_project_is_remote(p))) {
+        if (out_remote) {
+            const char *wid = (t && t->remote_worker_id[0]) ? t->remote_worker_id
+                            : (p ? p->remote_worker_id : "");
+            const char *rpid = p ? p->remote_project_id : "";
+            const char *rtid = (t && !t->is_draft && t->remote_thread_id[0]) ? t->remote_thread_id : "";
+            snprintf(out_remote->worker_id, sizeof out_remote->worker_id, "%s", wid);
+            snprintf(out_remote->project_id, sizeof out_remote->project_id, "%s", rpid);
+            snprintf(out_remote->thread_id, sizeof out_remote->thread_id, "%s", rtid);
+        }
+    }
+    return true;
+}
+
+bool mcode_ui_remote_ws_is_ready(const mcode_app *app, const mcode_remote_ws_ref *ws) {
+    if (!app || !app->remote || !mcode_remote_ws_is_set(ws)) return false;
+    const mcode_remote_worker *w = mcode_remote_find_worker(app->remote, ws->worker_id);
+    return w && w->online && w->state_synced && w->supports_workspace_rpc;
+}
+
 static void resolve_active_project_root(mcode_app *app, const char **out_root,
                                         bool *out_is_git) {
     if (out_root) *out_root = NULL;
@@ -196,10 +247,13 @@ void mcode_ui_load_workspace_diff(mcode_app *app) {
         app->git_selected_idx = 0;
     }
     /* Refresh or close any open diff tabs that belong to this workdir */
+    bool is_rem = mcode_remote_ws_is_set(&app->git_remote);
     for (int t = app->tab_count - 1; t >= 0; --t) {
         mcode_inspector_tab *tab = &app->tabs[t];
         if (tab->kind != MCODE_TAB_DIFF) continue;
         if (strcmp(tab->workdir, app->git_workdir) != 0) continue;
+        if (is_rem != mcode_remote_ws_is_set(&tab->remote)) continue;
+        if (is_rem && !mcode_remote_ws_eq(&tab->remote, &app->git_remote)) continue;
         int match = -1;
         for (int i = 0; i < app->git_file_count; ++i) {
             if (strcmp(app->git_files[i].path, tab->rel_path) == 0 &&
@@ -209,30 +263,54 @@ void mcode_ui_load_workspace_diff(mcode_app *app) {
             }
         }
         if (match >= 0) {
-            populate_diff_tab(tab, app->git_workdir, &app->git_files[match]);
+            if (is_rem) {
+                const mcode_diff_file *f = &app->git_files[match];
+                snprintf(tab->diff_status, sizeof tab->diff_status, "%s", f->status);
+                tab->diff_untracked = f->untracked;
+                tab->diff_conflicted = f->conflicted;
+                tab->diff_added = f->added;
+                tab->diff_removed = f->removed;
+                if (mcode_ui_remote_ws_is_ready(app, &tab->remote)) {
+                    (void)mcode_remote_git_diff(app->remote, &tab->remote, f,
+                                                tab->remote_req_id, sizeof tab->remote_req_id);
+                }
+            } else {
+                populate_diff_tab(tab, app->git_workdir, &app->git_files[match]);
+            }
         } else {
             mcode_ui_close_inspector_tab(app, t);
         }
     }
 }
 
+void mcode_ui_toggle_file_tree_node(mcode_app *app, int node_idx) {
+    if (!app || node_idx < 0 || node_idx >= app->file_tree.count) return;
+    bool expanded = mcode_file_tree_toggle(&app->file_tree, node_idx);
+    if (expanded && app->file_tree.is_remote && node_idx < app->file_tree.count &&
+        !app->file_tree.nodes[node_idx].children_loaded &&
+        mcode_ui_remote_ws_is_ready(app, &app->git_remote)) {
+        (void)mcode_remote_fs_list_dir(app->remote, &app->git_remote,
+                                       app->file_tree.nodes[node_idx].rel_path, NULL, 0);
+    }
+}
+
 void mcode_ui_refresh_workspace_git(mcode_app *app) {
     if (!app) return;
-    const char *root = NULL;
+    char norm_root[MCODE_PATH_MAX] = "";
     bool is_git = false;
-    resolve_active_project_root(app, &root, &is_git);
+    mcode_remote_ws_ref ws_rem;
+    memset(&ws_rem, 0, sizeof ws_rem);
+    bool has_ws = mcode_ui_active_workspace(app, norm_root, sizeof norm_root, &is_git, &ws_rem, NULL, NULL);
 
-    char prev_path[512] = "";
-    bool prev_staged = false;
-    if (app->git_selected_idx >= 0 && app->git_selected_idx < app->git_file_count) {
-        snprintf(prev_path, sizeof prev_path, "%s", app->git_files[app->git_selected_idx].path);
-        prev_staged = app->git_files[app->git_selected_idx].staged;
-    }
-
-    if (!root || !root[0]) {
+    if (!has_ws || !norm_root[0]) {
         app->git_workdir[0] = '\0';
+        memset(&app->git_remote, 0, sizeof app->git_remote);
+        app->git_remote_loading = false;
+        app->git_remote_loaded = false;
+        app->git_remote_status_req[0] = '\0';
         memset(&app->git_sync, 0, sizeof app->git_sync);
-        if (app->commit_gen_run && app->commit_gen_target == MCODE_COMMIT_GEN_SIDEBAR) {
+        if ((app->commit_gen_run || app->commit_gen_remote_pending) &&
+            app->commit_gen_target == MCODE_COMMIT_GEN_SIDEBAR) {
             mcode_ui_cancel_commit_msg_gen(app);
         }
         free(app->git_files);
@@ -246,10 +324,78 @@ void mcode_ui_refresh_workspace_git(mcode_app *app) {
         return;
     }
 
-    char norm_root[MCODE_PATH_MAX];
-    mcode_normalize_path(norm_root, sizeof norm_root, root);
+    if (mcode_remote_ws_is_set(&ws_rem)) {
+        bool same_ws = mcode_remote_ws_eq(&app->git_remote, &ws_rem) &&
+                       strcmp(app->git_workdir, norm_root) == 0;
+        if (!same_ws) {
+            if ((app->commit_gen_run || app->commit_gen_remote_pending) &&
+                app->commit_gen_target == MCODE_COMMIT_GEN_SIDEBAR) {
+                mcode_ui_cancel_commit_msg_gen(app);
+            }
+            snprintf(app->git_workdir, sizeof app->git_workdir, "%s", norm_root);
+            app->git_remote = ws_rem;
+            app->git_remote_loaded = false;
+            app->git_remote_loading = false;
+            app->git_remote_status_req[0] = '\0';
+            memset(&app->git_sync, 0, sizeof app->git_sync);
+            free(app->git_files);
+            app->git_files = NULL;
+            app->git_file_count = 0;
+            app->git_total_added = 0;
+            app->git_total_removed = 0;
+            app->git_selected_idx = -1;
+            mcode_file_tree_clear(&app->file_tree);
+            snprintf(app->file_tree.root_path, sizeof app->file_tree.root_path, "%s", norm_root);
+            snprintf(app->file_tree.remote_worker_id, sizeof app->file_tree.remote_worker_id,
+                     "%s", ws_rem.worker_id);
+            app->file_tree.is_remote = true;
+            mcode_ui_invalidate_project_file_cache(app);
+        }
 
-    if (app->commit_gen_run && app->commit_gen_target == MCODE_COMMIT_GEN_SIDEBAR &&
+        if (!mcode_ui_remote_ws_is_ready(app, &ws_rem)) {
+            app->git_remote_loading = false;
+            app->git_remote_loaded = false;
+            app->git_remote_status_req[0] = '\0';
+            return;
+        }
+
+        const char *exp_dirs[64];
+        int exp_count = 0;
+        if (same_ws && app->file_tree.is_remote) {
+            for (int i = 0; i < app->file_tree.count && exp_count < 64; ++i) {
+                if (app->file_tree.nodes[i].is_dir && app->file_tree.nodes[i].expanded &&
+                    app->file_tree.nodes[i].rel_path[0]) {
+                    exp_dirs[exp_count++] = app->file_tree.nodes[i].rel_path;
+                }
+            }
+        }
+        if (mcode_remote_ws_status(app->remote, &ws_rem, exp_dirs, exp_count,
+                                   app->git_remote_status_req, sizeof app->git_remote_status_req)) {
+            app->git_remote_loading = true;
+            double now = mcode_now_mono();
+            app->last_fs_refresh_at = now;
+            app->last_remote_ws_poll_at = now;
+        } else {
+            app->git_remote_loading = false;
+        }
+        return;
+    }
+
+    char prev_path[512] = "";
+    bool prev_staged = false;
+    if (!mcode_remote_ws_is_set(&app->git_remote) &&
+        app->git_selected_idx >= 0 && app->git_selected_idx < app->git_file_count) {
+        snprintf(prev_path, sizeof prev_path, "%s", app->git_files[app->git_selected_idx].path);
+        prev_staged = app->git_files[app->git_selected_idx].staged;
+    }
+
+    memset(&app->git_remote, 0, sizeof app->git_remote);
+    app->git_remote_loading = false;
+    app->git_remote_loaded = false;
+    app->git_remote_status_req[0] = '\0';
+
+    if ((app->commit_gen_run || app->commit_gen_remote_pending) &&
+        app->commit_gen_target == MCODE_COMMIT_GEN_SIDEBAR &&
         strcmp(app->commit_gen_workdir, norm_root) != 0) {
         mcode_ui_cancel_commit_msg_gen(app);
     }
@@ -383,14 +529,65 @@ static void sync_workspace_fs_watch(mcode_app *app) {
 }
 
 bool mcode_ui_is_git_op_running(const mcode_app *app, const char *workdir) {
-    if (!app || !app->git_op) return false;
+    if (!app) return false;
+    if (app->remote_git_op_active) {
+        if (!workdir || !workdir[0]) return true;
+        if (mcode_remote_ws_eq(&app->remote_git_op_ws, &app->git_remote) &&
+            strcmp(app->git_workdir, workdir) == 0) {
+            return true;
+        }
+    }
+    if (!app->git_op) return false;
     if (!workdir || !workdir[0]) return true;
-    return strcmp(mcode_git_op_workdir(app->git_op), workdir) == 0;
+    return !mcode_remote_ws_is_set(&app->git_remote) &&
+           strcmp(mcode_git_op_workdir(app->git_op), workdir) == 0;
+}
+
+mcode_git_op_kind mcode_ui_active_git_op_kind(const mcode_app *app, const char *workdir) {
+    if (!app) return MCODE_GIT_OP_NONE;
+    if (app->remote_git_op_active &&
+        (!workdir || !workdir[0] ||
+         (mcode_remote_ws_eq(&app->remote_git_op_ws, &app->git_remote) &&
+          strcmp(app->git_workdir, workdir) == 0))) {
+        return app->remote_git_op_kind;
+    }
+    if (app->git_op &&
+        (!workdir || !workdir[0] ||
+         (!mcode_remote_ws_is_set(&app->git_remote) &&
+          strcmp(mcode_git_op_workdir(app->git_op), workdir) == 0))) {
+        return mcode_git_op_kind_of(app->git_op);
+    }
+    return MCODE_GIT_OP_NONE;
 }
 
 bool mcode_ui_start_git_op(mcode_app *app, cui_ctx *ui, mcode_git_op_kind kind,
                            const char *workdir, bool commit_followup) {
     if (!app || kind == MCODE_GIT_OP_NONE || !workdir || !workdir[0]) return false;
+    if (mcode_remote_ws_is_set(&app->git_remote) && strcmp(app->git_workdir, workdir) == 0) {
+        if (app->remote_git_op_active) {
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  "A Git operation is already in progress.", CUI_TONE_INFO);
+            }
+            return false;
+        }
+        if (!mcode_ui_remote_ws_is_ready(app, &app->git_remote) ||
+            !mcode_remote_git_op(app->remote, &app->git_remote, kind,
+                                 app->remote_git_op_req, sizeof app->remote_git_op_req)) {
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  "Could not start remote Git operation.", CUI_TONE_DANGER);
+            }
+            return false;
+        }
+        app->remote_git_op_active = true;
+        app->remote_git_op_kind = kind;
+        app->remote_git_op_ws = app->git_remote;
+        app->remote_git_op_was_commit_followup = commit_followup;
+        if (ui) cui_request_redraw(ui);
+        return true;
+    }
+
     if (app->git_op) {
         if (ui) {
             app_chrome_notify(app->chrome, ui,
@@ -443,6 +640,11 @@ void mcode_ui_open_discard_all_dialog(mcode_app *app, const char *workdir) {
     if (tracked + untracked == 0) return;
     app->discard_dialog_kind = MCODE_DISCARD_ALL;
     snprintf(app->discard_dialog_workdir, sizeof app->discard_dialog_workdir, "%s", workdir);
+    if (mcode_remote_ws_is_set(&app->git_remote) && strcmp(app->git_workdir, workdir) == 0) {
+        app->discard_dialog_remote = app->git_remote;
+    } else {
+        memset(&app->discard_dialog_remote, 0, sizeof app->discard_dialog_remote);
+    }
     app->discard_dialog_target[0] = '\0';
     app->discard_dialog_untracked = false;
     app->discard_dialog_tracked_count = tracked;
@@ -456,6 +658,11 @@ void mcode_ui_open_discard_file_dialog(mcode_app *app, const char *workdir,
     if (!app || !workdir || !workdir[0] || !rel_path || !rel_path[0]) return;
     app->discard_dialog_kind = MCODE_DISCARD_FILE;
     snprintf(app->discard_dialog_workdir, sizeof app->discard_dialog_workdir, "%s", workdir);
+    if (mcode_remote_ws_is_set(&app->git_remote) && strcmp(app->git_workdir, workdir) == 0) {
+        app->discard_dialog_remote = app->git_remote;
+    } else {
+        memset(&app->discard_dialog_remote, 0, sizeof app->discard_dialog_remote);
+    }
     snprintf(app->discard_dialog_target, sizeof app->discard_dialog_target, "%s", rel_path);
     app->discard_dialog_untracked = untracked;
     app->discard_dialog_tracked_count = untracked ? 0 : 1;
@@ -468,6 +675,12 @@ void mcode_ui_open_drop_stash_dialog(mcode_app *app, const char *workdir, const 
     if (!app || !workdir || !workdir[0] || !stash_ref || !stash_ref[0]) return;
     app->discard_dialog_kind = MCODE_DISCARD_STASH;
     snprintf(app->discard_dialog_workdir, sizeof app->discard_dialog_workdir, "%s", workdir);
+    if (mcode_remote_ws_is_set(&app->git_tools_remote) &&
+        strcmp(app->git_tools_workdir, workdir) == 0) {
+        app->discard_dialog_remote = app->git_tools_remote;
+    } else {
+        memset(&app->discard_dialog_remote, 0, sizeof app->discard_dialog_remote);
+    }
     snprintf(app->discard_dialog_target, sizeof app->discard_dialog_target, "%s", stash_ref);
     app->discard_dialog_untracked = false;
     app->discard_dialog_tracked_count = 0;
@@ -487,11 +700,30 @@ void mcode_ui_perform_discard(mcode_app *app, cui_ctx *ui) {
     char target[512];
     snprintf(workdir, sizeof workdir, "%s", app->discard_dialog_workdir);
     snprintf(target, sizeof target, "%s", app->discard_dialog_target);
+    mcode_remote_ws_ref rem = app->discard_dialog_remote;
     bool untracked = app->discard_dialog_untracked;
     int staged_before = app->discard_dialog_staged_count;
 
     char err[256] = "";
     app->discard_dialog_open = false;
+
+    if (mcode_remote_ws_is_set(&rem)) {
+        bool sent = false;
+        if (kind == MCODE_DISCARD_STASH) {
+            sent = mcode_remote_git_action(app->remote, &rem, "stash_drop", NULL,
+                                           target, NULL, false, false, NULL, 0);
+        } else if (kind == MCODE_DISCARD_FILE) {
+            sent = mcode_remote_git_action(app->remote, &rem, "discard", target,
+                                           NULL, NULL, untracked, false, NULL, 0);
+        } else {
+            sent = mcode_remote_git_action(app->remote, &rem, "discard_all", NULL,
+                                           NULL, NULL, false, false, NULL, 0);
+        }
+        if (!sent && ui) {
+            app_chrome_notify(app->chrome, ui, "Remote machine is not connected.", CUI_TONE_DANGER);
+        }
+        return;
+    }
 
     if (kind == MCODE_DISCARD_STASH) {
         bool ok = mcode_git_stash_drop(workdir, target, err, sizeof err);
@@ -556,11 +788,41 @@ void mcode_ui_invalidate_project_file_cache(mcode_app *app) {
     app->cached_project_files = NULL;
     app->cached_project_file_count = 0;
     app->cached_project_files_root[0] = '\0';
+    memset(&app->cached_project_files_remote, 0, sizeof app->cached_project_files_remote);
+    app->cached_project_files_loading = false;
+    app->cached_project_files_req[0] = '\0';
 }
 
 void mcode_ui_ensure_project_file_cache(mcode_app *app, const char *root_path, bool is_git) {
     if (!app || !root_path || !root_path[0]) return;
+    char ws_root[MCODE_PATH_MAX] = "";
+    mcode_remote_ws_ref ws_rem;
+    memset(&ws_rem, 0, sizeof ws_rem);
+    (void)mcode_ui_active_workspace(app, ws_root, sizeof ws_root, NULL, &ws_rem, NULL, NULL);
+    char norm_in[MCODE_PATH_MAX];
+    mcode_normalize_path(norm_in, sizeof norm_in, root_path);
+    bool is_rem = mcode_remote_ws_is_set(&ws_rem) && strcmp(ws_root, norm_in) == 0;
+
+    if (is_rem) {
+        if (mcode_remote_ws_eq(&app->cached_project_files_remote, &ws_rem) &&
+            strcmp(app->cached_project_files_root, norm_in) == 0 &&
+            (app->cached_project_files != NULL || app->cached_project_files_loading)) {
+            return;
+        }
+        mcode_ui_invalidate_project_file_cache(app);
+        app->cached_project_files_remote = ws_rem;
+        snprintf(app->cached_project_files_root, sizeof app->cached_project_files_root, "%s", norm_in);
+        if (mcode_ui_remote_ws_is_ready(app, &ws_rem) &&
+            mcode_remote_fs_list_files(app->remote, &ws_rem,
+                                       app->cached_project_files_req,
+                                       sizeof app->cached_project_files_req)) {
+            app->cached_project_files_loading = true;
+        }
+        return;
+    }
+
     if (app->cached_project_files &&
+        !mcode_remote_ws_is_set(&app->cached_project_files_remote) &&
         strcmp(app->cached_project_files_root, root_path) == 0) {
         return;
     }
@@ -701,14 +963,30 @@ void mcode_ui_open_diff_file(mcode_app *app, int file_idx) {
     if (!app || file_idx < 0 || file_idx >= app->git_file_count || !app->git_workdir[0]) return;
     app->git_selected_idx = file_idx;
     const mcode_diff_file *f = &app->git_files[file_idx];
+    bool is_rem = mcode_remote_ws_is_set(&app->git_remote);
 
     for (int i = 0; i < app->tab_count; ++i) {
         mcode_inspector_tab *tab = &app->tabs[i];
         if (tab->kind == MCODE_TAB_DIFF &&
             strcmp(tab->workdir, app->git_workdir) == 0 &&
             strcmp(tab->rel_path, f->path) == 0 &&
-            tab->staged == f->staged) {
-            populate_diff_tab(tab, app->git_workdir, f);
+            tab->staged == f->staged &&
+            (is_rem == mcode_remote_ws_is_set(&tab->remote)) &&
+            (!is_rem || mcode_remote_ws_eq(&tab->remote, &app->git_remote))) {
+            if (is_rem) {
+                snprintf(tab->diff_status, sizeof tab->diff_status, "%s", f->status);
+                tab->diff_untracked = f->untracked;
+                tab->diff_conflicted = f->conflicted;
+                tab->diff_added = f->added;
+                tab->diff_removed = f->removed;
+                if (mcode_ui_remote_ws_is_ready(app, &tab->remote)) {
+                    tab->remote_loading = (!tab->diff_old && !tab->diff_new);
+                    (void)mcode_remote_git_diff(app->remote, &tab->remote, f,
+                                                tab->remote_req_id, sizeof tab->remote_req_id);
+                }
+            } else {
+                populate_diff_tab(tab, app->git_workdir, f);
+            }
             app->active_tab = i;
             return;
         }
@@ -718,7 +996,27 @@ void mcode_ui_open_diff_file(mcode_app *app, int file_idx) {
     if (idx < 0) return;
     mcode_inspector_tab *tab = &app->tabs[idx];
     tab->kind = MCODE_TAB_DIFF;
-    populate_diff_tab(tab, app->git_workdir, f);
+    if (is_rem) {
+        tab->remote = app->git_remote;
+        snprintf(tab->workdir, sizeof tab->workdir, "%s", app->git_workdir);
+        snprintf(tab->rel_path, sizeof tab->rel_path, "%s", f->path);
+        const char *base = strrchr(f->path, '/');
+        snprintf(tab->title, sizeof tab->title, "%s", base ? base + 1 : f->path);
+        tab->staged = f->staged;
+        snprintf(tab->diff_status, sizeof tab->diff_status, "%s", f->status);
+        tab->diff_untracked = f->untracked;
+        tab->diff_conflicted = f->conflicted;
+        tab->diff_added = f->added;
+        tab->diff_removed = f->removed;
+        tab->remote_loading = true;
+        if (!mcode_ui_remote_ws_is_ready(app, &tab->remote) ||
+            !mcode_remote_git_diff(app->remote, &tab->remote, f,
+                                   tab->remote_req_id, sizeof tab->remote_req_id)) {
+            tab->remote_loading = false;
+        }
+    } else {
+        populate_diff_tab(tab, app->git_workdir, f);
+    }
     app->active_tab = idx;
 }
 
@@ -832,6 +1130,7 @@ void mcode_ui_sync_open_file_tabs(mcode_app *app, const char *workdir_filter) {
     for (int i = app->tab_count - 1; i >= 0; --i) {
         mcode_inspector_tab *tab = &app->tabs[i];
         if (tab->kind != MCODE_TAB_FILE) continue;
+        if (mcode_remote_ws_is_set(&tab->remote)) continue;
         if (workdir_filter && workdir_filter[0] && strcmp(tab->workdir, workdir_filter) != 0) {
             continue;
         }
@@ -861,26 +1160,44 @@ void mcode_ui_open_file_preview(mcode_app *app, cui_ctx *ui, const char *root_pa
     mcode_ui_open_file_at_line(app, ui, root_path, rel_path, 0);
 }
 
-void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_path,
-                                const char *rel_path, int line) {
+void mcode_ui_open_file_at_line_ex(mcode_app *app, cui_ctx *ui, const char *root_path,
+                                   const mcode_remote_ws_ref *remote,
+                                   const char *rel_path, int line) {
     if (!app || !root_path || !root_path[0] || !rel_path || !rel_path[0]) return;
+    mcode_remote_ws_ref rem;
+    memset(&rem, 0, sizeof rem);
+    if (remote && mcode_remote_ws_is_set(remote)) {
+        rem = *remote;
+    } else if (mcode_remote_ws_is_set(&app->git_remote) &&
+               strcmp(app->git_workdir, root_path) == 0) {
+        rem = app->git_remote;
+    }
+    bool is_rem = mcode_remote_ws_is_set(&rem);
+
     for (int i = 0; i < app->tab_count; ++i) {
         mcode_inspector_tab *tab = &app->tabs[i];
         if (tab->kind == MCODE_TAB_FILE &&
             strcmp(tab->workdir, root_path) == 0 &&
-            strcmp(tab->rel_path, rel_path) == 0) {
-            tab_disk_state st = check_tab_disk_state(tab);
-            if (st == TAB_DISK_DELETED) {
-                if (!tab->dirty) {
-                    mcode_ui_close_inspector_tab(app, i);
-                    if (ui) app_chrome_notify(app->chrome, ui, "File no longer exists.", CUI_TONE_WARNING);
-                    return;
+            strcmp(tab->rel_path, rel_path) == 0 &&
+            (is_rem == mcode_remote_ws_is_set(&tab->remote)) &&
+            (!is_rem || mcode_remote_ws_eq(&tab->remote, &rem))) {
+            if (!is_rem) {
+                tab_disk_state st = check_tab_disk_state(tab);
+                if (st == TAB_DISK_DELETED) {
+                    if (!tab->dirty) {
+                        mcode_ui_close_inspector_tab(app, i);
+                        if (ui) app_chrome_notify(app->chrome, ui, "File no longer exists.", CUI_TONE_WARNING);
+                        return;
+                    }
+                    tab->disk_changed = true;
+                    tab->disk_deleted = true;
+                } else if (st == TAB_DISK_CHANGED) {
+                    if (!tab->dirty) (void)load_file_into_tab(tab, root_path, rel_path);
+                    else { tab->disk_changed = true; tab->disk_deleted = false; }
                 }
-                tab->disk_changed = true;
-                tab->disk_deleted = true;
-            } else if (st == TAB_DISK_CHANGED) {
-                if (!tab->dirty) (void)load_file_into_tab(tab, root_path, rel_path);
-                else { tab->disk_changed = true; tab->disk_deleted = false; }
+            } else if (!tab->dirty && !tab->remote_loading && mcode_ui_remote_ws_is_ready(app, &rem)) {
+                (void)mcode_remote_fs_read(app->remote, &rem, rel_path, 0,
+                                           tab->remote_req_id, sizeof tab->remote_req_id);
             }
             if (line > 0) tab->pending_goto_line = line;
             app->active_tab = i;
@@ -893,6 +1210,30 @@ void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_pa
     if (idx < 0) return;
     mcode_inspector_tab *tab = &app->tabs[idx];
     tab->kind = MCODE_TAB_FILE;
+    if (is_rem) {
+        if (!mcode_ui_remote_ws_is_ready(app, &rem)) {
+            mcode_ui_close_inspector_tab(app, idx);
+            if (ui) app_chrome_notify(app->chrome, ui, "Remote machine is not connected.", CUI_TONE_DANGER);
+            return;
+        }
+        tab->remote = rem;
+        snprintf(tab->workdir, sizeof tab->workdir, "%s", root_path);
+        snprintf(tab->rel_path, sizeof tab->rel_path, "%s", rel_path);
+        const char *base = strrchr(tab->rel_path, '/');
+        snprintf(tab->title, sizeof tab->title, "%s", base ? base + 1 : tab->rel_path);
+        tab->remote_loading = true;
+        if (!mcode_remote_fs_read(app->remote, &rem, rel_path, 0,
+                                  tab->remote_req_id, sizeof tab->remote_req_id)) {
+            mcode_ui_close_inspector_tab(app, idx);
+            if (ui) app_chrome_notify(app->chrome, ui, "Could not request remote file.", CUI_TONE_DANGER);
+            return;
+        }
+        if (line > 0) tab->pending_goto_line = line;
+        app->active_tab = idx;
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+
     if (!load_file_into_tab(tab, root_path, rel_path)) {
         mcode_ui_close_inspector_tab(app, idx);
         if (ui) app_chrome_notify(app->chrome, ui, "Could not read file.", CUI_TONE_DANGER);
@@ -903,16 +1244,62 @@ void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_pa
     if (ui) cui_request_redraw(ui);
 }
 
+void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_path,
+                                const char *rel_path, int line) {
+    mcode_ui_open_file_at_line_ex(app, ui, root_path, NULL, rel_path, line);
+}
+
 void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
                               const char *hash, const char *subject) {
     if (!app || !workdir || !workdir[0] || !hash || !hash[0]) return;
+    mcode_remote_ws_ref rem;
+    memset(&rem, 0, sizeof rem);
+    if (mcode_remote_ws_is_set(&app->git_tools_remote) &&
+        strcmp(app->git_tools_workdir, workdir) == 0) {
+        rem = app->git_tools_remote;
+    } else if (mcode_remote_ws_is_set(&app->git_remote) &&
+               strcmp(app->git_workdir, workdir) == 0) {
+        rem = app->git_remote;
+    }
+    bool is_rem = mcode_remote_ws_is_set(&rem);
+
     for (int i = 0; i < app->tab_count; ++i) {
         if (app->tabs[i].kind == MCODE_TAB_COMMIT &&
-            strcmp(app->tabs[i].commit_hash, hash) == 0) {
+            strcmp(app->tabs[i].commit_hash, hash) == 0 &&
+            (is_rem == mcode_remote_ws_is_set(&app->tabs[i].remote)) &&
+            (!is_rem || mcode_remote_ws_eq(&app->tabs[i].remote, &rem))) {
             app->active_tab = i;
             return;
         }
     }
+
+    if (is_rem) {
+        if (!mcode_ui_remote_ws_is_ready(app, &rem)) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Remote machine is not connected.", CUI_TONE_DANGER);
+            return;
+        }
+        int idx = alloc_or_evict_inspector_tab(app, ui);
+        if (idx < 0) return;
+        mcode_inspector_tab *tab = &app->tabs[idx];
+        tab->kind = MCODE_TAB_COMMIT;
+        tab->remote = rem;
+        snprintf(tab->workdir, sizeof tab->workdir, "%s", workdir);
+        snprintf(tab->commit_hash, sizeof tab->commit_hash, "%s", hash);
+        snprintf(tab->rel_path, sizeof tab->rel_path, "%.8s \xe2\x80\x94 %s",
+                 hash, (subject && subject[0]) ? subject : "Commit");
+        snprintf(tab->title, sizeof tab->title, "%.8s", hash);
+        tab->remote_loading = true;
+        if (!mcode_remote_git_show_commit(app->remote, &rem, hash,
+                                          tab->remote_req_id, sizeof tab->remote_req_id)) {
+            mcode_ui_close_inspector_tab(app, idx);
+            if (ui) app_chrome_notify(app->chrome, ui, "Could not load remote commit diff.", CUI_TONE_DANGER);
+            return;
+        }
+        app->active_tab = idx;
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+
     char *patch = NULL;
     if (!mcode_git_show_commit(workdir, hash, 512 * 1024, &patch) || !patch) {
         free(patch);
@@ -928,7 +1315,7 @@ void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
     tab->kind = MCODE_TAB_COMMIT;
     snprintf(tab->workdir, sizeof tab->workdir, "%s", workdir);
     snprintf(tab->commit_hash, sizeof tab->commit_hash, "%s", hash);
-    snprintf(tab->rel_path, sizeof tab->rel_path, "%.8s — %s",
+    snprintf(tab->rel_path, sizeof tab->rel_path, "%.8s \xe2\x80\x94 %s",
              hash, (subject && subject[0]) ? subject : "Commit");
     snprintf(tab->title, sizeof tab->title, "%.8s", hash);
     tab->text = patch;
@@ -940,6 +1327,21 @@ bool mcode_ui_save_inspector_tab_ex(mcode_app *app, cui_ctx *ui, int tab_idx, bo
     if (!app || tab_idx < 0 || tab_idx >= app->tab_count) return false;
     mcode_inspector_tab *tab = &app->tabs[tab_idx];
     if (tab->kind != MCODE_TAB_FILE || tab->is_binary || tab->truncated || !tab->text) return false;
+    if (mcode_remote_ws_is_set(&tab->remote)) {
+        if (tab->remote_loading || tab->remote_saving) return false;
+        size_t text_len = strlen(tab->text);
+        if (!mcode_ui_remote_ws_is_ready(app, &tab->remote) ||
+            !mcode_remote_fs_write(app->remote, &tab->remote, tab->rel_path,
+                                   tab->text, text_len, force, tab->has_disk_stat,
+                                   tab->disk_size, tab->disk_mtime_sec, tab->disk_mtime_nsec,
+                                   tab->remote_save_req_id, sizeof tab->remote_save_req_id)) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Could not save file on remote host.", CUI_TONE_DANGER);
+            return false;
+        }
+        tab->remote_saving = true;
+        if (ui) cui_request_redraw(ui);
+        return true;
+    }
     if (!force) {
         tab_disk_state st = check_tab_disk_state(tab);
         if (st == TAB_DISK_CHANGED || st == TAB_DISK_DELETED) {
@@ -992,6 +1394,19 @@ void mcode_ui_reload_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) {
     if (!app || tab_idx < 0 || tab_idx >= app->tab_count) return;
     mcode_inspector_tab *tab = &app->tabs[tab_idx];
     if (tab->kind != MCODE_TAB_FILE) return;
+    if (mcode_remote_ws_is_set(&tab->remote)) {
+        if (!mcode_ui_remote_ws_is_ready(app, &tab->remote)) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Remote machine is not connected.", CUI_TONE_DANGER);
+            return;
+        }
+        tab->remote_loading = true;
+        if (!mcode_remote_fs_read(app->remote, &tab->remote, tab->rel_path, 0,
+                                  tab->remote_req_id, sizeof tab->remote_req_id)) {
+            tab->remote_loading = false;
+        }
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
     if (!load_file_into_tab(tab, tab->workdir, tab->rel_path)) {
         mcode_ui_close_inspector_tab(app, tab_idx);
         if (ui) app_chrome_notify(app->chrome, ui, "File no longer exists.", CUI_TONE_WARNING);
@@ -1233,7 +1648,16 @@ void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first
         int idx = find_inspector_tab_by_id(app, tab_id);
         if (idx < 0) return;
         if (save_first) {
+            bool is_rem = mcode_remote_ws_is_set(&app->tabs[idx].remote);
             if (!mcode_ui_save_inspector_tab(app, ui, idx)) return;
+            if (is_rem) {
+                app->pending_unsaved_action = act;
+                app->pending_unsaved_tab_id = tab_id;
+                app->pending_unsaved_nav_idx = nav_idx;
+                snprintf(app->pending_unsaved_target_id, sizeof app->pending_unsaved_target_id,
+                         "%s", target_id);
+                return;
+            }
             idx = find_inspector_tab_by_id(app, tab_id);
             if (idx < 0) return;
         }
@@ -1244,17 +1668,29 @@ void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first
     if (act == MCODE_UNSAVED_CLOSE_OTHER_TABS) {
         if (find_inspector_tab_by_id(app, tab_id) < 0) return;
         if (save_first) {
+            bool waiting_remote = false;
             for (;;) {
                 int dirty_idx = -1;
                 for (int i = 0; i < app->tab_count; ++i) {
                     if (app->tabs[i].id != tab_id &&
-                        app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty) {
+                        app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty &&
+                        !app->tabs[i].remote_saving) {
                         dirty_idx = i;
                         break;
                     }
                 }
                 if (dirty_idx < 0) break;
+                bool is_rem = mcode_remote_ws_is_set(&app->tabs[dirty_idx].remote);
                 if (!mcode_ui_save_inspector_tab(app, ui, dirty_idx)) return;
+                if (is_rem) waiting_remote = true;
+            }
+            if (waiting_remote) {
+                app->pending_unsaved_action = act;
+                app->pending_unsaved_tab_id = tab_id;
+                app->pending_unsaved_nav_idx = nav_idx;
+                snprintf(app->pending_unsaved_target_id, sizeof app->pending_unsaved_target_id,
+                         "%s", target_id);
+                return;
             }
             if (find_inspector_tab_by_id(app, tab_id) < 0) return;
         }
@@ -1267,16 +1703,28 @@ void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first
     }
 
     if (save_first) {
+        bool waiting_remote = false;
         for (;;) {
             int dirty_idx = -1;
             for (int i = 0; i < app->tab_count; ++i) {
-                if (app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty) {
+                if (app->tabs[i].kind == MCODE_TAB_FILE && app->tabs[i].dirty &&
+                    !app->tabs[i].remote_saving) {
                     dirty_idx = i;
                     break;
                 }
             }
             if (dirty_idx < 0) break;
+            bool is_rem = mcode_remote_ws_is_set(&app->tabs[dirty_idx].remote);
             if (!mcode_ui_save_inspector_tab(app, ui, dirty_idx)) return;
+            if (is_rem) waiting_remote = true;
+        }
+        if (waiting_remote) {
+            app->pending_unsaved_action = act;
+            app->pending_unsaved_tab_id = tab_id;
+            app->pending_unsaved_nav_idx = nav_idx;
+            snprintf(app->pending_unsaved_target_id, sizeof app->pending_unsaved_target_id,
+                     "%s", target_id);
+            return;
         }
     }
 
@@ -1566,6 +2014,18 @@ void mcode_ui_remove_project(mcode_app *app, cui_ctx *ui, const char *project_id
 
 void mcode_ui_init_project_git(mcode_app *app, cui_ctx *ui, mcode_project *proj) {
     if (!app || !proj) return;
+    if (mcode_project_is_remote(proj)) {
+        mcode_remote_ws_ref ws;
+        memset(&ws, 0, sizeof ws);
+        snprintf(ws.worker_id, sizeof ws.worker_id, "%s", proj->remote_worker_id);
+        snprintf(ws.project_id, sizeof ws.project_id, "%s", proj->remote_project_id);
+        if (!mcode_ui_remote_ws_is_ready(app, &ws) ||
+            !mcode_remote_git_action(app->remote, &ws, "init", NULL, NULL, NULL,
+                                     false, false, NULL, 0)) {
+            if (ui) app_chrome_notify(app->chrome, ui, "Could not initialize Git on remote host.", CUI_TONE_DANGER);
+        }
+        return;
+    }
     char proj_id[MCODE_ID_MAX];
     snprintf(proj_id, sizeof proj_id, "%s", proj->id);
     char err[256] = "";
@@ -3331,36 +3791,23 @@ void mcode_ui_cancel_commit_msg_gen(mcode_app *app) {
         mcode_agent_commit_msg_destroy(app->commit_gen_run);
         app->commit_gen_run = NULL;
     }
+    app->commit_gen_remote_pending = false;
+    app->commit_gen_remote_req[0] = '\0';
     app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
     app->commit_gen_workdir[0] = '\0';
     app->commit_gen_focus_target = MCODE_COMMIT_GEN_NONE;
 }
 
 bool mcode_ui_is_generating_commit_msg(const mcode_app *app, mcode_commit_gen_target target) {
-    if (!app || !app->commit_gen_run) return false;
+    if (!app || (!app->commit_gen_run && !app->commit_gen_remote_pending)) return false;
     if (target == MCODE_COMMIT_GEN_NONE) return true;
     return app->commit_gen_target == target;
 }
 
-void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *workdir,
-                                   bool staged_only, mcode_commit_gen_target target) {
-    if (!app || !workdir || !workdir[0]) return;
-    if (app->commit_gen_run) {
-        mcode_ui_cancel_commit_msg_gen(app);
-    }
-
-    char *ctx = NULL;
-    if (!mcode_git_collect_commit_context(workdir, staged_only, 8192, &ctx) || !ctx) {
-        free(ctx);
-        if (ui) {
-            app_chrome_notify(app->chrome, ui,
-                              staged_only ? "No staged changes to summarize."
-                                          : "No changes to summarize.",
-                              CUI_TONE_INFO);
-        }
-        return;
-    }
-
+static void start_commit_msg_with_context(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                          bool is_remote, mcode_commit_gen_target target,
+                                          const char *ctx) {
+    if (!app || !ctx || !ctx[0]) return;
     const app_settings *settings = app_chrome_settings(app->chrome);
     const mcode_thread *sel = mcode_store_selected_thread(&app->store);
 
@@ -3389,7 +3836,6 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
     }
 
     if (!resolved) {
-        free(ctx);
         if (ui) {
             app_chrome_notify(app->chrome, ui,
                               "No AI CLI found (Claude, Codex, or Antigravity) to generate a commit message.",
@@ -3403,9 +3849,9 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
                      mcode_agent_label(configured_tg), mcode_agent_label(chosen));
     }
 
+    const char *exec_wd = is_remote ? mcode_home_dir() : workdir;
     mcode_commit_msg_run *run = mcode_agent_start_commit_msg(chosen, model, effort, explicit_model,
-                                                             sel, workdir, settings, &app->models, ctx);
-    free(ctx);
+                                                             sel, exec_wd, settings, &app->models, ctx);
     if (!run) {
         if (ui) {
             app_chrome_notify(app->chrome, ui,
@@ -3417,9 +3863,51 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
 
     app->commit_gen_run = run;
     app->commit_gen_target = target;
-    snprintf(app->commit_gen_workdir, sizeof app->commit_gen_workdir, "%s", workdir);
+    snprintf(app->commit_gen_workdir, sizeof app->commit_gen_workdir, "%s", workdir ? workdir : "");
     app->commit_gen_focus_target = MCODE_COMMIT_GEN_NONE;
     if (ui) cui_request_redraw(ui);
+}
+
+void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                   bool staged_only, mcode_commit_gen_target target) {
+    if (!app || !workdir || !workdir[0]) return;
+    if (app->commit_gen_run || app->commit_gen_remote_pending) {
+        mcode_ui_cancel_commit_msg_gen(app);
+    }
+
+    if (mcode_remote_ws_is_set(&app->git_remote) && strcmp(app->git_workdir, workdir) == 0) {
+        if (!mcode_ui_remote_ws_is_ready(app, &app->git_remote) ||
+            !mcode_remote_git_commit_ctx(app->remote, &app->git_remote, staged_only,
+                                         app->commit_gen_remote_req,
+                                         sizeof app->commit_gen_remote_req)) {
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  "Could not fetch remote diff context.", CUI_TONE_DANGER);
+            }
+            return;
+        }
+        app->commit_gen_remote_pending = true;
+        app->commit_gen_target = target;
+        snprintf(app->commit_gen_workdir, sizeof app->commit_gen_workdir, "%s", workdir);
+        app->commit_gen_focus_target = MCODE_COMMIT_GEN_NONE;
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+
+    char *ctx = NULL;
+    if (!mcode_git_collect_commit_context(workdir, staged_only, 8192, &ctx) || !ctx) {
+        free(ctx);
+        if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              staged_only ? "No staged changes to summarize."
+                                          : "No changes to summarize.",
+                              CUI_TONE_INFO);
+        }
+        return;
+    }
+
+    start_commit_msg_with_context(app, ui, workdir, false, target, ctx);
+    free(ctx);
 }
 
 static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_count) {
@@ -5186,6 +5674,701 @@ static void sync_keep_awake(const mcode_app *app) {
     app_platform_set_keep_awake(want, want ? "Mcode agent turn running" : NULL);
 }
 
+static void maybe_complete_pending_unsaved_action(mcode_app *app, cui_ctx *ui) {
+    if (!app || app->pending_unsaved_action == MCODE_UNSAVED_NONE) return;
+    for (int i = 0; i < app->tab_count; ++i) {
+        const mcode_inspector_tab *t = &app->tabs[i];
+        if (t->kind != MCODE_TAB_FILE || !t->remote_saving) continue;
+        if (app->pending_unsaved_action == MCODE_UNSAVED_CLOSE_TAB &&
+            t->id != app->pending_unsaved_tab_id) continue;
+        if (app->pending_unsaved_action == MCODE_UNSAVED_CLOSE_OTHER_TABS &&
+            t->id == app->pending_unsaved_tab_id) continue;
+        return;
+    }
+    app->unsaved_action = app->pending_unsaved_action;
+    app->unsaved_tab_id = app->pending_unsaved_tab_id;
+    app->unsaved_nav_idx = app->pending_unsaved_nav_idx;
+    snprintf(app->unsaved_target_id, sizeof app->unsaved_target_id, "%s",
+             app->pending_unsaved_target_id);
+    app->pending_unsaved_action = MCODE_UNSAVED_NONE;
+    app->pending_unsaved_tab_id = 0;
+    app->pending_unsaved_nav_idx = -1;
+    app->pending_unsaved_target_id[0] = '\0';
+    mcode_ui_finish_unsaved_action(app, ui, false);
+}
+
+static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_event *ev) {
+    if (!app || !ev) return;
+
+    if (ev->kind == MCODE_REM_WS_STATUS) {
+        if (!mcode_remote_ws_eq(&ev->ws, &app->git_remote)) return;
+        if (app->git_remote_status_req[0] && ev->req_id[0] &&
+            strcmp(ev->req_id, app->git_remote_status_req) != 0) {
+            return;
+        }
+        app->git_remote_loading = false;
+        if (!ev->ok) {
+            if (ui && ev->error[0]) app_chrome_notify(app->chrome, ui, ev->error, CUI_TONE_DANGER);
+            return;
+        }
+        app->git_remote_loaded = true;
+
+        char prev_path[512] = "";
+        bool prev_staged = false;
+        if (app->git_selected_idx >= 0 && app->git_selected_idx < app->git_file_count) {
+            snprintf(prev_path, sizeof prev_path, "%s", app->git_files[app->git_selected_idx].path);
+            prev_staged = app->git_files[app->git_selected_idx].staged;
+        }
+
+        free(app->git_files);
+        app->git_files = ev->files;
+        ev->files = NULL;
+        app->git_file_count = ev->file_count;
+        app->git_total_added = ev->total_added;
+        app->git_total_removed = ev->total_removed;
+        app->git_sync = ev->sync;
+
+        int next_sel = (app->git_file_count > 0) ? 0 : -1;
+        if (prev_path[0]) {
+            for (int i = 0; i < app->git_file_count; ++i) {
+                if (strcmp(app->git_files[i].path, prev_path) == 0 &&
+                    app->git_files[i].staged == prev_staged) {
+                    next_sel = i;
+                    break;
+                }
+            }
+        }
+        app->git_selected_idx = next_sel;
+        mcode_ui_load_workspace_diff(app);
+
+        mcode_thread *t = mcode_store_selected_thread(&app->store);
+        if (t && mcode_thread_is_remote(t) &&
+            strcmp(t->remote_worker_id, ev->ws.worker_id) == 0) {
+            mcode_project *tp = mcode_store_find_project(&app->store, t->project_id);
+            if (tp && strcmp(tp->remote_project_id, ev->ws.project_id) == 0) {
+                free(t->diff_files);
+                t->diff_files = NULL;
+                if (app->git_file_count > 0) {
+                    t->diff_files = malloc((size_t)app->git_file_count * sizeof *t->diff_files);
+                    if (t->diff_files) {
+                        memcpy(t->diff_files, app->git_files,
+                               (size_t)app->git_file_count * sizeof *t->diff_files);
+                    }
+                }
+                t->diff_file_count = t->diff_files ? app->git_file_count : 0;
+                t->total_added = app->git_total_added;
+                t->total_removed = app->git_total_removed;
+                t->selected_diff_file = (t->diff_file_count > 0) ? next_sel : -1;
+                if (app->git_sync.valid && app->git_sync.branch[0]) {
+                    snprintf(t->branch, sizeof t->branch, "%s", app->git_sync.branch);
+                }
+            }
+        }
+        char local_pid[MCODE_ID_MAX];
+        snprintf(local_pid, sizeof local_pid, "rem:%s:%s", ev->ws.worker_id, ev->ws.project_id);
+        mcode_project *p = mcode_store_find_project(&app->store, local_pid);
+        if (p) {
+            p->is_git_repo = ev->is_git_repo;
+            if (app->git_sync.valid && app->git_sync.branch[0]) {
+                snprintf(p->default_branch, sizeof p->default_branch, "%s", app->git_sync.branch);
+            }
+        }
+
+        mcode_file_tree_refresh_remote(
+            &app->file_tree, app->git_workdir, ev->ws.worker_id, ev->is_git_repo,
+            app->git_files, app->git_file_count,
+            ev->ignored_paths, ev->ignored_count,
+            ev->dirs, ev->dir_count);
+    } else if (ev->kind == MCODE_REM_WS_LIST_DIR) {
+        if (!mcode_remote_ws_eq(&ev->ws, &app->git_remote)) return;
+        if (!ev->ok) {
+            int nidx = mcode_file_tree_find_node(&app->file_tree, ev->rel_path);
+            if (nidx >= 0 && nidx < app->file_tree.count &&
+                app->file_tree.nodes[nidx].is_dir &&
+                !app->file_tree.nodes[nidx].children_loaded) {
+                app->file_tree.nodes[nidx].expanded = false;
+            }
+            if (ui && ev->error[0]) app_chrome_notify(app->chrome, ui, ev->error, CUI_TONE_DANGER);
+            return;
+        }
+        (void)mcode_file_tree_apply_dir(&app->file_tree, ev->rel_path, ev->entries, ev->entry_count);
+    } else if (ev->kind == MCODE_REM_WS_FILE_READ) {
+        int tab_idx = -1;
+        for (int i = 0; i < app->tab_count; ++i) {
+            mcode_inspector_tab *t = &app->tabs[i];
+            if (t->kind != MCODE_TAB_FILE || !mcode_remote_ws_eq(&t->remote, &ev->ws)) continue;
+            if ((ev->req_id[0] && strcmp(t->remote_req_id, ev->req_id) == 0) ||
+                strcmp(t->rel_path, ev->rel_path) == 0) {
+                tab_idx = i;
+                break;
+            }
+        }
+        if (tab_idx < 0) return;
+        mcode_inspector_tab *tab = &app->tabs[tab_idx];
+        bool was_explicit = tab->remote_loading;
+        tab->remote_loading = false;
+        tab->remote_req_id[0] = '\0';
+        if (!ev->ok) {
+            if (!tab->text) {
+                mcode_ui_close_inspector_tab(app, tab_idx);
+            }
+            if (ui && was_explicit) {
+                app_chrome_notify(app->chrome, ui,
+                                  ev->error[0] ? ev->error : "Could not read remote file.",
+                                  CUI_TONE_DANGER);
+            }
+            return;
+        }
+        if (!was_explicit && tab->dirty) {
+            if (!tab->has_disk_stat || ev->file_size != tab->disk_size ||
+                ev->mtime_sec != tab->disk_mtime_sec || ev->mtime_nsec != tab->disk_mtime_nsec) {
+                tab->disk_changed = true;
+                tab->disk_deleted = false;
+            }
+            return;
+        }
+        size_t text_len = (!ev->is_binary && ev->text) ? ev->text_len : 0;
+        char *buf = ev->text;
+        ev->text = NULL;
+        size_t cap = text_len + 1;
+        if (!buf) {
+            buf = strdup("");
+            cap = 1;
+        }
+        if (!ev->is_binary && !ev->truncated && buf) {
+            size_t edit_cap = text_len + 65536;
+            if (edit_cap < 65536) edit_cap = 65536;
+            char *grown = realloc(buf, edit_cap);
+            if (grown) { buf = grown; cap = edit_cap; }
+        }
+        bool do_hash = (!ev->is_binary && !ev->truncated && text_len <= 1024 * 1024 && buf);
+        free(tab->text);
+        tab->text = buf;
+        tab->buf_cap = cap;
+        tab->dirty = false;
+        tab->is_binary = ev->is_binary;
+        tab->truncated = ev->truncated;
+        tab->full_loaded = false;
+        tab->file_size = ev->file_size;
+        tab->disk_size = ev->file_size;
+        tab->disk_mtime_sec = ev->mtime_sec;
+        tab->disk_mtime_nsec = ev->mtime_nsec;
+        tab->has_disk_stat = true;
+        tab->has_disk_hash = do_hash;
+        tab->disk_hash = do_hash ? fnv1a_bytes(buf, text_len) : 0;
+        tab->disk_changed = false;
+        tab->disk_deleted = false;
+        tab->reload_gen++;
+        tab->editor_cursor = 0;
+        tab->editor_anchor = 0;
+        tab->editor_line = 0;
+    } else if (ev->kind == MCODE_REM_WS_FILE_WRITE) {
+        int tab_idx = -1;
+        for (int i = 0; i < app->tab_count; ++i) {
+            mcode_inspector_tab *t = &app->tabs[i];
+            if (t->kind != MCODE_TAB_FILE || !mcode_remote_ws_eq(&t->remote, &ev->ws)) continue;
+            if ((ev->req_id[0] && strcmp(t->remote_save_req_id, ev->req_id) == 0) ||
+                strcmp(t->rel_path, ev->rel_path) == 0) {
+                tab_idx = i;
+                break;
+            }
+        }
+        if (tab_idx < 0) return;
+        mcode_inspector_tab *tab = &app->tabs[tab_idx];
+        tab->remote_saving = false;
+        tab->remote_save_req_id[0] = '\0';
+        if (ev->ok) {
+            char saved_title[128];
+            snprintf(saved_title, sizeof saved_title, "%s", tab->title);
+            tab->dirty = false;
+            tab->file_size = ev->file_size;
+            tab->disk_size = ev->file_size;
+            tab->disk_mtime_sec = ev->mtime_sec;
+            tab->disk_mtime_nsec = ev->mtime_nsec;
+            tab->has_disk_stat = true;
+            if (tab->text) {
+                tab->has_disk_hash = true;
+                tab->disk_hash = fnv1a_bytes(tab->text, strlen(tab->text));
+            }
+            tab->disk_changed = false;
+            tab->disk_deleted = false;
+            if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
+                mcode_ui_refresh_workspace_git(app);
+            }
+            if (ui) {
+                char msg[192];
+                snprintf(msg, sizeof msg, "Saved %s", saved_title);
+                app_chrome_notify(app->chrome, ui, msg, CUI_TONE_SUCCESS);
+            }
+            maybe_complete_pending_unsaved_action(app, ui);
+        } else if (ev->conflict) {
+            tab->disk_changed = true;
+            tab->disk_deleted = ev->deleted;
+            app->active_tab = tab_idx;
+            app->pending_unsaved_action = MCODE_UNSAVED_NONE;
+            if (ui) {
+                app_chrome_notify(
+                    app->chrome, ui,
+                    ev->deleted
+                        ? "File was deleted on remote host \xe2\x80\x94 click Save to Recreate or Close Tab."
+                        : "File changed on remote host \xe2\x80\x94 reload or click Overwrite to save.",
+                    CUI_TONE_WARNING);
+            }
+        } else {
+            app->pending_unsaved_action = MCODE_UNSAVED_NONE;
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  ev->error[0] ? ev->error : "Could not save file on remote host.",
+                                  CUI_TONE_DANGER);
+            }
+        }
+    } else if (ev->kind == MCODE_REM_WS_FS_OP) {
+        bool from_modal = (app->fs_modal_busy && ev->req_id[0] &&
+                           strcmp(app->fs_modal_req, ev->req_id) == 0);
+        if (from_modal) {
+            app->fs_modal_busy = false;
+            app->fs_modal_req[0] = '\0';
+        }
+        if (strcmp(ev->op, "create") == 0 || strcmp(ev->op, "mkdir") == 0) {
+            if (ev->ok) {
+                if (from_modal) app->fs_modal_open = false;
+                if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
+                    mcode_ui_refresh_workspace_git(app);
+                    if (strcmp(ev->op, "create") == 0 && ev->rel_path[0]) {
+                        mcode_ui_open_file_at_line_ex(app, ui, app->git_workdir,
+                                                      &ev->ws, ev->rel_path, 0);
+                    }
+                }
+            } else if (from_modal) {
+                snprintf(app->fs_modal_err, sizeof app->fs_modal_err, "%s",
+                         ev->error[0] ? ev->error : "Operation failed.");
+            } else if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  ev->error[0] ? ev->error : "Operation failed.", CUI_TONE_DANGER);
+            }
+        } else if (strcmp(ev->op, "rename") == 0) {
+            if (ev->ok) {
+                if (from_modal) app->fs_modal_open = false;
+                size_t olen = strlen(ev->rel_path);
+                for (int i = 0; i < app->tab_count; ++i) {
+                    mcode_inspector_tab *tab = &app->tabs[i];
+                    if (tab->kind != MCODE_TAB_FILE || !mcode_remote_ws_eq(&tab->remote, &ev->ws)) continue;
+                    if (olen > 0 && strncmp(tab->rel_path, ev->rel_path, olen) == 0 &&
+                        (tab->rel_path[olen] == '\0' || tab->rel_path[olen] == '/')) {
+                        char updated[512];
+                        int n = snprintf(updated, sizeof updated, "%s%s", ev->new_path, tab->rel_path + olen);
+                        if (n > 0 && (size_t)n < sizeof updated) {
+                            snprintf(tab->rel_path, sizeof tab->rel_path, "%s", updated);
+                            const char *base = strrchr(tab->rel_path, '/');
+                            snprintf(tab->title, sizeof tab->title, "%s", base ? base + 1 : tab->rel_path);
+                        }
+                    }
+                }
+                if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
+                    mcode_ui_refresh_workspace_git(app);
+                }
+            } else if (from_modal) {
+                snprintf(app->fs_modal_err, sizeof app->fs_modal_err, "%s",
+                         ev->error[0] ? ev->error : "Rename failed.");
+            } else if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  ev->error[0] ? ev->error : "Rename failed.", CUI_TONE_DANGER);
+            }
+        } else if (strcmp(ev->op, "delete") == 0) {
+            for (int di = 0; di < ev->deleted_count; ++di) {
+                const char *target = ev->deleted_paths[di];
+                size_t tlen = strlen(target);
+                while (tlen > 0 && target[tlen - 1] == '/') --tlen;
+                for (int t = app->tab_count - 1; t >= 0; --t) {
+                    if (app->tabs[t].kind != MCODE_TAB_FILE ||
+                        !mcode_remote_ws_eq(&app->tabs[t].remote, &ev->ws)) continue;
+                    if (strcmp(app->tabs[t].rel_path, target) == 0 ||
+                        (tlen > 0 && strncmp(app->tabs[t].rel_path, target, tlen) == 0 &&
+                         app->tabs[t].rel_path[tlen] == '/')) {
+                        mcode_ui_close_inspector_tab(app, t);
+                    }
+                }
+            }
+            mcode_file_tree_clear_selection(&app->file_tree);
+            if (ev->deleted_count > 0 && mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
+                mcode_ui_refresh_workspace_git(app);
+            }
+            if (ui && app->chrome) {
+                char msg[320];
+                if (ev->failed_count == 0 && ev->deleted_count == 1) {
+                    const char *base = strrchr(ev->deleted_paths[0], '/');
+                    snprintf(msg, sizeof msg, "Deleted %s.", base ? base + 1 : ev->deleted_paths[0]);
+                    app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+                } else if (ev->failed_count == 0 && ev->deleted_count > 1) {
+                    snprintf(msg, sizeof msg, "Deleted %d items.", ev->deleted_count);
+                    app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+                } else if (ev->failed_count > 0 && ev->deleted_count == 0) {
+                    app_chrome_notify(app->chrome, ui, ev->error[0] ? ev->error : "Delete failed.",
+                                      CUI_TONE_DANGER);
+                } else if (ev->failed_count > 0 && ev->deleted_count > 0) {
+                    snprintf(msg, sizeof msg, "Deleted %d; %d failed: %s",
+                             ev->deleted_count, ev->failed_count,
+                             ev->error[0] ? ev->error : "Delete failed.");
+                    app_chrome_notify(app->chrome, ui, msg, CUI_TONE_WARNING);
+                }
+            }
+        }
+    } else if (ev->kind == MCODE_REM_WS_LIST_FILES) {
+        if (!mcode_remote_ws_eq(&ev->ws, &app->cached_project_files_remote)) return;
+        app->cached_project_files_loading = false;
+        app->cached_project_files_req[0] = '\0';
+        if (ev->ok) {
+            free(app->cached_project_files);
+            app->cached_project_files = ev->paths;
+            ev->paths = NULL;
+            app->cached_project_file_count = ev->path_count;
+        }
+    } else if (ev->kind == MCODE_REM_WS_SEARCH) {
+        if (!mcode_remote_ws_eq(&ev->ws, &app->project_search_remote)) return;
+        if (app->project_search_req[0] && ev->req_id[0] &&
+            strcmp(app->project_search_req, ev->req_id) != 0) return;
+        app->project_search_loading = false;
+        app->project_search_req[0] = '\0';
+        snprintf(app->project_search_last_query, sizeof app->project_search_last_query,
+                 "%s", ev->query);
+        if (!ev->ok) {
+            app->project_search_hit_count = 0;
+            snprintf(app->project_search_err, sizeof app->project_search_err, "%s",
+                     ev->error[0] ? ev->error : "Search failed.");
+        } else {
+            app->project_search_err[0] = '\0';
+            int n = ev->hit_count;
+            if (n > MCODE_MAX_SEARCH_HITS) n = MCODE_MAX_SEARCH_HITS;
+            if (n > 0 && ev->hits) {
+                memcpy(app->project_search_hits, ev->hits, (size_t)n * sizeof ev->hits[0]);
+            }
+            app->project_search_hit_count = n;
+        }
+    } else if (ev->kind == MCODE_REM_WS_REPLACE) {
+        if (!mcode_remote_ws_eq(&ev->ws, &app->project_search_remote)) return;
+        app->project_search_loading = false;
+        app->project_search_req[0] = '\0';
+        if (!ev->ok) {
+            snprintf(app->project_search_err, sizeof app->project_search_err, "%s",
+                     ev->error[0] ? ev->error : "Replace failed.");
+        } else {
+            app->project_search_err[0] = '\0';
+            snprintf(app->project_search_status, sizeof app->project_search_status,
+                     "Replaced %d occurrence%s in %d file%s%s.",
+                     ev->replace_res.replacements, ev->replace_res.replacements == 1 ? "" : "s",
+                     ev->replace_res.files_changed, ev->replace_res.files_changed == 1 ? "" : "s",
+                     ev->replace_res.files_skipped > 0 ? " (some large/binary files skipped)" : "");
+            if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
+                mcode_ui_refresh_workspace_git(app);
+            }
+            for (int i = app->tab_count - 1; i >= 0; --i) {
+                if (app->tabs[i].kind == MCODE_TAB_FILE && !app->tabs[i].dirty &&
+                    mcode_remote_ws_eq(&app->tabs[i].remote, &ev->ws)) {
+                    mcode_ui_reload_inspector_tab(app, NULL, i);
+                }
+            }
+            if (ui) {
+                app_chrome_notify(app->chrome, ui, app->project_search_status,
+                                  ev->replace_res.files_changed > 0 ? CUI_TONE_SUCCESS : CUI_TONE_INFO);
+            }
+            if (app->project_search_open && app->project_search_query[0]) {
+                mcode_search_opts opts = {
+                    .case_sensitive = app->project_search_case,
+                    .use_regex = app->project_search_regex,
+                    .include_glob = app->project_search_include,
+                    .exclude_glob = app->project_search_exclude,
+                };
+                if (mcode_remote_fs_search(app->remote, &app->project_search_remote,
+                                           app->project_search_query, &opts,
+                                           app->project_search_req, sizeof app->project_search_req)) {
+                    app->project_search_loading = true;
+                }
+            }
+        }
+    } else if (ev->kind == MCODE_REM_WS_GIT_DIFF) {
+        int tab_idx = -1;
+        for (int i = 0; i < app->tab_count; ++i) {
+            mcode_inspector_tab *t = &app->tabs[i];
+            if (t->kind != MCODE_TAB_DIFF || !mcode_remote_ws_eq(&t->remote, &ev->ws)) continue;
+            if ((ev->req_id[0] && strcmp(t->remote_req_id, ev->req_id) == 0) ||
+                (strcmp(t->rel_path, ev->rel_path) == 0 && t->staged == ev->staged)) {
+                tab_idx = i;
+                break;
+            }
+        }
+        if (tab_idx < 0) return;
+        mcode_inspector_tab *tab = &app->tabs[tab_idx];
+        tab->remote_loading = false;
+        tab->remote_req_id[0] = '\0';
+        if (!ev->ok) {
+            if (ui && ev->error[0]) app_chrome_notify(app->chrome, ui, ev->error, CUI_TONE_DANGER);
+            return;
+        }
+        free(tab->diff_old);
+        free(tab->diff_new);
+        tab->diff_old = ev->old_text;
+        tab->diff_new = ev->new_text;
+        ev->old_text = NULL;
+        ev->new_text = NULL;
+    } else if (ev->kind == MCODE_REM_WS_GIT_ACTION) {
+        bool is_commit = (strcmp(ev->op, "commit") == 0);
+        bool is_tools = (strncmp(ev->op, "branch_", 7) == 0 ||
+                         strncmp(ev->op, "stash_", 6) == 0 ||
+                         strcmp(ev->op, "worktree_remove") == 0);
+        bool from_dialog = (is_commit && app->remote_commit_from_dialog &&
+                            ev->req_id[0] && strcmp(app->remote_commit_req, ev->req_id) == 0);
+        if (from_dialog) {
+            app->remote_commit_from_dialog = false;
+            app->remote_commit_req[0] = '\0';
+        }
+        if (ev->ok) {
+            if (is_commit) {
+                if (from_dialog) {
+                    app->commit_msg[0] = '\0';
+                    app->git_dialog_open = false;
+                } else {
+                    if ((app->commit_gen_run || app->commit_gen_remote_pending) &&
+                        app->commit_gen_target == MCODE_COMMIT_GEN_SIDEBAR) {
+                        mcode_ui_cancel_commit_msg_gen(app);
+                    }
+                    app->sidebar_commit_msg[0] = '\0';
+                }
+                if (ev->started_op) {
+                    app->remote_git_op_active = true;
+                    app->remote_git_op_kind = ev->op_kind;
+                    app->remote_git_op_ws = ev->ws;
+                    snprintf(app->remote_git_op_req, sizeof app->remote_git_op_req, "%s", ev->req_id);
+                    app->remote_git_op_was_commit_followup = true;
+                }
+            }
+            if (is_tools && mcode_remote_ws_eq(&ev->ws, &app->git_tools_remote)) {
+                app->git_tools_err[0] = '\0';
+                if (strcmp(ev->op, "branch_create") == 0) app->new_branch_name[0] = '\0';
+                if (strcmp(ev->op, "stash_push") == 0) app->new_stash_msg[0] = '\0';
+                mcode_ui_refresh_git_tools(app);
+            }
+            if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
+                mcode_ui_refresh_workspace_git(app);
+            }
+            if (strcmp(ev->op, "discard") == 0 || strcmp(ev->op, "discard_all") == 0 ||
+                strcmp(ev->op, "branch_checkout") == 0 || strcmp(ev->op, "stash_pop") == 0 ||
+                strcmp(ev->op, "stash_apply") == 0 || strcmp(ev->op, "stash_push") == 0) {
+                for (int i = app->tab_count - 1; i >= 0; --i) {
+                    mcode_inspector_tab *tab = &app->tabs[i];
+                    if (tab->kind == MCODE_TAB_FILE && !tab->dirty &&
+                        mcode_remote_ws_eq(&tab->remote, &ev->ws) &&
+                        (strcmp(ev->op, "discard") != 0 || strcmp(tab->rel_path, ev->rel_path) == 0)) {
+                        mcode_ui_reload_inspector_tab(app, NULL, i);
+                    }
+                }
+            }
+            if (ui && ev->message[0] && !ev->started_op) {
+                cui_tone tone = (strcmp(ev->op, "discard") == 0 || strcmp(ev->op, "discard_all") == 0 ||
+                                 strcmp(ev->op, "branch_delete") == 0 || strcmp(ev->op, "stash_drop") == 0 ||
+                                 strcmp(ev->op, "worktree_remove") == 0)
+                    ? CUI_TONE_INFO : CUI_TONE_SUCCESS;
+                app_chrome_notify(app->chrome, ui, ev->message, tone);
+            }
+        } else {
+            if (is_tools && mcode_remote_ws_eq(&ev->ws, &app->git_tools_remote)) {
+                snprintf(app->git_tools_err, sizeof app->git_tools_err, "%s",
+                         ev->error[0] ? ev->error : "Git action failed.");
+            }
+            if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
+                mcode_ui_refresh_workspace_git(app);
+            }
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  ev->error[0] ? ev->error : "Git action failed.",
+                                  CUI_TONE_DANGER);
+            }
+        }
+    } else if (ev->kind == MCODE_REM_WS_GIT_OP_DONE) {
+        bool was_followup = app->remote_git_op_was_commit_followup;
+        app->remote_git_op_active = false;
+        app->remote_git_op_kind = MCODE_GIT_OP_NONE;
+        app->remote_git_op_req[0] = '\0';
+        app->remote_git_op_was_commit_followup = false;
+        if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
+            mcode_ui_refresh_workspace_git(app);
+        }
+        if (ui) {
+            const char *raw = ev->ok ? ev->message : ev->error;
+            char toast_buf[300] = "";
+            const char *toast = raw;
+            if (was_followup) {
+                if (raw && raw[0]) {
+                    snprintf(toast_buf, sizeof toast_buf, "Committed \xe2\x80\x94 %s", raw);
+                    toast = toast_buf;
+                } else if (ev->ok) {
+                    if (ev->op_kind == MCODE_GIT_OP_SYNC) toast = "Committed and synced.";
+                    else if (ev->op_kind == MCODE_GIT_OP_PUBLISH) toast = "Committed and published branch.";
+                    else toast = "Committed and pushed.";
+                } else {
+                    toast = "Committed \xe2\x80\x94 Git operation failed.";
+                }
+            } else if (!toast || !toast[0]) {
+                toast = ev->ok ? "Git operation completed." : "Git operation failed.";
+            }
+            app_chrome_notify(app->chrome, ui, toast,
+                              ev->ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
+        }
+    } else if (ev->kind == MCODE_REM_WS_GIT_TOOLS) {
+        if (!mcode_remote_ws_eq(&ev->ws, &app->git_tools_remote)) return;
+        app->git_tools_loading = false;
+        app->git_tools_req[0] = '\0';
+        if (!ev->ok) {
+            snprintf(app->git_tools_err, sizeof app->git_tools_err, "%s",
+                     ev->error[0] ? ev->error : "Could not refresh Git tools.");
+            return;
+        }
+        int bc = ev->branch_count > MCODE_MAX_GIT_BRANCHES ? MCODE_MAX_GIT_BRANCHES : ev->branch_count;
+        int sc = ev->stash_count > MCODE_MAX_GIT_STASHES ? MCODE_MAX_GIT_STASHES : ev->stash_count;
+        int cc = ev->commit_count > MCODE_MAX_GIT_COMMITS ? MCODE_MAX_GIT_COMMITS : ev->commit_count;
+        int wc = ev->worktree_count > MCODE_MAX_GIT_WORKTREES ? MCODE_MAX_GIT_WORKTREES : ev->worktree_count;
+        if (bc > 0 && ev->branches) memcpy(app->git_branches, ev->branches, (size_t)bc * sizeof ev->branches[0]);
+        if (sc > 0 && ev->stashes) memcpy(app->git_stashes, ev->stashes, (size_t)sc * sizeof ev->stashes[0]);
+        if (cc > 0 && ev->commits) memcpy(app->git_commits, ev->commits, (size_t)cc * sizeof ev->commits[0]);
+        if (wc > 0 && ev->worktrees) memcpy(app->git_worktrees, ev->worktrees, (size_t)wc * sizeof ev->worktrees[0]);
+        app->git_branch_count = bc;
+        app->git_stash_count = sc;
+        app->git_commit_count = cc;
+        app->git_worktree_count = wc;
+    } else if (ev->kind == MCODE_REM_WS_GIT_SHOW_COMMIT) {
+        int tab_idx = -1;
+        for (int i = 0; i < app->tab_count; ++i) {
+            mcode_inspector_tab *t = &app->tabs[i];
+            if (t->kind != MCODE_TAB_COMMIT || !mcode_remote_ws_eq(&t->remote, &ev->ws)) continue;
+            if ((ev->req_id[0] && strcmp(t->remote_req_id, ev->req_id) == 0) ||
+                strcmp(t->commit_hash, ev->commit_hash) == 0) {
+                tab_idx = i;
+                break;
+            }
+        }
+        if (tab_idx < 0) return;
+        mcode_inspector_tab *tab = &app->tabs[tab_idx];
+        tab->remote_loading = false;
+        tab->remote_req_id[0] = '\0';
+        if (!ev->ok || !ev->patch) {
+            if (!tab->text) mcode_ui_close_inspector_tab(app, tab_idx);
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  ev->error[0] ? ev->error : "Could not load commit diff.",
+                                  CUI_TONE_DANGER);
+            }
+            return;
+        }
+        free(tab->text);
+        tab->text = ev->patch;
+        ev->patch = NULL;
+        tab->buf_cap = strlen(tab->text) + 1;
+        tab->reload_gen++;
+    } else if (ev->kind == MCODE_REM_WS_GIT_COMMIT_CTX) {
+        if (!app->commit_gen_remote_pending ||
+            (app->commit_gen_remote_req[0] && ev->req_id[0] &&
+             strcmp(app->commit_gen_remote_req, ev->req_id) != 0)) {
+            return;
+        }
+        mcode_commit_gen_target tgt = app->commit_gen_target;
+        char gen_wd[MCODE_PATH_MAX];
+        snprintf(gen_wd, sizeof gen_wd, "%s", app->commit_gen_workdir);
+        app->commit_gen_remote_pending = false;
+        app->commit_gen_remote_req[0] = '\0';
+        if (!ev->ok || !ev->context || !ev->context[0]) {
+            app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
+            app->commit_gen_workdir[0] = '\0';
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  ev->error[0] ? ev->error : "No changes to summarize.",
+                                  CUI_TONE_INFO);
+            }
+            return;
+        }
+        start_commit_msg_with_context(app, ui, gen_wd, true, tgt, ev->context);
+    } else if (ev->kind == MCODE_REM_WS_GIT_CREATE_PR) {
+        app->remote_pr_busy = false;
+        app->remote_pr_req[0] = '\0';
+        if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
+            mcode_ui_refresh_workspace_git(app);
+        }
+        if (ev->ok) {
+            app->commit_msg[0] = '\0';
+            app->git_dialog_open = false;
+            if (ev->url[0]) cui_app_open_url(ev->url);
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  ev->created_via_api
+                                      ? "Pull Request created and opened."
+                                      : "Branch pushed \xe2\x80\x94 opened PR page in browser.",
+                                  CUI_TONE_SUCCESS);
+            }
+        } else if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              ev->error[0] ? ev->error : "Could not create PR.",
+                              CUI_TONE_DANGER);
+        }
+    } else if (ev->kind == MCODE_REM_WS_TURN_FINISHED) {
+        if (mcode_remote_ws_eq(&ev->ws, &app->git_remote) ||
+            (mcode_remote_ws_is_set(&app->git_remote) &&
+             strcmp(ev->ws.worker_id, app->git_remote.worker_id) == 0 &&
+             strcmp(ev->ws.project_id, app->git_remote.project_id) == 0)) {
+            mcode_ui_refresh_workspace_git(app);
+        }
+    } else if (ev->kind == MCODE_REM_WS_ERROR) {
+        if (ev->req_id[0] && strcmp(ev->req_id, app->git_remote_status_req) == 0) {
+            app->git_remote_loading = false;
+            app->git_remote_status_req[0] = '\0';
+        }
+        if (ev->req_id[0] && strcmp(ev->req_id, app->remote_git_op_req) == 0) {
+            app->remote_git_op_active = false;
+            app->remote_git_op_kind = MCODE_GIT_OP_NONE;
+            app->remote_git_op_req[0] = '\0';
+        }
+        if (ev->req_id[0] && strcmp(ev->req_id, app->remote_pr_req) == 0) {
+            app->remote_pr_busy = false;
+            app->remote_pr_req[0] = '\0';
+        }
+        if (ev->req_id[0] && strcmp(ev->req_id, app->git_tools_req) == 0) {
+            app->git_tools_loading = false;
+            app->git_tools_req[0] = '\0';
+        }
+        if (ev->req_id[0] && strcmp(ev->req_id, app->fs_modal_req) == 0) {
+            app->fs_modal_busy = false;
+            app->fs_modal_req[0] = '\0';
+        }
+        if (ev->req_id[0] && strcmp(ev->req_id, app->cached_project_files_req) == 0) {
+            app->cached_project_files_loading = false;
+            app->cached_project_files_req[0] = '\0';
+        }
+        if (ev->req_id[0] && strcmp(ev->req_id, app->project_search_req) == 0) {
+            app->project_search_loading = false;
+            app->project_search_req[0] = '\0';
+        }
+        if (ev->req_id[0] && strcmp(ev->req_id, app->commit_gen_remote_req) == 0) {
+            app->commit_gen_remote_pending = false;
+            app->commit_gen_remote_req[0] = '\0';
+            app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
+        }
+        for (int i = app->tab_count - 1; i >= 0; --i) {
+            mcode_inspector_tab *tab = &app->tabs[i];
+            if (ev->req_id[0] && strcmp(tab->remote_req_id, ev->req_id) == 0) {
+                tab->remote_loading = false;
+                tab->remote_req_id[0] = '\0';
+                if (!tab->text && !tab->diff_old && !tab->diff_new) {
+                    mcode_ui_close_inspector_tab(app, i);
+                }
+            } else if (ev->req_id[0] && strcmp(tab->remote_save_req_id, ev->req_id) == 0) {
+                tab->remote_saving = false;
+                tab->remote_save_req_id[0] = '\0';
+                app->pending_unsaved_action = MCODE_UNSAVED_NONE;
+            }
+        }
+        if (ui && ev->error[0]) {
+            app_chrome_notify(app->chrome, ui, ev->error, CUI_TONE_DANGER);
+        }
+    }
+}
+
 void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     if (!app || !ui) return;
     bool skills_open = app->chrome->settings_open && app->chrome->settings_section == SETTINGS_SECTION_SKILLS;
@@ -5211,6 +6394,33 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
                               rem_sel, sizeof rem_sel)) {
             cui_request_redraw(ui);
         }
+        mcode_remote_ws_event wev;
+        while (mcode_remote_take_ws_event(app->remote, &wev)) {
+            handle_remote_ws_event(app, ui, &wev);
+            mcode_remote_ws_event_free(&wev);
+            cui_request_redraw(ui);
+        }
+        if (mcode_remote_ws_is_set(&app->git_remote) &&
+            !mcode_ui_remote_ws_is_ready(app, &app->git_remote)) {
+            if (app->git_remote_loaded || app->git_remote_loading || app->git_file_count > 0) {
+                app->git_remote_loaded = false;
+                app->git_remote_loading = false;
+                app->git_remote_status_req[0] = '\0';
+                free(app->git_files);
+                app->git_files = NULL;
+                app->git_file_count = 0;
+                app->git_total_added = 0;
+                app->git_total_removed = 0;
+                memset(&app->git_sync, 0, sizeof app->git_sync);
+                mcode_file_tree_clear(&app->file_tree);
+                cui_request_redraw(ui);
+            }
+            if (app->remote_git_op_active &&
+                !mcode_ui_remote_ws_is_ready(app, &app->remote_git_op_ws)) {
+                app->remote_git_op_active = false;
+                app->remote_git_op_kind = MCODE_GIT_OP_NONE;
+            }
+        }
         if (rem_err[0]) {
             app_chrome_notify(app->chrome, ui, rem_err, CUI_TONE_DANGER);
         }
@@ -5223,9 +6433,28 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
             mcode_ui_select_thread(app, rem_sel);
             cui_request_redraw(ui);
         }
+        bool rem_ws_busy = app->git_remote_loading || app->remote_git_op_active ||
+                           app->remote_pr_busy || app->git_tools_loading ||
+                           app->fs_modal_busy || app->project_search_loading ||
+                           app->cached_project_files_loading || app->commit_gen_remote_pending;
+        for (int ti = 0; !rem_ws_busy && ti < app->tab_count; ++ti) {
+            if (app->tabs[ti].remote_loading || app->tabs[ti].remote_saving) rem_ws_busy = true;
+        }
         mcode_remote_status rst = mcode_remote_get_status(app->remote, NULL, 0);
-        if (rst == MCODE_REMOTE_CONNECTING || rst == MCODE_REMOTE_CONNECTED) {
+        if (rem_ws_busy) {
+            cui_request_wakeup(ui, 0.025f);
+        } else if (rst == MCODE_REMOTE_CONNECTING || rst == MCODE_REMOTE_CONNECTED) {
             cui_request_wakeup(ui, 0.08f);
+        }
+        if (app->store.show_diff_panel && mcode_remote_ws_is_set(&app->git_remote) &&
+            !app->git_remote_loading && mcode_ui_remote_ws_is_ready(app, &app->git_remote)) {
+            mcode_thread *rt = mcode_store_selected_thread(&app->store);
+            if (rt && mcode_thread_is_remote(rt) && mcode_thread_is_running(rt)) {
+                double rnow = mcode_now_mono();
+                if ((rnow - app->last_remote_ws_poll_at) >= 5.0) {
+                    mcode_ui_refresh_workspace_git(app);
+                }
+            }
         }
     }
     mcode_ui_keep_thread_scrolls_alive(app, ui);
@@ -5384,7 +6613,8 @@ void mcode_app_action_commit(cui_ctx *ui, void *user) {
         if (ui) app_chrome_notify(app->chrome, ui, "Select a thread first.", CUI_TONE_WARNING);
         return;
     }
-    mcode_ui_refresh_thread_diff(t);
+    if (mcode_thread_is_remote(t)) mcode_ui_refresh_workspace_git(app);
+    else mcode_ui_refresh_thread_diff(t);
     app->git_dialog_is_pr = false;
     snprintf(app->commit_msg, sizeof app->commit_msg, "%s", t->title);
     snprintf(app->pr_title, sizeof app->pr_title, "%s", t->title);
@@ -5400,7 +6630,8 @@ void mcode_app_action_create_pr(cui_ctx *ui, void *user) {
         if (ui) app_chrome_notify(app->chrome, ui, "Select a thread first.", CUI_TONE_WARNING);
         return;
     }
-    mcode_ui_refresh_thread_diff(t);
+    if (mcode_thread_is_remote(t)) mcode_ui_refresh_workspace_git(app);
+    else mcode_ui_refresh_thread_diff(t);
     app->git_dialog_is_pr = true;
     snprintf(app->commit_msg, sizeof app->commit_msg, "%s", t->title);
     snprintf(app->pr_title, sizeof app->pr_title, "%s", t->title);
@@ -5426,15 +6657,14 @@ void mcode_app_action_project_actions(cui_ctx *ui, void *user) {
 void mcode_app_action_open_folder(cui_ctx *ui, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
-    mcode_thread *t = mcode_store_selected_thread(&app->store);
-    const char *dir = (t && t->workdir[0]) ? t->workdir : NULL;
-    if (!dir && app->store.selected_project_id[0]) {
-        mcode_project *p = mcode_store_find_project(&app->store, app->store.selected_project_id);
-        if (p) dir = p->path;
-    }
-    if (!dir && app->store.project_count > 0) dir = app->store.projects[0].path;
-    if (!dir || !dir[0]) {
+    char dir[MCODE_PATH_MAX] = "";
+    mcode_remote_ws_ref rem;
+    if (!mcode_ui_active_workspace(app, dir, sizeof dir, NULL, &rem, NULL, NULL) || !dir[0]) {
         if (ui) app_chrome_notify(app->chrome, ui, "No project folder selected.", CUI_TONE_WARNING);
+        return;
+    }
+    if (mcode_remote_ws_is_set(&rem)) {
+        if (ui) app_chrome_notify(app->chrome, ui, "Open Folder is only available for local projects.", CUI_TONE_INFO);
         return;
     }
     if (!cui_app_open_url(dir) && ui) {
@@ -5533,6 +6763,10 @@ void mcode_app_action_open_in_editor(cui_ctx *ui, void *user) {
 
     if (app->active_tab >= 0 && app->active_tab < app->tab_count) {
         const mcode_inspector_tab *tab = &app->tabs[app->active_tab];
+        if (mcode_remote_ws_is_set(&tab->remote)) {
+            if (ui) app_chrome_notify(app->chrome, ui, "External editor is only available for local projects.", CUI_TONE_INFO);
+            return;
+        }
         bool openable_file = (tab->kind == MCODE_TAB_FILE) ||
                              (tab->kind == MCODE_TAB_DIFF && strcmp(tab->diff_status, "D") != 0);
         if (openable_file && tab->workdir[0] && tab->rel_path[0]) {
@@ -5543,10 +6777,14 @@ void mcode_app_action_open_in_editor(cui_ctx *ui, void *user) {
         }
     }
 
-    const char *root = NULL;
-    resolve_active_project_root(app, &root, NULL);
-    if (!root || !root[0]) {
+    char root[MCODE_PATH_MAX] = "";
+    mcode_remote_ws_ref rem;
+    if (!mcode_ui_active_workspace(app, root, sizeof root, NULL, &rem, NULL, NULL) || !root[0]) {
         if (ui) app_chrome_notify(app->chrome, ui, "No project folder selected.", CUI_TONE_WARNING);
+        return;
+    }
+    if (mcode_remote_ws_is_set(&rem)) {
+        if (ui) app_chrome_notify(app->chrome, ui, "External editor is only available for local projects.", CUI_TONE_INFO);
         return;
     }
     mcode_ui_open_in_editor(app, ui, root, root, 0, true);
@@ -5619,22 +6857,39 @@ bool mcode_ui_score_path_match(const char *path, const char *query, int *out_sco
     return true;
 }
 
-static bool require_project_root(mcode_app *app, cui_ctx *ui, const char **out_root, bool *out_is_git) {
+static bool require_active_workspace(mcode_app *app, cui_ctx *ui,
+                                     char *root_out, size_t root_cap,
+                                     bool *out_is_git, mcode_remote_ws_ref *out_remote) {
     if (!app) return false;
-    const char *root = NULL;
-    bool is_git = false;
-    resolve_active_project_root(app, &root, &is_git);
-    if (!root || !root[0]) {
+    if (!mcode_ui_active_workspace(app, root_out, root_cap, out_is_git, out_remote, NULL, NULL) ||
+        !root_out[0]) {
         if (ui) app_chrome_notify(app->chrome, ui, "Open a project first.", CUI_TONE_WARNING);
         return false;
     }
-    if (out_root) *out_root = root;
-    if (out_is_git) *out_is_git = is_git;
+    if (out_remote && mcode_remote_ws_is_set(out_remote) &&
+        !mcode_ui_remote_ws_is_ready(app, out_remote)) {
+        if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              "Remote machine is offline or needs an Mcode update.",
+                              CUI_TONE_WARNING);
+        }
+        return false;
+    }
     return true;
 }
 
 void mcode_ui_refresh_git_tools(mcode_app *app) {
     if (!app || !app->git_tools_workdir[0]) return;
+    if (mcode_remote_ws_is_set(&app->git_tools_remote)) {
+        if (mcode_ui_remote_ws_is_ready(app, &app->git_tools_remote) &&
+            mcode_remote_git_tools(app->remote, &app->git_tools_remote,
+                                   app->git_tools_req, sizeof app->git_tools_req)) {
+            app->git_tools_loading = true;
+        } else {
+            app->git_tools_loading = false;
+        }
+        return;
+    }
     app->git_branch_count = mcode_git_list_branches(
         app->git_tools_workdir, app->git_branches, MCODE_MAX_GIT_BRANCHES);
     app->git_stash_count = mcode_git_stash_list(
@@ -5646,9 +6901,19 @@ void mcode_ui_refresh_git_tools(mcode_app *app) {
 }
 
 void mcode_ui_open_git_tools(mcode_app *app, cui_ctx *ui, int tab_idx) {
-    const char *root = NULL;
-    if (!require_project_root(app, ui, &root, NULL)) return;
+    char root[MCODE_PATH_MAX] = "";
+    mcode_remote_ws_ref rem;
+    if (!require_active_workspace(app, ui, root, sizeof root, NULL, &rem)) return;
+    bool switched = (strcmp(app->git_tools_workdir, root) != 0 ||
+                     !mcode_remote_ws_eq(&app->git_tools_remote, &rem));
     snprintf(app->git_tools_workdir, sizeof app->git_tools_workdir, "%s", root);
+    app->git_tools_remote = rem;
+    if (switched && mcode_remote_ws_is_set(&rem)) {
+        app->git_branch_count = 0;
+        app->git_stash_count = 0;
+        app->git_commit_count = 0;
+        app->git_worktree_count = 0;
+    }
     app->git_tools_tab = (tab_idx >= 0 && tab_idx <= 3) ? tab_idx : 0;
     app->git_tools_err[0] = app->new_branch_name[0] = app->new_stash_msg[0] = '\0';
     app->new_stash_untracked = true;
@@ -5699,6 +6964,13 @@ void mcode_ui_open_fs_modal(mcode_app *app, mcode_fs_modal_kind kind,
     if (!app || !workdir || !workdir[0]) return;
     app->fs_modal_kind = kind;
     snprintf(app->fs_modal_workdir, sizeof app->fs_modal_workdir, "%s", workdir);
+    if (mcode_remote_ws_is_set(&app->git_remote) && strcmp(app->git_workdir, workdir) == 0) {
+        app->fs_modal_remote = app->git_remote;
+    } else {
+        memset(&app->fs_modal_remote, 0, sizeof app->fs_modal_remote);
+    }
+    app->fs_modal_busy = false;
+    app->fs_modal_req[0] = '\0';
     snprintf(app->fs_modal_target, sizeof app->fs_modal_target, "%s", target_rel ? target_rel : "");
     app->fs_modal_err[0] = '\0';
     if (kind == MCODE_FS_MODAL_RENAME) {
@@ -5714,9 +6986,10 @@ void mcode_ui_open_fs_modal(mcode_app *app, mcode_fs_modal_kind kind,
 }
 
 void mcode_ui_open_quick_open(mcode_app *app, cui_ctx *ui) {
-    const char *root = NULL;
+    char root[MCODE_PATH_MAX] = "";
     bool is_git = false;
-    if (!require_project_root(app, ui, &root, &is_git)) return;
+    mcode_remote_ws_ref rem;
+    if (!require_active_workspace(app, ui, root, sizeof root, &is_git, &rem)) return;
     mcode_ui_ensure_project_file_cache(app, root, is_git);
     app->quick_open_query[0] = '\0';
     app->quick_open_selected = 0;
@@ -5725,12 +6998,17 @@ void mcode_ui_open_quick_open(mcode_app *app, cui_ctx *ui) {
 }
 
 void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui) {
-    const char *root = NULL;
-    if (!require_project_root(app, ui, &root, NULL)) return;
-    if (root && strcmp(app->project_search_root, root) != 0) {
+    char root[MCODE_PATH_MAX] = "";
+    mcode_remote_ws_ref rem;
+    if (!require_active_workspace(app, ui, root, sizeof root, NULL, &rem)) return;
+    if (strcmp(app->project_search_root, root) != 0 ||
+        !mcode_remote_ws_eq(&app->project_search_remote, &rem)) {
         snprintf(app->project_search_root, sizeof app->project_search_root, "%s", root);
+        app->project_search_remote = rem;
         app->project_search_hit_count = 0;
         app->project_search_last_query[0] = '\0';
+        app->project_search_loading = false;
+        app->project_search_req[0] = '\0';
     }
     app->project_search_err[0] = '\0';
     app->project_search_status[0] = '\0';

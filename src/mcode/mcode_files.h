@@ -23,7 +23,20 @@ typedef struct {
 } mcode_fs_node;
 
 typedef struct {
+    char name[256];
+    bool is_dir;
+} mcode_dir_entry;
+
+typedef struct {
+    char rel_path[512];
+    mcode_dir_entry *entries;
+    int entry_count;
+} mcode_dir_listing;
+
+typedef struct {
     char root_path[MCODE_PATH_MAX];
+    char remote_worker_id[MCODE_ID_MAX];
+    bool is_remote;
     bool is_git_repo;
 
     mcode_fs_node *nodes;
@@ -52,6 +65,30 @@ void mcode_file_tree_clear(mcode_file_tree *tree);
  * when refreshing the same root_path. */
 void mcode_file_tree_refresh(mcode_file_tree *tree, const char *root_path, bool is_git_repo,
                              const mcode_diff_file *git_files, int git_file_count);
+
+/* Refresh a remote file tree from server-supplied directory listings and ignored/git metadata.
+ * Preserves selection and anchor when refreshing the same remote root. */
+void mcode_file_tree_refresh_remote(mcode_file_tree *tree, const char *root_path,
+                                    const char *worker_id, bool is_git_repo,
+                                    const mcode_diff_file *git_files, int git_file_count,
+                                    const char (*ignored_paths)[512], int ignored_count,
+                                    const mcode_dir_listing *dirs, int dir_count);
+
+/* Populate children of a lazy-expanded directory in a remote file tree. */
+bool mcode_file_tree_apply_dir(mcode_file_tree *tree, const char *rel_dir,
+                               const mcode_dir_entry *entries, int entry_count);
+
+/* Find a node index by relative path, or -1 if not present. */
+int mcode_file_tree_find_node(const mcode_file_tree *tree, const char *rel_path);
+
+/* List sorted direct children of `<root_path>/<rel_dir>` (or `<root_path>` when rel_dir is empty).
+ * Skips `.`, `..`, and `.git`, and rejects unsafe/escaping paths. Caller frees *out_entries. */
+int mcode_fs_list_dir(const char *root_path, const char *rel_dir,
+                      mcode_dir_entry **out_entries);
+
+/* List git-ignored relative paths (trailing '/' stripped). Caller frees *out_paths. */
+int mcode_fs_list_ignored(const char *root_path, bool is_git_repo,
+                          char (**out_paths)[512]);
 
 /* Toggle expand/collapse on a directory node (lazy-loads children on first expand). */
 bool mcode_file_tree_toggle(mcode_file_tree *tree, int node_idx);

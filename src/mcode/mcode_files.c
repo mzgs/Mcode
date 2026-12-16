@@ -53,10 +53,9 @@ enum {
     MCODE_FS_MAX_NODES = 32768,
 };
 
-typedef struct {
-    char name[256];
-    bool is_dir;
-} fs_dir_entry;
+static bool fs_resolve_safe(const char *root_path, const char *rel_path,
+                            char *full, size_t full_cap,
+                            const char *bad_msg, char *err, size_t err_cap);
 
 void mcode_file_tree_init(mcode_file_tree *tree) {
     if (!tree) return;
@@ -82,6 +81,8 @@ void mcode_file_tree_clear(mcode_file_tree *tree) {
     tree->git_file_count = 0;
 
     tree->root_path[0] = '\0';
+    tree->remote_worker_id[0] = '\0';
+    tree->is_remote = false;
     tree->is_git_repo = false;
     tree->anchor_path[0] = '\0';
 }
@@ -104,8 +105,8 @@ static int compare_icase_str(const char *a, const char *b) {
 }
 
 static int compare_dir_entries(const void *va, const void *vb) {
-    const fs_dir_entry *a = (const fs_dir_entry *)va;
-    const fs_dir_entry *b = (const fs_dir_entry *)vb;
+    const mcode_dir_entry *a = (const mcode_dir_entry *)va;
+    const mcode_dir_entry *b = (const mcode_dir_entry *)vb;
     if (a->is_dir != b->is_dir) return a->is_dir ? -1 : 1;
     return compare_icase_str(a->name, b->name);
 }
@@ -162,23 +163,24 @@ static void apply_git_status_to_nodes(mcode_file_tree *tree) {
     }
 }
 
-static void load_git_ignored(mcode_file_tree *tree) {
-    free(tree->ignored_paths);
-    tree->ignored_paths = NULL;
-    tree->ignored_count = 0;
-    tree->ignored_cap = 0;
-
-    if (!tree->is_git_repo || !tree->root_path[0]) return;
+int mcode_fs_list_ignored(const char *root_path, bool is_git_repo,
+                          char (**out_paths)[512]) {
+    if (out_paths) *out_paths = NULL;
+    if (!is_git_repo || !root_path || !root_path[0] || !out_paths) return 0;
 
     const char *argv[] = {
         "git", "-c", "core.quotepath=false", "status", "--ignored=matching", "--porcelain=v1", NULL
     };
     int rc = -1;
     char *out = NULL;
-    if (!mcode_proc_run_capture(argv, tree->root_path, false, &rc, &out, NULL) || rc != 0 || !out) {
+    if (!mcode_proc_run_capture(argv, root_path, false, &rc, &out, NULL) || rc != 0 || !out) {
         free(out);
-        return;
+        return 0;
     }
+
+    char (*paths)[512] = NULL;
+    int count = 0;
+    int cap = 0;
 
     char *p = out;
     while (*p) {
@@ -194,23 +196,37 @@ static void load_git_ignored(mcode_file_tree *tree) {
             }
             while (plen > 0 && path[plen - 1] == '/') --plen;
             if (plen > 0 && plen < 512) {
-                if (tree->ignored_count >= tree->ignored_cap) {
-                    int ncap = tree->ignored_cap ? tree->ignored_cap * 2 : 32;
+                if (count >= cap) {
+                    int ncap = cap ? cap * 2 : 32;
                     if (ncap > 4096) break;
-                    char (*grown)[512] = realloc(tree->ignored_paths, (size_t)ncap * sizeof *grown);
+                    char (*grown)[512] = realloc(paths, (size_t)ncap * sizeof *grown);
                     if (!grown) break;
-                    tree->ignored_paths = grown;
-                    tree->ignored_cap = ncap;
+                    paths = grown;
+                    cap = ncap;
                 }
-                memcpy(tree->ignored_paths[tree->ignored_count], path, plen);
-                tree->ignored_paths[tree->ignored_count][plen] = '\0';
-                tree->ignored_count++;
+                memcpy(paths[count], path, plen);
+                paths[count][plen] = '\0';
+                count++;
             }
         }
         if (!eol) break;
         p = eol + 1;
     }
     free(out);
+    *out_paths = paths;
+    return count;
+}
+
+static void load_git_ignored(mcode_file_tree *tree) {
+    free(tree->ignored_paths);
+    tree->ignored_paths = NULL;
+    tree->ignored_count = 0;
+    tree->ignored_cap = 0;
+
+    if (!tree->is_git_repo || !tree->root_path[0]) return;
+    tree->ignored_count = mcode_fs_list_ignored(tree->root_path, tree->is_git_repo,
+                                                &tree->ignored_paths);
+    tree->ignored_cap = tree->ignored_count;
 }
 
 static int append_node(mcode_file_tree *tree, int parent_idx, int depth,
@@ -240,34 +256,32 @@ static int append_node(mcode_file_tree *tree, int parent_idx, int depth,
     return idx;
 }
 
-static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool apply_status) {
-    if (!tree || !tree->root_path[0]) return;
-    if (parent_idx >= 0) {
-        if (parent_idx >= tree->count || !tree->nodes[parent_idx].is_dir) return;
-        if (tree->nodes[parent_idx].children_loaded) return;
-    }
+int mcode_fs_list_dir(const char *root_path, const char *rel_dir,
+                      mcode_dir_entry **out_entries) {
+    if (out_entries) *out_entries = NULL;
+    if (!root_path || !root_path[0] || !out_entries) return -1;
 
     char dir_path[MCODE_PATH_MAX + 512];
-    char parent_rel[512] = "";
-    int depth = 0;
-    bool parent_ignored = false;
-
-    if (parent_idx >= 0) {
-        snprintf(parent_rel, sizeof parent_rel, "%s", tree->nodes[parent_idx].rel_path);
-        depth = tree->nodes[parent_idx].depth + 1;
-        parent_ignored = tree->nodes[parent_idx].git_ignored;
-        snprintf(dir_path, sizeof dir_path, "%s/%s", tree->root_path, parent_rel);
+    if (rel_dir && rel_dir[0]) {
+        if (!fs_resolve_safe(root_path, rel_dir, dir_path, sizeof dir_path,
+                             "Invalid directory path.", NULL, 0)) {
+            return -1;
+        }
     } else {
-        snprintf(dir_path, sizeof dir_path, "%s", tree->root_path);
+        snprintf(dir_path, sizeof dir_path, "%s", root_path);
     }
 
     int ent_cap = 64;
     int ent_count = 0;
-    fs_dir_entry *entries = malloc((size_t)ent_cap * sizeof *entries);
-    if (!entries) return;
+    mcode_dir_entry *entries = malloc((size_t)ent_cap * sizeof *entries);
+    if (!entries) return -1;
 
 #ifndef _WIN32
     DIR *d = opendir(dir_path);
+    if (!d) {
+        free(entries);
+        return -1;
+    }
     if (d) {
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
@@ -293,7 +307,7 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool 
 #endif
             if (ent_count >= ent_cap) {
                 int ncap = ent_cap * 2;
-                fs_dir_entry *grown = realloc(entries, (size_t)ncap * sizeof *grown);
+                mcode_dir_entry *grown = realloc(entries, (size_t)ncap * sizeof *grown);
                 if (!grown) break;
                 entries = grown;
                 ent_cap = ncap;
@@ -311,6 +325,13 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool 
     WIN32_FIND_DATAW fd;
     HANDLE h = win32_u8_to_w(pattern, wpat, sizeof wpat / sizeof wpat[0])
         ? FindFirstFileW(wpat, &fd) : INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD le = GetLastError();
+        if (le != ERROR_FILE_NOT_FOUND) {
+            free(entries);
+            return -1;
+        }
+    }
     if (h != INVALID_HANDLE_VALUE) {
         do {
             char ename[256];
@@ -320,7 +341,7 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool 
             if (ent_count >= MCODE_FS_MAX_DIR_ENTRIES) break;
             if (ent_count >= ent_cap) {
                 int ncap = ent_cap * 2;
-                fs_dir_entry *grown = realloc(entries, (size_t)ncap * sizeof *grown);
+                mcode_dir_entry *grown = realloc(entries, (size_t)ncap * sizeof *grown);
                 if (!grown) break;
                 entries = grown;
                 ent_cap = ncap;
@@ -338,10 +359,33 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool 
     if (ent_count > 1) {
         qsort(entries, (size_t)ent_count, sizeof entries[0], compare_dir_entries);
     }
+    *out_entries = entries;
+    return ent_count;
+}
+
+static void insert_directory_entries(mcode_file_tree *tree, int parent_idx,
+                                     const mcode_dir_entry *entries, int ent_count,
+                                     bool apply_status) {
+    if (!tree) return;
+    if (parent_idx >= 0) {
+        if (parent_idx >= tree->count || !tree->nodes[parent_idx].is_dir) return;
+        if (tree->nodes[parent_idx].children_loaded) return;
+    }
+
+    char parent_rel[512] = "";
+    int depth = 0;
+    bool parent_ignored = false;
+
+    if (parent_idx >= 0) {
+        snprintf(parent_rel, sizeof parent_rel, "%s", tree->nodes[parent_idx].rel_path);
+        depth = tree->nodes[parent_idx].depth + 1;
+        parent_ignored = tree->nodes[parent_idx].git_ignored;
+    }
 
     int first_child = -1;
     int prev_child = -1;
     for (int i = 0; i < ent_count; ++i) {
+        if (!entries[i].name[0]) continue;
         char rel[512];
         if (parent_rel[0]) {
             int n = snprintf(rel, sizeof rel, "%s/%s", parent_rel, entries[i].name);
@@ -359,8 +403,6 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool 
         prev_child = idx;
     }
 
-    free(entries);
-
     if (parent_idx >= 0) {
         tree->nodes[parent_idx].first_child = first_child;
         tree->nodes[parent_idx].children_loaded = true;
@@ -369,6 +411,20 @@ static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool 
     }
 
     if (apply_status) apply_git_status_to_nodes(tree);
+}
+
+static void load_directory_children(mcode_file_tree *tree, int parent_idx, bool apply_status) {
+    if (!tree || !tree->root_path[0]) return;
+    if (parent_idx >= 0) {
+        if (parent_idx >= tree->count || !tree->nodes[parent_idx].is_dir) return;
+        if (tree->nodes[parent_idx].children_loaded) return;
+    }
+    const char *parent_rel = (parent_idx >= 0) ? tree->nodes[parent_idx].rel_path : "";
+    mcode_dir_entry *entries = NULL;
+    int ent_count = mcode_fs_list_dir(tree->root_path, parent_rel, &entries);
+    if (ent_count < 0) ent_count = 0;
+    insert_directory_entries(tree, parent_idx, entries, ent_count, apply_status);
+    free(entries);
 }
 
 static int find_node_by_rel_path(const mcode_file_tree *tree, const char *rel_path) {
@@ -444,7 +500,7 @@ void mcode_file_tree_refresh(mcode_file_tree *tree, const char *root_path, bool 
         return;
     }
 
-    bool same_root = (strcmp(tree->root_path, norm_root) == 0);
+    bool same_root = !tree->is_remote && (strcmp(tree->root_path, norm_root) == 0);
     char **saved_expanded = NULL;
     int saved_count = 0;
     char **saved_selected = NULL;
@@ -516,12 +572,147 @@ void mcode_file_tree_refresh(mcode_file_tree *tree, const char *root_path, bool 
     apply_git_status_to_nodes(tree);
 }
 
+int mcode_file_tree_find_node(const mcode_file_tree *tree, const char *rel_path) {
+    return find_node_by_rel_path(tree, rel_path);
+}
+
+static int compare_dir_listing_depth(const void *va, const void *vb) {
+    const mcode_dir_listing *a = *(const mcode_dir_listing *const *)va;
+    const mcode_dir_listing *b = *(const mcode_dir_listing *const *)vb;
+    bool ae = (!a->rel_path[0]), be = (!b->rel_path[0]);
+    if (ae != be) return ae ? -1 : 1;
+    int da = 0, db = 0;
+    for (const char *p = a->rel_path; *p; ++p) if (*p == '/') ++da;
+    for (const char *p = b->rel_path; *p; ++p) if (*p == '/') ++db;
+    if (da != db) return da - db;
+    return strcmp(a->rel_path, b->rel_path);
+}
+
+void mcode_file_tree_refresh_remote(mcode_file_tree *tree, const char *root_path,
+                                    const char *worker_id, bool is_git_repo,
+                                    const mcode_diff_file *git_files, int git_file_count,
+                                    const char (*ignored_paths)[512], int ignored_count,
+                                    const mcode_dir_listing *dirs, int dir_count) {
+    if (!tree) return;
+    if (!root_path || !root_path[0] || !worker_id || !worker_id[0]) {
+        mcode_file_tree_clear(tree);
+        return;
+    }
+
+    char norm_root[MCODE_PATH_MAX];
+    mcode_normalize_path(norm_root, sizeof norm_root, root_path);
+    if (!norm_root[0]) {
+        mcode_file_tree_clear(tree);
+        return;
+    }
+
+    bool same_root = tree->is_remote &&
+                     strcmp(tree->remote_worker_id, worker_id) == 0 &&
+                     strcmp(tree->root_path, norm_root) == 0;
+    char **saved_selected = NULL;
+    int saved_sel_count = 0;
+    char saved_anchor[512] = "";
+
+    if (same_root && tree->count > 0) {
+        snprintf(saved_anchor, sizeof saved_anchor, "%s", tree->anchor_path);
+        saved_selected = malloc((size_t)tree->count * sizeof *saved_selected);
+        for (int i = 0; i < tree->count; ++i) {
+            if (saved_selected && tree->nodes[i].selected) {
+                char *dup = strdup(tree->nodes[i].rel_path);
+                if (dup) saved_selected[saved_sel_count++] = dup;
+            }
+        }
+    }
+
+    mcode_file_tree_clear(tree);
+    snprintf(tree->root_path, sizeof tree->root_path, "%s", norm_root);
+    snprintf(tree->remote_worker_id, sizeof tree->remote_worker_id, "%s", worker_id);
+    tree->is_remote = true;
+    tree->is_git_repo = is_git_repo;
+
+    if (git_files && git_file_count > 0) {
+        tree->git_files = malloc((size_t)git_file_count * sizeof *tree->git_files);
+        if (tree->git_files) {
+            memcpy(tree->git_files, git_files, (size_t)git_file_count * sizeof *tree->git_files);
+            tree->git_file_count = git_file_count;
+        }
+    }
+
+    if (ignored_paths && ignored_count > 0) {
+        if (ignored_count > 4096) ignored_count = 4096;
+        tree->ignored_paths = malloc((size_t)ignored_count * sizeof *tree->ignored_paths);
+        if (tree->ignored_paths) {
+            memcpy(tree->ignored_paths, ignored_paths,
+                   (size_t)ignored_count * sizeof *tree->ignored_paths);
+            tree->ignored_count = ignored_count;
+            tree->ignored_cap = ignored_count;
+        }
+    }
+
+    if (dirs && dir_count > 0) {
+        const mcode_dir_listing **order = malloc((size_t)dir_count * sizeof *order);
+        if (order) {
+            for (int i = 0; i < dir_count; ++i) order[i] = &dirs[i];
+            if (dir_count > 1) {
+                qsort(order, (size_t)dir_count, sizeof order[0], compare_dir_listing_depth);
+            }
+            for (int i = 0; i < dir_count; ++i) {
+                const mcode_dir_listing *dl = order[i];
+                if (!dl->rel_path[0]) {
+                    insert_directory_entries(tree, -1, dl->entries, dl->entry_count, false);
+                } else {
+                    int idx = find_node_by_rel_path(tree, dl->rel_path);
+                    if (idx >= 0 && tree->nodes[idx].is_dir) {
+                        tree->nodes[idx].expanded = true;
+                        insert_directory_entries(tree, idx, dl->entries, dl->entry_count, false);
+                    }
+                }
+            }
+            free(order);
+        }
+    }
+
+    if (saved_selected) {
+        for (int i = 0; i < saved_sel_count; ++i) {
+            int idx = find_node_by_rel_path(tree, saved_selected[i]);
+            if (idx >= 0 && node_is_visible(tree, idx)) {
+                tree->nodes[idx].selected = true;
+            }
+            free(saved_selected[i]);
+        }
+        free(saved_selected);
+    }
+    if (saved_anchor[0]) {
+        int aidx = find_node_by_rel_path(tree, saved_anchor);
+        if (aidx >= 0 && node_is_visible(tree, aidx)) {
+            snprintf(tree->anchor_path, sizeof tree->anchor_path, "%s", saved_anchor);
+        }
+    }
+    apply_git_status_to_nodes(tree);
+}
+
+bool mcode_file_tree_apply_dir(mcode_file_tree *tree, const char *rel_dir,
+                               const mcode_dir_entry *entries, int entry_count) {
+    if (!tree) return false;
+    if (!rel_dir || !rel_dir[0]) {
+        if (tree->first_root >= 0) return true;
+        insert_directory_entries(tree, -1, entries, entry_count, true);
+        return true;
+    }
+    int idx = find_node_by_rel_path(tree, rel_dir);
+    if (idx < 0 || !tree->nodes[idx].is_dir) return false;
+    insert_directory_entries(tree, idx, entries, entry_count, true);
+    return true;
+}
+
 bool mcode_file_tree_toggle(mcode_file_tree *tree, int node_idx) {
     if (!tree || node_idx < 0 || node_idx >= tree->count) return false;
     if (!tree->nodes[node_idx].is_dir) return false;
     tree->nodes[node_idx].expanded = !tree->nodes[node_idx].expanded;
     if (tree->nodes[node_idx].expanded && !tree->nodes[node_idx].children_loaded) {
-        load_directory_children(tree, node_idx, true);
+        if (!tree->is_remote) {
+            load_directory_children(tree, node_idx, true);
+        }
     } else if (!tree->nodes[node_idx].expanded) {
         clear_descendant_selection(tree, node_idx);
     }
