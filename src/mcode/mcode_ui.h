@@ -45,6 +45,7 @@ typedef struct {
 } mcode_image_cache_entry;
 
 typedef struct mcode_remote_image_loader mcode_remote_image_loader;
+typedef struct mcode_worker_image_loader mcode_worker_image_loader;
 
 typedef struct {
     mcode_image_cache_entry *entries;
@@ -54,6 +55,7 @@ typedef struct {
     int retired_cap;
     uint64_t retired_flushed_frame;
     mcode_remote_image_loader *remote_loader;
+    mcode_worker_image_loader *worker_loader;
     char remote_cache_dir[MCODE_PATH_MAX];
 } mcode_image_cache;
 
@@ -275,6 +277,8 @@ typedef struct {
     bool image_lightbox_open;
     int image_lightbox_snap_frames;
     char image_lightbox_path[MCODE_PATH_MAX];
+    mcode_remote_ws_ref image_lightbox_remote;
+    char image_lightbox_remote_path[MCODE_PATH_MAX];
     char image_lightbox_title[256];
     cui_image_view image_lightbox_view;
 
@@ -561,6 +565,7 @@ typedef struct {
     mcode_remote_ws_ref file_ctx_remote;
     char file_ctx_rel_path[512];
     char file_ctx_full_path[MCODE_PATH_MAX];
+    char file_ctx_remote_path[MCODE_PATH_MAX];
     char file_ctx_label[160];
 
     /* Project Quick Actions & Per-Project Agent Config dialog */

@@ -3097,9 +3097,11 @@ bool mcode_git_resolve_conflict(const char *workdir, const char *rel_path,
     return mcode_git_stage_file(root, rel_path, err, err_cap);
 }
 
-bool mcode_git_extract_ref_to_file(const char *workdir, const char *spec,
-                                   const char *dest_path, size_t max_bytes) {
-    if (!workdir || !workdir[0] || !git_arg_safe(spec) || !dest_path || !dest_path[0]) return false;
+bool mcode_git_extract_ref_bytes(const char *workdir, const char *spec,
+                                 size_t max_bytes, uint8_t **out_buf, size_t *out_len) {
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    if (!workdir || !workdir[0] || !git_arg_safe(spec) || !out_buf || !out_len) return false;
     if (max_bytes == 0) max_bytes = 16 * 1024 * 1024;
     const char *argv[] = { "git", "show", spec, NULL };
     int rc = -1;
@@ -3110,6 +3112,17 @@ bool mcode_git_extract_ref_to_file(const char *workdir, const char *spec,
         free(buf);
         return false;
     }
+    *out_buf = (uint8_t *)buf;
+    *out_len = len;
+    return true;
+}
+
+bool mcode_git_extract_ref_to_file(const char *workdir, const char *spec,
+                                   const char *dest_path, size_t max_bytes) {
+    if (!dest_path || !dest_path[0]) return false;
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (!mcode_git_extract_ref_bytes(workdir, spec, max_bytes, &buf, &len)) return false;
 
     char parent[MCODE_PATH_MAX];
     snprintf(parent, sizeof parent, "%s", dest_path);

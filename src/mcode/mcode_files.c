@@ -2102,3 +2102,97 @@ bool mcode_project_replace_text(const char *root_path, bool is_git_repo,
     if (out_res) *out_res = res;
     return true;
 }
+
+static bool path_starts_icase(const char *s, const char *prefix) {
+    while (*prefix) {
+        if (!*s || tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return false;
+        ++s; ++prefix;
+    }
+    return true;
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool mcode_image_parse_path_candidate(const char *raw_link, char *out_path, size_t out_cap) {
+    if (out_path && out_cap > 0) out_path[0] = '\0';
+    if (!raw_link || !out_path || out_cap == 0) return false;
+    while (*raw_link == ' ' || *raw_link == '\t') ++raw_link;
+    size_t rlen = strlen(raw_link);
+    while (rlen > 0 && isspace((unsigned char)raw_link[rlen - 1])) --rlen;
+    if (rlen >= 2 && raw_link[0] == '<' && raw_link[rlen - 1] == '>') {
+        ++raw_link; rlen -= 2;
+        while (rlen > 0 && isspace((unsigned char)raw_link[0])) { ++raw_link; --rlen; }
+        while (rlen > 0 && isspace((unsigned char)raw_link[rlen - 1])) --rlen;
+    }
+    if (rlen == 0) return false;
+
+    char trimmed[MCODE_PATH_MAX];
+    if (rlen >= sizeof trimmed) rlen = sizeof trimmed - 1;
+    memcpy(trimmed, raw_link, rlen);
+    trimmed[rlen] = '\0';
+
+    if (path_starts_icase(trimmed, "file://")) {
+        const char *p = trimmed + 7;
+        if (path_starts_icase(p, "localhost/")) p += 9;
+        size_t w = 0;
+        while (*p && *p != '#' && *p != '?' && w + 1 < out_cap) {
+            if (*p == '%' && p[1] && p[2]) {
+                int hi = hex_val(p[1]), lo = hex_val(p[2]);
+                if (hi >= 0 && lo >= 0) {
+                    unsigned char ch = (unsigned char)((hi << 4) | lo);
+                    if (ch == '\0') return false;
+                    out_path[w++] = (char)ch;
+                    p += 3;
+                    continue;
+                }
+            }
+            out_path[w++] = *p++;
+        }
+        out_path[w] = '\0';
+        /* Strip leading '/' from Windows drive URIs ("/C:/..." -> "C:/...") across all OSes. */
+        if (w >= 3 && out_path[0] == '/' && isalpha((unsigned char)out_path[1]) &&
+            out_path[2] == ':' && (out_path[3] == '/' || out_path[3] == '\\' || out_path[3] == '\0')) {
+            memmove(out_path, out_path + 1, w);
+        }
+        return out_path[0] != '\0';
+    }
+
+    if (path_starts_icase(trimmed, "mailto:") || path_starts_icase(trimmed, "tel:") ||
+        path_starts_icase(trimmed, "data:")) return false;
+    if (isalpha((unsigned char)trimmed[0])) {
+        const char *p = trimmed + 1;
+        while (*p && (isalnum((unsigned char)*p) || *p == '+' || *p == '-' || *p == '.')) ++p;
+        if (p[0] == ':' && p[1] == '/' && p[2] == '/') return false;
+    }
+    snprintf(out_path, out_cap, "%s", trimmed);
+    return out_path[0] != '\0';
+}
+
+bool mcode_image_bytes_have_magic(const uint8_t *buf, size_t len, const char *path_opt) {
+    if (!buf || len < 4) return false;
+    if (len >= 8 && memcmp(buf, "\x89PNG\r\n\x1a\n", 8) == 0) return true;
+    if (buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) return true;
+    if (len >= 6 && (memcmp(buf, "GIF87a", 6) == 0 || memcmp(buf, "GIF89a", 6) == 0)) return true;
+    if (len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0) return true;
+    if ((buf[0] == 'I' && buf[1] == 'I' && buf[2] == 42 && buf[3] == 0) ||
+        (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0 && buf[3] == 42)) return true;
+    if (buf[0] == 0 && buf[1] == 0 && buf[2] == 1 && buf[3] == 0) return true;
+    if (len >= 12 && memcmp(buf + 4, "ftyp", 4) == 0) {
+        static const char *const k_img[] = {
+            "avif", "avis", "heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1",
+        };
+        for (size_t i = 0; i < sizeof k_img / sizeof k_img[0]; ++i) {
+            if (memcmp(buf + 8, k_img[i], 4) == 0) return true;
+        }
+    }
+    if (len >= 14 && buf[0] == 'B' && buf[1] == 'M' && path_opt) {
+        size_t n = strlen(path_opt);
+        if (n >= 4 && path_starts_icase(path_opt + n - 4, ".bmp")) return true;
+    }
+    return false;
+}

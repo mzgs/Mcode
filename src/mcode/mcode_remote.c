@@ -699,6 +699,8 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     w->supports_workspace_rpc = yyjson_is_bool(wrpc) && yyjson_get_bool(wrpc);
                     yyjson_val *trpc = yyjson_obj_get(wo, "terminal_rpc");
                     w->supports_terminal_rpc = yyjson_is_bool(trpc) && yyjson_get_bool(trpc);
+                    yyjson_val *irpc = yyjson_obj_get(wo, "image_rpc");
+                    w->supports_image_rpc = yyjson_is_bool(irpc) && yyjson_get_bool(irpc);
                     yyjson_val *clis = yyjson_obj_get(wo, "clis");
                     if (yyjson_is_arr(clis)) {
                         for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
@@ -1060,6 +1062,38 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     ev.text[tl] = '\0';
                     ev.text_len = tl;
                 }
+            }
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "fs.read_image_result") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_IMAGE_READ;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            yyjson_val *nmv = yyjson_obj_get(root, "not_modified");
+            ev.not_modified = yyjson_is_bool(nmv) && yyjson_get_bool(nmv);
+            yyjson_val *szv = yyjson_obj_get(root, "file_size");
+            yyjson_val *msv = yyjson_obj_get(root, "mtime_sec");
+            yyjson_val *mnsv = yyjson_obj_get(root, "mtime_nsec");
+            ev.file_size = yyjson_is_sint(szv) ? yyjson_get_sint(szv) : (yyjson_is_uint(szv) ? (int64_t)yyjson_get_uint(szv) : 0);
+            ev.mtime_sec = yyjson_is_sint(msv) ? yyjson_get_sint(msv) : (yyjson_is_uint(msv) ? (int64_t)yyjson_get_uint(msv) : 0);
+            ev.mtime_nsec = yyjson_is_sint(mnsv) ? yyjson_get_sint(mnsv) : (yyjson_is_uint(mnsv) ? (int64_t)yyjson_get_uint(mnsv) : 0);
+            yyjson_val *civ = yyjson_obj_get(root, "chunk_index");
+            yyjson_val *ccv = yyjson_obj_get(root, "chunk_count");
+            ev.chunk_index = yyjson_is_int(civ) ? yyjson_get_int(civ) : 0;
+            ev.chunk_count = yyjson_is_int(ccv) ? yyjson_get_int(ccv) : 1;
+            if (ev.ok && !ev.not_modified) {
+                yyjson_val *dv = yyjson_obj_get(root, "data");
+                size_t raw_len = 0;
+                uint8_t *raw = yyjson_is_str(dv)
+                    ? mcode_b64_decode_alloc(yyjson_get_str(dv), yyjson_get_len(dv), 2 * 1024 * 1024, &raw_len)
+                    : NULL;
+                if (raw) { ev.text = (char *)raw; ev.text_len = raw_len; }
+                else { ev.ok = false; }
             }
             ws_event_push(rc, &ev);
             changed = true;
@@ -2053,6 +2087,36 @@ bool mcode_remote_fs_read(mcode_remote_client *rc, const mcode_remote_ws_ref *ws
     if (!root) return false;
     yyjson_mut_obj_add_strcpy(doc, root, "rel_path", rel_path);
     if (max_bytes > 0) yyjson_mut_obj_add_uint(doc, root, "max_bytes", (uint64_t)max_bytes);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_fs_read_image(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                const char *path, const char *git_ref,
+                                bool has_if_stat, int64_t if_size,
+                                int64_t if_mtime_sec, int64_t if_mtime_nsec,
+                                char *req_id_out, size_t req_id_cap) {
+    if (!rc || !ws || !ws->worker_id[0] || !path || !path[0]) return false;
+    char req[32];
+    snprintf(req, sizeof req, "ws-%llu", (unsigned long long)++rc->req_seq);
+    if (req_id_out && req_id_cap) snprintf(req_id_out, req_id_cap, "%s", req);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "fs.read_image");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", ws->worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "req_id", req);
+    if (ws->project_id[0]) yyjson_mut_obj_add_strcpy(doc, root, "project_id", ws->project_id);
+    if (ws->thread_id[0]) yyjson_mut_obj_add_strcpy(doc, root, "thread_id", ws->thread_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "path", path);
+    if (git_ref && git_ref[0]) yyjson_mut_obj_add_strcpy(doc, root, "git_ref", git_ref);
+    if (has_if_stat) {
+        yyjson_mut_obj_add_bool(doc, root, "has_if_stat", true);
+        yyjson_mut_obj_add_sint(doc, root, "if_size", if_size);
+        yyjson_mut_obj_add_sint(doc, root, "if_mtime_sec", if_mtime_sec);
+        yyjson_mut_obj_add_sint(doc, root, "if_mtime_nsec", if_mtime_nsec);
+    }
     bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
     return ok;

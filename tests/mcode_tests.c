@@ -5878,12 +5878,206 @@ static void test_serve_auto_update_cli_and_schedule(void) {
     CHECK(mcode_serve_app_update_due(1000000, 1000000 + day, 400.0, 400.0));
 }
 
+static void test_remote_images(void) {
+    /* 1. Cross-OS file:// URI parser + magic byte guard */
+    char out[MCODE_PATH_MAX] = "";
+    CHECK(mcode_image_parse_path_candidate(
+        "file:///C:/Users/mustafa/.gemini/brain/id/scratch/selected_bloat.png", out, sizeof out));
+    CHECK_STR(out, "C:/Users/mustafa/.gemini/brain/id/scratch/selected_bloat.png");
+    CHECK(mcode_image_parse_path_candidate("file:///c%3A/My%20Shot.png#L1", out, sizeof out));
+    CHECK_STR(out, "c:/My Shot.png");
+    CHECK(mcode_image_parse_path_candidate("file://localhost/C:/a.jpg?v=1", out, sizeof out));
+    CHECK_STR(out, "C:/a.jpg");
+    CHECK(!mcode_image_parse_path_candidate("https://example.com/a.png", out, sizeof out));
+    CHECK(!mcode_image_parse_path_candidate("file:///bad%00.png", out, sizeof out));
+
+    static const uint8_t png1[] = {
+        0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A, 0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+        0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01, 0x08,0x02,0x00,0x00,0x00,0x90,0x77,0x53,
+        0xDE,0x00,0x00,0x00,0x0C,0x49,0x44,0x41, 0x54,0x08,0xD7,0x63,0xF8,0xCF,0xC0,0x00,
+        0x00,0x03,0x01,0x01,0x00,0x18,0xDD,0x8D, 0xB0,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,
+        0x44,0xAE,0x42,0x60,0x82
+    };
+    CHECK(mcode_image_bytes_have_magic(png1, sizeof png1, "a.png"));
+    CHECK(!mcode_image_bytes_have_magic((const uint8_t *)"secret text key", 15, "fake.png"));
+
+    /* 2. Thread JSON roundtrip preserves prompt_images, BLOCK_IMAGE, STEER images */
+    mcode_thread src;
+    memset(&src, 0, sizeof src);
+    snprintf(src.id, sizeof src.id, "t1");
+    snprintf(src.project_id, sizeof src.project_id, "p1");
+    mcode_turn *tr = mcode_thread_add_turn(&src, "hi");
+    CHECK(tr && mcode_image_list_add(&tr->prompt_images, "/r/u.png"));
+    mcode_block *ib = tr ? mcode_turn_add_block(tr, MCODE_BLOCK_IMAGE) : NULL;
+    if (ib) snprintf(ib->image_path, sizeof ib->image_path, "C:/r/out.png");
+    mcode_block *sb = tr ? mcode_turn_add_block(tr, MCODE_BLOCK_STEER) : NULL;
+    if (sb) CHECK(mcode_image_list_add(&sb->images, "/r/steer.webp"));
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_doc_set_root(mdoc, mcode_remote_json_thread_full(mdoc, &src));
+    size_t jlen = 0;
+    char *jstr = yyjson_mut_write(mdoc, 0, &jlen);
+    yyjson_mut_doc_free(mdoc);
+    yyjson_doc *rdoc = jstr ? yyjson_read(jstr, jlen, 0) : NULL;
+    CHECK(rdoc != NULL);
+    if (rdoc) {
+        mcode_thread dst;
+        memset(&dst, 0, sizeof dst);
+        mcode_remote_apply_thread_full(&dst, yyjson_doc_get_root(rdoc), "w1", "W1");
+        CHECK(dst.turn_count == 1 && dst.turns[0].prompt_images.count == 1 &&
+              strcmp(dst.turns[0].prompt_images.items[0], "/r/u.png") == 0);
+        CHECK(dst.turns[0].block_count == 2 &&
+              strcmp(dst.turns[0].blocks[0].image_path, "C:/r/out.png") == 0 &&
+              dst.turns[0].blocks[1].images.count == 1);
+        mcode_thread_free(&dst);
+        yyjson_doc_free(rdoc);
+    }
+    free(jstr);
+    mcode_thread_free(&src);
+
+    /* 3. Live relay + worker fs.read_image (relative, outside-project file://, multi-chunk, reject text) */
+    char key[80], err[256] = "";
+    CHECK(mcode_relay_gen_key(key, sizeof key));
+    int port = 0;
+    mcode_relay *relay = mcode_relay_start("127.0.0.1", 0, key, false, &port, err, sizeof err);
+    CHECK(relay && port > 0);
+    if (!relay) return;
+
+    char tmp[MCODE_PATH_MAX], proj[MCODE_PATH_MAX], ext_png[MCODE_PATH_MAX], big_png[MCODE_PATH_MAX];
+    make_temp_dir(tmp, sizeof tmp, "rem_img");
+    snprintf(proj, sizeof proj, "%s/repo", tmp);
+    snprintf(ext_png, sizeof ext_png, "%s/outside.png", tmp);
+    snprintf(big_png, sizeof big_png, "%s/big.png", tmp);
+    CHECK(mcode_mkdir_p(proj));
+    CHECK(mcode_git_init_repo(proj, err, sizeof err));
+    const char *gm[] = { "git", "checkout", "-B", "main", NULL };
+    const char *gn[] = { "git", "config", "user.name", "T", NULL };
+    const char *ge[] = { "git", "config", "user.email", "t@t", NULL };
+    int grc = -1;
+    CHECK(mcode_proc_run_capture(gm, proj, false, &grc, NULL, NULL) && grc == 0);
+    CHECK(mcode_proc_run_capture(gn, proj, false, &grc, NULL, NULL) && grc == 0);
+    CHECK(mcode_proc_run_capture(ge, proj, false, &grc, NULL, NULL) && grc == 0);
+    CHECK(mcode_file_write(proj, "fake.png", "not a png", 9, err, sizeof err));
+    char rel_png[MCODE_PATH_MAX];
+    snprintf(rel_png, sizeof rel_png, "%s/a.png", proj);
+    FILE *fp = fopen(rel_png, "wb"); if (fp) { fwrite(png1, 1, sizeof png1, fp); fclose(fp); }
+    CHECK(mcode_git_commit_all(proj, "init img", err, sizeof err));
+    fp = fopen(ext_png, "wb"); if (fp) { fwrite(png1, 1, sizeof png1, fp); fclose(fp); }
+    const size_t big_sz = 1650 * 1024;
+    uint8_t *big = calloc(1, big_sz);
+    if (big) {
+        memcpy(big, png1, sizeof png1);
+        for (size_t i = sizeof png1; i < big_sz; ++i) big[i] = (uint8_t)(i & 0xFF);
+        fp = fopen(big_png, "wb"); if (fp) { fwrite(big, 1, big_sz, fp); fclose(fp); }
+    }
+
+    mcode_serve_opts sopts;
+    memset(&sopts, 0, sizeof sopts);
+    snprintf(sopts.relay_addr, sizeof sopts.relay_addr, "127.0.0.1:%d", port);
+    snprintf(sopts.auth_key, sizeof sopts.auth_key, "%s", key);
+    snprintf(sopts.worker_id, sizeof sopts.worker_id, "img-w");
+    snprintf(sopts.worker_name, sizeof sopts.worker_name, "ImgW");
+    snprintf(sopts.db_path, sizeof sopts.db_path, "%s/w.db", tmp);
+    snprintf(sopts.settings_path, sizeof sopts.settings_path, "%s/w.json", tmp);
+    sopts.skip_update_check = true;
+    mcode_serve *srv = mcode_serve_start(&sopts, err, sizeof err);
+    CHECK(srv != NULL);
+    if (!srv) { free(big); mcode_relay_stop(relay); return; }
+
+    mcode_store st; mcode_store_init(&st);
+    mcode_remote_client *rc = mcode_remote_create();
+    mcode_remote_configure(rc, true, sopts.relay_addr, key);
+    bool ready = false;
+    for (int i = 0; i < 150 && !ready; ++i) {
+        (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+        const mcode_remote_worker *w = mcode_remote_find_worker(rc, "img-w");
+        if (w && w->online && w->state_synced && w->supports_image_rpc) ready = true;
+        else remote_test_sleep_ms(20);
+    }
+    CHECK(ready);
+    CHECK(mcode_remote_add_project(rc, "img-w", proj, "ImgProj"));
+    char rpid[MCODE_ID_MAX] = "";
+    for (int i = 0; i < 150 && !rpid[0]; ++i) {
+        (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+        for (int pi = 0; pi < st.project_count; ++pi)
+            if (strcmp(st.projects[pi].name, "ImgProj") == 0)
+                snprintf(rpid, sizeof rpid, "%s", st.projects[pi].remote_project_id);
+        if (!rpid[0]) remote_test_sleep_ms(20);
+    }
+    CHECK(rpid[0] != '\0');
+    if (rpid[0]) {
+        mcode_remote_ws_ref ws = { .worker_id = "img-w" };
+        snprintf(ws.project_id, sizeof ws.project_id, "%s", rpid);
+        char req[32];
+        mcode_remote_ws_event ev;
+
+        CHECK(mcode_remote_fs_read_image(rc, &ws, "a.png", NULL, false, 0, 0, 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &st, MCODE_REM_WS_IMAGE_READ, req, &ev) && ev.ok &&
+              ev.text_len == sizeof png1 && memcmp(ev.text, png1, sizeof png1) == 0);
+        int64_t gsz = ev.file_size, gms = ev.mtime_sec, gmns = ev.mtime_nsec;
+        mcode_remote_ws_event_free(&ev);
+
+        /* Conditional not_modified hit + HEAD git_ref extraction */
+        CHECK(mcode_remote_fs_read_image(rc, &ws, "a.png", NULL, true, gsz, gms, gmns, req, sizeof req));
+        CHECK(wait_ws_event(rc, &st, MCODE_REM_WS_IMAGE_READ, req, &ev) && ev.ok && ev.not_modified && ev.text_len == 0);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_fs_read_image(rc, &ws, "a.png", "HEAD", false, 0, 0, 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &st, MCODE_REM_WS_IMAGE_READ, req, &ev) && ev.ok &&
+              ev.text_len == sizeof png1 && memcmp(ev.text, png1, sizeof png1) == 0);
+        mcode_remote_ws_event_free(&ev);
+
+        char uri[MCODE_PATH_MAX + 16];
+        snprintf(uri, sizeof uri, "file://%s%s", ext_png[0] == '/' ? "" : "/", ext_png);
+        CHECK(mcode_remote_fs_read_image(rc, &ws, uri, NULL, false, 0, 0, 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &st, MCODE_REM_WS_IMAGE_READ, req, &ev) && ev.ok &&
+              ev.text_len == sizeof png1 && memcmp(ev.text, png1, sizeof png1) == 0);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_fs_read_image(rc, &ws, "fake.png", NULL, false, 0, 0, 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &st, MCODE_REM_WS_IMAGE_READ, req, &ev) && !ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        CHECK(mcode_remote_fs_read_image(rc, &ws, "a.png", "--badref", false, 0, 0, 0, req, sizeof req));
+        CHECK(wait_ws_event(rc, &st, MCODE_REM_WS_IMAGE_READ, req, &ev) && !ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        if (big) {
+            CHECK(mcode_remote_fs_read_image(rc, &ws, big_png, NULL, false, 0, 0, 0, req, sizeof req));
+            uint8_t *got = malloc(big_sz);
+            size_t total = 0; int chunks = 0, expect = 0;
+            for (int i = 0; i < 200; ++i) {
+                (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                while (mcode_remote_take_ws_event(rc, &ev)) {
+                    if (ev.kind == MCODE_REM_WS_IMAGE_READ && strcmp(ev.req_id, req) == 0) {
+                        CHECK(ev.ok && ev.chunk_index == chunks);
+                        expect = ev.chunk_count;
+                        if (got && total + ev.text_len <= big_sz) memcpy(got + total, ev.text, ev.text_len);
+                        total += ev.text_len;
+                        chunks++;
+                    }
+                    mcode_remote_ws_event_free(&ev);
+                }
+                if (expect > 0 && chunks >= expect) break;
+                remote_test_sleep_ms(15);
+            }
+            CHECK(expect == 2 && chunks == 2 && total == big_sz && got && memcmp(got, big, big_sz) == 0);
+            free(got);
+        }
+    }
+    free(big);
+    mcode_remote_destroy(rc);
+    mcode_store_free(&st);
+    mcode_serve_stop(srv);
+    mcode_relay_stop(relay);
+}
+
 int main(void) {
     test_serve_auto_update_cli_and_schedule();
     test_remote_crypto_and_net();
     test_remote_relay_serve_and_client();
     test_remote_workspace_git_and_files();
     test_remote_terminal();
+    test_remote_images();
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
     test_prior_context_after_fork_and_rewind();

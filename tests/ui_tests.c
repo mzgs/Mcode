@@ -10454,6 +10454,196 @@ int main(int argc, char **argv) {
                             w_leg->supports_workspace_rpc = true;
                             step_frames(&h, 2);
                         }
+
+                        /* 4. Remote Images UI flow: chat markdown file:// & inline images, lightbox, and file tab */
+                        {
+                            char assets_dir[MCODE_PATH_MAX], repo_png[MCODE_PATH_MAX];
+                            char scratch_dir[MCODE_PATH_MAX], dark_shot[MCODE_PATH_MAX], bloat_shot[MCODE_PATH_MAX];
+                            snprintf(assets_dir, sizeof assets_dir, "%s/assets", rem_ws_dir);
+                            snprintf(scratch_dir, sizeof scratch_dir, "%s/remote-brain-scratch", settings_dir);
+                            CHECK(mcode_mkdir_p(assets_dir) && mcode_mkdir_p(scratch_dir));
+                            snprintf(repo_png, sizeof repo_png, "%s/preview.png", assets_dir);
+                            snprintf(dark_shot, sizeof dark_shot, "%s/dark.png", scratch_dir);
+                            snprintf(bloat_shot, sizeof bloat_shot, "%s/selected_bloat.png", scratch_dir);
+                            write_test_png(repo_png, 38, 108, 224, 240, 246, 255);
+                            CHECK(mcode_git_commit_all(rem_ws_dir, "Add preview image", werr, sizeof werr));
+                            write_test_png(repo_png, 22, 178, 112, 255, 214, 68);
+                            write_test_png(dark_shot, 28, 34, 52, 110, 152, 245);
+                            write_test_png(bloat_shot, 195, 72, 116, 255, 220, 115);
+
+                            while (h.mcode.tab_count > 0) mcode_ui_close_inspector_tab(&h.mcode, h.mcode.tab_count - 1);
+                            mcode_ui_refresh_workspace_git(&h.mcode);
+                            mcode_thread *rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                            CHECK(rth && mcode_thread_is_remote(rth));
+                            if (rth) {
+                                char md[MCODE_PATH_MAX * 3];
+                                snprintf(md, sizeof md,
+                                         "Remote screenshots:\n\n"
+                                         "- Dark: [dark.png](file://%s%s)\n"
+                                         "- Selected: [selected_bloat.png](file://%s%s)\n\n"
+                                         "![Preview](assets/preview.png)\n",
+                                         dark_shot[0] == '/' ? "" : "/", dark_shot,
+                                         bloat_shot[0] == '/' ? "" : "/", bloat_shot);
+                                mcode_turn *rt0 = mcode_thread_add_turn(rth, "Capture screenshots");
+                                if (rt0) {
+                                    CHECK(mcode_image_list_add(&rt0->prompt_images, dark_shot));
+                                    mcode_block *tb = mcode_turn_add_block(rt0, MCODE_BLOCK_TEXT);
+                                    if (tb) mcode_str_set(&tb->text, md);
+                                    mcode_block *ib = mcode_turn_add_block(rt0, MCODE_BLOCK_IMAGE);
+                                    if (ib) snprintf(ib->image_path, sizeof ib->image_path, "%s", bloat_shot);
+                                }
+                                rth->scroll_to_bottom_frames = 3;
+
+                                cui_rect r_in = {0}, r_ref0 = {0}, r_ref1 = {0}, r_blk = {0};
+                                bool ready = false;
+                                for (int i = 0; i < 200 && !ready; ++i) {
+                                    step_frames(&h, 1);
+                                    cui_push_id(h.ui, "thread-transcript");
+                                    cui_push_id(h.ui, rth->id);
+                                    cui_push_id_int(h.ui, 0);
+                                    r_in   = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0-img-0"));
+                                    r_ref0 = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0-refimg-0"));
+                                    r_ref1 = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0-refimg-1"));
+                                    r_blk  = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-1"));
+                                    cui_pop_id(h.ui); cui_pop_id(h.ui); cui_pop_id(h.ui);
+                                    if (r_in.w > 40 && r_ref0.w > 40 && r_ref1.w > 40 && r_blk.w > 40) ready = true;
+                                    else {
+#ifdef _WIN32
+                                        Sleep(20);
+#else
+                                        usleep(20000);
+#endif
+                                    }
+                                }
+                                CHECK(ready);
+                                if (ready) {
+                                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                    step_frames(&h, 4);
+                                    save_screenshot(&h, "125_remote_chat_images_dark.png");
+                                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                                    step_frames(&h, 4);
+                                    save_screenshot(&h, "126_remote_chat_images_light.png");
+                                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                    step_frames(&h, 2);
+
+                                    /* Right-click remote card -> remote-safe menu (Copy Path, no local OS actions) */
+                                    cui_push_id(h.ui, "thread-transcript");
+                                    cui_push_id(h.ui, rth->id);
+                                    cui_push_id_int(h.ui, 0);
+                                    r_ref0 = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0-refimg-0"));
+                                    cui_pop_id(h.ui); cui_pop_id(h.ui); cui_pop_id(h.ui);
+                                    right_click_point(&h, r_ref0.x + r_ref0.w * 0.5f, r_ref0.y + r_ref0.h * 0.5f);
+                                    step_frames(&h, 3);
+                                    CHECK(h.mcode.file_ctx_open &&
+                                          cui_get_rect(h.ui, cui_make_id(h.ui, "chat-copy-path")).w > 40.0f &&
+                                          cui_get_rect(h.ui, cui_make_id(h.ui, "chat-reveal")).w == 0.0f);
+                                    press_key(&h, CUI_KEY_ESCAPE, 0);
+                                    step_frames(&h, 2);
+
+                                    /* Click thumbnail -> opens lightbox */
+                                    click_rect_center(&h, r_ref0);
+                                    step_frames(&h, 4);
+                                    CHECK(h.mcode.image_lightbox_open);
+                                    save_screenshot(&h, "127_remote_image_lightbox_dark.png");
+                                    press_key(&h, CUI_KEY_ESCAPE, 0);
+                                    step_frames(&h, 2);
+                                    CHECK(!h.mcode.image_lightbox_open);
+
+                                    /* Async remote lightbox resolves uncached image */
+                                    char extra_shot[MCODE_PATH_MAX];
+                                    snprintf(extra_shot, sizeof extra_shot, "%s/extra.png", scratch_dir);
+                                    write_test_png(extra_shot, 120, 82, 215, 235, 240, 255);
+                                    mcode_remote_ws_ref lws = { .worker_id = "win-pc" };
+                                    snprintf(lws.project_id, sizeof lws.project_id, "%s", rge_rpid);
+                                    mcode_ui_open_remote_image_lightbox(&h.mcode, &lws, extra_shot, "extra.png");
+                                    bool lb_ok = false;
+                                    for (int i = 0; i < 120 && !lb_ok; ++i) {
+                                        step_frames(&h, 1);
+                                        if (h.mcode.image_lightbox_open && h.mcode.image_lightbox_path[0]) lb_ok = true;
+                                        else {
+#ifdef _WIN32
+                                            Sleep(20);
+#else
+                                            usleep(20000);
+#endif
+                                        }
+                                    }
+                                    CHECK(lb_ok);
+                                    press_key(&h, CUI_KEY_ESCAPE, 0);
+                                    step_frames(&h, 2);
+                                }
+                            }
+
+                            /* Open remote image in File Explorer tab -> renders cui_image_viewer */
+                            mcode_ui_open_file_at_line(&h.mcode, h.ui, h.mcode.git_workdir, "assets/preview.png", 0);
+                            bool tab_ok = false;
+                            for (int i = 0; i < 150 && !tab_ok; ++i) {
+                                step_frames(&h, 1);
+                                if (h.mcode.active_tab >= 0 &&
+                                    h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_FILE &&
+                                    !h.mcode.tabs[h.mcode.active_tab].remote_loading &&
+                                    h.mcode.tabs[h.mcode.active_tab].img_path[0]) tab_ok = true;
+                                else {
+#ifdef _WIN32
+                                    Sleep(20);
+#else
+                                    usleep(20000);
+#endif
+                                }
+                            }
+                            CHECK(tab_ok);
+                            if (tab_ok) {
+                                save_screenshot(&h, "128_remote_file_image_dark.png");
+                                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                                step_frames(&h, 4);
+                                save_screenshot(&h, "129_remote_file_image_light.png");
+                                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                step_frames(&h, 2);
+                            }
+
+                            /* Remote Git Visual Image Diff (Before HEAD blue vs After working tree green) */
+                            int png_di = -1;
+                            for (int i = 0; i < 150 && png_di < 0; ++i) {
+                                step_frames(&h, 1);
+                                for (int gi = 0; gi < h.mcode.git_file_count; ++gi)
+                                    if (strcmp(h.mcode.git_files[gi].path, "assets/preview.png") == 0) { png_di = gi; break; }
+                                if (png_di < 0) {
+#ifdef _WIN32
+                                    Sleep(20);
+#else
+                                    usleep(20000);
+#endif
+                                }
+                            }
+                            CHECK(png_di >= 0);
+                            if (png_di >= 0) {
+                                mcode_ui_open_diff_file(&h.mcode, png_di);
+                                bool diff_ok = false;
+                                for (int i = 0; i < 150 && !diff_ok; ++i) {
+                                    step_frames(&h, 1);
+                                    if (h.mcode.active_tab >= 0 &&
+                                        h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_DIFF &&
+                                        h.mcode.tabs[h.mcode.active_tab].img_old_path[0] &&
+                                        h.mcode.tabs[h.mcode.active_tab].img_path[0]) diff_ok = true;
+                                    else {
+#ifdef _WIN32
+                                        Sleep(20);
+#else
+                                        usleep(20000);
+#endif
+                                    }
+                                }
+                                CHECK(diff_ok);
+                                if (diff_ok) {
+                                    save_screenshot(&h, "130_remote_image_diff_dark.png");
+                                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                                    step_frames(&h, 4);
+                                    save_screenshot(&h, "131_remote_image_diff_light.png");
+                                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                    step_frames(&h, 2);
+                                }
+                            }
+                        }
                     }
                 }
             }

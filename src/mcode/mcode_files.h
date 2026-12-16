@@ -194,4 +194,8 @@ bool mcode_project_replace_text(const char *root_path, bool is_git_repo,
                                 mcode_replace_result *out_res,
                                 char *err, size_t err_cap);
 
+/* Shared image path URI parser (handles file://, %XX, cross-OS /C:/) and header magic check. */
+bool mcode_image_parse_path_candidate(const char *raw_link, char *out_path, size_t out_cap);
+bool mcode_image_bytes_have_magic(const uint8_t *buf, size_t len, const char *path_opt);
+
 #endif

@@ -175,12 +175,38 @@ static void open_markdown_link(mcode_app *app, cui_ctx *ui, const mcode_thread *
     char resolved[MCODE_PATH_MAX] = "";
     const char *workdir = (thread && thread->workdir[0]) ? thread->workdir : NULL;
     if (!workdir && app && app->git_workdir[0]) workdir = app->git_workdir;
-    if (thread && mcode_thread_is_remote(thread) && app && ui && workdir && workdir[0]) {
+    if (thread && mcode_thread_is_remote(thread) && app && ui) {
+        char parsed[MCODE_PATH_MAX] = "";
+        bool has_parsed = mcode_image_parse_path_candidate(raw_link, parsed, sizeof parsed);
+        if (has_parsed && mcode_image_has_supported_ext(parsed)) {
+            char lbl[160] = "";
+            bool loading = false;
+            if (mcode_ui_resolve_thread_image(app, ui, thread, parsed, true,
+                                              resolved, sizeof resolved, &loading, lbl, sizeof lbl)) {
+                mcode_ui_open_image_lightbox(app, resolved, lbl[0] ? lbl : NULL);
+                return;
+            }
+            const mcode_remote_worker *w = app->remote
+                ? mcode_remote_find_worker(app->remote, thread->remote_worker_id) : NULL;
+            if (w && w->online && w->state_synced && w->supports_image_rpc) {
+                mcode_remote_ws_ref ws = {0};
+                snprintf(ws.worker_id, sizeof ws.worker_id, "%s", thread->remote_worker_id);
+                const mcode_project *rp = mcode_store_find_project(&app->store, thread->project_id);
+                if (rp && rp->remote_project_id[0]) snprintf(ws.project_id, sizeof ws.project_id, "%s", rp->remote_project_id);
+                if (!thread->is_draft) snprintf(ws.thread_id, sizeof ws.thread_id, "%s", thread->remote_thread_id);
+                mcode_ui_open_remote_image_lightbox(app, &ws, parsed, lbl[0] ? lbl : NULL);
+            } else {
+                app_chrome_notify(app->chrome, ui,
+                                  "Remote image preview requires an online, updated worker.",
+                                  CUI_TONE_WARNING);
+            }
+            return;
+        }
         const mcode_project *rp = mcode_store_find_project(&app->store, thread->project_id);
-        if (rp && rp->remote_project_id[0]) {
+        if (rp && rp->remote_project_id[0] && workdir && workdir[0]) {
             char stripped[MCODE_PATH_MAX];
-            snprintf(stripped, sizeof stripped, "%s", raw_link);
-            int line = parse_link_line_number(stripped);
+            snprintf(stripped, sizeof stripped, "%s", has_parsed ? parsed : raw_link);
+            int line = parse_link_line_number(raw_link);
             /* Strip trailing :line or :line-line suffix */
             for (;;) {
                 char *colon = strrchr(stripped, ':');
@@ -255,6 +281,20 @@ static void open_markdown_link_context_menu(mcode_app *app, cui_ctx *ui, const m
     }
 
     if (thread && mcode_thread_is_remote(thread)) {
+        char parsed[MCODE_PATH_MAX] = "", cached[MCODE_PATH_MAX] = "", lbl[160] = "";
+        bool loading = false;
+        if (mcode_image_parse_path_candidate(raw_link, parsed, sizeof parsed) &&
+            mcode_image_has_supported_ext(parsed)) {
+            bool ready = mcode_ui_resolve_thread_image(app, ui, thread, parsed, true,
+                                                       cached, sizeof cached, &loading, lbl, sizeof lbl);
+            mcode_remote_ws_ref ws = {0};
+            snprintf(ws.worker_id, sizeof ws.worker_id, "%s", thread->remote_worker_id);
+            const mcode_project *rp = mcode_store_find_project(&app->store, thread->project_id);
+            if (rp && rp->remote_project_id[0]) snprintf(ws.project_id, sizeof ws.project_id, "%s", rp->remote_project_id);
+            if (!thread->is_draft) snprintf(ws.thread_id, sizeof ws.thread_id, "%s", thread->remote_thread_id);
+            (void)mcode_ui_open_remote_image_context_menu(app, ui, &ws, parsed,
+                                                          ready ? cached : NULL, lbl[0] ? lbl : NULL);
+        }
         return;
     }
 
@@ -443,7 +483,7 @@ static bool has_resolved_in_refs(const chat_ref_image *refs, int count, const ch
     return false;
 }
 
-static void scan_markdown_images(mcode_app *app, cui_ctx *ui, const char *workdir,
+static void scan_markdown_images(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
                                  const char *s, size_t len,
                                  chat_md_image *inline_out, int *inline_count,
                                  chat_ref_image *ref_out, int *ref_count) {
@@ -538,19 +578,9 @@ static void scan_markdown_images(mcode_app *app, cui_ctx *ui, const char *workdi
             if (parse_md_bracket_link(s, len, i + 1, alt, sizeof alt, dest, sizeof dest, &end)) {
                 char resolved[MCODE_PATH_MAX] = "";
                 bool loading = false;
-                bool matched = false;
-                if (mcode_image_is_http_url(dest)) {
-                    if (mcode_ui_resolve_remote_image(app, dest, resolved, sizeof resolved, &loading)) {
-                        matched = (mcode_ui_image_get(app, ui, resolved) != NULL);
-                    } else if (loading) {
-                        matched = true;
-                        cui_request_wakeup(ui, 0.05f);
-                    }
-                } else if (mcode_image_has_supported_ext(dest) &&
-                           mcode_ui_resolve_local_path(dest, workdir, false, resolved, sizeof resolved) &&
-                           mcode_ui_image_get(app, ui, resolved) != NULL) {
-                    matched = true;
-                }
+                bool matched = mcode_ui_resolve_thread_image(
+                    app, ui, thread, dest, !mcode_image_is_http_url(dest),
+                    resolved, sizeof resolved, &loading, alt, sizeof alt) || loading;
                 if (matched) {
                     size_t span_start = i;
                     size_t span_end = end;
@@ -588,18 +618,9 @@ static void scan_markdown_images(mcode_app *app, cui_ctx *ui, const char *workdi
             if (parse_md_bracket_link(s, len, i, label, sizeof label, dest, sizeof dest, &end)) {
                 char resolved[MCODE_PATH_MAX] = "";
                 bool loading = false;
-                bool ok = false;
-                if (mcode_image_has_supported_ext(dest)) {
-                    if (mcode_image_is_http_url(dest)) {
-                        ok = mcode_ui_resolve_remote_image(app, dest, resolved, sizeof resolved, &loading) &&
-                             mcode_ui_image_get(app, ui, resolved) != NULL;
-                        if (loading) cui_request_wakeup(ui, 0.05f);
-                    } else {
-                        ok = mcode_ui_resolve_local_path(dest, workdir, false, resolved, sizeof resolved) &&
-                             mcode_ui_image_get(app, ui, resolved) != NULL;
-                    }
-                }
-                if (ok) {
+                if (mcode_ui_resolve_thread_image(app, ui, thread, dest, true,
+                                                  resolved, sizeof resolved, &loading,
+                                                  label, sizeof label)) {
                     if (*ref_count < MCODE_CHAT_MAX_REF_IMAGES &&
                         !has_resolved_in_refs(ref_out, *ref_count, resolved)) {
                         chat_ref_image *rf = &ref_out[(*ref_count)++];
@@ -613,14 +634,16 @@ static void scan_markdown_images(mcode_app *app, cui_ctx *ui, const char *workdi
             }
         }
 
-        /* Case 3: Bare file:// URI or absolute/home path to an existing local PNG/JPEG */
+        /* Case 3: Bare file:// URI or absolute/home/Windows-drive path to an image */
         if (i == 0 || isspace((unsigned char)s[i - 1]) ||
             s[i - 1] == '<' || s[i - 1] == '(' || s[i - 1] == '"' || s[i - 1] == '\'') {
             bool is_file_uri = link_starts_with_icase(s + i, "file://");
             bool is_home_path = (s[i] == '~' && i + 1 < len && (s[i + 1] == '/' || s[i + 1] == '\\'));
             bool is_abs_path = (s[i] == '/' && i + 1 < len && !isspace((unsigned char)s[i + 1]) &&
                                 s[i + 1] != '/');
-            if (is_file_uri || is_home_path || is_abs_path) {
+            bool is_win_path = (isalpha((unsigned char)s[i]) && i + 2 < len && s[i + 1] == ':' &&
+                                (s[i + 2] == '/' || s[i + 2] == '\\'));
+            if (is_file_uri || is_home_path || is_abs_path || is_win_path) {
                 size_t end = i;
                 while (end < len && !isspace((unsigned char)s[end]) &&
                        s[end] != '>' && s[end] != ')' && s[end] != ']' &&
@@ -637,13 +660,15 @@ static void scan_markdown_images(mcode_app *app, cui_ctx *ui, const char *workdi
                     tok[--tlen] = '\0';
                 }
                 char resolved[MCODE_PATH_MAX] = "";
-                if (mcode_image_has_supported_ext(tok) &&
-                    mcode_ui_resolve_local_path(tok, workdir, false, resolved, sizeof resolved) &&
-                    mcode_ui_image_get(app, ui, resolved) != NULL) {
+                char lbl[160] = "";
+                bool loading = false;
+                if (mcode_ui_resolve_thread_image(app, ui, thread, tok, true,
+                                                  resolved, sizeof resolved, &loading,
+                                                  lbl, sizeof lbl)) {
                     if (*ref_count < MCODE_CHAT_MAX_REF_IMAGES &&
                         !has_resolved_in_refs(ref_out, *ref_count, resolved)) {
                         chat_ref_image *rf = &ref_out[(*ref_count)++];
-                        rf->label[0] = '\0';
+                        snprintf(rf->label, sizeof rf->label, "%s", lbl);
                         snprintf(rf->resolved, sizeof rf->resolved, "%s", resolved);
                     }
                 }
@@ -709,22 +734,26 @@ static size_t find_spaced_image_end(const char *s, size_t len, size_t start) {
     return 0;
 }
 
-static void add_prompt_ref_if_valid(mcode_app *app, cui_ctx *ui, const char *workdir,
+static void add_prompt_ref_if_valid(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
                                     const char *raw_candidate, const char *label_opt,
                                     chat_ref_image *out, int *count, int max_count) {
     if (!raw_candidate || !raw_candidate[0] || *count >= max_count) return;
-    if (!mcode_image_has_supported_ext(raw_candidate)) return;
     char resolved[MCODE_PATH_MAX] = "";
-    if (!mcode_ui_resolve_local_path(raw_candidate, workdir, false, resolved, sizeof resolved)) return;
+    char lbl[160] = "";
+    if (label_opt && label_opt[0]) snprintf(lbl, sizeof lbl, "%s", label_opt);
+    bool loading = false;
+    if (!mcode_ui_resolve_thread_image(app, ui, thread, raw_candidate, true,
+                                       resolved, sizeof resolved, &loading, lbl, sizeof lbl)) {
+        return;
+    }
     if (has_resolved_in_refs(out, *count, resolved)) return;
-    if (!mcode_ui_image_get(app, ui, resolved)) return;
 
     chat_ref_image *rf = &out[(*count)++];
     snprintf(rf->resolved, sizeof rf->resolved, "%s", resolved);
-    snprintf(rf->label, sizeof rf->label, "%s", (label_opt && label_opt[0]) ? label_opt : "");
+    snprintf(rf->label, sizeof rf->label, "%s", lbl);
 }
 
-static int extract_prompt_images(mcode_app *app, cui_ctx *ui, const char *workdir,
+static int extract_prompt_images(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
                                  const char *s, chat_ref_image *out, int max_count) {
     int count = 0;
     if (!app || !ui || !s || !s[0] || max_count <= 0) return 0;
@@ -756,7 +785,7 @@ static int extract_prompt_images(mcode_app *app, cui_ctx *ui, const char *workdi
             char dest[MCODE_PATH_MAX] = "";
             size_t end = 0;
             if (parse_md_bracket_link(s, len, ob, label, sizeof label, dest, sizeof dest, &end)) {
-                add_prompt_ref_if_valid(app, ui, workdir, dest, label, out, &count, max_count);
+                add_prompt_ref_if_valid(app, ui, thread, dest, label, out, &count, max_count);
                 i = end;
                 continue;
             }
@@ -780,7 +809,7 @@ static int extract_prompt_images(mcode_app *app, cui_ctx *ui, const char *workdi
                 if (tlen >= sizeof tok) tlen = sizeof tok - 1;
                 memcpy(tok, s + start, tlen);
                 tok[tlen] = '\0';
-                add_prompt_ref_if_valid(app, ui, workdir, tok, NULL, out, &count, max_count);
+                add_prompt_ref_if_valid(app, ui, thread, tok, NULL, out, &count, max_count);
                 i = (end < len && s[end] == q) ? end + 1 : end;
                 continue;
             }
@@ -792,7 +821,7 @@ static int extract_prompt_images(mcode_app *app, cui_ctx *ui, const char *workdi
             tok[tlen] = '\0';
             trim_trailing_punct(tok);
             int before = count;
-            add_prompt_ref_if_valid(app, ui, workdir, tok, NULL, out, &count, max_count);
+            add_prompt_ref_if_valid(app, ui, thread, tok, NULL, out, &count, max_count);
             if (count == before) {
                 size_t spaced_end = find_spaced_image_end(s, len, start);
                 if (spaced_end > end) {
@@ -800,7 +829,7 @@ static int extract_prompt_images(mcode_app *app, cui_ctx *ui, const char *workdi
                     if (tlen >= sizeof tok) tlen = sizeof tok - 1;
                     memcpy(tok, s + start, tlen);
                     tok[tlen] = '\0';
-                    add_prompt_ref_if_valid(app, ui, workdir, tok, NULL, out, &count, max_count);
+                    add_prompt_ref_if_valid(app, ui, thread, tok, NULL, out, &count, max_count);
                     if (count > before) end = spaced_end;
                 }
             }
@@ -808,11 +837,13 @@ static int extract_prompt_images(mcode_app *app, cui_ctx *ui, const char *workdi
             continue;
         }
 
-        /* file:// URI or bare absolute / ~/ image paths */
+        /* file:// URI or bare absolute / ~/ / Windows-drive image paths */
         bool is_file_uri = link_starts_with_icase(s + i, "file://");
         bool is_home_path = (s[i] == '~' && i + 1 < len && (s[i + 1] == '/' || s[i + 1] == '\\'));
         bool is_abs_path = (s[i] == '/' && i + 1 < len && !isspace((unsigned char)s[i + 1]));
-        if (is_file_uri || is_home_path || is_abs_path) {
+        bool is_win_path = (isalpha((unsigned char)s[i]) && i + 2 < len && s[i + 1] == ':' &&
+                            (s[i + 2] == '/' || s[i + 2] == '\\'));
+        if (is_file_uri || is_home_path || is_abs_path || is_win_path) {
             size_t start = i;
             size_t end = start;
             while (end < len && !is_token_delim((unsigned char)s[end])) ++end;
@@ -823,7 +854,7 @@ static int extract_prompt_images(mcode_app *app, cui_ctx *ui, const char *workdi
             tok[tlen] = '\0';
             trim_trailing_punct(tok);
             int before = count;
-            add_prompt_ref_if_valid(app, ui, workdir, tok, NULL, out, &count, max_count);
+            add_prompt_ref_if_valid(app, ui, thread, tok, NULL, out, &count, max_count);
             if (count == before && !is_file_uri) {
                 size_t spaced_end = find_spaced_image_end(s, len, start);
                 if (spaced_end > end) {
@@ -831,7 +862,7 @@ static int extract_prompt_images(mcode_app *app, cui_ctx *ui, const char *workdi
                     if (tlen >= sizeof tok) tlen = sizeof tok - 1;
                     memcpy(tok, s + start, tlen);
                     tok[tlen] = '\0';
-                    add_prompt_ref_if_valid(app, ui, workdir, tok, NULL, out, &count, max_count);
+                    add_prompt_ref_if_valid(app, ui, thread, tok, NULL, out, &count, max_count);
                     if (count > before) end = spaced_end;
                 }
             }
@@ -892,13 +923,12 @@ static void draw_assistant_markdown_block(mcode_app *app, cui_ctx *ui, const mco
                                           const char *bid, const char *txt, size_t len,
                                           float fallback_md_w, bool streaming) {
     if (!txt || len == 0) return;
-    const char *workdir = (thread && thread->workdir[0]) ? thread->workdir : NULL;
 
     chat_md_image inline_imgs[MCODE_CHAT_MAX_INLINE_IMAGES];
     chat_ref_image ref_imgs[MCODE_CHAT_MAX_REF_IMAGES];
     int inline_count = 0;
     int ref_count = 0;
-    scan_markdown_images(app, ui, workdir, txt, len,
+    scan_markdown_images(app, ui, thread, txt, len,
                          inline_imgs, &inline_count, ref_imgs, &ref_count);
 
     float col_w = (fallback_md_w > 0.0f) ? fallback_md_w : 640.0f;
@@ -1589,10 +1619,11 @@ static void draw_empty_workspace(mcode_app *app, cui_ctx *ui) {
     }
 }
 
-static void draw_user_message(mcode_app *app, cui_ctx *ui, const char *thread_id,
-                              const char *workdir, const char *text,
+static void draw_user_message(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
+                              const char *text,
                               const mcode_image_list *attached_images, bool steered) {
     if (!text) text = "";
+    const char *thread_id = thread ? thread->id : NULL;
     cui_push_id(ui, (thread_id && thread_id[0]) ? thread_id : "thread");
     cui_push_id(ui, "user-msg");
 
@@ -1603,18 +1634,21 @@ static void draw_user_message(mcode_app *app, cui_ctx *ui, const char *thread_id
             const char *raw = attached_images->items[ai];
             if (!raw || !raw[0]) continue;
             char resolved[MCODE_PATH_MAX] = "";
-            if (!mcode_ui_resolve_local_path(raw, workdir, false, resolved, sizeof resolved)) {
+            char lbl[160] = "";
+            bool loading = false;
+            if (!mcode_ui_resolve_thread_image(app, ui, thread, raw, false,
+                                               resolved, sizeof resolved, &loading, lbl, sizeof lbl)) {
                 snprintf(resolved, sizeof resolved, "%s", raw);
             }
             if (has_resolved_in_refs(prompt_imgs, prompt_img_count, resolved)) continue;
             chat_ref_image *rf = &prompt_imgs[prompt_img_count++];
             snprintf(rf->resolved, sizeof rf->resolved, "%s", resolved);
-            rf->label[0] = '\0';
+            snprintf(rf->label, sizeof rf->label, "%s", lbl);
         }
     }
     if (prompt_img_count < MCODE_CHAT_MAX_REF_IMAGES && text[0]) {
         chat_ref_image text_imgs[MCODE_CHAT_MAX_REF_IMAGES];
-        int n_text = extract_prompt_images(app, ui, workdir, text,
+        int n_text = extract_prompt_images(app, ui, thread, text,
                                            text_imgs, MCODE_CHAT_MAX_REF_IMAGES);
         for (int ti = 0; ti < n_text && prompt_img_count < MCODE_CHAT_MAX_REF_IMAGES; ++ti) {
             if (!has_resolved_in_refs(prompt_imgs, prompt_img_count, text_imgs[ti].resolved)) {
@@ -1798,24 +1832,21 @@ static int draw_turn_block_at(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
         }
     } else if (b->kind == MCODE_BLOCK_IMAGE) {
         char resolved[MCODE_PATH_MAX] = "";
-        const char *workdir = (thread && thread->workdir[0]) ? thread->workdir : NULL;
-        const char *img_path = b->image_path;
+        char cap_buf[160] = "";
+        const char *bcap = mcode_str_cstr(&b->text);
+        if (bcap[0]) snprintf(cap_buf, sizeof cap_buf, "%s", bcap);
         bool loading = false;
-        if (mcode_image_is_http_url(img_path)) {
-            if (mcode_ui_resolve_remote_image(app, img_path, resolved, sizeof resolved, &loading)) {
-                img_path = resolved;
-            } else if (loading) {
-                cui_request_wakeup(ui, 0.05f);
-            }
-        } else if (img_path[0] &&
-                   mcode_ui_resolve_local_path(img_path, workdir, false, resolved, sizeof resolved)) {
+        const char *img_path = "";
+        if (mcode_ui_resolve_thread_image(app, ui, thread, b->image_path, false,
+                                          resolved, sizeof resolved, &loading,
+                                          cap_buf, sizeof cap_buf)) {
             img_path = resolved;
         }
         float col_w = (fallback_md_w > 0.0f) ? fallback_md_w : 640.0f;
         float img_max_w = col_w - 16.0f;
         if (img_max_w > 540.0f) img_max_w = 540.0f;
         if (img_max_w < 160.0f) img_max_w = 160.0f;
-        const char *caption = mcode_str_cstr(&b->text);
+        const char *caption = cap_buf;
         if (loading) {
             mcode_ui_draw_image_loading_card(ui, caption, img_max_w);
         } else if (!mcode_ui_draw_image_preview_card(app, ui, bid, img_path, caption,
@@ -1890,7 +1921,7 @@ static int draw_turn_block_at(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
         const char *stxt = mcode_str_cstr(&b->text);
         if (stxt[0] || b->images.count > 0) {
             cui_push_id(ui, bid);
-            draw_user_message(app, ui, thread->id, thread->workdir, stxt, &b->images, true);
+            draw_user_message(app, ui, thread, stxt, &b->images, true);
             cui_pop_id(ui);
         }
     }
@@ -1918,7 +1949,7 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
             }
         }
         /* User prompt bubble */
-        draw_user_message(app, ui, thread->id, thread->workdir,
+        draw_user_message(app, ui, thread,
                           mcode_str_cstr(&turn->prompt), &turn->prompt_images, turn->steered);
 
         /* Compute copy target independently of whether work blocks are collapsed. */
@@ -4711,7 +4742,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
     draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
 
     chat_ref_image text_draft_imgs[MCODE_MAX_PROMPT_IMAGES];
-    int text_draft_img_count = extract_prompt_images(app, ui, thread->workdir,
+    int text_draft_img_count = extract_prompt_images(app, ui, thread,
                                                      thread->composer_draft,
                                                      text_draft_imgs, MCODE_MAX_PROMPT_IMAGES);
     int rm_composer_img = -1;

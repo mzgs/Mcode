@@ -150,6 +150,15 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
         yyjson_mut_obj_add_sint(doc, to, "context_window", tr->context_window);
         yyjson_mut_obj_add_real(doc, to, "cost_usd", tr->cost_usd);
         yyjson_mut_obj_add_strcpy(doc, to, "plan_title", tr->plan_title);
+        if (tr->prompt_images.count > 0) {
+            yyjson_mut_val *pimgs = yyjson_mut_arr(doc);
+            for (int pi = 0; pi < tr->prompt_images.count; ++pi) {
+                if (tr->prompt_images.items[pi][0]) {
+                    yyjson_mut_arr_add_strcpy(doc, pimgs, tr->prompt_images.items[pi]);
+                }
+            }
+            yyjson_mut_obj_add_val(doc, to, "prompt_images", pimgs);
+        }
 
         yyjson_mut_val *plans = yyjson_mut_arr(doc);
         yyjson_mut_obj_add_val(doc, to, "plan_steps", plans);
@@ -177,6 +186,16 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
                 yyjson_mut_obj_add_strcpy(doc, bo, "input", mcode_str_cstr(&b->input));
                 yyjson_mut_obj_add_strcpy(doc, bo, "output", mcode_str_cstr(&b->output));
                 yyjson_mut_obj_add_int(doc, bo, "status", (int)b->status);
+            } else if (b->kind == MCODE_BLOCK_IMAGE) {
+                yyjson_mut_obj_add_strcpy(doc, bo, "image_path", b->image_path);
+            } else if (b->kind == MCODE_BLOCK_STEER && b->images.count > 0) {
+                yyjson_mut_val *simgs = yyjson_mut_arr(doc);
+                for (int si = 0; si < b->images.count; ++si) {
+                    if (b->images.items[si][0]) {
+                        yyjson_mut_arr_add_strcpy(doc, simgs, b->images.items[si]);
+                    }
+                }
+                yyjson_mut_obj_add_val(doc, bo, "images", simgs);
             } else if (b->kind == MCODE_BLOCK_NOTICE) {
                 yyjson_mut_obj_add_int(doc, bo, "notice_tone", (int)b->notice_tone);
             }
@@ -333,6 +352,16 @@ void mcode_remote_apply_thread_full(mcode_thread *dst, yyjson_val *obj,
             tr->context_window = ji64(tv, "context_window", 0);
             tr->cost_usd = jnum(tv, "cost_usd", 0.0);
             snprintf(tr->plan_title, sizeof tr->plan_title, "%s", jstr(tv, "plan_title", ""));
+            yyjson_val *pimgs = yyjson_obj_get(tv, "prompt_images");
+            if (yyjson_is_arr(pimgs)) {
+                size_t pi = 0, pmax = 0;
+                yyjson_val *pv = NULL;
+                yyjson_arr_foreach(pimgs, pi, pmax, pv) {
+                    if (yyjson_is_str(pv)) {
+                        (void)mcode_image_list_add(&tr->prompt_images, yyjson_get_str(pv));
+                    }
+                }
+            }
 
             yyjson_val *plans = yyjson_obj_get(tv, "plan_steps");
             if (yyjson_is_arr(plans)) {
@@ -373,6 +402,17 @@ void mcode_remote_apply_thread_full(mcode_thread *dst, yyjson_val *obj,
                     mcode_str_set(&b->input, jstr(bv, "input", ""));
                     mcode_str_set(&b->output, jstr(bv, "output", ""));
                     b->status = (cui_task_status)ji64(bv, "status", 0);
+                    snprintf(b->image_path, sizeof b->image_path, "%s", jstr(bv, "image_path", ""));
+                    yyjson_val *bimgs = yyjson_obj_get(bv, "images");
+                    if (yyjson_is_arr(bimgs)) {
+                        size_t si = 0, smax = 0;
+                        yyjson_val *sv = NULL;
+                        yyjson_arr_foreach(bimgs, si, smax, sv) {
+                            if (yyjson_is_str(sv)) {
+                                (void)mcode_image_list_add(&b->images, yyjson_get_str(sv));
+                            }
+                        }
+                    }
                     b->notice_tone = (cui_tone)ji64(bv, "notice_tone", 0);
                     b->duration_sec = (float)jnum(bv, "duration_sec", 0.0);
                 }

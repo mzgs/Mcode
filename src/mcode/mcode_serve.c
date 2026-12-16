@@ -653,6 +653,7 @@ static void serve_send_state(mcode_serve *s, const char *to, const char *req_id)
     yyjson_mut_obj_add_strcpy(doc, wk, "github_user", s->github_user);
     yyjson_mut_obj_add_bool(doc, wk, "workspace_rpc", true);
     yyjson_mut_obj_add_bool(doc, wk, "terminal_rpc", true);
+    yyjson_mut_obj_add_bool(doc, wk, "image_rpc", true);
     yyjson_mut_obj_add_val(doc, root, "worker", wk);
 
     yyjson_mut_val *projs = yyjson_mut_arr(doc);
@@ -996,6 +997,8 @@ enum {
     SERVE_REMOTE_FILE_MAX_BYTES = 1536 * 1024,
     SERVE_REMOTE_DIFF_SIDE_MAX  = 1024 * 1024,
     SERVE_REMOTE_WRITE_MAX_BYTES = 2 * 1024 * 1024,
+    SERVE_REMOTE_IMAGE_MAX_BYTES = 16 * 1024 * 1024,
+    SERVE_REMOTE_IMAGE_CHUNK_BYTES = 1536 * 1024,
     SERVE_REMOTE_MAX_EXPANDED_DIRS = 64,
 };
 
@@ -1048,6 +1051,90 @@ static yyjson_mut_val *serve_ws_doc_begin(yyjson_mut_doc **out_doc, const char *
     if (tid && tid[0]) yyjson_mut_obj_add_strcpy(doc, root, "thread_id", tid);
     *out_doc = doc;
     return root;
+}
+
+static bool serve_read_image_file(const char *raw_path, const char *workdir,
+                                  bool has_if_stat, int64_t if_sz, int64_t if_ms, int64_t if_mns,
+                                  uint8_t **out_buf, size_t *out_len, bool *out_not_mod,
+                                  int64_t *out_sz, int64_t *out_ms, int64_t *out_mns) {
+    *out_buf = NULL; *out_len = 0; *out_not_mod = false;
+    *out_sz = 0; *out_ms = 0; *out_mns = 0;
+    char parsed[MCODE_PATH_MAX] = "";
+    if (!mcode_image_parse_path_candidate(raw_path, parsed, sizeof parsed)) return false;
+
+    char path[MCODE_PATH_MAX] = "";
+    size_t suffix_base = 0;
+    if (parsed[0] == '~' && (parsed[1] == '/' || parsed[1] == '\\' || parsed[1] == '\0')) {
+        const char *home = mcode_home_dir();
+        snprintf(path, sizeof path, "%s%s", (home && home[0]) ? home : "", parsed + (home && home[0] ? 1 : 0));
+        suffix_base = (home && home[0]) ? strlen(home) : 0;
+    } else if (parsed[0] == '/' || parsed[0] == '\\' ||
+               (isalpha((unsigned char)parsed[0]) && parsed[1] == ':' && (parsed[2] == '/' || parsed[2] == '\\'))) {
+        snprintf(path, sizeof path, "%s", parsed);
+    } else if (workdir && workdir[0]) {
+        size_t wl = strlen(workdir);
+        while (wl > 1 && (workdir[wl - 1] == '/' || workdir[wl - 1] == '\\')) --wl;
+        const char *rel = (parsed[0] == '.' && (parsed[1] == '/' || parsed[1] == '\\')) ? parsed + 2 : parsed;
+        if (snprintf(path, sizeof path, "%.*s/%s", (int)wl, workdir, rel) >= (int)sizeof path) return false;
+        suffix_base = wl + 1;
+    } else {
+        return false;
+    }
+    if (suffix_base > strlen(path)) suffix_base = strlen(path);
+
+    int64_t fsz = 0, msec = 0, mnsec = 0;
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass == 1) { char *h = strchr(path + suffix_base, '#'); if (!h) continue; *h = '\0'; }
+        if (pass == 2) { char *q = strchr(path + suffix_base, '?'); if (!q) continue; *q = '\0'; }
+#ifdef _WIN32
+        wchar_t wp[MCODE_PATH_MAX];
+        struct _stat64 st;
+        if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, MCODE_PATH_MAX) > 0 &&
+            _wstat64(wp, &st) == 0 && (st.st_mode & _S_IFMT) == _S_IFREG) {
+            fsz = (int64_t)st.st_size; msec = (int64_t)st.st_mtime; mnsec = 0;
+            break;
+        }
+#else
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            fsz = (int64_t)st.st_size;
+#if defined(__APPLE__)
+            msec = (int64_t)st.st_mtimespec.tv_sec; mnsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+            msec = (int64_t)st.st_mtim.tv_sec; mnsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+            break;
+        }
+#endif
+    }
+    if (fsz <= 0 || fsz > SERVE_REMOTE_IMAGE_MAX_BYTES) return false;
+
+#ifdef _WIN32
+    wchar_t wp[MCODE_PATH_MAX];
+    FILE *fp = (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, MCODE_PATH_MAX) > 0) ? _wfopen(wp, L"rb") : NULL;
+#else
+    FILE *fp = fopen(path, "rb");
+#endif
+    if (!fp) return false;
+    uint8_t hdr[16];
+    size_t hn = fread(hdr, 1, sizeof hdr, fp);
+    if (!mcode_image_bytes_have_magic(hdr, hn, path)) { fclose(fp); return false; }
+    *out_sz = fsz; *out_ms = msec; *out_mns = mnsec;
+    if (has_if_stat && fsz == if_sz && msec == if_ms && mnsec == if_mns) {
+        fclose(fp);
+        *out_not_mod = true;
+        return true;
+    }
+    size_t cap = ((size_t)fsz > hn) ? (size_t)fsz : hn;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) { fclose(fp); return false; }
+    memcpy(buf, hdr, hn);
+    size_t n = hn + fread(buf + hn, 1, cap - hn, fp);
+    fclose(fp);
+    *out_buf = buf;
+    *out_len = n;
+    *out_sz = (int64_t)n;
+    return n > 0;
 }
 
 static void serve_truncate_utf8_cap(char *s, size_t max_bytes, const char *suffix) {
@@ -2165,6 +2252,84 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             }
         }
         if (rdoc) yyjson_mut_doc_free(rdoc);
+    } else if (strcmp(type, "fs.read_image") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        bool ok_ws = serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                          pid, sizeof pid, tid, sizeof tid);
+        const char *raw_path = jstr_or(root, "path", "");
+        const char *git_ref = jstr_or(root, "git_ref", "");
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        bool not_mod = false, ok = false;
+        int64_t fsz = 0, msec = 0, mnsec = 0;
+
+        if (git_ref[0]) {
+            if (ok_ws && mcode_rel_path_is_safe(raw_path)) {
+                char spec[600];
+                if (strcmp(git_ref, "HEAD") == 0) {
+                    snprintf(spec, sizeof spec, "HEAD:%s", raw_path);
+                    ok = mcode_git_extract_ref_bytes(wd, spec, SERVE_REMOTE_IMAGE_MAX_BYTES, &buf, &len);
+                } else if (strcmp(git_ref, ":") == 0 || strcmp(git_ref, ":|HEAD") == 0) {
+                    snprintf(spec, sizeof spec, ":%s", raw_path);
+                    ok = mcode_git_extract_ref_bytes(wd, spec, SERVE_REMOTE_IMAGE_MAX_BYTES, &buf, &len);
+                    if (!ok && strcmp(git_ref, ":|HEAD") == 0) {
+                        snprintf(spec, sizeof spec, "HEAD:%s", raw_path);
+                        ok = mcode_git_extract_ref_bytes(wd, spec, SERVE_REMOTE_IMAGE_MAX_BYTES, &buf, &len);
+                    }
+                }
+                if (ok && !mcode_image_bytes_have_magic(buf, len, raw_path)) {
+                    free(buf); buf = NULL; len = 0; ok = false;
+                }
+                fsz = (int64_t)len;
+            }
+        } else {
+            ok = serve_read_image_file(raw_path, ok_ws ? wd : NULL,
+                                       jbool_or(root, "has_if_stat", false),
+                                       ji64_or(root, "if_size", -1),
+                                       ji64_or(root, "if_mtime_sec", -1),
+                                       ji64_or(root, "if_mtime_nsec", -1),
+                                       &buf, &len, &not_mod, &fsz, &msec, &mnsec);
+        }
+
+        if (!ok || not_mod) {
+            yyjson_mut_doc *rdoc = NULL;
+            yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "fs.read_image_result", from, req_id, pid, tid);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", ok);
+            if (not_mod) {
+                yyjson_mut_obj_add_bool(rdoc, rroot, "not_modified", true);
+                yyjson_mut_obj_add_sint(rdoc, rroot, "file_size", fsz);
+                yyjson_mut_obj_add_sint(rdoc, rroot, "mtime_sec", msec);
+                yyjson_mut_obj_add_sint(rdoc, rroot, "mtime_nsec", mnsec);
+            } else {
+                yyjson_mut_obj_add_str(rdoc, rroot, "error", "Image unavailable on remote host.");
+            }
+            (void)serve_send_doc(s, rdoc);
+            yyjson_mut_doc_free(rdoc);
+        } else {
+            int nchunks = (int)((len + SERVE_REMOTE_IMAGE_CHUNK_BYTES - 1) / SERVE_REMOTE_IMAGE_CHUNK_BYTES);
+            if (nchunks < 1) nchunks = 1;
+            for (int ci = 0; ci < nchunks; ++ci) {
+                size_t off = (size_t)ci * SERVE_REMOTE_IMAGE_CHUNK_BYTES;
+                size_t clen = (len - off > SERVE_REMOTE_IMAGE_CHUNK_BYTES) ? SERVE_REMOTE_IMAGE_CHUNK_BYTES : (len - off);
+                size_t b64_len = 0;
+                char *b64 = mcode_b64_encode_alloc(buf + off, clen, &b64_len);
+                if (!b64) break;
+                yyjson_mut_doc *rdoc = NULL;
+                yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "fs.read_image_result", from, req_id, pid, tid);
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+                yyjson_mut_obj_add_sint(rdoc, rroot, "file_size", fsz);
+                yyjson_mut_obj_add_sint(rdoc, rroot, "mtime_sec", msec);
+                yyjson_mut_obj_add_sint(rdoc, rroot, "mtime_nsec", mnsec);
+                yyjson_mut_obj_add_int(rdoc, rroot, "chunk_index", ci);
+                yyjson_mut_obj_add_int(rdoc, rroot, "chunk_count", nchunks);
+                yyjson_mut_obj_add_strncpy(rdoc, rroot, "data", b64, b64_len);
+                bool sent = serve_send_doc(s, rdoc);
+                yyjson_mut_doc_free(rdoc);
+                free(b64);
+                if (!sent) break;
+            }
+            free(buf);
+        }
     } else if (strcmp(type, "fs.write") == 0) {
         char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
         const char *rel = jstr_or(root, "rel_path", "");

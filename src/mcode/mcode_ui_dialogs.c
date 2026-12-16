@@ -1574,7 +1574,21 @@ static void draw_image_lightbox_dialog(mcode_app *app, cui_ctx *ui) {
     if (max_viewer_h < 220.0f) max_viewer_h = 220.0f;
 
     const char *title = app->image_lightbox_title[0] ? app->image_lightbox_title : "Image Preview";
-    const mcode_image_cache_entry *img = app->image_lightbox_open
+    bool rem_loading = false;
+    if (app->image_lightbox_open && !app->image_lightbox_path[0] &&
+        app->image_lightbox_remote.worker_id[0] && app->image_lightbox_remote_path[0]) {
+        char resolved[MCODE_PATH_MAX] = "";
+        if (mcode_ui_resolve_worker_image(app, &app->image_lightbox_remote,
+                                          app->image_lightbox_remote_path, NULL,
+                                          resolved, sizeof resolved, &rem_loading)) {
+            snprintf(app->image_lightbox_path, sizeof app->image_lightbox_path, "%s", resolved);
+            memset(&app->image_lightbox_view, 0, sizeof app->image_lightbox_view);
+            app->image_lightbox_snap_frames = 2;
+        } else if (rem_loading) {
+            cui_request_wakeup(ui, 0.05f);
+        }
+    }
+    const mcode_image_cache_entry *img = (app->image_lightbox_open && app->image_lightbox_path[0])
         ? mcode_ui_image_get(app, ui, app->image_lightbox_path)
         : NULL;
 
@@ -1651,6 +1665,12 @@ static void draw_image_lightbox_dialog(mcode_app *app, cui_ctx *ui) {
                 app->image_lightbox_snap_frames--;
             }
             cui_pop_id(ui);
+        } else if (rem_loading) {
+            cui_column(ui, .width = CUI_FILL, .height = CUI_PX(220),
+                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER, .gap = 10) {
+                cui_spinner(ui, 18.0f);
+                cui_muted(ui, "Loading remote image...");
+            }
         } else {
             cui_column(ui, .width = CUI_FILL, .height = CUI_PX(220),
                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,

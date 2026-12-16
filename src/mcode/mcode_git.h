@@ -87,7 +87,9 @@ bool mcode_git_resolve_conflict(const char *workdir, const char *rel_path,
                                 bool use_ours, char *err, size_t err_cap);
 
 /* Extract a binary/text object from git (`spec`, e.g. "HEAD:img.png" or ":img.png")
- * directly to `dest_path` (up to `max_bytes`). Returns true if written. */
+ * into memory (caller frees *out_buf) or directly to `dest_path` (up to `max_bytes`). */
+bool mcode_git_extract_ref_bytes(const char *workdir, const char *spec,
+                                 size_t max_bytes, uint8_t **out_buf, size_t *out_len);
 bool mcode_git_extract_ref_to_file(const char *workdir, const char *spec,
                                    const char *dest_path, size_t max_bytes);
 

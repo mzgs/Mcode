@@ -220,9 +220,26 @@ bool mcode_ui_resolve_local_path(const char *raw_link, const char *workdir,
                                  char *out_path, size_t out_cap);
 bool mcode_ui_resolve_remote_image(mcode_app *app, const char *url,
                                    char *out_path, size_t out_cap, bool *out_loading);
+bool mcode_ui_resolve_worker_image(mcode_app *app, const mcode_remote_ws_ref *ws,
+                                   const char *raw_path, const char *git_ref,
+                                   char *out_path, size_t out_cap, bool *out_loading);
+bool mcode_ui_resolve_thread_image(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
+                                   const char *raw, bool require_ext,
+                                   char *out_path, size_t out_cap, bool *out_loading,
+                                   char *out_label, size_t label_cap);
+void mcode_ui_worker_image_handle_event(mcode_app *app, const mcode_remote_ws_event *ev);
+bool mcode_ui_worker_image_handle_error(mcode_app *app, const char *req_id);
+void mcode_ui_worker_image_invalidate(mcode_app *app, const mcode_remote_ws_ref *ws,
+                                      const char *raw_path, const char *git_ref);
+void mcode_ui_worker_image_retry_failed(mcode_app *app, const char *worker_id);
+bool mcode_ui_worker_image_lookup_cache(const mcode_app *app, const char *cache_path,
+                                        mcode_remote_ws_ref *out_ws,
+                                        char *out_remote_path, size_t out_cap);
 const mcode_image_cache_entry *mcode_ui_image_get(mcode_app *app, cui_ctx *ui,
                                                   const char *abs_path);
 void mcode_ui_open_image_lightbox(mcode_app *app, const char *abs_path, const char *title);
+void mcode_ui_open_remote_image_lightbox(mcode_app *app, const mcode_remote_ws_ref *ws,
+                                         const char *remote_path, const char *title);
 bool mcode_ui_draw_image_preview_card(mcode_app *app, cui_ctx *ui, const char *id,
                                       const char *abs_path, const char *caption,
                                       float max_w, float max_h, bool compact);
@@ -243,6 +260,11 @@ bool mcode_ui_open_chat_file(mcode_app *app, cui_ctx *ui,
 bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,
                                           const char *full_path, const char *workdir,
                                           int line, bool is_image, const char *label);
+bool mcode_ui_open_remote_image_context_menu(mcode_app *app, cui_ctx *ui,
+                                             const mcode_remote_ws_ref *ws,
+                                             const char *remote_path,
+                                             const char *cache_path,
+                                             const char *label);
 void mcode_ui_open_terminal_context_menu(mcode_app *app, cui_ctx *ui,
                                          const char *cwd, const char *project_id);
 void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui);

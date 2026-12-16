@@ -38,6 +38,7 @@ typedef struct {
     bool state_synced;
     bool supports_workspace_rpc;
     bool supports_terminal_rpc;
+    bool supports_image_rpc;
     bool has_projects_order;
     uint64_t projects_order_hash;
 } mcode_remote_worker;
@@ -64,6 +65,7 @@ typedef enum {
     MCODE_REM_WS_STATUS,
     MCODE_REM_WS_LIST_DIR,
     MCODE_REM_WS_FILE_READ,
+    MCODE_REM_WS_IMAGE_READ,
     MCODE_REM_WS_FILE_WRITE,
     MCODE_REM_WS_FS_OP,
     MCODE_REM_WS_LIST_FILES,
@@ -119,6 +121,9 @@ typedef struct {
     int64_t file_size;
     int64_t mtime_sec;
     int64_t mtime_nsec;
+    int chunk_index;
+    int chunk_count;
+    bool not_modified;
 
     char (*deleted_paths)[512];
     int deleted_count;
@@ -294,6 +299,11 @@ bool mcode_remote_fs_list_dir(mcode_remote_client *rc, const mcode_remote_ws_ref
 bool mcode_remote_fs_read(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
                           const char *rel_path, size_t max_bytes,
                           char *req_id_out, size_t req_id_cap);
+bool mcode_remote_fs_read_image(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                                const char *path, const char *git_ref,
+                                bool has_if_stat, int64_t if_size,
+                                int64_t if_mtime_sec, int64_t if_mtime_nsec,
+                                char *req_id_out, size_t req_id_cap);
 bool mcode_remote_fs_write(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
                            const char *rel_path, const char *text, size_t text_len,
                            bool force, bool has_expected_stat,

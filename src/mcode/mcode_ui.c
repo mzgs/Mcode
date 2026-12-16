@@ -270,7 +270,10 @@ void mcode_ui_load_workspace_diff(mcode_app *app) {
                 tab->diff_conflicted = f->conflicted;
                 tab->diff_added = f->added;
                 tab->diff_removed = f->removed;
-                if (mcode_ui_remote_ws_is_ready(app, &tab->remote)) {
+                if (mcode_image_has_supported_ext(tab->rel_path)) {
+                    tab->remote_loading = false;
+                    tab->img_diff_gen++;
+                } else if (mcode_ui_remote_ws_is_ready(app, &tab->remote)) {
                     (void)mcode_remote_git_diff(app->remote, &tab->remote, f,
                                                 tab->remote_req_id, sizeof tab->remote_req_id);
                 }
@@ -979,7 +982,10 @@ void mcode_ui_open_diff_file(mcode_app *app, int file_idx) {
                 tab->diff_conflicted = f->conflicted;
                 tab->diff_added = f->added;
                 tab->diff_removed = f->removed;
-                if (mcode_ui_remote_ws_is_ready(app, &tab->remote)) {
+                if (mcode_image_has_supported_ext(f->path)) {
+                    tab->remote_loading = false;
+                    tab->img_diff_gen++;
+                } else if (mcode_ui_remote_ws_is_ready(app, &tab->remote)) {
                     tab->remote_loading = (!tab->diff_old && !tab->diff_new);
                     (void)mcode_remote_git_diff(app->remote, &tab->remote, f,
                                                 tab->remote_req_id, sizeof tab->remote_req_id);
@@ -1008,11 +1014,16 @@ void mcode_ui_open_diff_file(mcode_app *app, int file_idx) {
         tab->diff_conflicted = f->conflicted;
         tab->diff_added = f->added;
         tab->diff_removed = f->removed;
-        tab->remote_loading = true;
-        if (!mcode_ui_remote_ws_is_ready(app, &tab->remote) ||
-            !mcode_remote_git_diff(app->remote, &tab->remote, f,
-                                   tab->remote_req_id, sizeof tab->remote_req_id)) {
+        if (mcode_image_has_supported_ext(f->path)) {
             tab->remote_loading = false;
+            tab->img_diff_gen++;
+        } else {
+            tab->remote_loading = true;
+            if (!mcode_ui_remote_ws_is_ready(app, &tab->remote) ||
+                !mcode_remote_git_diff(app->remote, &tab->remote, f,
+                                       tab->remote_req_id, sizeof tab->remote_req_id)) {
+                tab->remote_loading = false;
+            }
         }
     } else {
         populate_diff_tab(tab, app->git_workdir, f);
@@ -5898,6 +5909,11 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
         tab->editor_cursor = 0;
         tab->editor_anchor = 0;
         tab->editor_line = 0;
+        if (tab->is_binary && mcode_image_has_supported_ext(tab->rel_path)) {
+            mcode_ui_worker_image_invalidate(app, &tab->remote, tab->rel_path, NULL);
+        }
+    } else if (ev->kind == MCODE_REM_WS_IMAGE_READ) {
+        mcode_ui_worker_image_handle_event(app, ev);
     } else if (ev->kind == MCODE_REM_WS_FILE_WRITE) {
         int tab_idx = -1;
         for (int i = 0; i < app->tab_count; ++i) {
@@ -6344,6 +6360,7 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
                               CUI_TONE_DANGER);
         }
     } else if (ev->kind == MCODE_REM_WS_TURN_FINISHED) {
+        mcode_ui_worker_image_retry_failed(app, ev->ws.worker_id);
         if (mcode_remote_ws_eq(&ev->ws, &app->git_remote) ||
             (mcode_remote_ws_is_set(&app->git_remote) &&
              strcmp(ev->ws.worker_id, app->git_remote.worker_id) == 0 &&
@@ -6355,6 +6372,7 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
                ev->kind == MCODE_REM_WS_TERM_EXIT) {
         mcode_ui_handle_remote_term_event(app, ev);
     } else if (ev->kind == MCODE_REM_WS_ERROR) {
+        if (mcode_ui_worker_image_handle_error(app, ev->req_id)) return;
         mcode_ui_handle_remote_term_event(app, ev);
         if (ev->req_id[0] && strcmp(ev->req_id, app->git_remote_status_req) == 0) {
             app->git_remote_loading = false;

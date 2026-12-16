@@ -49,6 +49,27 @@ struct mcode_remote_image_loader {
     rfetch_slot slots[MCODE_REMOTE_SLOTS];
 };
 
+typedef struct {
+    rfetch_state state;
+    char key[MCODE_PATH_MAX + 128];
+    mcode_remote_ws_ref ws;
+    char remote_path[MCODE_PATH_MAX];
+    char git_ref[16];
+    char cache_path[MCODE_PATH_MAX];
+    char req_id[32];
+    int64_t remote_size, remote_mtime_sec, remote_mtime_nsec;
+    bool has_remote_stat, has_cached_file;
+    int next_chunk, chunk_count;
+    size_t received_bytes;
+    double state_mono;
+} wimg_slot;
+
+struct mcode_worker_image_loader {
+    int next_recycle;
+    bool completed_flag;
+    wimg_slot slots[MCODE_REMOTE_SLOTS];
+};
+
 static const double MCODE_IMAGE_STAT_INTERVAL_SEC = 1.0;
 
 static bool starts_with_icase(const char *s, const char *prefix) {
@@ -58,24 +79,6 @@ static bool starts_with_icase(const char *s, const char *prefix) {
         ++prefix;
     }
     return true;
-}
-
-static int hex_nibble(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-}
-
-static bool has_non_file_uri_scheme(const char *s) {
-    if (!s || !isalpha((unsigned char)s[0])) return false;
-    if (starts_with_icase(s, "mailto:") || starts_with_icase(s, "tel:") ||
-        starts_with_icase(s, "data:")) {
-        return true;
-    }
-    const char *p = s + 1;
-    while (*p && (isalnum((unsigned char)*p) || *p == '+' || *p == '-' || *p == '.')) ++p;
-    return (p[0] == ':' && p[1] == '/' && p[2] == '/');
 }
 
 static bool path_exists_on_disk(const char *path) {
@@ -165,55 +168,8 @@ bool mcode_ui_resolve_local_path(const char *raw_link, const char *workdir,
     if (out_path && out_cap > 0) out_path[0] = '\0';
     if (!raw_link || !out_path || out_cap == 0) return false;
 
-    while (*raw_link == ' ' || *raw_link == '\t') ++raw_link;
-    if (!raw_link[0]) return false;
-
-    char trimmed[MCODE_PATH_MAX];
-    size_t rlen = strlen(raw_link);
-    while (rlen > 0 && isspace((unsigned char)raw_link[rlen - 1])) --rlen;
-    if (rlen >= 2 && raw_link[0] == '<' && raw_link[rlen - 1] == '>') {
-        ++raw_link;
-        rlen -= 2;
-        while (rlen > 0 && isspace((unsigned char)raw_link[0])) { ++raw_link; --rlen; }
-        while (rlen > 0 && isspace((unsigned char)raw_link[rlen - 1])) --rlen;
-    }
-    if (rlen == 0) return false;
-    if (rlen >= sizeof trimmed) rlen = sizeof trimmed - 1;
-    memcpy(trimmed, raw_link, rlen);
-    trimmed[rlen] = '\0';
-
-    bool is_file_uri = starts_with_icase(trimmed, "file://");
-    if (!is_file_uri && has_non_file_uri_scheme(trimmed)) {
-        return false;
-    }
-
     char path[MCODE_PATH_MAX] = "";
-    if (is_file_uri) {
-        const char *p = trimmed + 7;
-        if (starts_with_icase(p, "localhost/")) p += 9;
-#ifdef _WIN32
-        if (p[0] == '/' && isalpha((unsigned char)p[1]) && p[2] == ':') ++p;
-#endif
-        size_t w = 0;
-        while (*p && w + 1 < sizeof path) {
-            if (*p == '#' || *p == '?') break;
-            if (*p == '%' && p[1] && p[2]) {
-                int hi = hex_nibble(p[1]);
-                int lo = hex_nibble(p[2]);
-                if (hi >= 0 && lo >= 0) {
-                    path[w++] = (char)((hi << 4) | lo);
-                    p += 3;
-                    continue;
-                }
-            }
-            path[w++] = *p++;
-        }
-        path[w] = '\0';
-    } else {
-        snprintf(path, sizeof path, "%s", trimmed);
-    }
-
-    if (!path[0]) return false;
+    if (!mcode_image_parse_path_candidate(raw_link, path, sizeof path)) return false;
 
     /* Expand leading ~/ or resolve relative paths against workdir before stripping suffixes. */
     size_t suffix_base = 0;
@@ -733,15 +689,395 @@ bool mcode_ui_resolve_remote_image(mcode_app *app, const char *url,
     return ready;
 }
 
+static bool worker_image_ready(const mcode_app *app, const char *worker_id) {
+    const mcode_remote_worker *w = (app && app->remote && worker_id && worker_id[0])
+        ? mcode_remote_find_worker(app->remote, worker_id) : NULL;
+    return w && w->online && w->state_synced && w->supports_image_rpc;
+}
+
+static const char *safe_image_ext(const char *path) {
+    if (!path || !path[0]) return ".imgcache";
+    size_t len = 0;
+    while (path[len] && path[len] != '?' && path[len] != '#') ++len;
+    while (len > 0 && isspace((unsigned char)path[len - 1])) --len;
+    const char *dot = NULL;
+    for (size_t i = len; i > 0; --i) {
+        if (path[i - 1] == '/' || path[i - 1] == '\\') break;
+        if (path[i - 1] == '.') { dot = path + i - 1; break; }
+    }
+    if (!dot) return ".imgcache";
+    static const char *const k_ext[] = {
+        ".png",".jpg",".jpeg",".webp",".gif",".bmp",".tif",".tiff",".heic",".heif",".avif",".ico"
+    };
+    size_t elen = (size_t)((path + len) - (dot + 1));
+    for (size_t i = 0; i < sizeof k_ext / sizeof k_ext[0]; ++i) {
+        if (ext_is_icase(dot + 1, elen, k_ext[i] + 1)) return k_ext[i];
+    }
+    return ".imgcache";
+}
+
+static bool worker_image_key(const mcode_remote_ws_ref *ws, const char *parsed,
+                             const char *git_ref, char *out, size_t cap) {
+    bool has_ref = (git_ref && git_ref[0] != '\0');
+    bool is_abs = (parsed[0] == '/' || parsed[0] == '\\' ||
+                   (parsed[0] == '~' && (parsed[1] == '/' || parsed[1] == '\\' || !parsed[1])) ||
+                   (isalpha((unsigned char)parsed[0]) && parsed[1] == ':' &&
+                    (parsed[2] == '/' || parsed[2] == '\\')));
+    int n = (has_ref || !is_abs)
+        ? snprintf(out, cap, "w:%s|%s|%s|%s|%s",
+                   ws->worker_id, ws->project_id, ws->thread_id, has_ref ? git_ref : "", parsed)
+        : snprintf(out, cap, "w:%s||||%s", ws->worker_id, parsed);
+    return n > 0 && (size_t)n < cap;
+}
+
+static void worker_invalidate_tex(mcode_app *app, const char *abs_path) {
+    if (!app || !abs_path || !app->image_cache.entries) return;
+    for (int i = 0; i < app->image_cache.entry_cap; ++i) {
+        mcode_image_cache_entry *e = &app->image_cache.entries[i];
+        if (e->occupied && strcmp(e->path, abs_path) == 0) {
+            e->checked_mono = 0.0;
+            e->last_used_frame = 0;
+            e->file_size = -1;
+            break;
+        }
+    }
+}
+
+static void worker_send_slot(mcode_app *app, wimg_slot *s, double now) {
+    bool cond = s->has_cached_file && s->has_remote_stat && !s->git_ref[0];
+    if (mcode_remote_fs_read_image(app->remote, &s->ws, s->remote_path,
+                                   s->git_ref[0] ? s->git_ref : NULL,
+                                   cond, s->remote_size, s->remote_mtime_sec, s->remote_mtime_nsec,
+                                   s->req_id, sizeof s->req_id)) {
+        s->state = RFETCH_FETCHING;
+        s->next_chunk = 0;
+        s->chunk_count = 0;
+        s->received_bytes = 0;
+    } else {
+        s->state = s->has_cached_file ? RFETCH_DONE : RFETCH_FAILED;
+        s->req_id[0] = '\0';
+    }
+    s->state_mono = now;
+}
+
+bool mcode_ui_resolve_worker_image(mcode_app *app, const mcode_remote_ws_ref *ws,
+                                   const char *raw_path, const char *git_ref,
+                                   char *out_path, size_t out_cap, bool *out_loading) {
+    if (out_path && out_cap > 0) out_path[0] = '\0';
+    if (out_loading) *out_loading = false;
+    if (!app || !ws || !ws->worker_id[0] || !raw_path || !raw_path[0]) return false;
+
+    char parsed[MCODE_PATH_MAX] = "";
+    if (!mcode_image_parse_path_candidate(raw_path, parsed, sizeof parsed)) return false;
+
+    char key[MCODE_PATH_MAX + 128];
+    if (!worker_image_key(ws, parsed, git_ref, key, sizeof key)) return false;
+
+    char cpath[MCODE_PATH_MAX] = "";
+    remote_cache_path(app, key, cpath, sizeof cpath);
+    if (!cpath[0]) return false;
+    /* Swap ".imgcache" for safe image extension so Open Externally uses the OS image viewer. */
+    char *dot = strrchr(cpath, '.');
+    if (dot) snprintf(dot, sizeof cpath - (size_t)(dot - cpath), "%s", safe_image_ext(parsed));
+
+    bool has_ref = (git_ref && git_ref[0] != '\0');
+    bool ready = worker_image_ready(app, ws->worker_id);
+    double now = mcode_now_mono();
+
+    mcode_worker_image_loader *W = app->image_cache.worker_loader;
+    if (!W) {
+        W = calloc(1, sizeof *W);
+        if (!W) return false;
+        app->image_cache.worker_loader = W;
+    }
+
+    int found = -1, empty = -1, reusable = -1;
+    for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
+        int idx = (W->next_recycle + i) % MCODE_REMOTE_SLOTS;
+        wimg_slot *s = &W->slots[idx];
+        if (s->state == RFETCH_EMPTY) { if (empty < 0) empty = idx; }
+        else if (strcmp(s->key, key) == 0) { found = idx; break; }
+        else if (s->state != RFETCH_FETCHING && reusable < 0) { reusable = idx; }
+    }
+
+    if (found >= 0) {
+        wimg_slot *s = &W->slots[found];
+        if (s->has_cached_file && !path_exists_on_disk(s->cache_path)) {
+            s->has_cached_file = false;
+            s->has_remote_stat = false;
+        }
+        if (s->state != RFETCH_FETCHING && ready) {
+            bool revalidate = (!s->has_cached_file && s->state == RFETCH_DONE) ||
+                              (s->state == RFETCH_DONE && !has_ref && now - s->state_mono >= 15.0) ||
+                              (s->state == RFETCH_FAILED && now - s->state_mono >= 8.0);
+            if (revalidate) { s->ws = *ws; worker_send_slot(app, s, now); }
+        }
+        if (s->has_cached_file) {
+            if (out_path && out_cap > 0) snprintf(out_path, out_cap, "%s", s->cache_path);
+            return true;
+        }
+        if (out_loading) *out_loading = (s->state == RFETCH_FETCHING);
+        return false;
+    }
+
+    bool disk_hit = !has_ref && path_exists_on_disk(cpath);
+    if (!disk_hit && !ready) return false;
+    int slot = (empty >= 0) ? empty : reusable;
+    if (slot < 0) {
+        if (disk_hit && out_path && out_cap > 0) snprintf(out_path, out_cap, "%s", cpath);
+        return disk_hit;
+    }
+
+    wimg_slot *s = &W->slots[slot];
+    memset(s, 0, sizeof *s);
+    W->next_recycle = (slot + 1) % MCODE_REMOTE_SLOTS;
+    snprintf(s->key, sizeof s->key, "%s", key);
+    s->ws = *ws;
+    snprintf(s->remote_path, sizeof s->remote_path, "%s", parsed);
+    if (has_ref) snprintf(s->git_ref, sizeof s->git_ref, "%s", git_ref);
+    snprintf(s->cache_path, sizeof s->cache_path, "%s", cpath);
+    s->has_cached_file = disk_hit;
+    s->state = RFETCH_DONE;
+    s->state_mono = now;
+    if (ready) worker_send_slot(app, s, now);
+
+    if (s->has_cached_file) {
+        if (out_path && out_cap > 0) snprintf(out_path, out_cap, "%s", s->cache_path);
+        return true;
+    }
+    if (out_loading) *out_loading = (s->state == RFETCH_FETCHING);
+    return false;
+}
+
+bool mcode_ui_resolve_thread_image(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
+                                   const char *raw, bool require_ext,
+                                   char *out_path, size_t out_cap, bool *out_loading,
+                                   char *out_label, size_t label_cap) {
+    if (out_path && out_cap > 0) out_path[0] = '\0';
+    if (out_loading) *out_loading = false;
+    if (!app || !ui || !raw || !raw[0]) return false;
+
+    bool loading = false;
+    bool ready = false;
+    if (mcode_image_is_http_url(raw)) {
+        if (!require_ext || mcode_image_has_supported_ext(raw)) {
+            ready = mcode_ui_resolve_remote_image(app, raw, out_path, out_cap, &loading);
+        }
+    } else if (thread && mcode_thread_is_remote(thread)) {
+        char parsed[MCODE_PATH_MAX] = "";
+        if (mcode_image_parse_path_candidate(raw, parsed, sizeof parsed) &&
+            (!require_ext || mcode_image_has_supported_ext(parsed))) {
+            mcode_remote_ws_ref ws;
+            memset(&ws, 0, sizeof ws);
+            snprintf(ws.worker_id, sizeof ws.worker_id, "%s", thread->remote_worker_id);
+            const mcode_project *rp = mcode_store_find_project(&app->store, thread->project_id);
+            if (rp && rp->remote_project_id[0]) {
+                snprintf(ws.project_id, sizeof ws.project_id, "%s", rp->remote_project_id);
+            }
+            if (!thread->is_draft && thread->remote_thread_id[0]) {
+                snprintf(ws.thread_id, sizeof ws.thread_id, "%s", thread->remote_thread_id);
+            }
+            ready = mcode_ui_resolve_worker_image(app, &ws, parsed, NULL, out_path, out_cap, &loading);
+            if ((ready || loading) && out_label && label_cap > 0 && !out_label[0]) {
+                snprintf(out_label, label_cap, "%s", path_basename(parsed));
+            }
+        }
+    } else if (!require_ext || mcode_image_has_supported_ext(raw)) {
+        const char *wd = (thread && thread->workdir[0]) ? thread->workdir : NULL;
+        ready = mcode_ui_resolve_local_path(raw, wd, false, out_path, out_cap);
+    }
+
+    if (loading) {
+        cui_request_wakeup(ui, 0.05f);
+        if (out_loading) *out_loading = true;
+        return false;
+    }
+    return ready && mcode_ui_image_get(app, ui, out_path) != NULL;
+}
+
+void mcode_ui_worker_image_handle_event(mcode_app *app, const mcode_remote_ws_event *ev) {
+    mcode_worker_image_loader *W = app ? app->image_cache.worker_loader : NULL;
+    if (!W || !ev || ev->kind != MCODE_REM_WS_IMAGE_READ || !ev->req_id[0]) return;
+    wimg_slot *s = NULL;
+    for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
+        if (W->slots[i].state == RFETCH_FETCHING && strcmp(W->slots[i].req_id, ev->req_id) == 0) {
+            s = &W->slots[i];
+            break;
+        }
+    }
+    if (!s) return;
+
+    char tmp[MCODE_PATH_MAX + 16];
+    snprintf(tmp, sizeof tmp, "%s.tmp", s->cache_path);
+    double now = mcode_now_mono();
+
+    if (!ev->ok) {
+        (void)remove(tmp);
+        if (s->has_cached_file && !s->git_ref[0]) {
+            (void)remove(s->cache_path);
+            s->has_cached_file = false;
+            s->has_remote_stat = false;
+            worker_invalidate_tex(app, s->cache_path);
+        }
+        s->state = RFETCH_FAILED;
+        s->req_id[0] = '\0';
+        s->state_mono = now;
+        W->completed_flag = true;
+        return;
+    }
+    if (ev->not_modified) {
+        s->state = RFETCH_DONE;
+        s->req_id[0] = '\0';
+        s->state_mono = now;
+        s->remote_size = ev->file_size;
+        s->remote_mtime_sec = ev->mtime_sec;
+        s->remote_mtime_nsec = ev->mtime_nsec;
+        s->has_remote_stat = (ev->mtime_sec != 0 || ev->mtime_nsec != 0);
+        return;
+    }
+    if (ev->chunk_count < 1 || ev->chunk_count > 32 || ev->chunk_index != s->next_chunk ||
+        (ev->chunk_index > 0 && ev->chunk_count != s->chunk_count) ||
+        ev->text_len > (size_t)MCODE_REMOTE_IMAGE_MAX_BYTES ||
+        s->received_bytes + ev->text_len > (size_t)MCODE_REMOTE_IMAGE_MAX_BYTES) {
+        goto fail;
+    }
+    if (ev->chunk_index == 0) s->chunk_count = ev->chunk_count;
+    FILE *fp = fopen(tmp, ev->chunk_index == 0 ? "wb" : "ab");
+    bool ok = fp != NULL &&
+              (ev->text_len == 0 || (ev->text && fwrite(ev->text, 1, ev->text_len, fp) == ev->text_len));
+    if (fp && fclose(fp) != 0) ok = false;
+    if (!ok) goto fail;
+
+    s->received_bytes += ev->text_len;
+    s->state_mono = now;
+    if (++s->next_chunk < s->chunk_count) return;
+
+#ifdef _WIN32
+    ok = MoveFileExA(tmp, s->cache_path, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    ok = (rename(tmp, s->cache_path) == 0);
+#endif
+    if (!ok) goto fail;
+    s->has_cached_file = true;
+    s->state = RFETCH_DONE;
+    s->req_id[0] = '\0';
+    s->remote_size = ev->file_size;
+    s->remote_mtime_sec = ev->mtime_sec;
+    s->remote_mtime_nsec = ev->mtime_nsec;
+    s->has_remote_stat = (ev->mtime_sec != 0 || ev->mtime_nsec != 0);
+    worker_invalidate_tex(app, s->cache_path);
+    W->completed_flag = true;
+    return;
+
+fail:
+    (void)remove(tmp);
+    s->state = s->has_cached_file ? RFETCH_DONE : RFETCH_FAILED;
+    s->req_id[0] = '\0';
+    s->state_mono = now;
+    W->completed_flag = true;
+}
+
+bool mcode_ui_worker_image_handle_error(mcode_app *app, const char *req_id) {
+    mcode_worker_image_loader *W = app ? app->image_cache.worker_loader : NULL;
+    if (!W || !req_id || !req_id[0]) return false;
+    for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
+        wimg_slot *s = &W->slots[i];
+        if (s->state == RFETCH_FETCHING && strcmp(s->req_id, req_id) == 0) {
+            char tmp[MCODE_PATH_MAX + 16];
+            snprintf(tmp, sizeof tmp, "%s.tmp", s->cache_path);
+            (void)remove(tmp);
+            s->state = s->has_cached_file ? RFETCH_DONE : RFETCH_EMPTY;
+            s->req_id[0] = '\0';
+            W->completed_flag = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+void mcode_ui_worker_image_invalidate(mcode_app *app, const mcode_remote_ws_ref *ws,
+                                      const char *raw_path, const char *git_ref) {
+    mcode_worker_image_loader *W = app ? app->image_cache.worker_loader : NULL;
+    char parsed[MCODE_PATH_MAX] = "", key[MCODE_PATH_MAX + 128];
+    if (!W || !ws || !raw_path || !mcode_image_parse_path_candidate(raw_path, parsed, sizeof parsed) ||
+        !worker_image_key(ws, parsed, git_ref, key, sizeof key)) return;
+    for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
+        wimg_slot *s = &W->slots[i];
+        if (s->state != RFETCH_EMPTY && strcmp(s->key, key) == 0) {
+            if (s->state == RFETCH_FETCHING) {
+                char tmp[MCODE_PATH_MAX + 16];
+                snprintf(tmp, sizeof tmp, "%s.tmp", s->cache_path);
+                (void)remove(tmp);
+            }
+            s->req_id[0] = '\0';
+            s->has_remote_stat = false;
+            s->state_mono = 0.0;
+            if (git_ref && git_ref[0]) { s->has_cached_file = false; s->state = RFETCH_EMPTY; }
+            else s->state = s->has_cached_file ? RFETCH_DONE : RFETCH_EMPTY;
+            break;
+        }
+    }
+}
+
+void mcode_ui_worker_image_retry_failed(mcode_app *app, const char *worker_id) {
+    mcode_worker_image_loader *W = app ? app->image_cache.worker_loader : NULL;
+    if (!W) return;
+    for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
+        if (W->slots[i].state == RFETCH_FAILED &&
+            (!worker_id || !worker_id[0] || strcmp(W->slots[i].ws.worker_id, worker_id) == 0)) {
+            W->slots[i].state_mono = 0.0;
+        }
+    }
+}
+
+bool mcode_ui_worker_image_lookup_cache(const mcode_app *app, const char *cache_path,
+                                        mcode_remote_ws_ref *out_ws,
+                                        char *out_remote_path, size_t out_cap) {
+    const mcode_worker_image_loader *W = app ? app->image_cache.worker_loader : NULL;
+    if (!W || !cache_path || !cache_path[0]) return false;
+    for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
+        const wimg_slot *s = &W->slots[i];
+        if (s->state != RFETCH_EMPTY && strcmp(s->cache_path, cache_path) == 0) {
+            if (out_ws) *out_ws = s->ws;
+            if (out_remote_path && out_cap > 0) snprintf(out_remote_path, out_cap, "%s", s->remote_path);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool mcode_ui_images_poll(mcode_app *app, bool *out_loading) {
     if (out_loading) *out_loading = false;
-    if (!app || !app->image_cache.remote_loader) return false;
-    mcode_remote_image_loader *L = app->image_cache.remote_loader;
-    mcode_mutex_lock(&L->mu);
-    bool updated = L->completed_flag;
-    L->completed_flag = false;
-    bool loading = (L->active_workers > 0);
-    mcode_mutex_unlock(&L->mu);
+    if (!app) return false;
+    bool updated = false, loading = false;
+    if (app->image_cache.remote_loader) {
+        mcode_remote_image_loader *L = app->image_cache.remote_loader;
+        mcode_mutex_lock(&L->mu);
+        if (L->completed_flag) { updated = true; L->completed_flag = false; }
+        if (L->active_workers > 0) loading = true;
+        mcode_mutex_unlock(&L->mu);
+    }
+    if (app->image_cache.worker_loader) {
+        mcode_worker_image_loader *W = app->image_cache.worker_loader;
+        double now = mcode_now_mono();
+        for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
+            wimg_slot *s = &W->slots[i];
+            if (s->state != RFETCH_FETCHING) continue;
+            if (!worker_image_ready(app, s->ws.worker_id) || now - s->state_mono > 20.0) {
+                char tmp[MCODE_PATH_MAX + 16];
+                snprintf(tmp, sizeof tmp, "%s.tmp", s->cache_path);
+                (void)remove(tmp);
+                s->state = s->has_cached_file ? RFETCH_DONE
+                    : (!worker_image_ready(app, s->ws.worker_id) ? RFETCH_EMPTY : RFETCH_FAILED);
+                s->req_id[0] = '\0';
+                s->state_mono = now;
+                updated = true;
+            } else {
+                loading = true;
+            }
+        }
+        if (W->completed_flag) { updated = true; W->completed_flag = false; }
+    }
     if (out_loading) *out_loading = loading;
     return updated;
 }
@@ -755,6 +1091,18 @@ void mcode_ui_images_shutdown(mcode_app *app) {
         L->shutting_down = true;
         mcode_mutex_unlock(&L->mu);
         rloader_release(L);
+    }
+    if (app->image_cache.worker_loader) {
+        mcode_worker_image_loader *W = app->image_cache.worker_loader;
+        for (int i = 0; i < MCODE_REMOTE_SLOTS; ++i) {
+            if (W->slots[i].state == RFETCH_FETCHING && W->slots[i].cache_path[0]) {
+                char tmp[MCODE_PATH_MAX + 16];
+                snprintf(tmp, sizeof tmp, "%s.tmp", W->slots[i].cache_path);
+                (void)remove(tmp);
+            }
+        }
+        free(W);
+        app->image_cache.worker_loader = NULL;
     }
     free(app->image_cache.entries);
     app->image_cache.entries = NULL;
@@ -894,20 +1242,31 @@ const char *mcode_image_display_label(const char *abs_path, const char *caption)
     return "Image";
 }
 
-void mcode_ui_open_image_lightbox(mcode_app *app, const char *abs_path, const char *title) {
-    if (!app || !abs_path || !abs_path[0]) return;
-    snprintf(app->image_lightbox_path, sizeof app->image_lightbox_path, "%s", abs_path);
-    const char *lbl = mcode_image_display_label(abs_path, title);
+static void open_lightbox_common(mcode_app *app, const char *display_path, const char *title) {
+    const char *lbl = mcode_image_display_label(display_path, title);
     if (!lbl || !lbl[0]) lbl = "Image Preview";
-    size_t llen = strlen(lbl);
-    if (llen > 72) {
-        snprintf(app->image_lightbox_title, sizeof app->image_lightbox_title, "%.69s...", lbl);
-    } else {
-        snprintf(app->image_lightbox_title, sizeof app->image_lightbox_title, "%s", lbl);
-    }
+    if (strlen(lbl) > 72) snprintf(app->image_lightbox_title, sizeof app->image_lightbox_title, "%.69s...", lbl);
+    else snprintf(app->image_lightbox_title, sizeof app->image_lightbox_title, "%s", lbl);
     memset(&app->image_lightbox_view, 0, sizeof app->image_lightbox_view);
     app->image_lightbox_snap_frames = 2;
     app->image_lightbox_open = true;
+}
+
+void mcode_ui_open_image_lightbox(mcode_app *app, const char *abs_path, const char *title) {
+    if (!app || !abs_path || !abs_path[0]) return;
+    memset(&app->image_lightbox_remote, 0, sizeof app->image_lightbox_remote);
+    app->image_lightbox_remote_path[0] = '\0';
+    snprintf(app->image_lightbox_path, sizeof app->image_lightbox_path, "%s", abs_path);
+    open_lightbox_common(app, abs_path, title);
+}
+
+void mcode_ui_open_remote_image_lightbox(mcode_app *app, const mcode_remote_ws_ref *ws,
+                                         const char *remote_path, const char *title) {
+    if (!app || !ws || !ws->worker_id[0] || !remote_path || !remote_path[0]) return;
+    app->image_lightbox_path[0] = '\0';
+    app->image_lightbox_remote = *ws;
+    snprintf(app->image_lightbox_remote_path, sizeof app->image_lightbox_remote_path, "%s", remote_path);
+    open_lightbox_common(app, remote_path, title);
 }
 
 bool mcode_ui_draw_image_preview_card_ex(mcode_app *app, cui_ctx *ui, const char *id,
@@ -1024,7 +1383,13 @@ bool mcode_ui_draw_image_preview_card_ex(mcode_app *app, cui_ctx *ui, const char
         cui_tooltip(ui, tip);
     }
     if (rclick) {
-        (void)mcode_ui_open_chat_file_context_menu(app, ui, abs_path, NULL, 0, true, label);
+        mcode_remote_ws_ref rws;
+        char rpath[MCODE_PATH_MAX] = "";
+        if (mcode_ui_worker_image_lookup_cache(app, abs_path, &rws, rpath, sizeof rpath)) {
+            (void)mcode_ui_open_remote_image_context_menu(app, ui, &rws, rpath, abs_path, label);
+        } else {
+            (void)mcode_ui_open_chat_file_context_menu(app, ui, abs_path, NULL, 0, true, label);
+        }
     }
 
     if (out_removed) {

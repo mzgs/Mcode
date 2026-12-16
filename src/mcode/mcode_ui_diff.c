@@ -377,6 +377,7 @@ static void open_file_context_menu(mcode_app *app, cui_ctx *ui, mcode_file_ctx_k
     snprintf(app->file_ctx_rel_path, sizeof app->file_ctx_rel_path, "%s",
              rel_path ? rel_path : "");
     app->file_ctx_full_path[0] = '\0';
+    app->file_ctx_remote_path[0] = '\0';
     app->file_ctx_label[0] = '\0';
 }
 
@@ -527,6 +528,22 @@ bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,
     app->file_ctx_is_image = !is_dir && is_image;
     app->file_ctx_line = line > 0 ? line : 0;
     snprintf(app->file_ctx_full_path, sizeof app->file_ctx_full_path, "%s", norm_full);
+    snprintf(app->file_ctx_label, sizeof app->file_ctx_label, "%s", label ? label : "");
+    return true;
+}
+
+bool mcode_ui_open_remote_image_context_menu(mcode_app *app, cui_ctx *ui,
+                                             const mcode_remote_ws_ref *ws,
+                                             const char *remote_path,
+                                             const char *cache_path,
+                                             const char *label) {
+    if (!app || !ui || !ws || !ws->worker_id[0] || !remote_path || !remote_path[0]) return false;
+    open_file_context_menu(app, ui, MCODE_FILE_CTX_CHAT, -1, false, false, false, false, false, false, "", "");
+    app->file_ctx_is_image = true;
+    app->file_ctx_remote = *ws;
+    snprintf(app->file_ctx_remote_path, sizeof app->file_ctx_remote_path, "%s", remote_path);
+    snprintf(app->file_ctx_full_path, sizeof app->file_ctx_full_path, "%s",
+             (cache_path && cache_path[0]) ? cache_path : "");
     snprintf(app->file_ctx_label, sizeof app->file_ctx_label, "%s", label ? label : "");
     return true;
 }
@@ -2504,14 +2521,14 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
         item_count = 2 + (has_workdir ? (ctx_remote ? 3 : 5) : 0);
         sep_count = has_workdir ? 1 : 0;
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT) {
-        if (!app->file_ctx_is_dir) {
-            item_count += 1 + (tree_diff_idx >= 0 ? 1 : 0);
+        if (app->file_ctx_is_image && app->file_ctx_remote.worker_id[0]) {
+            item_count = 2 + (full_path[0] ? 1 : 0);
+            sep_count = 1;
+        } else {
+            if (!app->file_ctx_is_dir) item_count += 1 + (tree_diff_idx >= 0 ? 1 : 0);
+            item_count += 5 + (has_rel ? 1 : 0);
+            sep_count += 2;
         }
-        item_count += 1;
-        sep_count += 1;
-        item_count += 3;
-        sep_count += 1;
-        item_count += 1 + (has_rel ? 1 : 0);
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR) {
         item_count = 1 + (editor_ctx_has_sel ? 1 : 0);
         if (editor_ctx_tab->kind == MCODE_TAB_FILE && has_workdir) {
@@ -2931,6 +2948,25 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         mcode_app_action_refresh_diff(ui, app);
                         close_now = true;
                     }
+                } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT &&
+                           app->file_ctx_is_image && app->file_ctx_remote.worker_id[0]) {
+                    const char *rem_p = app->file_ctx_remote_path[0] ? app->file_ctx_remote_path : full_path;
+                    const char *lbl = app->file_ctx_label[0] ? app->file_ctx_label : NULL;
+                    if (draw_context_menu_item(ui, "chat-preview", CUI_ICON_MAXIMIZE_2, "Preview Image", false)) {
+                        if (full_path[0]) mcode_ui_open_image_lightbox(app, full_path, lbl);
+                        else mcode_ui_open_remote_image_lightbox(app, &app->file_ctx_remote, rem_p, lbl);
+                        close_now = true;
+                    }
+                    if (full_path[0] &&
+                        draw_context_menu_item(ui, "chat-ext", CUI_ICON_EXTERNAL_LINK, "Open Externally", false)) {
+                        cui_app_open_url(full_path);
+                        close_now = true;
+                    }
+                    draw_context_menu_sep(ui);
+                    if (draw_context_menu_item(ui, "chat-copy-path", CUI_ICON_COPY, "Copy Path", false)) {
+                        cui_clipboard_set(ui, rem_p);
+                        close_now = true;
+                    }
                 } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT && full_path[0]) {
                     if (!app->file_ctx_is_dir) {
                         if (app->file_ctx_is_image) {
@@ -3265,7 +3301,7 @@ static void prepare_image_diff_tab(mcode_app *app, mcode_inspector_tab *tab) {
 }
 
 static void draw_image_diff_pane(cui_ctx *ui, const char *badge, cui_tone tone,
-                                 const mcode_image_cache_entry *img,
+                                 const mcode_image_cache_entry *img, bool loading,
                                  const char *empty_hdr, const char *empty_body,
                                  const char *id_tag, const char *path,
                                  cui_image_view *view) {
@@ -3281,7 +3317,8 @@ static void draw_image_diff_pane(cui_ctx *ui, const char *badge, cui_tone tone,
                 cui_text(ui, meta, .font = CUI_FONT_MONO, .size = 11.0f,
                          .color = CUI_COLOR_TEXT_MUTED, .tabular = true);
             } else {
-                cui_text(ui, empty_hdr, .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED);
+                cui_text(ui, loading ? "Loading remote image..." : empty_hdr,
+                         .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED);
             }
         }
         if (img && img->tex) {
@@ -3292,6 +3329,12 @@ static void draw_image_diff_pane(cui_ctx *ui, const char *badge, cui_tone tone,
                              view, .width = CUI_FILL, .height = CUI_FILL, .checkerboard = true);
             cui_pop_id(ui);
             cui_pop_id(ui);
+        } else if (loading) {
+            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER, .gap = 8) {
+                cui_spinner(ui, 18.0f);
+                cui_muted(ui, "Loading remote image...");
+            }
         } else {
             cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
@@ -3303,7 +3346,48 @@ static void draw_image_diff_pane(cui_ctx *ui, const char *badge, cui_tone tone,
 }
 
 static void draw_visual_image_diff(mcode_app *app, cui_ctx *ui, mcode_inspector_tab *tab) {
-    prepare_image_diff_tab(app, tab);
+    bool old_loading = false, new_loading = false;
+    if (mcode_remote_ws_is_set(&tab->remote)) {
+        const mcode_remote_worker *w = app->remote
+            ? mcode_remote_find_worker(app->remote, tab->remote.worker_id) : NULL;
+        if (!w || !w->online || !w->state_synced || !w->supports_image_rpc) {
+            cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
+                       .pad = 24, .gap = 10) {
+                cui_icon(ui, CUI_ICON_IMAGE, 28, CUI_COLOR_TEXT_MUTED);
+                cui_text(ui, tab->title, .font = CUI_FONT_MEDIUM, .size = 14.0f);
+                cui_muted(ui, (!w || !w->online) ? "Remote machine is not connected."
+                                                 : "Visual image diff requires an updated remote worker.");
+            }
+            return;
+        }
+        bool want_old = tab->staged ? (strcmp(tab->diff_status, "A") != 0) : !tab->diff_untracked;
+        bool want_new = (strcmp(tab->diff_status, "D") != 0);
+        const char *old_ref = tab->staged ? "HEAD" : ":|HEAD";
+        const char *new_ref = tab->staged ? ":" : NULL;
+        char key[160];
+        snprintf(key, sizeof key, "rem|%s|%s|%d|%s|%d|%u", tab->remote.worker_id, tab->rel_path,
+                 tab->staged ? 1 : 0, tab->diff_status, tab->diff_untracked ? 1 : 0, tab->img_diff_gen);
+        if (strcmp(tab->img_loaded_key, key) != 0) {
+            snprintf(tab->img_loaded_key, sizeof tab->img_loaded_key, "%s", key);
+            tab->img_old_path[0] = tab->img_path[0] = '\0';
+            memset(&tab->img_old_view, 0, sizeof tab->img_old_view);
+            memset(&tab->img_view, 0, sizeof tab->img_view);
+            if (want_old) mcode_ui_worker_image_invalidate(app, &tab->remote, tab->rel_path, old_ref);
+            if (want_new) mcode_ui_worker_image_invalidate(app, &tab->remote, tab->rel_path, new_ref);
+        }
+        if (want_old) {
+            (void)mcode_ui_resolve_worker_image(app, &tab->remote, tab->rel_path, old_ref,
+                                                tab->img_old_path, sizeof tab->img_old_path, &old_loading);
+        } else tab->img_old_path[0] = '\0';
+        if (want_new) {
+            (void)mcode_ui_resolve_worker_image(app, &tab->remote, tab->rel_path, new_ref,
+                                                tab->img_path, sizeof tab->img_path, &new_loading);
+        } else tab->img_path[0] = '\0';
+        if (old_loading || new_loading) cui_request_wakeup(ui, 0.05f);
+    } else {
+        prepare_image_diff_tab(app, tab);
+    }
     mcode_image_cache_entry old_copy;
     bool has_old = false;
     if (tab->img_old_path[0]) {
@@ -3316,10 +3400,10 @@ static void draw_visual_image_diff(mcode_app *app, cui_ctx *ui, mcode_inspector_
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .pad = 8, .gap = 8) {
         cui_row(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 10, .align = CUI_ALIGN_STRETCH) {
             draw_image_diff_pane(ui, "Before", CUI_TONE_DANGER, has_old ? &old_copy : NULL,
-                                 "New image (not in base)", "No previous version",
+                                 old_loading, "New image (not in base)", "No previous version",
                                  "img-diff-old", tab->img_old_path, &tab->img_old_view);
             draw_image_diff_pane(ui, "After", CUI_TONE_SUCCESS, new_img,
-                                 "Image deleted", "Removed in working tree",
+                                 new_loading, "Image deleted", "Removed in working tree",
                                  "img-diff-new", tab->img_path, &tab->img_view);
         }
     }
@@ -3797,17 +3881,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                     cui_muted(ui, "Loading remote diff...");
                 }
             } else if (mcode_image_has_supported_ext(cur->rel_path)) {
-                if (mcode_remote_ws_is_set(&cur->remote)) {
-                    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
-                               .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
-                               .pad = 24, .gap = 10) {
-                        cui_icon(ui, CUI_ICON_IMAGE, 28, CUI_COLOR_TEXT_MUTED);
-                        cui_text(ui, cur->title, .font = CUI_FONT_MEDIUM, .size = 14.0f);
-                        cui_muted(ui, "Visual image diff is not available for remote files yet.");
-                    }
-                } else {
-                    draw_visual_image_diff(app, ui, cur);
-                }
+                draw_visual_image_diff(app, ui, cur);
             } else {
                 const char *old_t = cur->diff_old ? cur->diff_old : "";
                 const char *new_t = cur->diff_new ? cur->diff_new : "";
@@ -3853,13 +3927,30 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
             } else if (cur->is_binary) {
                 char full_img[MCODE_PATH_MAX] = "";
                 const mcode_image_cache_entry *pimg = NULL;
-                if (!cur_is_rem && cur->workdir[0] && mcode_image_has_supported_ext(cur->rel_path)) {
-                    int n = snprintf(full_img, sizeof full_img, "%s/%s", cur->workdir, cur->rel_path);
-                    if (n > 0 && (size_t)n < sizeof full_img) {
-                        pimg = mcode_ui_image_get(app, ui, full_img);
+                bool rem_loading = false;
+                if (mcode_image_has_supported_ext(cur->rel_path)) {
+                    if (cur_is_rem) {
+                        if (mcode_ui_resolve_worker_image(app, &cur->remote, cur->rel_path, NULL,
+                                                          full_img, sizeof full_img, &rem_loading)) {
+                            pimg = mcode_ui_image_get(app, ui, full_img);
+                        } else if (rem_loading) {
+                            cui_request_wakeup(ui, 0.05f);
+                        }
+                    } else if (cur->workdir[0]) {
+                        int n = snprintf(full_img, sizeof full_img, "%s/%s", cur->workdir, cur->rel_path);
+                        if (n > 0 && (size_t)n < sizeof full_img) {
+                            pimg = mcode_ui_image_get(app, ui, full_img);
+                        }
                     }
                 }
-                if (pimg && pimg->tex) {
+                if (rem_loading) {
+                    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL,
+                               .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
+                               .pad = 24, .gap = 10) {
+                        cui_spinner(ui, 18.0f);
+                        cui_muted(ui, "Loading remote image...");
+                    }
+                } else if (pimg && pimg->tex) {
                     if (strcmp(cur->img_path, full_img) != 0) {
                         snprintf(cur->img_path, sizeof cur->img_path, "%s", full_img);
                         memset(&cur->img_view, 0, sizeof cur->img_view);
