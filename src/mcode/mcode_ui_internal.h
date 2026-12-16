@@ -38,6 +38,7 @@ bool mcode_ui_active_workspace(mcode_app *app, char *workdir_out, size_t workdir
                                bool *out_is_git, mcode_remote_ws_ref *out_remote,
                                mcode_project **out_proj, mcode_thread **out_thread);
 bool mcode_ui_remote_ws_is_ready(const mcode_app *app, const mcode_remote_ws_ref *ws);
+bool mcode_ui_remote_term_is_ready(const mcode_app *app, const mcode_remote_ws_ref *ws);
 void mcode_ui_refresh_workspace_git(mcode_app *app);
 void mcode_ui_toggle_file_tree_node(mcode_app *app, int node_idx);
 void mcode_ui_load_workspace_diff(mcode_app *app);
@@ -101,6 +102,9 @@ void mcode_ui_close_terminal_tab(mcode_app *app, int idx);
 void mcode_ui_close_project_terminals(mcode_app *app, const char *project_id);
 bool mcode_ui_poll_terminals(mcode_app *app, bool *out_any_visible_running);
 void mcode_ui_destroy_all_terminals(mcode_app *app);
+void mcode_ui_handle_remote_term_event(mcode_app *app, const mcode_remote_ws_event *ev);
+void mcode_ui_sync_remote_terminals(mcode_app *app);
+bool mcode_ui_restart_active_terminal(mcode_app *app, const char *project_id, const char *cwd);
 
 /* External editor launcher helpers */
 void mcode_ui_editor_action_label(const mcode_app *app, char *out, size_t cap);

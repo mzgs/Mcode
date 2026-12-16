@@ -37,6 +37,7 @@ typedef struct {
     bool online;
     bool state_synced;
     bool supports_workspace_rpc;
+    bool supports_terminal_rpc;
     bool has_projects_order;
     uint64_t projects_order_hash;
 } mcode_remote_worker;
@@ -77,6 +78,9 @@ typedef enum {
     MCODE_REM_WS_GIT_CREATE_PR,
     MCODE_REM_WS_ERROR,
     MCODE_REM_WS_TURN_FINISHED,
+    MCODE_REM_WS_TERM_OPENED,
+    MCODE_REM_WS_TERM_OUTPUT,
+    MCODE_REM_WS_TERM_EXIT,
 } mcode_remote_ws_event_kind;
 
 typedef struct {
@@ -160,6 +164,11 @@ typedef struct {
     /* GIT_CREATE_PR */
     char url[1024];
     bool created_via_api;
+
+    /* TERM_OPENED / TERM_OUTPUT / TERM_EXIT (output payload in text / text_len) */
+    char term_id[32];
+    char term_cwd[MCODE_PATH_MAX];
+    int term_exit_code;
 } mcode_remote_ws_event;
 
 typedef struct {
@@ -332,5 +341,16 @@ bool mcode_remote_git_create_pr(mcode_remote_client *rc, const mcode_remote_ws_r
                                 const char *title, const char *body,
                                 const char *commit_msg, bool staged_only,
                                 char *req_id_out, size_t req_id_cap);
+
+/* Remote Terminal PTY RPCs */
+bool mcode_remote_term_open(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            int cols, int rows,
+                            char *req_id_out, size_t req_id_cap);
+bool mcode_remote_term_input(mcode_remote_client *rc, const char *worker_id,
+                             const char *term_id, const char *data, size_t len);
+bool mcode_remote_term_resize(mcode_remote_client *rc, const char *worker_id,
+                              const char *term_id, int cols, int rows);
+bool mcode_remote_term_close(mcode_remote_client *rc, const char *worker_id,
+                             const char *term_id);
 
 #endif /* MCODE_REMOTE_H */

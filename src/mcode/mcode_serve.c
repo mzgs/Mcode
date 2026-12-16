@@ -15,6 +15,7 @@
 #include "mcode_store.h"
 #include "mcode_thread.h"
 #include "settings.h"
+#include <cui/cui_vterm.h>
 #include <yyjson.h>
 #include <ctype.h>
 #include <signal.h>
@@ -42,6 +43,20 @@ typedef struct serve_msg {
     size_t len;
     struct serve_msg *next;
 } serve_msg;
+
+enum {
+    MCODE_SERVE_MAX_TERMS = 16,
+};
+
+typedef struct {
+    bool active;
+    struct mcode_serve *serve;
+    cui_vterm_session *session;
+    char term_id[32];
+    char owner[64];
+    char project_id[MCODE_ID_MAX];
+    bool exited_sent;
+} serve_term_slot;
 
 struct mcode_serve {
     mcode_serve_opts opts;
@@ -124,10 +139,16 @@ struct mcode_serve {
     double last_stream_push_mono;
 
     mcode_mutex mu;
+    mcode_cond work_cv;
+    bool work_wake;
     bool stop;
     bool connected;
+    bool was_connected;
     mcode_conn conn;
     bool conn_active;
+
+    serve_term_slot terms[MCODE_SERVE_MAX_TERMS];
+    uint64_t term_seq;
 
     serve_msg *inbox_head;
     serve_msg *inbox_tail;
@@ -155,6 +176,8 @@ static void inbox_push(mcode_serve *s, char *json, size_t len) {
     if (s->inbox_tail) s->inbox_tail->next = m;
     else s->inbox_head = m;
     s->inbox_tail = m;
+    s->work_wake = true;
+    mcode_cond_broadcast(&s->work_cv);
     mcode_mutex_unlock(&s->mu);
 }
 
@@ -613,6 +636,7 @@ static void serve_send_state(mcode_serve *s, const char *to, const char *req_id)
     yyjson_mut_obj_add_int(doc, wk, "github_auth", (int)s->github_auth);
     yyjson_mut_obj_add_strcpy(doc, wk, "github_user", s->github_user);
     yyjson_mut_obj_add_bool(doc, wk, "workspace_rpc", true);
+    yyjson_mut_obj_add_bool(doc, wk, "terminal_rpc", true);
     yyjson_mut_obj_add_val(doc, root, "worker", wk);
 
     yyjson_mut_val *projs = yyjson_mut_arr(doc);
@@ -872,6 +896,108 @@ static bool serve_commit_hash_safe(const char *h) {
         }
     }
     return true;
+}
+
+static void serve_term_on_wakeup(void *user) {
+    serve_term_slot *slot = (serve_term_slot *)user;
+    if (!slot || !slot->serve) return;
+    mcode_serve *s = slot->serve;
+    mcode_mutex_lock(&s->mu);
+    s->work_wake = true;
+    mcode_cond_broadcast(&s->work_cv);
+    mcode_mutex_unlock(&s->mu);
+}
+
+static void serve_term_on_output(void *user, const char *data, size_t len) {
+    serve_term_slot *slot = (serve_term_slot *)user;
+    if (!slot || !slot->active || !slot->serve || !data || len == 0) return;
+    const size_t chunk_max = 32 * 1024;
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off;
+        if (n > chunk_max) n = chunk_max;
+        size_t b64_len = 0;
+        char *b64 = mcode_b64_encode_alloc((const uint8_t *)(data + off), n, &b64_len);
+        if (!b64) break;
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_obj_add_str(doc, root, "type", "term.output");
+        yyjson_mut_obj_add_strcpy(doc, root, "to", slot->owner);
+        yyjson_mut_obj_add_strcpy(doc, root, "term_id", slot->term_id);
+        yyjson_mut_obj_add_strncpy(doc, root, "data", b64, b64_len);
+        (void)serve_send_doc(slot->serve, doc);
+        yyjson_mut_doc_free(doc);
+        free(b64);
+        off += n;
+    }
+}
+
+static void serve_term_on_exit(void *user, int exit_code) {
+    serve_term_slot *slot = (serve_term_slot *)user;
+    if (!slot || !slot->active || !slot->serve || slot->exited_sent) return;
+    slot->exited_sent = true;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "term.exit");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", slot->owner);
+    yyjson_mut_obj_add_strcpy(doc, root, "term_id", slot->term_id);
+    yyjson_mut_obj_add_int(doc, root, "exit_code", exit_code);
+    (void)serve_send_doc(slot->serve, doc);
+    yyjson_mut_doc_free(doc);
+}
+
+static void serve_term_destroy_slot(serve_term_slot *slot) {
+    if (!slot) return;
+    if (slot->session) {
+        cui_vterm_destroy(slot->session);
+        slot->session = NULL;
+    }
+    slot->active = false;
+    slot->term_id[0] = '\0';
+    slot->owner[0] = '\0';
+    slot->project_id[0] = '\0';
+    slot->exited_sent = false;
+}
+
+static void serve_term_close_all(mcode_serve *s) {
+    if (!s) return;
+    for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
+        if (s->terms[i].active || s->terms[i].session) {
+            serve_term_destroy_slot(&s->terms[i]);
+        }
+    }
+}
+
+static void serve_term_close_for_owner(mcode_serve *s, const char *owner) {
+    if (!s || !owner || !owner[0]) return;
+    for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
+        if (s->terms[i].active && strcmp(s->terms[i].owner, owner) == 0) {
+            serve_term_destroy_slot(&s->terms[i]);
+        }
+    }
+}
+
+static void serve_term_close_for_project(mcode_serve *s, const char *project_id) {
+    if (!s || !project_id || !project_id[0]) return;
+    for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
+        if (s->terms[i].active && strcmp(s->terms[i].project_id, project_id) == 0) {
+            serve_term_destroy_slot(&s->terms[i]);
+        }
+    }
+}
+
+static serve_term_slot *serve_term_find(mcode_serve *s, const char *term_id, const char *owner) {
+    if (!s || !term_id || !term_id[0] || !owner || !owner[0]) return NULL;
+    for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
+        if (s->terms[i].active &&
+            strcmp(s->terms[i].term_id, term_id) == 0 &&
+            strcmp(s->terms[i].owner, owner) == 0) {
+            return &s->terms[i];
+        }
+    }
+    return NULL;
 }
 
 static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
@@ -1362,6 +1488,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
     } else if (strcmp(type, "project.remove") == 0) {
         const char *pid = jstr_or(root, "project_id", "");
         if (pid[0] && mcode_store_remove_project(&s->store, pid)) {
+            serve_term_close_for_project(s, pid);
             for (int i = s->store.thread_count - 1; i >= 0; --i) {
                 if (strcmp(s->store.threads[i].project_id, pid) == 0) {
                     if (s->store.threads[i].active_run) {
@@ -2374,6 +2501,127 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
                 }
             }
         }
+    } else if (strcmp(type, "term.open") == 0) {
+        char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
+        if (!from[0] || !serve_resolve_ws_dir(s, root, wd, sizeof wd, NULL, NULL,
+                                              pid, sizeof pid, tid, sizeof tid)) {
+            yyjson_mut_doc *rdoc = NULL;
+            yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "term.opened", from, req_id, pid, tid);
+            yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+            yyjson_mut_obj_add_str(rdoc, rroot, "error", "Project not found on remote host.");
+            (void)serve_send_doc(s, rdoc);
+            yyjson_mut_doc_free(rdoc);
+        } else {
+            serve_term_slot *slot = NULL;
+            for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
+                if (!s->terms[i].active) { slot = &s->terms[i]; break; }
+            }
+            if (!slot) {
+                yyjson_mut_doc *rdoc = NULL;
+                yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "term.opened", from, req_id, pid, tid);
+                yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+                yyjson_mut_obj_add_str(rdoc, rroot, "error", "Too many open remote terminals on this machine.");
+                (void)serve_send_doc(s, rdoc);
+                yyjson_mut_doc_free(rdoc);
+            } else {
+                yyjson_val *cv = yyjson_obj_get(root, "cols");
+                yyjson_val *rv = yyjson_obj_get(root, "rows");
+                int cols = yyjson_is_int(cv) ? (int)yyjson_get_int(cv) : 80;
+                int rows = yyjson_is_int(rv) ? (int)yyjson_get_int(rv) : 24;
+                if (cols < 2) cols = 80;
+                if (rows < 1) rows = 24;
+                if (cols > 500) cols = 500;
+                if (rows > 200) rows = 200;
+
+                slot->serve = s;
+                slot->exited_sent = false;
+                snprintf(slot->term_id, sizeof slot->term_id, "term-%llu",
+                         (unsigned long long)++s->term_seq);
+                snprintf(slot->owner, sizeof slot->owner, "%s", from);
+                snprintf(slot->project_id, sizeof slot->project_id, "%s", pid);
+
+                cui_vterm_desc desc;
+                memset(&desc, 0, sizeof desc);
+                desc.cwd = wd;
+                desc.cols = cols;
+                desc.rows = rows;
+                desc.scrollback_lines = 1;
+                desc.user = slot;
+                desc.on_wakeup = serve_term_on_wakeup;
+                desc.on_output = serve_term_on_output;
+                desc.on_exit = serve_term_on_exit;
+
+                mcode_git_auth_env ga;
+                memset(&ga, 0, sizeof ga);
+                if (s->settings.mcode.github_token[0]) {
+                    if (mcode_git_auth_env_build(&ga, s->settings.mcode.github_token,
+                                                 -1, false, false, true)) {
+                        desc.env = ga.ptrs;
+                    }
+                }
+                cui_vterm_session *sess = cui_vterm_create(&desc);
+                mcode_git_auth_env_free(&ga);
+
+                if (!sess) {
+                    slot->term_id[0] = '\0';
+                    slot->owner[0] = '\0';
+                    slot->project_id[0] = '\0';
+                    yyjson_mut_doc *rdoc = NULL;
+                    yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "term.opened", from, req_id, pid, tid);
+                    yyjson_mut_obj_add_bool(rdoc, rroot, "ok", false);
+                    yyjson_mut_obj_add_str(rdoc, rroot, "error", "Failed to start shell on remote host.");
+                    (void)serve_send_doc(s, rdoc);
+                    yyjson_mut_doc_free(rdoc);
+                } else {
+                    slot->session = sess;
+                    slot->active = true;
+                    yyjson_mut_doc *rdoc = NULL;
+                    yyjson_mut_val *rroot = serve_ws_doc_begin(&rdoc, "term.opened", from, req_id, pid, tid);
+                    yyjson_mut_obj_add_bool(rdoc, rroot, "ok", true);
+                    yyjson_mut_obj_add_strcpy(rdoc, rroot, "term_id", slot->term_id);
+                    yyjson_mut_obj_add_strcpy(rdoc, rroot, "cwd", wd);
+                    (void)serve_send_doc(s, rdoc);
+                    yyjson_mut_doc_free(rdoc);
+                }
+            }
+        }
+    } else if (strcmp(type, "term.input") == 0) {
+        const char *tid = jstr_or(root, "term_id", "");
+        serve_term_slot *slot = serve_term_find(s, tid, from);
+        yyjson_val *dv = yyjson_obj_get(root, "data");
+        if (slot && slot->session && yyjson_is_str(dv)) {
+            size_t raw_len = 0;
+            uint8_t *raw = mcode_b64_decode_alloc(yyjson_get_str(dv), yyjson_get_len(dv),
+                                                  256 * 1024, &raw_len);
+            if (raw && raw_len > 0) {
+                cui_vterm_write(slot->session, (const char *)raw, raw_len);
+            }
+            free(raw);
+        }
+    } else if (strcmp(type, "term.resize") == 0) {
+        const char *tid = jstr_or(root, "term_id", "");
+        serve_term_slot *slot = serve_term_find(s, tid, from);
+        if (slot && slot->session) {
+            yyjson_val *cv = yyjson_obj_get(root, "cols");
+            yyjson_val *rv = yyjson_obj_get(root, "rows");
+            int cols = yyjson_is_int(cv) ? (int)yyjson_get_int(cv) : 80;
+            int rows = yyjson_is_int(rv) ? (int)yyjson_get_int(rv) : 24;
+            if (cols < 2) cols = 2;
+            if (rows < 1) rows = 1;
+            if (cols > 500) cols = 500;
+            if (rows > 200) rows = 200;
+            cui_vterm_resize(slot->session, cols, rows);
+        }
+    } else if (strcmp(type, "term.close") == 0) {
+        const char *tid = jstr_or(root, "term_id", "");
+        serve_term_slot *slot = serve_term_find(s, tid, from);
+        if (slot) serve_term_destroy_slot(slot);
+    } else if (strcmp(type, "error") == 0) {
+        /* Relay notifies sender when a target peer is offline; reap orphaned PTYs for that client. */
+        if (strcmp(jstr_or(root, "code", ""), "offline") == 0) {
+            const char *dead_peer = jstr_or(root, "to", "");
+            if (dead_peer[0]) serve_term_close_for_owner(s, dead_peer);
+        }
     }
 
     yyjson_doc_free(doc);
@@ -2498,6 +2746,8 @@ static void *serve_net_thread_fn(void *arg) {
         s->connected = false;
         s->conn_active = false;
         mcode_conn_destroy(&s->conn);
+        s->work_wake = true;
+        mcode_cond_broadcast(&s->work_cv);
         stopping = s->stop;
         mcode_mutex_unlock(&s->mu);
 
@@ -2514,8 +2764,13 @@ static void *serve_work_thread_fn(void *arg) {
     for (;;) {
         mcode_mutex_lock(&s->mu);
         bool stopping = s->stop;
+        bool is_connected = s->connected;
         mcode_mutex_unlock(&s->mu);
         if (stopping) break;
+        if (s->was_connected && !is_connected) {
+            serve_term_close_all(s);
+        }
+        s->was_connected = is_connected;
 
         /* 1. Drain incoming RPCs */
         serve_msg *msgs = inbox_pop_all(s);
@@ -2801,10 +3056,26 @@ static void *serve_work_thread_fn(void *arg) {
             }
         }
 
+        /* 4. Poll active remote terminal PTYs */
+        for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
+            serve_term_slot *slot = &s->terms[i];
+            if (!slot->active || !slot->session) continue;
+            (void)cui_vterm_poll(slot->session);
+            if (slot->exited_sent) {
+                serve_term_destroy_slot(slot);
+            }
+        }
+
         serve_save_store(s, false);
-        serve_sleep_ms(25);
+        mcode_mutex_lock(&s->mu);
+        if (!s->stop && !s->work_wake && !s->inbox_head) {
+            mcode_cond_timedwait_ms(&s->work_cv, &s->mu, 25);
+        }
+        s->work_wake = false;
+        mcode_mutex_unlock(&s->mu);
     }
 
+    serve_term_close_all(s);
     if (s->git_op) {
         mcode_git_op_stop(s->git_op);
         mcode_git_op_destroy_timeout(s->git_op, 1000);
@@ -2989,9 +3260,11 @@ mcode_serve *mcode_serve_start(const mcode_serve_opts *opts, char *err, size_t e
     mcode_usage_tracker_init(&s->usage);
 
     mcode_mutex_init(&s->mu);
+    mcode_cond_init(&s->work_cv);
 
     if (!mcode_thread_create(&s->work_thread, serve_work_thread_fn, s)) {
         if (err && err_cap) snprintf(err, err_cap, "Failed to start worker thread.");
+        mcode_cond_destroy(&s->work_cv);
         mcode_mutex_destroy(&s->mu);
         mcode_store_free(&s->store);
         free(s);
@@ -3002,8 +3275,11 @@ mcode_serve *mcode_serve_start(const mcode_serve_opts *opts, char *err, size_t e
     if (!mcode_thread_create(&s->net_thread, serve_net_thread_fn, s)) {
         mcode_mutex_lock(&s->mu);
         s->stop = true;
+        s->work_wake = true;
+        mcode_cond_broadcast(&s->work_cv);
         mcode_mutex_unlock(&s->mu);
         mcode_thread_join(s->work_thread);
+        mcode_cond_destroy(&s->work_cv);
         mcode_mutex_destroy(&s->mu);
         mcode_store_free(&s->store);
         free(s);
@@ -3027,6 +3303,8 @@ void mcode_serve_stop(mcode_serve *s) {
     if (!s) return;
     mcode_mutex_lock(&s->mu);
     s->stop = true;
+    s->work_wake = true;
+    mcode_cond_broadcast(&s->work_cv);
     if (s->conn_active) mcode_conn_abort(&s->conn);
     mcode_mutex_unlock(&s->mu);
 
@@ -3061,6 +3339,7 @@ void mcode_serve_stop(mcode_serve *s) {
     mcode_model_catalog_free(&s->models);
     mcode_usage_tracker_free(&s->usage);
     mcode_store_free(&s->store);
+    mcode_cond_destroy(&s->work_cv);
     mcode_mutex_destroy(&s->mu);
     memset(s->opts.auth_key, 0, sizeof s->opts.auth_key);
     free(s);

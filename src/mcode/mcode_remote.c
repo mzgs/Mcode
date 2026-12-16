@@ -697,6 +697,8 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                              jstr_or(wo, "github_user", ""));
                     yyjson_val *wrpc = yyjson_obj_get(wo, "workspace_rpc");
                     w->supports_workspace_rpc = yyjson_is_bool(wrpc) && yyjson_get_bool(wrpc);
+                    yyjson_val *trpc = yyjson_obj_get(wo, "terminal_rpc");
+                    w->supports_terminal_rpc = yyjson_is_bool(trpc) && yyjson_get_bool(trpc);
                     yyjson_val *clis = yyjson_obj_get(wo, "clis");
                     if (yyjson_is_arr(clis)) {
                         for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
@@ -1374,6 +1376,58 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
             ws_event_push(rc, &ev);
             changed = true;
+        } else if (strcmp(type, "term.opened") == 0 && from[0]) {
+            mcode_remote_ws_event ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = MCODE_REM_WS_TERM_OPENED;
+            snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+            snprintf(ev.ws.project_id, sizeof ev.ws.project_id, "%s", jstr_or(root, "project_id", ""));
+            snprintf(ev.ws.thread_id, sizeof ev.ws.thread_id, "%s", jstr_or(root, "thread_id", ""));
+            snprintf(ev.req_id, sizeof ev.req_id, "%s", req_id);
+            yyjson_val *okv = yyjson_obj_get(root, "ok");
+            ev.ok = yyjson_is_bool(okv) && yyjson_get_bool(okv);
+            snprintf(ev.term_id, sizeof ev.term_id, "%s", jstr_or(root, "term_id", ""));
+            snprintf(ev.term_cwd, sizeof ev.term_cwd, "%s", jstr_or(root, "cwd", ""));
+            snprintf(ev.error, sizeof ev.error, "%s", jstr_or(root, "error", ""));
+            ws_event_push(rc, &ev);
+            changed = true;
+        } else if (strcmp(type, "term.output") == 0 && from[0]) {
+            const char *tid = jstr_or(root, "term_id", "");
+            yyjson_val *dv = yyjson_obj_get(root, "data");
+            if (tid[0] && yyjson_is_str(dv)) {
+                size_t b64_len = yyjson_get_len(dv);
+                size_t raw_len = 0;
+                uint8_t *raw = mcode_b64_decode_alloc(yyjson_get_str(dv), b64_len,
+                                                      256 * 1024, &raw_len);
+                if (raw && raw_len > 0) {
+                    mcode_remote_ws_event ev;
+                    memset(&ev, 0, sizeof ev);
+                    ev.kind = MCODE_REM_WS_TERM_OUTPUT;
+                    snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+                    snprintf(ev.term_id, sizeof ev.term_id, "%s", tid);
+                    ev.ok = true;
+                    ev.text = (char *)raw;
+                    ev.text_len = raw_len;
+                    ws_event_push(rc, &ev);
+                    changed = true;
+                } else {
+                    free(raw);
+                }
+            }
+        } else if (strcmp(type, "term.exit") == 0 && from[0]) {
+            const char *tid = jstr_or(root, "term_id", "");
+            if (tid[0]) {
+                mcode_remote_ws_event ev;
+                memset(&ev, 0, sizeof ev);
+                ev.kind = MCODE_REM_WS_TERM_EXIT;
+                snprintf(ev.ws.worker_id, sizeof ev.ws.worker_id, "%s", from);
+                snprintf(ev.term_id, sizeof ev.term_id, "%s", tid);
+                ev.ok = true;
+                yyjson_val *ecv = yyjson_obj_get(root, "exit_code");
+                ev.term_exit_code = yyjson_is_int(ecv) ? (int)yyjson_get_int(ecv) : -1;
+                ws_event_push(rc, &ev);
+                changed = true;
+            }
         } else if (strcmp(type, "error") == 0) {
             const char *msg = jstr_or(root, "message", "Remote request failed.");
             if (strncmp(req_id, "ws-", 3) == 0) {
@@ -2250,6 +2304,86 @@ bool mcode_remote_git_create_pr(mcode_remote_client *rc, const mcode_remote_ws_r
     yyjson_mut_obj_add_strcpy(doc, root, "body", body ? body : "");
     if (commit_msg && commit_msg[0]) yyjson_mut_obj_add_strcpy(doc, root, "commit_msg", commit_msg);
     yyjson_mut_obj_add_bool(doc, root, "staged_only", staged_only);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_term_open(mcode_remote_client *rc, const mcode_remote_ws_ref *ws,
+                            int cols, int rows,
+                            char *req_id_out, size_t req_id_cap) {
+    yyjson_mut_doc *doc = NULL;
+    yyjson_mut_val *root = ws_req_begin(rc, ws, "term.open", &doc, req_id_out, req_id_cap);
+    if (!root) return false;
+    if (cols < 2) cols = 80;
+    if (rows < 1) rows = 24;
+    if (cols > 500) cols = 500;
+    if (rows > 200) rows = 200;
+    yyjson_mut_obj_add_int(doc, root, "cols", cols);
+    yyjson_mut_obj_add_int(doc, root, "rows", rows);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_term_input(mcode_remote_client *rc, const char *worker_id,
+                             const char *term_id, const char *data, size_t len) {
+    if (!rc || !worker_id || !worker_id[0] || !term_id || !term_id[0] || !data || len == 0) {
+        return false;
+    }
+    const size_t chunk_max = 32 * 1024;
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off;
+        if (n > chunk_max) n = chunk_max;
+        size_t b64_len = 0;
+        char *b64 = mcode_b64_encode_alloc((const uint8_t *)(data + off), n, &b64_len);
+        if (!b64) return false;
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_obj_add_str(doc, root, "type", "term.input");
+        yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+        yyjson_mut_obj_add_strcpy(doc, root, "term_id", term_id);
+        yyjson_mut_obj_add_strncpy(doc, root, "data", b64, b64_len);
+        bool ok = send_doc(rc, doc);
+        yyjson_mut_doc_free(doc);
+        free(b64);
+        if (!ok) return false;
+        off += n;
+    }
+    return true;
+}
+
+bool mcode_remote_term_resize(mcode_remote_client *rc, const char *worker_id,
+                              const char *term_id, int cols, int rows) {
+    if (!rc || !worker_id || !worker_id[0] || !term_id || !term_id[0]) return false;
+    if (cols < 2) cols = 2;
+    if (rows < 1) rows = 1;
+    if (cols > 500) cols = 500;
+    if (rows > 200) rows = 200;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "term.resize");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "term_id", term_id);
+    yyjson_mut_obj_add_int(doc, root, "cols", cols);
+    yyjson_mut_obj_add_int(doc, root, "rows", rows);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_term_close(mcode_remote_client *rc, const char *worker_id,
+                             const char *term_id) {
+    if (!rc || !worker_id || !worker_id[0] || !term_id || !term_id[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "term.close");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "term_id", term_id);
     bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
     return ok;

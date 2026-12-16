@@ -76,6 +76,11 @@ bool mcode_remote_parse_search_hit(yyjson_val *obj, mcode_search_hit *out);
 const char *mcode_remote_git_op_name(mcode_git_op_kind kind);
 mcode_git_op_kind mcode_remote_git_op_from_name(const char *name);
 
+/* General Base64 helpers for binary remote payloads (e.g. remote PTY I/O).
+ * Caller frees the returned buffer. Decode returns NULL on invalid input or > max_out. */
+char *mcode_b64_encode_alloc(const uint8_t *raw, size_t raw_len, size_t *out_len);
+uint8_t *mcode_b64_decode_alloc(const char *b64, size_t b64_len, size_t max_out, size_t *out_len);
+
 /* Cross-OS Antigravity (go-keyring `gemini`/`antigravity`) credential helpers.
  * Wire format is canonical "go-keyring-base64:<base64>" (or "go-keyring-encoded:<hex>"). */
 bool mcode_agy_cred_decode(const char *encoded, uint8_t *out, size_t out_cap, size_t *out_len);

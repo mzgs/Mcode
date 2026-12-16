@@ -5654,10 +5654,194 @@ static void test_remote_workspace_git_and_files(void) {
     mcode_relay_stop(relay);
 }
 
+static void test_remote_terminal(void) {
+    /* 1. Base64 helper round-trip & trust-boundary checks */
+    {
+        const uint8_t bin[] = { 0x00, 0x01, 0x7f, 0x80, 0xff, 'A', 'z', '\x1b', '[', '3', '1', 'm' };
+        for (size_t n = 0; n <= sizeof bin; ++n) {
+            size_t b64_len = 0, dec_len = 0;
+            char *b64 = mcode_b64_encode_alloc(bin, n, &b64_len);
+            CHECK(b64 != NULL);
+            if (b64) {
+                uint8_t *dec = mcode_b64_decode_alloc(b64, b64_len, 64, &dec_len);
+                CHECK(dec != NULL && dec_len == n);
+                if (dec && n > 0) CHECK(memcmp(dec, bin, n) == 0);
+                free(dec);
+                free(b64);
+            }
+        }
+        size_t dl = 0;
+        CHECK(mcode_b64_decode_alloc("abc", 3, 64, &dl) == NULL);       /* bad length */
+        CHECK(mcode_b64_decode_alloc("!!!!", 4, 64, &dl) == NULL);      /* bad chars */
+        CHECK(mcode_b64_decode_alloc("QUJDRA==", 8, 2, &dl) == NULL);   /* exceeds max_out */
+    }
+
+    /* 2. End-to-end relay + worker + client remote PTY lifecycle */
+    char key[80];
+    CHECK(mcode_relay_gen_key(key, sizeof key));
+
+    int relay_port = 0;
+    char err[256] = "";
+    mcode_relay *relay = mcode_relay_start("127.0.0.1", 0, key, false, &relay_port, err, sizeof err);
+    CHECK(relay != NULL && relay_port > 0);
+    if (!relay) return;
+
+    char tmp[MCODE_PATH_MAX];
+    make_temp_dir(tmp, sizeof tmp, "remote_term");
+
+    char wk_home[MCODE_PATH_MAX], wk_db[MCODE_PATH_MAX], wk_cfg[MCODE_PATH_MAX], proj_dir[MCODE_PATH_MAX];
+    snprintf(wk_home, sizeof wk_home, "%s/wk_home", tmp);
+    snprintf(wk_db, sizeof wk_db, "%s/worker.db", tmp);
+    snprintf(wk_cfg, sizeof wk_cfg, "%s/worker-settings.json", tmp);
+    snprintf(proj_dir, sizeof proj_dir, "%s/proj_alpha", tmp);
+    CHECK(mcode_mkdir_p(wk_home));
+    CHECK(mcode_mkdir_p(proj_dir));
+
+    mcode_serve_opts sopts;
+    memset(&sopts, 0, sizeof sopts);
+    snprintf(sopts.relay_addr, sizeof sopts.relay_addr, "127.0.0.1:%d", relay_port);
+    snprintf(sopts.auth_key, sizeof sopts.auth_key, "%s", key);
+    snprintf(sopts.worker_name, sizeof sopts.worker_name, "term-box");
+    snprintf(sopts.worker_id, sizeof sopts.worker_id, "term-box");
+    snprintf(sopts.settings_path, sizeof sopts.settings_path, "%s", wk_cfg);
+    snprintf(sopts.db_path, sizeof sopts.db_path, "%s", wk_db);
+    snprintf(sopts.home_override, sizeof sopts.home_override, "%s", wk_home);
+    sopts.skip_update_check = true;
+
+    mcode_serve *srv = mcode_serve_start(&sopts, err, sizeof err);
+    CHECK(srv != NULL);
+    mcode_remote_client *rc = mcode_remote_create();
+    CHECK(rc != NULL);
+    mcode_remote_configure(rc, true, sopts.relay_addr, key);
+
+    mcode_store cl_store;
+    mcode_store_init(&cl_store);
+
+    for (int i = 0; i < 160; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "term-box");
+        if (ww && ww->online && ww->state_synced) break;
+        remote_test_sleep_ms(25);
+    }
+    const mcode_remote_worker *w = mcode_remote_find_worker(rc, "term-box");
+    CHECK(w != NULL && w->online && w->state_synced && w->supports_terminal_rpc);
+
+    CHECK(mcode_remote_add_project(rc, "term-box", proj_dir, "AlphaRemote"));
+    for (int i = 0; i < 120 && cl_store.project_count == 0; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        remote_test_sleep_ms(25);
+    }
+    CHECK(cl_store.project_count == 1);
+    if (cl_store.project_count == 1) {
+        mcode_remote_ws_ref ws;
+        memset(&ws, 0, sizeof ws);
+        snprintf(ws.worker_id, sizeof ws.worker_id, "term-box");
+        snprintf(ws.project_id, sizeof ws.project_id, "%s", cl_store.projects[0].remote_project_id);
+
+        char req[32] = "";
+        mcode_remote_ws_event ev;
+
+        /* Invalid project_id is rejected */
+        mcode_remote_ws_ref bad_ws = ws;
+        snprintf(bad_ws.project_id, sizeof bad_ws.project_id, "no-such-proj");
+        CHECK(mcode_remote_term_open(rc, &bad_ws, 80, 24, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_TERM_OPENED, req, &ev));
+        CHECK(!ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
+        /* Valid term.open -> resize -> input -> output -> exit */
+        CHECK(mcode_remote_term_open(rc, &ws, 90, 26, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_TERM_OPENED, req, &ev));
+        CHECK(ev.ok && ev.term_id[0] != '\0');
+        CHECK(strstr(ev.term_cwd, "proj_alpha") != NULL);
+        char tid[32];
+        snprintf(tid, sizeof tid, "%s", ev.term_id);
+        mcode_remote_ws_event_free(&ev);
+
+        if (tid[0]) {
+            CHECK(mcode_remote_term_resize(rc, "term-box", tid, 100, 30));
+#ifdef _WIN32
+            const char *cmd = "echo MCODE_REMOTE_TERM_OK_42\r\n";
+#else
+            const char *cmd = "printf 'MCODE_REMOTE_TERM_OK_42:%s\\n' \"$PWD\"\r";
+#endif
+            CHECK(mcode_remote_term_input(rc, "term-box", tid, cmd, strlen(cmd)));
+
+            mcode_str acc;
+            mcode_str_init(&acc);
+            bool saw_marker = false;
+            for (int i = 0; i < 200 && !saw_marker; ++i) {
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+                while (mcode_remote_take_ws_event(rc, &ev)) {
+                    if (ev.kind == MCODE_REM_WS_TERM_OUTPUT &&
+                        strcmp(ev.term_id, tid) == 0 && ev.text && ev.text_len > 0) {
+                        mcode_str_append(&acc, ev.text, ev.text_len);
+                        const char *sacc = mcode_str_cstr(&acc);
+#ifdef _WIN32
+                        const char *p1 = strstr(sacc, "MCODE_REMOTE_TERM_OK_42");
+                        if (p1 && strstr(p1 + 23, "MCODE_REMOTE_TERM_OK_42") != NULL) {
+                            saw_marker = true;
+                        }
+#else
+                        if (strstr(sacc, "MCODE_REMOTE_TERM_OK_42:") != NULL &&
+                            strstr(sacc, "proj_alpha") != NULL) {
+                            saw_marker = true;
+                        }
+#endif
+                    }
+                    mcode_remote_ws_event_free(&ev);
+                }
+                if (!saw_marker) remote_test_sleep_ms(20);
+            }
+            CHECK(saw_marker);
+            mcode_str_free(&acc);
+
+            /* Exit shell with non-zero code -> term.exit reports exit_code */
+            const char *exit_cmd = "exit 7\r";
+            CHECK(mcode_remote_term_input(rc, "term-box", tid, exit_cmd, strlen(exit_cmd)));
+            bool got_exit = false;
+            int got_code = -999;
+            for (int i = 0; i < 200 && !got_exit; ++i) {
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+                while (mcode_remote_take_ws_event(rc, &ev)) {
+                    if (ev.kind == MCODE_REM_WS_TERM_EXIT && strcmp(ev.term_id, tid) == 0) {
+                        got_exit = true;
+                        got_code = ev.term_exit_code;
+                    }
+                    mcode_remote_ws_event_free(&ev);
+                }
+                if (!got_exit) remote_test_sleep_ms(20);
+            }
+            CHECK(got_exit);
+            CHECK(got_code == 7);
+        }
+
+        /* Explicit term.close + worker-shutdown cleanup on an active PTY */
+        CHECK(mcode_remote_term_open(rc, &ws, 80, 24, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_TERM_OPENED, req, &ev));
+        CHECK(ev.ok && ev.term_id[0] != '\0');
+        char tid2[32];
+        snprintf(tid2, sizeof tid2, "%s", ev.term_id);
+        mcode_remote_ws_event_free(&ev);
+        if (tid2[0]) CHECK(mcode_remote_term_close(rc, "term-box", tid2));
+
+        CHECK(mcode_remote_term_open(rc, &ws, 80, 24, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_TERM_OPENED, req, &ev));
+        CHECK(ev.ok && ev.term_id[0] != '\0');
+        mcode_remote_ws_event_free(&ev);
+    }
+
+    mcode_remote_destroy(rc);
+    mcode_store_free(&cl_store);
+    mcode_serve_stop(srv);
+    mcode_relay_stop(relay);
+}
+
 int main(void) {
     test_remote_crypto_and_net();
     test_remote_relay_serve_and_client();
     test_remote_workspace_git_and_files();
+    test_remote_terminal();
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
     test_prior_context_after_fork_and_rewind();

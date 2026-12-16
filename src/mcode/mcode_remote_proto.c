@@ -736,6 +736,68 @@ static int hex_val(unsigned char c) {
     return -1;
 }
 
+char *mcode_b64_encode_alloc(const uint8_t *raw, size_t raw_len, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (raw_len == 0) {
+        char *empty = (char *)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    if (!raw || raw_len > (SIZE_MAX - 4) / 4 * 3) return NULL;
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t b64_len = ((raw_len + 2) / 3) * 4;
+    char *out = (char *)malloc(b64_len + 1);
+    if (!out) return NULL;
+    char *p = out;
+    for (size_t i = 0; i < raw_len; i += 3) {
+        uint32_t v = (uint32_t)raw[i] << 16;
+        if (i + 1 < raw_len) v |= (uint32_t)raw[i + 1] << 8;
+        if (i + 2 < raw_len) v |= (uint32_t)raw[i + 2];
+        *p++ = tbl[(v >> 18) & 0x3f];
+        *p++ = tbl[(v >> 12) & 0x3f];
+        *p++ = (i + 1 < raw_len) ? tbl[(v >> 6) & 0x3f] : '=';
+        *p++ = (i + 2 < raw_len) ? tbl[v & 0x3f] : '=';
+    }
+    *p = '\0';
+    if (out_len) *out_len = b64_len;
+    return out;
+}
+
+uint8_t *mcode_b64_decode_alloc(const char *b64, size_t b64_len, size_t max_out, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (b64_len == 0) {
+        uint8_t *empty = (uint8_t *)malloc(1);
+        if (empty) empty[0] = 0;
+        return empty;
+    }
+    if (!b64 || (b64_len % 4) != 0) return NULL;
+    size_t cap = (b64_len / 4) * 3;
+    if (b64[b64_len - 1] == '=') cap--;
+    if (b64[b64_len - 2] == '=') cap--;
+    if (max_out > 0 && cap > max_out) return NULL;
+    uint8_t *out = (uint8_t *)malloc(cap + 1);
+    if (!out) return NULL;
+    size_t n = 0;
+    for (size_t i = 0; i < b64_len; i += 4) {
+        int v0 = b64_val((unsigned char)b64[i]);
+        int v1 = b64_val((unsigned char)b64[i + 1]);
+        if (v0 < 0 || v1 < 0) { free(out); return NULL; }
+        bool pad2 = (b64[i + 2] == '=');
+        bool pad3 = (b64[i + 3] == '=');
+        if (pad2 && !pad3) { free(out); return NULL; }
+        if ((pad2 || pad3) && (i + 4 < b64_len)) { free(out); return NULL; }
+        int v2 = pad2 ? 0 : b64_val((unsigned char)b64[i + 2]);
+        int v3 = pad3 ? 0 : b64_val((unsigned char)b64[i + 3]);
+        if ((!pad2 && v2 < 0) || (!pad3 && v3 < 0)) { free(out); return NULL; }
+        out[n++] = (uint8_t)((v0 << 2) | (v1 >> 4));
+        if (!pad2) out[n++] = (uint8_t)(((v1 & 0x0f) << 4) | (v2 >> 2));
+        if (!pad3) out[n++] = (uint8_t)(((v2 & 0x03) << 6) | v3);
+    }
+    out[n] = 0;
+    if (out_len) *out_len = n;
+    return out;
+}
+
 bool mcode_agy_cred_decode(const char *encoded, uint8_t *out, size_t out_cap, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (!encoded || !out || out_cap == 0) return false;

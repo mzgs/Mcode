@@ -19,17 +19,18 @@ static bool is_agent_busy(const mcode_app *app, app_agent_kind agent) {
 }
 
 static const char *active_terminal_cwd(mcode_app *app) {
-    if (!app) return NULL;
+    if (!app) return mcode_home_dir();
     mcode_thread *t = mcode_store_selected_thread(&app->store);
-    if (t && t->workdir[0]) return t->workdir;
+    if (t && !mcode_thread_is_remote(t) && t->workdir[0]) return t->workdir;
     if (app->store.selected_project_id[0]) {
         mcode_project *p = mcode_store_find_project(&app->store, app->store.selected_project_id);
-        if (p && p->path[0]) return p->path;
+        if (p && !mcode_project_is_remote(p) && p->path[0]) return p->path;
     }
-    if (app->store.project_count > 0 && app->store.projects[0].path[0]) {
-        return app->store.projects[0].path;
+    for (int i = 0; i < app->store.project_count; ++i) {
+        const mcode_project *p = &app->store.projects[i];
+        if (!mcode_project_is_remote(p) && p->path[0]) return p->path;
     }
-    return NULL;
+    return mcode_home_dir();
 }
 
 const mcode_cli_install_plan *mcode_ui_cli_install_plan(mcode_app *app, app_agent_kind agent) {

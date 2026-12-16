@@ -10244,6 +10244,198 @@ int main(int argc, char **argv) {
                         step_frames(&h, 2);
                         CHECK(!h.mcode.project_search_open);
 
+                        /* Remote Integrated Terminal: open via Cmd/Ctrl+J, type via keyboard,
+                         * verify remote PTY output, multi-tab shift safety, quick-cmd routing,
+                         * dark/light screenshots, disconnect & legacy fallback. */
+                        {
+                            mcode_ui_destroy_all_terminals(&h.mcode);
+                            h.mcode.store.show_terminal_panel = false;
+                            step_frames(&h, 2);
+
+                            press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY);
+                            bool rterm_ready = false;
+                            for (int i = 0; i < 150; ++i) {
+                                step_frames(&h, 1);
+                                if (h.mcode.active_term >= 0 &&
+                                    h.mcode.active_term < h.mcode.term_count &&
+                                    h.mcode.terms[h.mcode.active_term].is_remote &&
+                                    h.mcode.terms[h.mcode.active_term].remote_ready) {
+                                    rterm_ready = true;
+                                    break;
+                                }
+#ifdef _WIN32
+                                Sleep(20);
+#else
+                                usleep(20000);
+#endif
+                            }
+                            CHECK(h.mcode.store.show_terminal_panel);
+                            CHECK(rterm_ready);
+                            if (rterm_ready) {
+                                mcode_term_tab *rt0 = &h.mcode.terms[h.mcode.active_term];
+                                CHECK(rt0->remote_term_id[0] != '\0');
+                                CHECK(mcode_ui_terminal_is_focused(&h.mcode, h.ui));
+
+                                /* Type a real command into the focused remote terminal widget */
+                                type_text(&h, "echo MCODE_UI_REM_TERM_77");
+                                press_key(&h, CUI_KEY_ENTER, 0);
+                                bool saw_out = false;
+                                for (int i = 0; i < 150 && !saw_out; ++i) {
+                                    step_frames(&h, 1);
+                                    cui_vterm_session *ts = mcode_ui_active_terminal(&h.mcode);
+                                    char *scr = ts ? cui_vterm_copy_screen(ts) : NULL;
+                                    if (scr && strstr(scr, "MCODE_UI_REM_TERM_77") != NULL) {
+                                        /* Wait for the echoed output line (not just typed input) */
+                                        const char *first = strstr(scr, "MCODE_UI_REM_TERM_77");
+                                        if (first && strstr(first + 20, "MCODE_UI_REM_TERM_77") != NULL) {
+                                            saw_out = true;
+                                        }
+                                    }
+                                    free(scr);
+#ifdef _WIN32
+                                    Sleep(20);
+#else
+                                    usleep(20000);
+#endif
+                                }
+                                CHECK(saw_out);
+
+                                /* Dark & light screenshots of active remote terminal */
+                                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                step_frames(&h, 3);
+                                save_screenshot(&h, "123_remote_terminal_dark.png");
+                                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                                step_frames(&h, 3);
+                                save_screenshot(&h, "124_remote_terminal_light.png");
+                                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                step_frames(&h, 2);
+
+                                /* Terminal Find inside remote terminal (Cmd/Ctrl+F -> Escape) */
+                                press_key(&h, CUI_KEY_F, CUI_MOD_PRIMARY);
+                                step_frames(&h, 2);
+                                CHECK(h.mcode.term_search_open);
+                                type_text(&h, "MCODE_UI_REM_TERM_77");
+                                step_frames(&h, 2);
+                                cui_vterm_session *ts_f = mcode_ui_active_terminal(&h.mcode);
+                                CHECK(ts_f && cui_vterm_search_count(ts_f) >= 1);
+                                press_key(&h, CUI_KEY_ESCAPE, 0);
+                                step_frames(&h, 2);
+                                CHECK(!h.mcode.term_search_open);
+
+                                /* Multi-tab remote terminal + close tab 0 to verify memmove callback safety */
+                                mcode_thread *sel_rt = mcode_store_selected_thread(&h.mcode.store);
+                                CHECK(sel_rt != NULL);
+                                if (sel_rt) {
+                                    int before_tc = h.mcode.term_count;
+                                    CHECK(mcode_ui_add_terminal_tab(&h.mcode, rem_ws_dir, sel_rt->project_id));
+                                    CHECK(h.mcode.term_count == before_tc + 1);
+                                    bool tab2_ready = false;
+                                    for (int i = 0; i < 150; ++i) {
+                                        step_frames(&h, 1);
+                                        if (h.mcode.active_term >= 0 &&
+                                            h.mcode.terms[h.mcode.active_term].is_remote &&
+                                            h.mcode.terms[h.mcode.active_term].remote_ready) {
+                                            tab2_ready = true;
+                                            break;
+                                        }
+#ifdef _WIN32
+                                        Sleep(20);
+#else
+                                        usleep(20000);
+#endif
+                                    }
+                                    CHECK(tab2_ready);
+
+                                    /* Close tab 0 so tab 1 shifts down to index 0, then type into shifted tab */
+                                    mcode_ui_close_terminal_tab(&h.mcode, 0);
+                                    step_frames(&h, 2);
+                                    CHECK(h.mcode.term_count == 1 && h.mcode.active_term == 0);
+                                    CHECK(h.mcode.terms[0].is_remote && h.mcode.terms[0].remote_ready);
+
+                                    type_text(&h, "echo SHIFTED_REMOTE_OK_88");
+                                    press_key(&h, CUI_KEY_ENTER, 0);
+                                    bool saw_shifted = false;
+                                    for (int i = 0; i < 150 && !saw_shifted; ++i) {
+                                        step_frames(&h, 1);
+                                        cui_vterm_session *ts2 = mcode_ui_active_terminal(&h.mcode);
+                                        char *scr2 = ts2 ? cui_vterm_copy_screen(ts2) : NULL;
+                                        if (scr2) {
+                                            const char *p1 = strstr(scr2, "SHIFTED_REMOTE_OK_88");
+                                            if (p1 && strstr(p1 + 20, "SHIFTED_REMOTE_OK_88") != NULL) {
+                                                saw_shifted = true;
+                                            }
+                                        }
+                                        free(scr2);
+#ifdef _WIN32
+                                        Sleep(20);
+#else
+                                        usleep(20000);
+#endif
+                                    }
+                                    CHECK(saw_shifted);
+
+                                    /* Quick action command routes to remote tab when cwd matches remote project */
+                                    mcode_ui_run_terminal_cmd(&h.mcode, h.ui, "echo QUICK_REM_99", rem_ws_dir);
+                                    bool saw_quick = false;
+                                    for (int i = 0; i < 150 && !saw_quick; ++i) {
+                                        step_frames(&h, 1);
+                                        cui_vterm_session *ts3 = mcode_ui_active_terminal(&h.mcode);
+                                        char *scr3 = ts3 ? cui_vterm_copy_screen(ts3) : NULL;
+                                        if (scr3) {
+                                            const char *p1 = strstr(scr3, "QUICK_REM_99");
+                                            if (p1 && strstr(p1 + 12, "QUICK_REM_99") != NULL) {
+                                                saw_quick = true;
+                                            }
+                                        }
+                                        free(scr3);
+#ifdef _WIN32
+                                        Sleep(20);
+#else
+                                        usleep(20000);
+#endif
+                                    }
+                                    CHECK(saw_quick);
+
+                                    /* Local utility command (cwd = home) must NOT hijack remote project */
+                                    mcode_ui_run_terminal_cmd(&h.mcode, h.ui, "echo LOCAL_UTIL_OK", mcode_home_dir());
+                                    CHECK(h.mcode.active_term >= 0 && !h.mcode.terms[h.mcode.active_term].is_remote);
+                                    step_frames(&h, 2);
+                                }
+
+                                /* Disconnect state preserves tab screen and marks it disconnected */
+                                mcode_remote_worker *w_term = (mcode_remote_worker *)mcode_remote_find_worker(
+                                    h.mcode.remote, "win-pc");
+                                CHECK(w_term != NULL);
+                                if (w_term) {
+                                    /* Switch back to the remote terminal tab */
+                                    mcode_ui_ensure_terminal_for(&h.mcode, h.mcode.terms[0].project_id,
+                                                                 h.mcode.terms[0].cwd, true);
+                                    step_frames(&h, 1);
+                                    w_term->online = false;
+                                    mcode_ui_sync_remote_terminals(&h.mcode);
+                                    step_frames(&h, 2);
+                                    CHECK(h.mcode.terms[0].is_remote &&
+                                          h.mcode.terms[0].remote_exited &&
+                                          h.mcode.terms[0].remote_error[0] != '\0');
+                                    w_term->online = true;
+
+                                    /* Legacy worker without supports_terminal_rpc renders placeholder cleanly */
+                                    mcode_ui_destroy_all_terminals(&h.mcode);
+                                    h.mcode.store.show_terminal_panel = true;
+                                    w_term->supports_terminal_rpc = false;
+                                    step_frames(&h, 3);
+                                    cui_rect r_tph = cui_get_rect(
+                                        h.ui, cui_make_id(h.ui, "remote-term-placeholder"));
+                                    CHECK(r_tph.w > 100.0f && r_tph.h > 80.0f);
+                                    CHECK(h.mcode.term_count == 0);
+                                    w_term->supports_terminal_rpc = true;
+                                }
+                            }
+                            mcode_ui_destroy_all_terminals(&h.mcode);
+                            h.mcode.store.show_terminal_panel = false;
+                            step_frames(&h, 2);
+                        }
+
                         /* Legacy worker fallback: supports_workspace_rpc = false renders update notice cleanly */
                         mcode_remote_worker *w_leg = (mcode_remote_worker *)mcode_remote_find_worker(
                             h.mcode.remote, "win-pc");

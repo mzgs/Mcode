@@ -148,6 +148,22 @@ typedef struct {
     char project_id[MCODE_ID_MAX];
     bool is_custom_cmd;
     uint64_t last_active_seq;
+
+    /* Remote terminal backing (when is_remote == true) */
+    bool is_remote;
+    mcode_remote_ws_ref remote;
+    char remote_req_id[32];
+    char remote_term_id[32];
+    bool remote_connecting;
+    bool remote_ready;
+    bool remote_exited;
+    int remote_exit_code;
+    bool remote_feeding;
+    int remote_last_cols;
+    int remote_last_rows;
+    char remote_error[192];
+    void *remote_cb_ctx;
+    mcode_str remote_pending_in;
 } mcode_term_tab;
 
 typedef enum {

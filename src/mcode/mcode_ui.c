@@ -1753,23 +1753,23 @@ void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first
     }
 }
 
-static void append_shell_quoted(mcode_str *out, const char *s) {
+static void append_shell_quoted(mcode_str *out, const char *s, bool is_win) {
     if (!out || !s) return;
-#ifdef _WIN32
-    mcode_str_append(out, "\"", 1);
-    for (const char *p = s; *p; ++p) {
-        if (*p == '"') mcode_str_append(out, "\"\"", 2);
-        else mcode_str_append(out, p, 1);
+    if (is_win) {
+        mcode_str_append(out, "\"", 1);
+        for (const char *p = s; *p; ++p) {
+            if (*p == '"') mcode_str_append(out, "\"\"", 2);
+            else mcode_str_append(out, p, 1);
+        }
+        mcode_str_append(out, "\"", 1);
+    } else {
+        mcode_str_append(out, "'", 1);
+        for (const char *p = s; *p; ++p) {
+            if (*p == '\'') mcode_str_append(out, "'\\''", 4);
+            else mcode_str_append(out, p, 1);
+        }
+        mcode_str_append(out, "'", 1);
     }
-    mcode_str_append(out, "\"", 1);
-#else
-    mcode_str_append(out, "'", 1);
-    for (const char *p = s; *p; ++p) {
-        if (*p == '\'') mcode_str_append(out, "'\\''", 4);
-        else mcode_str_append(out, p, 1);
-    }
-    mcode_str_append(out, "'", 1);
-#endif
 }
 
 void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, const char *cwd) {
@@ -1780,14 +1780,27 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
     mcode_ui_mark_dirty(app);
 
     const char *pid = "";
+    mcode_thread *sel = mcode_store_selected_thread(&app->store);
+    mcode_project *sel_proj = sel ? mcode_store_find_project(&app->store, sel->project_id)
+        : (app->store.selected_project_id[0]
+               ? mcode_store_find_project(&app->store, app->store.selected_project_id)
+               : NULL);
     if (cwd && cwd[0]) {
-        mcode_project *cp = mcode_store_find_project_by_path(&app->store, cwd);
-        if (cp) pid = cp->id;
-    }
-    if (!pid[0]) {
-        mcode_thread *sel = mcode_store_selected_thread(&app->store);
+        /* Prefer selected remote/local scope when cwd matches it; never hijack a remote
+         * project for local utility commands (e.g. CLI install/update in $HOME). */
+        if (sel && sel->project_id[0] &&
+            ((sel->workdir[0] && strcmp(sel->workdir, cwd) == 0) ||
+             (sel_proj && sel_proj->path[0] && strcmp(sel_proj->path, cwd) == 0))) {
+            pid = sel->project_id;
+        } else if (sel_proj && sel_proj->path[0] && strcmp(sel_proj->path, cwd) == 0) {
+            pid = sel_proj->id;
+        } else {
+            mcode_project *cp = mcode_store_find_project_by_path(&app->store, cwd);
+            if (cp && !mcode_project_is_remote(cp)) pid = cp->id;
+        }
+    } else {
         if (sel && sel->project_id[0]) pid = sel->project_id;
-        else if (app->store.selected_project_id[0]) pid = app->store.selected_project_id;
+        else if (sel_proj) pid = sel_proj->id;
         else if (app->store.project_count > 0) pid = app->store.projects[0].id;
     }
 
@@ -1799,13 +1812,17 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
     mcode_term_tab *tab = (app->active_term >= 0 && app->active_term < app->term_count)
         ? &app->terms[app->active_term] : NULL;
     cui_vterm_session *term = tab ? tab->session : NULL;
+    bool tab_exited = !tab || !term ||
+                      (tab->is_remote ? tab->remote_exited : cui_vterm_has_exited(term));
     /* Never write shell commands into a dead PTY or a custom-command tab (e.g. Neovim). */
-    if (!tab || !term || tab->is_custom_cmd || cui_vterm_has_exited(term)) {
+    if (!tab || !term || tab->is_custom_cmd || tab_exited) {
         int live_shell = -1;
         for (int i = 0; i < app->term_count; ++i) {
-            if (!app->terms[i].is_custom_cmd && app->terms[i].session &&
-                !cui_vterm_has_exited(app->terms[i].session) &&
-                mcode_ui_term_tab_matches(&app->terms[i], pid, cwd)) {
+            const mcode_term_tab *cand = &app->terms[i];
+            bool cand_exited = !cand->session ||
+                               (cand->is_remote ? cand->remote_exited : cui_vterm_has_exited(cand->session));
+            if (!cand->is_custom_cmd && !cand_exited &&
+                mcode_ui_term_tab_matches(cand, pid, cwd)) {
                 live_shell = i;
                 break;
             }
@@ -1813,10 +1830,11 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
         if (live_shell >= 0) {
             app->active_term = live_shell;
             app->terms[live_shell].last_active_seq = ++app->term_active_seq;
-        } else if (tab && !tab->is_custom_cmd && term && cui_vterm_has_exited(term)) {
-            cui_vterm_desc desc = { .cwd = (cwd && cwd[0]) ? cwd : NULL, .scrollback_lines = 5000 };
-            cui_vterm_restart(term, &desc);
-            snprintf(tab->cwd, sizeof tab->cwd, "%s", (cwd && cwd[0]) ? cwd : "");
+        } else if (tab && !tab->is_custom_cmd && term && tab_exited) {
+            if (!mcode_ui_restart_active_terminal(app, pid, cwd)) {
+                if (ui) app_chrome_notify(app->chrome, ui, "Failed to restart terminal.", CUI_TONE_DANGER);
+                return;
+            }
         } else {
             if (!mcode_ui_add_terminal_tab(app, cwd, pid)) {
                 if (ui) app_chrome_notify(app->chrome, ui,
@@ -1831,15 +1849,22 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
     }
     if (!term) return;
 
+    bool target_win = false;
+    if (tab && tab->is_remote) {
+        const mcode_remote_worker *rw = app->remote
+            ? mcode_remote_find_worker(app->remote, tab->remote.worker_id) : NULL;
+        target_win = (rw && strcmp(rw->os, "windows") == 0);
+    } else {
+#ifdef _WIN32
+        target_win = true;
+#endif
+    }
+
     mcode_str line;
     mcode_str_init(&line);
     if (cwd && cwd[0] && tab && strcmp(tab->cwd, cwd) != 0) {
-#ifdef _WIN32
-        mcode_str_append_cstr(&line, "cd /d ");
-#else
-        mcode_str_append_cstr(&line, "cd ");
-#endif
-        append_shell_quoted(&line, cwd);
+        mcode_str_append_cstr(&line, target_win ? "cd /d " : "cd ");
+        append_shell_quoted(&line, cwd, target_win);
         mcode_str_append_cstr(&line, " && ");
         snprintf(tab->cwd, sizeof tab->cwd, "%s", cwd);
     }
@@ -6314,7 +6339,12 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
              strcmp(ev->ws.project_id, app->git_remote.project_id) == 0)) {
             mcode_ui_refresh_workspace_git(app);
         }
+    } else if (ev->kind == MCODE_REM_WS_TERM_OPENED ||
+               ev->kind == MCODE_REM_WS_TERM_OUTPUT ||
+               ev->kind == MCODE_REM_WS_TERM_EXIT) {
+        mcode_ui_handle_remote_term_event(app, ev);
     } else if (ev->kind == MCODE_REM_WS_ERROR) {
+        mcode_ui_handle_remote_term_event(app, ev);
         if (ev->req_id[0] && strcmp(ev->req_id, app->git_remote_status_req) == 0) {
             app->git_remote_loading = false;
             app->git_remote_status_req[0] = '\0';
@@ -6400,6 +6430,7 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
             mcode_remote_ws_event_free(&wev);
             cui_request_redraw(ui);
         }
+        mcode_ui_sync_remote_terminals(app);
         if (mcode_remote_ws_is_set(&app->git_remote) &&
             !mcode_ui_remote_ws_is_ready(app, &app->git_remote)) {
             if (app->git_remote_loaded || app->git_remote_loading || app->git_file_count > 0) {
@@ -6440,8 +6471,20 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         for (int ti = 0; !rem_ws_busy && ti < app->tab_count; ++ti) {
             if (app->tabs[ti].remote_loading || app->tabs[ti].remote_saving) rem_ws_busy = true;
         }
+        bool rem_term_active = false;
+        if (app->store.show_terminal_panel) {
+            for (int ti = 0; ti < app->term_count; ++ti) {
+                if (app->terms[ti].is_remote &&
+                    (app->terms[ti].remote_ready || app->terms[ti].remote_connecting)) {
+                    rem_term_active = true;
+                    break;
+                }
+            }
+        }
         mcode_remote_status rst = mcode_remote_get_status(app->remote, NULL, 0);
-        if (rem_ws_busy) {
+        if (rem_term_active) {
+            cui_request_wakeup(ui, 0.016f);
+        } else if (rem_ws_busy) {
             cui_request_wakeup(ui, 0.025f);
         } else if (rst == MCODE_REMOTE_CONNECTING || rst == MCODE_REMOTE_CONNECTED) {
             cui_request_wakeup(ui, 0.08f);
