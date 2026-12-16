@@ -622,6 +622,7 @@ static void draw_rename_project_dialog(mcode_app *app, cui_ctx *ui) {
                     if (mcode_remote_rename_project(app->remote, proj->remote_worker_id,
                                                     proj->remote_project_id, trimmed)) {
                         snprintf(proj->name, sizeof proj->name, "%s", trimmed);
+                        mcode_ui_promote_project(app, app->rename_project_id);
                         app->store.revision++;
                         app->rename_project_open = false;
                     } else {

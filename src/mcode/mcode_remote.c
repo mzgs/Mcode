@@ -478,6 +478,58 @@ static const char *jstr_or(yyjson_val *o, const char *k, const char *def) {
     return yyjson_is_str(v) ? yyjson_get_str(v) : def;
 }
 
+static uint64_t hash_projects_order(yyjson_val *projs) {
+    uint64_t h = 14695981039346656037ULL;
+    size_t i = 0, max = 0;
+    yyjson_val *pv = NULL;
+    yyjson_arr_foreach(projs, i, max, pv) {
+        const char *rid = jstr_or(pv, "id", "");
+        for (const unsigned char *s = (const unsigned char *)rid; *s; ++s) {
+            h ^= (uint64_t)*s;
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xffULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void align_worker_projects_order(mcode_store *store, const char *worker_id,
+                                        yyjson_val *projs) {
+    int scan = 0;
+    size_t i = 0, max = 0;
+    yyjson_val *pv = NULL;
+    yyjson_arr_foreach(projs, i, max, pv) {
+        const char *rid = jstr_or(pv, "id", "");
+        if (!rid[0]) continue;
+        while (scan < store->project_count &&
+               (!mcode_project_is_remote(&store->projects[scan]) ||
+                strcmp(store->projects[scan].remote_worker_id, worker_id) != 0)) {
+            ++scan;
+        }
+        if (scan >= store->project_count) break;
+        int found = -1;
+        for (int pi = scan; pi < store->project_count; ++pi) {
+            const mcode_project *p = &store->projects[pi];
+            if (mcode_project_is_remote(p) &&
+                strcmp(p->remote_worker_id, worker_id) == 0 &&
+                strcmp(p->remote_project_id, rid) == 0) {
+                found = pi;
+                break;
+            }
+        }
+        if (found >= 0) {
+            if (found != scan) {
+                mcode_project tmp = store->projects[scan];
+                store->projects[scan] = store->projects[found];
+                store->projects[found] = tmp;
+                store->revision++;
+            }
+            ++scan;
+        }
+    }
+}
+
 bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                        char *err_out, size_t err_cap,
                        char *select_thread_out, size_t select_thread_cap) {
@@ -645,11 +697,13 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 yyjson_val *thrs = yyjson_obj_get(root, "threads");
 
                 if (yyjson_is_arr(projs)) {
+                    int count_before = store->project_count;
                     size_t i = 0, max = 0;
                     yyjson_val *pv = NULL;
                     yyjson_arr_foreach(projs, i, max, pv) {
                         (void)upsert_remote_project(store, pv, w->id, w->name);
                     }
+                    bool any_added = (store->project_count > count_before);
                     /* Prune projects no longer on worker */
                     for (int pi = store->project_count - 1; pi >= 0; --pi) {
                         const mcode_project *p = &store->projects[pi];
@@ -662,6 +716,14 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                             }
                         }
                         if (!found) mcode_store_remove_project(store, p->id);
+                    }
+                    /* Follow worker order whenever the worker's list/order changed, without
+                     * letting an unchanged snapshot undo an optimistic local promotion. */
+                    uint64_t order_hash = hash_projects_order(projs);
+                    if (!w->has_projects_order || any_added || order_hash != w->projects_order_hash) {
+                        align_worker_projects_order(store, w->id, projs);
+                        w->has_projects_order = true;
+                        w->projects_order_hash = order_hash;
                     }
                 }
 

@@ -664,6 +664,7 @@ static bool serve_start_turn(mcode_serve *s, mcode_thread *t, const char *prompt
     }
     t->updated_at = mcode_now_epoch();
     t->turns_dirty = true;
+    (void)mcode_store_move_project_to_top(&s->store, t->project_id);
     s->store_dirty = true;
     serve_save_store(s, true);
     return true;
@@ -1190,6 +1191,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             serve_send_error(s, from, req_id, "Project name cannot be empty.");
         } else {
             snprintf(p->name, sizeof p->name, "%.*s", (int)nlen, name);
+            (void)mcode_store_move_project_to_top(&s->store, pid);
             s->store.revision++;
             s->store_dirty = true;
             serve_save_store(s, true);
@@ -1235,6 +1237,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
                         serve_send_state(s, "*", NULL);
                     }
                 } else {
+                    (void)mcode_store_move_project_to_top(&s->store, t->project_id);
                     s->store_dirty = true;
                     serve_save_store(s, true);
                     serve_send_state(s, "*", NULL);

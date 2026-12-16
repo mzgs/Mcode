@@ -34,6 +34,8 @@ typedef struct {
     char default_project_dir[MCODE_PATH_MAX];
     bool online;
     bool state_synced;
+    bool has_projects_order;
+    uint64_t projects_order_hash;
 } mcode_remote_worker;
 
 typedef struct {

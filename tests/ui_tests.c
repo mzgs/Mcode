@@ -9203,14 +9203,41 @@ int main(int argc, char **argv) {
         mcode_relay *relay = mcode_relay_start("127.0.0.1", 0, rkey, false, &rport, rerr, sizeof rerr);
         CHECK(relay != NULL && rport > 0);
         if (relay) {
-            char wk_db[MCODE_PATH_MAX];
+            char wk_db[MCODE_PATH_MAX], wk_cfg[MCODE_PATH_MAX];
             snprintf(wk_db, sizeof wk_db, "%s/remote-worker.db", settings_dir);
+            snprintf(wk_cfg, sizeof wk_cfg, "%s/remote-worker-settings.json", settings_dir);
+            {
+                app_settings ws;
+                memset(&ws, 0, sizeof ws);
+                ws.mcode.default_agent = APP_AGENT_CLAUDE;
+#ifndef _WIN32
+                char mock_rem_cli[MCODE_PATH_MAX];
+                snprintf(mock_rem_cli, sizeof mock_rem_cli, "%s/mock_remote_claude.sh", settings_dir);
+                FILE *mf = fopen(mock_rem_cli, "wb");
+                if (mf) {
+                    fputs("#!/bin/sh\n"
+                          "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-ui-rem\"}'\n"
+                          "echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Ready on remote host.\"}]}}'\n"
+                          "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":0.01}'\n",
+                          mf);
+                    fclose(mf);
+                    chmod(mock_rem_cli, 0755);
+                }
+                snprintf(ws.mcode.claude_bin, sizeof ws.mcode.claude_bin, "%s", mock_rem_cli);
+#else
+                snprintf(ws.mcode.claude_bin, sizeof ws.mcode.claude_bin, "mcode-nonexistent-claude");
+#endif
+                snprintf(ws.mcode.codex_bin, sizeof ws.mcode.codex_bin, "mcode-nonexistent-codex");
+                snprintf(ws.mcode.agy_bin, sizeof ws.mcode.agy_bin, "mcode-nonexistent-agy");
+                (void)app_settings_save(&ws, wk_cfg);
+            }
             mcode_serve_opts sopts;
             memset(&sopts, 0, sizeof sopts);
             snprintf(sopts.relay_addr, sizeof sopts.relay_addr, "127.0.0.1:%d", rport);
             snprintf(sopts.auth_key, sizeof sopts.auth_key, "%s", rkey);
             snprintf(sopts.worker_name, sizeof sopts.worker_name, "win-pc");
             snprintf(sopts.worker_id, sizeof sopts.worker_id, "win-pc");
+            snprintf(sopts.settings_path, sizeof sopts.settings_path, "%s", wk_cfg);
             snprintf(sopts.db_path, sizeof sopts.db_path, "%s", wk_db);
             sopts.skip_update_check = true;
             sopts.verbose = false;
@@ -9647,6 +9674,140 @@ int main(int argc, char **argv) {
                     step_frames(&h, 4);
                     save_screenshot(&h, "111_remote_workspace_light.png");
                     h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                }
+
+                /* Creating a second remote project must place it at the top of this worker's
+                 * sidebar list, and starting a thread on a lower remote project must promote
+                 * it to the top — matching local project behavior without displacing local[0]. */
+                {
+                    char order_parent[MCODE_PATH_MAX];
+                    snprintf(order_parent, sizeof order_parent, "%s/remote-order-ui", settings_dir);
+                    CHECK(mcode_remote_create_project(h.mcode.remote, "win-pc",
+                                                      order_parent, "RemoteTopApp", true));
+                    int top_pi = -1, old_pi = -1;
+                    char top_local_pid[MCODE_ID_MAX] = "";
+                    for (int i = 0; i < 120; ++i) {
+                        step_frames(&h, 1);
+                        top_pi = -1;
+                        old_pi = -1;
+                        for (int pi = 0; pi < h.mcode.store.project_count; ++pi) {
+                            const mcode_project *pp = &h.mcode.store.projects[pi];
+                            if (!mcode_project_is_remote(pp)) continue;
+                            if (strcmp(pp->name, "RemoteTopApp") == 0) top_pi = pi;
+                            if (strcmp(pp->id, rem_local_pid) == 0) old_pi = pi;
+                        }
+                        if (top_pi >= 0 && old_pi >= 0) break;
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
+                    }
+                    CHECK(top_pi >= 0 && old_pi >= 0 && top_pi < old_pi);
+                    CHECK(!mcode_project_is_remote(&h.mcode.store.projects[0]));
+                    if (top_pi >= 0 && old_pi >= 0) {
+                        snprintf(top_local_pid, sizeof top_local_pid, "%s",
+                                 h.mcode.store.projects[top_pi].id);
+
+                        cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                        step_frames(&h, 4);
+                        cui_push_id(h.ui, "win-pc");
+                        cui_push_id(h.ui, top_local_pid);
+                        cui_rect r_top = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                        cui_pop_id(h.ui);
+                        cui_push_id(h.ui, rem_local_pid);
+                        cui_rect r_old = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                        cui_pop_id(h.ui);
+                        cui_pop_id(h.ui);
+                        CHECK(r_top.w > 40.0f && r_old.w > 40.0f);
+                        CHECK(r_top.y < r_old.y);
+
+                        /* Creating a thread on the lower remote project promotes it above RemoteTopApp */
+                        CHECK(mcode_remote_create_thread(h.mcode.remote, "win-pc", rpid,
+                                                         "Promote WinApp Thread", APP_AGENT_CODEX,
+                                                         "", MCODE_PERM_ACCEPT_EDITS));
+                        bool promoted_ui = false;
+                        for (int i = 0; i < 120; ++i) {
+                            step_frames(&h, 1);
+                            top_pi = -1;
+                            old_pi = -1;
+                            for (int pi = 0; pi < h.mcode.store.project_count; ++pi) {
+                                const mcode_project *pp = &h.mcode.store.projects[pi];
+                                if (strcmp(pp->id, top_local_pid) == 0) top_pi = pi;
+                                if (strcmp(pp->id, rem_local_pid) == 0) old_pi = pi;
+                            }
+                            if (old_pi >= 0 && top_pi >= 0 && old_pi < top_pi) {
+                                promoted_ui = true;
+                                break;
+                            }
+#ifdef _WIN32
+                            Sleep(20);
+#else
+                            usleep(20000);
+#endif
+                        }
+                        CHECK(promoted_ui);
+                        cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                        step_frames(&h, 4);
+                        cui_push_id(h.ui, "win-pc");
+                        cui_push_id(h.ui, top_local_pid);
+                        r_top = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                        cui_pop_id(h.ui);
+                        cui_push_id(h.ui, rem_local_pid);
+                        r_old = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                        cui_pop_id(h.ui);
+                        cui_pop_id(h.ui);
+                        CHECK(r_old.w > 40.0f && r_top.w > 40.0f);
+                        CHECK(r_old.y < r_top.y);
+
+                        /* Starting a draft thread via UI send on the now-lower RemoteTopApp
+                         * promotes it immediately and holds its top spot across subsequent polls. */
+                        mcode_project *tp = mcode_store_find_project(&h.mcode.store, top_local_pid);
+                        CHECK(tp != NULL);
+                        if (tp) {
+                            mcode_thread *draft = mcode_ui_quick_new_thread(&h.mcode, h.ui, tp);
+                            CHECK(draft != NULL && draft->is_draft);
+                            if (draft) {
+                                draft->agent = APP_AGENT_CLAUDE;
+                                draft->model[0] = '\0';
+                                CHECK(mcode_ui_send_prompt_ex(&h.mcode, h.ui, draft,
+                                                              "Start remote thread at top",
+                                                              NULL, 0));
+                                for (int i = 0; i < 60; ++i) {
+                                    step_frames(&h, 1);
+                                    const mcode_thread *sel = mcode_store_selected_thread(&h.mcode.store);
+                                    if (sel && !sel->is_draft && sel->turn_count > 0 && !sel->remote_running) {
+                                        break;
+                                    }
+#ifdef _WIN32
+                                    Sleep(20);
+#else
+                                    usleep(20000);
+#endif
+                                }
+                                cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                step_frames(&h, 4);
+                                cui_push_id(h.ui, "win-pc");
+                                cui_push_id(h.ui, top_local_pid);
+                                r_top = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                                cui_pop_id(h.ui);
+                                cui_push_id(h.ui, rem_local_pid);
+                                r_old = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                                cui_pop_id(h.ui);
+                                cui_pop_id(h.ui);
+                                CHECK(!mcode_project_is_remote(&h.mcode.store.projects[0]));
+                                CHECK(r_top.w > 40.0f && r_old.w > 40.0f);
+                                CHECK(r_top.y < r_old.y);
+
+                                save_screenshot(&h, "117_remote_sidebar_order_dark.png");
+                                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                                cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                step_frames(&h, 4);
+                                save_screenshot(&h, "118_remote_sidebar_order_light.png");
+                                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                            }
+                        }
+                    }
                 }
             }
 

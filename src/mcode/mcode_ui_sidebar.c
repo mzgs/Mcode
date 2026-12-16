@@ -768,6 +768,69 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
     return !removed;
 }
 
+static bool project_belongs_to_scope(const mcode_project *p, const char *worker_id) {
+    if (worker_id) {
+        return mcode_project_is_remote(p) && strcmp(p->remote_worker_id, worker_id) == 0;
+    }
+    return !mcode_project_is_remote(p);
+}
+
+/* Snapshot project IDs in display order so mid-frame promotion or removal cannot
+ * duplicate or skip a section. Returns the number of projects in this scope. */
+static int draw_project_sections_for(mcode_app *app, cui_ctx *ui,
+                                     const char *worker_id, bool searching,
+                                     bool *any_visible) {
+    int nproj = app->store.project_count;
+    char stack_ids[64][MCODE_ID_MAX];
+    char (*ordered_ids)[MCODE_ID_MAX] = stack_ids;
+    if (nproj > 64) {
+        ordered_ids = malloc((size_t)nproj * sizeof *ordered_ids);
+    }
+    int nout = 0;
+    if (ordered_ids) {
+        if (searching) {
+            for (int pass = 4; pass >= 0; --pass) {
+                for (int pi = 0; pi < nproj; ++pi) {
+                    if (!project_belongs_to_scope(&app->store.projects[pi], worker_id)) continue;
+                    if (project_name_match_rank(app->store.projects[pi].name,
+                                                app->thread_search) == pass) {
+                        snprintf(ordered_ids[nout++], MCODE_ID_MAX, "%s",
+                                 app->store.projects[pi].id);
+                    }
+                }
+            }
+        } else {
+            for (int pi = 0; pi < nproj; ++pi) {
+                if (!project_belongs_to_scope(&app->store.projects[pi], worker_id)) continue;
+                snprintf(ordered_ids[nout++], MCODE_ID_MAX, "%s",
+                         app->store.projects[pi].id);
+            }
+        }
+        for (int oi = 0; oi < nout; ++oi) {
+            int pi = -1;
+            for (int j = 0; j < app->store.project_count; ++j) {
+                if (strcmp(app->store.projects[j].id, ordered_ids[oi]) == 0) {
+                    pi = j;
+                    break;
+                }
+            }
+            if (pi >= 0) {
+                (void)draw_project_section(app, ui, pi, any_visible);
+            }
+        }
+        if (ordered_ids != stack_ids) free(ordered_ids);
+    } else {
+        for (int pi = 0; pi < app->store.project_count; ++pi) {
+            if (!project_belongs_to_scope(&app->store.projects[pi], worker_id)) continue;
+            ++nout;
+            if (!draw_project_section(app, ui, pi, any_visible)) {
+                --pi;
+            }
+        }
+    }
+    return nout;
+}
+
 typedef struct {
     bool hovered;
     bool pressed;
@@ -882,55 +945,7 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                 }
                 any_visible = true;
             } else {
-                /* Snapshot project IDs in display order so mid-frame promotion or
-                 * removal cannot duplicate or skip a section. When filtering, rank
-                 * matching project names above thread-only matches. */
-                int nproj = app->store.project_count;
-                char stack_ids[64][MCODE_ID_MAX];
-                char (*ordered_ids)[MCODE_ID_MAX] = stack_ids;
-                if (nproj > 64) {
-                    ordered_ids = malloc((size_t)nproj * sizeof *ordered_ids);
-                }
-                if (ordered_ids) {
-                    int nout = 0;
-                    if (searching) {
-                        for (int pass = 4; pass >= 0; --pass) {
-                            for (int pi = 0; pi < nproj; ++pi) {
-                                if (mcode_project_is_remote(&app->store.projects[pi])) continue;
-                                if (project_name_match_rank(app->store.projects[pi].name,
-                                                            app->thread_search) == pass) {
-                                    snprintf(ordered_ids[nout++], MCODE_ID_MAX, "%s",
-                                             app->store.projects[pi].id);
-                                }
-                            }
-                        }
-                    } else {
-                        for (int pi = 0; pi < nproj; ++pi) {
-                            if (mcode_project_is_remote(&app->store.projects[pi])) continue;
-                            snprintf(ordered_ids[nout++], MCODE_ID_MAX, "%s",
-                                     app->store.projects[pi].id);
-                        }
-                    }
-                    for (int oi = 0; oi < nout; ++oi) {
-                        int pi = -1;
-                        for (int j = 0; j < app->store.project_count; ++j) {
-                            if (strcmp(app->store.projects[j].id, ordered_ids[oi]) == 0) {
-                                pi = j;
-                                break;
-                            }
-                        }
-                        if (pi >= 0) {
-                            (void)draw_project_section(app, ui, pi, &any_visible);
-                        }
-                    }
-                    if (ordered_ids != stack_ids) free(ordered_ids);
-                } else {
-                    for (int pi = 0; pi < app->store.project_count; ++pi) {
-                        if (!draw_project_section(app, ui, pi, &any_visible)) {
-                            --pi;
-                        }
-                    }
-                }
+                (void)draw_project_sections_for(app, ui, NULL, searching, &any_visible);
 
                 /* Orphan threads (defensive fallback if a thread has no project) */
                 for (int i = app->store.thread_count - 1; i >= 0; --i) {
@@ -1005,15 +1020,8 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                                     mcode_ui_open_remote_project_modal(app, wid_copy);
                                 }
                             }
-                            int w_projs = 0;
-                            for (int pi = 0; pi < app->store.project_count; ++pi) {
-                                if (!mcode_project_is_remote(&app->store.projects[pi])) continue;
-                                if (strcmp(app->store.projects[pi].remote_worker_id, wid_copy) != 0) continue;
-                                ++w_projs;
-                                if (!draw_project_section(app, ui, pi, &any_visible)) {
-                                    --pi;
-                                }
-                            }
+                            int w_projs = draw_project_sections_for(
+                                app, ui, wid_copy, searching, &any_visible);
                             if (w_projs == 0 && !searching) {
                                 cui_row(ui, .width = CUI_FILL, .pad_left = 20, .pad_y = 2) {
                                     cui_text(ui, "Click + to create or add a project",

@@ -4705,6 +4705,46 @@ static void test_remote_relay_serve_and_client(void) {
         mcode_store_free(&win_store);
     }
 
+    /* Remote promotion stays within its worker's slice and never displaces local projects[0] */
+    {
+        mcode_store ord_store;
+        mcode_store_init(&ord_store);
+        mcode_project *loc = mcode_store_add_project(&ord_store, proj_dir, "LocalFirst");
+        CHECK(loc != NULL);
+        ord_store.projects = (mcode_project *)realloc(ord_store.projects, 5 * sizeof *ord_store.projects);
+        ord_store.project_cap = 5;
+        ord_store.project_count = 5;
+        memset(&ord_store.projects[1], 0, 4 * sizeof *ord_store.projects);
+        snprintf(ord_store.projects[1].id, MCODE_ID_MAX, "rem:w1:p1");
+        snprintf(ord_store.projects[1].remote_worker_id, MCODE_ID_MAX, "w1");
+        snprintf(ord_store.projects[1].remote_project_id, MCODE_ID_MAX, "p1");
+        snprintf(ord_store.projects[2].id, MCODE_ID_MAX, "rem:w1:p2");
+        snprintf(ord_store.projects[2].remote_worker_id, MCODE_ID_MAX, "w1");
+        snprintf(ord_store.projects[2].remote_project_id, MCODE_ID_MAX, "p2");
+        snprintf(ord_store.projects[3].id, MCODE_ID_MAX, "rem:w2:q1");
+        snprintf(ord_store.projects[3].remote_worker_id, MCODE_ID_MAX, "w2");
+        snprintf(ord_store.projects[3].remote_project_id, MCODE_ID_MAX, "q1");
+        snprintf(ord_store.projects[4].id, MCODE_ID_MAX, "rem:w2:q2");
+        snprintf(ord_store.projects[4].remote_worker_id, MCODE_ID_MAX, "w2");
+        snprintf(ord_store.projects[4].remote_project_id, MCODE_ID_MAX, "q2");
+
+        mcode_project *moved = mcode_store_move_project_to_top(&ord_store, "rem:w1:p2");
+        CHECK(moved == &ord_store.projects[1]);
+        CHECK(!mcode_project_is_remote(&ord_store.projects[0]));
+        CHECK_STR(ord_store.projects[1].id, "rem:w1:p2");
+        CHECK_STR(ord_store.projects[2].id, "rem:w1:p1");
+        CHECK_STR(ord_store.projects[3].id, "rem:w2:q1");
+        CHECK_STR(ord_store.projects[4].id, "rem:w2:q2");
+
+        moved = mcode_store_move_project_to_top(&ord_store, "rem:w2:q2");
+        CHECK(moved == &ord_store.projects[3]);
+        CHECK(!mcode_project_is_remote(&ord_store.projects[0]));
+        CHECK_STR(ord_store.projects[1].id, "rem:w1:p2");
+        CHECK_STR(ord_store.projects[3].id, "rem:w2:q2");
+        CHECK_STR(ord_store.projects[4].id, "rem:w2:q1");
+        mcode_store_free(&ord_store);
+    }
+
     /* Rename remote project and verify it persists in the worker DB and survives reconnect */
     CHECK(mcode_remote_rename_project(rc, "win-pc", cl_store.projects[0].remote_project_id,
                                       "  Renamed WinRepo  "));
@@ -4784,8 +4824,10 @@ static void test_remote_relay_serve_and_client(void) {
             if (created_idx >= 0 && notice_msg[0]) break;
             remote_test_sleep_ms(25);
         }
-        CHECK(created_idx >= 0);
+        CHECK(created_idx == 0);
         if (created_idx >= 0) {
+            CHECK(cl_store.project_count == 2);
+            CHECK_STR(cl_store.projects[1].name, "Renamed WinRepo");
             CHECK(mcode_project_is_remote(&cl_store.projects[created_idx]));
             CHECK(cl_store.projects[created_idx].is_git_repo);
             CHECK(strstr(cl_store.projects[created_idx].path, "RemoteStarter") != NULL);
@@ -4871,8 +4913,10 @@ static void test_remote_relay_serve_and_client(void) {
                 }
                 remote_test_sleep_ms(20);
             }
-            CHECK(cloned_idx >= 0);
+            CHECK(cloned_idx == 0);
             if (cloned_idx >= 0) {
+                CHECK(cl_store.project_count == 2);
+                CHECK_STR(cl_store.projects[1].name, "Renamed WinRepo");
                 CHECK(cl_store.projects[cloned_idx].is_git_repo);
                 char rpid_cloned[MCODE_ID_MAX];
                 snprintf(rpid_cloned, sizeof rpid_cloned, "%s",
@@ -5015,20 +5059,100 @@ static void test_remote_relay_serve_and_client(void) {
         }
     }
 
-    /* Reconnect catch-up: force client disconnect/reconnect and verify projects & threads return from worker DB */
+    /* Creating a second remote project puts it at the top; starting a thread/turn on
+     * the lower remote project promotes it back to the top and persists across reconnect. */
+    {
+        char top_parent[MCODE_PATH_MAX];
+        snprintf(top_parent, sizeof top_parent, "%s/remote-order-root", tmp);
+        CHECK(mcode_remote_create_project(rc, "win-pc", top_parent, "SecondRemote", true));
+        bool second_at_top = false;
+        for (int i = 0; i < 120; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            if (cl_store.project_count == 2 &&
+                strcmp(cl_store.projects[0].name, "SecondRemote") == 0 &&
+                strcmp(cl_store.projects[1].name, "Renamed WinRepo") == 0) {
+                second_at_top = true;
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(second_at_top);
+
+        /* Start a turn on an existing thread in the lower project (Renamed WinRepo) */
+        CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Promote via turn"));
+        bool promoted_by_turn = false;
+        for (int i = 0; i < 200; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            if (cl_store.project_count == 2 &&
+                strcmp(cl_store.projects[0].name, "Renamed WinRepo") == 0 &&
+                strcmp(cl_store.projects[1].name, "SecondRemote") == 0 &&
+                !cl_store.threads[0].remote_running) {
+                promoted_by_turn = true;
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(promoted_by_turn);
+
+        /* Start a brand new thread on the now-lower project (SecondRemote) */
+        mcode_project *sec_p = &cl_store.projects[1];
+        CHECK_STR(sec_p->name, "SecondRemote");
+        mcode_thread *sec_draft = mcode_store_add_thread(&cl_store, sec_p, "New thread",
+                                                         APP_AGENT_CLAUDE, "", true,
+                                                         sec_p->path, sec_p->default_branch);
+        CHECK(sec_draft != NULL);
+        if (sec_draft) {
+            sec_draft->is_draft = true;
+            snprintf(sec_draft->remote_worker_id, sizeof sec_draft->remote_worker_id, "%s",
+                     sec_p->remote_worker_id);
+            snprintf(sec_draft->remote_worker_name, sizeof sec_draft->remote_worker_name, "%s",
+                     sec_p->remote_worker_name);
+            sec_draft->remote_thread_id[0] = '\0';
+            sec_draft->remote_hydrated = true;
+            char sec_draft_id[MCODE_ID_MAX];
+            snprintf(sec_draft_id, sizeof sec_draft_id, "%s", sec_draft->id);
+
+            CHECK(mcode_remote_create_thread_and_start(rc, sec_p, sec_draft, "Start on SecondRemote"));
+            char sec_sel[MCODE_ID_MAX] = "";
+            bool promoted_by_new_thread = false;
+            for (int i = 0; i < 200; ++i) {
+                char sbuf[MCODE_ID_MAX] = "";
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, sbuf, sizeof sbuf);
+                if (sbuf[0]) {
+                    snprintf(sec_sel, sizeof sec_sel, "%s", sbuf);
+                    mcode_store_remove_thread(&cl_store, sec_draft_id);
+                }
+                if (sec_sel[0]) {
+                    const mcode_thread *st_thr = mcode_store_find_thread(&cl_store, sec_sel);
+                    if (st_thr && st_thr->turn_count > 0 && !st_thr->remote_running &&
+                        cl_store.project_count == 2 &&
+                        strcmp(cl_store.projects[0].name, "SecondRemote") == 0 &&
+                        strcmp(cl_store.projects[1].name, "Renamed WinRepo") == 0) {
+                        promoted_by_new_thread = true;
+                        break;
+                    }
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(promoted_by_new_thread);
+        }
+    }
+
+    /* Reconnect catch-up: force client disconnect/reconnect and verify projects & order return from worker DB */
     mcode_remote_reconnect(rc);
     bool reconnected = false;
     for (int i = 0; i < 200; ++i) {
         (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
-        if (mcode_remote_worker_count(rc) == 1 && cl_store.project_count == 1 && cl_store.thread_count == 2) {
+        if (mcode_remote_worker_count(rc) == 1 && cl_store.project_count == 2 && cl_store.thread_count == 3) {
             reconnected = true;
             break;
         }
         remote_test_sleep_ms(25);
     }
     CHECK(reconnected);
-    if (cl_store.project_count == 1) {
-        CHECK_STR(cl_store.projects[0].name, "Renamed WinRepo");
+    if (cl_store.project_count == 2) {
+        CHECK_STR(cl_store.projects[0].name, "SecondRemote");
+        CHECK_STR(cl_store.projects[1].name, "Renamed WinRepo");
     }
 #endif
 

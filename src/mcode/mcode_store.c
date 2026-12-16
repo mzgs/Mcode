@@ -221,14 +221,27 @@ mcode_project *mcode_store_move_project_to_top(mcode_store *store, const char *i
         }
     }
     if (idx < 0) return NULL;
-    if (idx > 0) {
+    /* Keep remote projects within their worker's slice so projects[0] stays local when any local project exists. */
+    int target = 0;
+    if (mcode_project_is_remote(&store->projects[idx])) {
+        const char *wid = store->projects[idx].remote_worker_id;
+        target = idx;
+        for (int i = 0; i < idx; ++i) {
+            if (mcode_project_is_remote(&store->projects[i]) &&
+                strcmp(store->projects[i].remote_worker_id, wid) == 0) {
+                target = i;
+                break;
+            }
+        }
+    }
+    if (idx > target) {
         mcode_project tmp = store->projects[idx];
-        memmove(&store->projects[1], &store->projects[0],
-                (size_t)idx * sizeof store->projects[0]);
-        store->projects[0] = tmp;
+        memmove(&store->projects[target + 1], &store->projects[target],
+                (size_t)(idx - target) * sizeof store->projects[0]);
+        store->projects[target] = tmp;
         store->revision++;
     }
-    return &store->projects[0];
+    return &store->projects[target];
 }
 
 mcode_project *mcode_store_add_project(mcode_store *store, const char *path, const char *name) {

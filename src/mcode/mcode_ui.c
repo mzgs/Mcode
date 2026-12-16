@@ -50,9 +50,9 @@ void mcode_ui_focus_composer(mcode_app *app, cui_ctx *ui) {
 
 void mcode_ui_promote_project(mcode_app *app, const char *project_id) {
     if (!app || !project_id || !project_id[0]) return;
-    bool already_top = (app->store.project_count > 0 &&
-                        strcmp(app->store.projects[0].id, project_id) == 0);
-    if (mcode_store_move_project_to_top(&app->store, project_id) && !already_top) {
+    uint64_t prev_rev = app->store.revision;
+    mcode_project *p = mcode_store_move_project_to_top(&app->store, project_id);
+    if (p && app->store.revision != prev_rev && !mcode_project_is_remote(p)) {
         mcode_ui_mark_dirty(app);
     }
 }
@@ -2352,6 +2352,7 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
         snprintf(thread->status_text, sizeof thread->status_text, "Starting on %s...",
                  thread->remote_worker_name[0] ? thread->remote_worker_name : "remote host");
         thread->scroll_to_bottom_frames = 3;
+        mcode_ui_promote_project(app, thread->project_id);
         return true;
     }
     (void)mcode_store_ensure_turns_loaded(&app->store, thread);
