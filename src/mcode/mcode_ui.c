@@ -587,6 +587,7 @@ bool mcode_ui_start_git_op(mcode_app *app, cui_ctx *ui, mcode_git_op_kind kind,
         app->remote_git_op_kind = kind;
         app->remote_git_op_ws = app->git_remote;
         app->remote_git_op_was_commit_followup = commit_followup;
+        app->remote_git_op_from_refresh = false;
         if (ui) cui_request_redraw(ui);
         return true;
     }
@@ -621,6 +622,7 @@ bool mcode_ui_start_git_op(mcode_app *app, cui_ctx *ui, mcode_git_op_kind kind,
 
     app->git_op = op;
     app->git_op_was_commit_followup = commit_followup;
+    app->git_op_from_refresh = false;
     if (ui) cui_request_redraw(ui);
     return true;
 }
@@ -3797,6 +3799,7 @@ void mcode_app_shutdown(mcode_app *app) {
         mcode_git_op_destroy_timeout(app->git_op, rem > 0 ? rem : 0);
         app->git_op = NULL;
         app->git_op_was_commit_followup = false;
+        app->git_op_from_refresh = false;
     }
     for (int i = 0; i < app->store.thread_count; ++i) {
         if (app->store.threads[i].title_run) {
@@ -4152,13 +4155,15 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
             char op_wd[MCODE_PATH_MAX];
             snprintf(op_wd, sizeof op_wd, "%s", mcode_git_op_workdir(app->git_op));
             bool was_commit_followup = app->git_op_was_commit_followup;
+            bool was_refresh = app->git_op_from_refresh;
 
             mcode_git_op_destroy(app->git_op);
             app->git_op = NULL;
             app->git_op_was_commit_followup = false;
+            app->git_op_from_refresh = false;
             any_finished = true;
 
-            if (ok && op_wd[0]) {
+            if (ok && op_wd[0] && !was_refresh) {
                 mcode_project *p = mcode_store_find_project_by_path(&app->store, op_wd);
                 if (p) {
                     char pid[MCODE_ID_MAX];
@@ -4166,28 +4171,46 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                     mcode_ui_promote_project(app, pid);
                 }
             }
-            if (!op_wd[0] || strcmp(app->git_workdir, op_wd) == 0) {
+            bool same_wd = (!op_wd[0] || strcmp(app->git_workdir, op_wd) == 0);
+            if (same_wd) {
                 mcode_ui_refresh_workspace_git(app);
             }
             if (ui) {
-                char toast_buf[256] = "";
-                const char *toast = msg;
-                if (was_commit_followup) {
-                    if (msg[0]) {
-                        snprintf(toast_buf, sizeof toast_buf, "Committed \xe2\x80\x94 %s", msg);
-                        toast = toast_buf;
-                    } else if (ok) {
-                        if (kind == MCODE_GIT_OP_SYNC) toast = "Committed and synced.";
-                        else if (kind == MCODE_GIT_OP_PUBLISH) toast = "Committed and published branch.";
-                        else toast = "Committed and pushed.";
-                    } else {
-                        toast = "Committed \xe2\x80\x94 Git operation failed.";
+                if (was_refresh) {
+                    if (same_wd) {
+                        if (ok && app->git_sync.valid && app->git_sync.has_upstream &&
+                            app->git_sync.behind > 0 && msg[0]) {
+                            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+                        } else if (!ok) {
+                            char err_buf[300];
+                            if (msg[0]) {
+                                snprintf(err_buf, sizeof err_buf, "Remote check failed: %s", msg);
+                            } else {
+                                snprintf(err_buf, sizeof err_buf, "Remote check failed.");
+                            }
+                            app_chrome_notify(app->chrome, ui, err_buf, CUI_TONE_WARNING);
+                        }
                     }
-                } else if (!toast[0]) {
-                    toast = ok ? "Git operation completed." : "Git operation failed.";
+                } else {
+                    char toast_buf[256] = "";
+                    const char *toast = msg;
+                    if (was_commit_followup) {
+                        if (msg[0]) {
+                            snprintf(toast_buf, sizeof toast_buf, "Committed \xe2\x80\x94 %s", msg);
+                            toast = toast_buf;
+                        } else if (ok) {
+                            if (kind == MCODE_GIT_OP_SYNC) toast = "Committed and synced.";
+                            else if (kind == MCODE_GIT_OP_PUBLISH) toast = "Committed and published branch.";
+                            else toast = "Committed and pushed.";
+                        } else {
+                            toast = "Committed \xe2\x80\x94 Git operation failed.";
+                        }
+                    } else if (!toast[0]) {
+                        toast = ok ? "Git operation completed." : "Git operation failed.";
+                    }
+                    app_chrome_notify(app->chrome, ui, toast,
+                                      ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
                 }
-                app_chrome_notify(app->chrome, ui, toast,
-                                  ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
             }
         } else {
             git_op_running = true;
@@ -6191,6 +6214,7 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
                     app->remote_git_op_ws = ev->ws;
                     snprintf(app->remote_git_op_req, sizeof app->remote_git_op_req, "%s", ev->req_id);
                     app->remote_git_op_was_commit_followup = true;
+                    app->remote_git_op_from_refresh = false;
                 }
             }
             if (is_tools && mcode_remote_ws_eq(&ev->ws, &app->git_tools_remote)) {
@@ -6237,33 +6261,52 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
         }
     } else if (ev->kind == MCODE_REM_WS_GIT_OP_DONE) {
         bool was_followup = app->remote_git_op_was_commit_followup;
+        bool was_refresh = app->remote_git_op_from_refresh;
         app->remote_git_op_active = false;
         app->remote_git_op_kind = MCODE_GIT_OP_NONE;
         app->remote_git_op_req[0] = '\0';
         app->remote_git_op_was_commit_followup = false;
-        if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
+        app->remote_git_op_from_refresh = false;
+        bool same_ws = mcode_remote_ws_eq(&ev->ws, &app->git_remote);
+        if (same_ws) {
             mcode_ui_refresh_workspace_git(app);
         }
         if (ui) {
             const char *raw = ev->ok ? ev->message : ev->error;
-            char toast_buf[300] = "";
-            const char *toast = raw;
-            if (was_followup) {
-                if (raw && raw[0]) {
-                    snprintf(toast_buf, sizeof toast_buf, "Committed \xe2\x80\x94 %s", raw);
-                    toast = toast_buf;
-                } else if (ev->ok) {
-                    if (ev->op_kind == MCODE_GIT_OP_SYNC) toast = "Committed and synced.";
-                    else if (ev->op_kind == MCODE_GIT_OP_PUBLISH) toast = "Committed and published branch.";
-                    else toast = "Committed and pushed.";
-                } else {
-                    toast = "Committed \xe2\x80\x94 Git operation failed.";
+            if (was_refresh) {
+                if (same_ws) {
+                    if (ev->ok && raw && raw[0] && strstr(raw, "to pull") != NULL) {
+                        app_chrome_notify(app->chrome, ui, raw, CUI_TONE_INFO);
+                    } else if (!ev->ok) {
+                        char err_buf[300];
+                        if (raw && raw[0]) {
+                            snprintf(err_buf, sizeof err_buf, "Remote check failed: %s", raw);
+                        } else {
+                            snprintf(err_buf, sizeof err_buf, "Remote check failed.");
+                        }
+                        app_chrome_notify(app->chrome, ui, err_buf, CUI_TONE_WARNING);
+                    }
                 }
-            } else if (!toast || !toast[0]) {
-                toast = ev->ok ? "Git operation completed." : "Git operation failed.";
+            } else {
+                char toast_buf[300] = "";
+                const char *toast = raw;
+                if (was_followup) {
+                    if (raw && raw[0]) {
+                        snprintf(toast_buf, sizeof toast_buf, "Committed \xe2\x80\x94 %s", raw);
+                        toast = toast_buf;
+                    } else if (ev->ok) {
+                        if (ev->op_kind == MCODE_GIT_OP_SYNC) toast = "Committed and synced.";
+                        else if (ev->op_kind == MCODE_GIT_OP_PUBLISH) toast = "Committed and published branch.";
+                        else toast = "Committed and pushed.";
+                    } else {
+                        toast = "Committed \xe2\x80\x94 Git operation failed.";
+                    }
+                } else if (!toast || !toast[0]) {
+                    toast = ev->ok ? "Git operation completed." : "Git operation failed.";
+                }
+                app_chrome_notify(app->chrome, ui, toast,
+                                  ev->ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
             }
-            app_chrome_notify(app->chrome, ui, toast,
-                              ev->ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
         }
     } else if (ev->kind == MCODE_REM_WS_GIT_TOOLS) {
         if (!mcode_remote_ws_eq(&ev->ws, &app->git_tools_remote)) return;
@@ -6382,6 +6425,8 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
             app->remote_git_op_active = false;
             app->remote_git_op_kind = MCODE_GIT_OP_NONE;
             app->remote_git_op_req[0] = '\0';
+            app->remote_git_op_was_commit_followup = false;
+            app->remote_git_op_from_refresh = false;
         }
         if (ev->req_id[0] && strcmp(ev->req_id, app->remote_pr_req) == 0) {
             app->remote_pr_busy = false;
@@ -6479,6 +6524,8 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
                 !mcode_ui_remote_ws_is_ready(app, &app->remote_git_op_ws)) {
                 app->remote_git_op_active = false;
                 app->remote_git_op_kind = MCODE_GIT_OP_NONE;
+                app->remote_git_op_was_commit_followup = false;
+                app->remote_git_op_from_refresh = false;
             }
         }
         if (rem_err[0]) {
@@ -6715,6 +6762,19 @@ void mcode_app_action_refresh_diff(cui_ctx *ui, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
     mcode_ui_refresh_workspace_git(app);
+
+    /* Fetch remote refs asynchronously so the Sync button reflects external pushes. */
+    bool is_remote = mcode_remote_ws_is_set(&app->git_remote);
+    if (app->git_workdir[0] && app->git_sync.valid && app->git_sync.has_remote &&
+        !app->git_op && !app->remote_git_op_active &&
+        (!is_remote || mcode_ui_remote_ws_is_ready(app, &app->git_remote))) {
+        if (mcode_ui_start_git_op(app, NULL, MCODE_GIT_OP_FETCH, app->git_workdir, false)) {
+            if (is_remote) app->remote_git_op_from_refresh = true;
+            else app->git_op_from_refresh = true;
+            if (ui) cui_request_redraw(ui);
+        }
+    }
+
     if (ui && (mcode_store_selected_thread(&app->store) || app->store.project_count > 0)) {
         app_chrome_notify(app->chrome, ui, "Changes and files refreshed.", CUI_TONE_INFO);
     }

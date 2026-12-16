@@ -507,6 +507,7 @@ typedef struct {
     mcode_remote_ws_ref remote_git_op_ws;
     char remote_git_op_req[32];
     bool remote_git_op_was_commit_followup;
+    bool remote_git_op_from_refresh;
     bool remote_pr_busy;
     char remote_pr_req[32];
     mcode_diff_file *git_files;
@@ -517,6 +518,7 @@ typedef struct {
     mcode_git_sync_status git_sync;
     mcode_git_op *git_op;
     bool git_op_was_commit_followup;
+    bool git_op_from_refresh;
     bool staged_expanded;
     uint64_t last_focus_generation;
     double last_focus_refresh_at;

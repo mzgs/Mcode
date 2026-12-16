@@ -4043,17 +4043,102 @@ int main(int argc, char **argv) {
             CHECK(h.chrome.last_notify_tone == CUI_TONE_SUCCESS);
         }
 
-        /* 5. Click Changes header refresh icon button -> notifies refreshed */
+        /* 5. Click Changes header refresh icon button when up to date -> notifies refreshed without duplicate fetch toast */
         cui_rect br_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-branch-btn"));
         CHECK(br_r.w > 20.0f && br_r.h > 14.0f);
         if (br_r.w > 20.0f && br_r.h > 14.0f) {
             seq0 = h.chrome.last_notify_seq;
             cui_rect ref_r = { (float)h.width - 32.0f, br_r.y, 24.0f, br_r.h };
             click_rect_center(&h, ref_r);
+            for (int w = 0; w < 300 && h.mcode.git_op != NULL; ++w) {
+#ifdef _WIN32
+                Sleep(10);
+#else
+                usleep(10000);
+#endif
+                step_frame(&h);
+            }
             step_frames(&h, 2);
-            CHECK(h.chrome.last_notify_seq > seq0);
+            CHECK(h.mcode.git_op == NULL);
+            CHECK(h.mcode.git_sync.valid && h.mcode.git_sync.behind == 0 && h.mcode.git_sync.ahead == 0);
+            CHECK(h.chrome.last_notify_seq == seq0 + 1);
             CHECK_STR(h.chrome.last_notify_message, "Changes and files refreshed.");
             CHECK(h.chrome.last_notify_tone == CUI_TONE_INFO);
+
+            /* 6. Peer pushes another commit -> clicking Refresh Changes & Files fetches remote state and shows Sync Changes 1↓ */
+            CHECK(mcode_file_write(sync_peer, "remote2.txt", "second peer push\n", 17, err, sizeof err));
+            CHECK(mcode_git_commit_all(sync_peer, "second remote update", err, sizeof err));
+            CHECK(run_git(sync_peer, peer_push));
+            CHECK(h.mcode.git_sync.behind == 0);
+
+            seq0 = h.chrome.last_notify_seq;
+            click_rect_center(&h, ref_r);
+            for (int w = 0; w < 300 && (h.mcode.git_op != NULL || h.mcode.git_sync.behind == 0); ++w) {
+#ifdef _WIN32
+                Sleep(10);
+#else
+                usleep(10000);
+#endif
+                step_frame(&h);
+            }
+            CHECK(h.mcode.git_op == NULL);
+            CHECK(h.mcode.git_sync.valid && h.mcode.git_sync.has_upstream &&
+                  h.mcode.git_sync.behind == 1 && h.mcode.git_sync.ahead == 0);
+            CHECK(h.chrome.last_notify_seq > seq0);
+            CHECK_STR(h.chrome.last_notify_message, "Fetched: 1 commit to pull from origin/main.");
+            CHECK(h.chrome.last_notify_tone == CUI_TONE_INFO);
+
+            cui_input_mouse_move(h.ui, 40.0f, 40.0f);
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 6);
+            save_screenshot(&h, "45b_git_refresh_sync_detected_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 6);
+            save_screenshot(&h, "45b_git_refresh_sync_detected_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Clicking the revealed Sync Changes 1↓ button pulls the newly detected commit */
+            sync_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
+            CHECK(sync_btn_r.w > 120.0f && sync_btn_r.h > 20.0f);
+            seq0 = h.chrome.last_notify_seq;
+            if (sync_btn_r.w > 120.0f && sync_btn_r.h > 20.0f) {
+                click_rect_center(&h, sync_btn_r);
+                for (int w = 0; w < 300 && (h.mcode.git_op != NULL || h.chrome.last_notify_seq == seq0); ++w) {
+#ifdef _WIN32
+                    Sleep(10);
+#else
+                    usleep(10000);
+#endif
+                    step_frame(&h);
+                }
+                CHECK(h.mcode.git_op == NULL);
+                CHECK(h.mcode.git_sync.behind == 0);
+                CHECK_STR(h.chrome.last_notify_message, "Updated: pulled 1 commit from origin/main.");
+                CHECK(h.chrome.last_notify_tone == CUI_TONE_SUCCESS);
+            }
+
+            /* 7. Unreachable remote -> Refresh still completes local refresh and warns about failed remote check */
+            char missing_remote[MCODE_PATH_MAX];
+            snprintf(missing_remote, sizeof missing_remote, "%s/missing-origin.git", tmp_base);
+            const char *set_bad_origin[] = { "git", "remote", "set-url", "origin", missing_remote, NULL };
+            const char *restore_origin[] = { "git", "remote", "set-url", "origin", bare_dir, NULL };
+            CHECK(run_git(sync_local, set_bad_origin));
+            seq0 = h.chrome.last_notify_seq;
+            click_rect_center(&h, ref_r);
+            for (int w = 0; w < 300 && (h.mcode.git_op != NULL || h.chrome.last_notify_tone != CUI_TONE_WARNING); ++w) {
+#ifdef _WIN32
+                Sleep(10);
+#else
+                usleep(10000);
+#endif
+                step_frame(&h);
+            }
+            CHECK(h.mcode.git_op == NULL);
+            CHECK(h.chrome.last_notify_seq > seq0);
+            CHECK(strncmp(h.chrome.last_notify_message, "Remote check failed:", 20) == 0);
+            CHECK(h.chrome.last_notify_tone == CUI_TONE_WARNING);
+            CHECK(run_git(sync_local, restore_origin));
         }
     }
 
