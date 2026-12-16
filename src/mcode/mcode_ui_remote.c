@@ -1,5 +1,7 @@
 #include "mcode_ui_internal.h"
 #include "mcode_git.h"
+#include "app_config.h"
+#include "updater.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
@@ -883,9 +885,62 @@ void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
     }
 
     cui_separator(ui);
-    cui_text(ui, "Connected Machines", .font = CUI_FONT_MEDIUM);
-
     int wcount = mcode_remote_worker_count(app->remote);
+    bool any_app_updating = false;
+    for (int i = 0; i < wcount; ++i) {
+        const mcode_remote_worker *w = mcode_remote_worker_at(app->remote, i);
+        if (!w) continue;
+        if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_CHECKING ||
+            w->app_update_state == MCODE_REMOTE_APP_UPDATE_UPDATING ||
+            w->app_update_state == MCODE_REMOTE_APP_UPDATE_RESTARTING) {
+            any_app_updating = true;
+            break;
+        }
+    }
+
+    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
+        cui_text(ui, "Connected Machines", .font = CUI_FONT_MEDIUM);
+        cui_spacer(ui);
+        if (wcount > 0) {
+            if (cui_button(ui, any_app_updating ? "Updating Clients...###update-all-clients"
+                                                : "Update All Clients###update-all-clients",
+                           .variant = CUI_BUTTON_SECONDARY,
+                           .size = CUI_SIZE_SM,
+                           .icon = CUI_ICON_DOWNLOAD,
+                           .loading = any_app_updating,
+                           .disabled = any_app_updating,
+                           .tooltip = "Check for the latest Mcode release and update mcode --serve on all connected remote hosts")) {
+                int unsupported = 0;
+                int already_busy = 0;
+                int sent = mcode_remote_update_all_workers(app->remote, &unsupported, &already_busy);
+                if (sent > 0 && unsupported > 0) {
+                    char msg[192];
+                    snprintf(msg, sizeof msg,
+                             "Checking Mcode updates on %d remote host%s (%d older worker%s need a manual update first).",
+                             sent, sent == 1 ? "" : "s",
+                             unsupported, unsupported == 1 ? "" : "s");
+                    app_chrome_notify(chrome, ui, msg, CUI_TONE_WARNING);
+                } else if (sent > 0) {
+                    char msg[160];
+                    snprintf(msg, sizeof msg,
+                             "Checking Mcode updates on %d remote host%s...",
+                             sent, sent == 1 ? "" : "s");
+                    app_chrome_notify(chrome, ui, msg, CUI_TONE_INFO);
+                } else if (unsupported > 0) {
+                    app_chrome_notify(chrome, ui,
+                                      "Connected workers run an older mcode --serve; update them once to enable remote updates.",
+                                      CUI_TONE_WARNING);
+                } else if (already_busy > 0) {
+                    app_chrome_notify(chrome, ui,
+                                      "Remote host updates are already in progress.",
+                                      CUI_TONE_INFO);
+                } else {
+                    app_chrome_notify(chrome, ui, "Relay is not connected.", CUI_TONE_DANGER);
+                }
+            }
+        }
+    }
+
     if (wcount == 0) {
         cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
                    .radius = 8, .pad = 12, .gap = 4) {
@@ -909,13 +964,44 @@ void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
                 cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
                            .radius = 8, .pad_x = 12, .pad_y = 10, .gap = 8) {
                     /* Worker header row */
-                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                    cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
                         cui_box(ui, .width = CUI_PX(8), .height = CUI_PX(8), .radius = 4.0f,
                                 .bg = CUI_COLOR_SUCCESS) {}
                         cui_icon(ui, CUI_ICON_MONITOR, 15.0f, CUI_COLOR_TEXT_SECONDARY);
                         cui_text(ui, w->name, .font = CUI_FONT_MEDIUM, .size = 13.5f);
                         if (w->os[0]) {
                             cui_badge(ui, w->os, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                        }
+                        if (w->app_version[0]) {
+                            char mver[40];
+                            if (w->app_version[0] == 'v' || w->app_version[0] == 'V') {
+                                snprintf(mver, sizeof mver, "%s", w->app_version);
+                            } else {
+                                snprintf(mver, sizeof mver, "v%s", w->app_version);
+                            }
+                            bool outdated = app_updater_compare_versions(APP_VERSION, w->app_version) > 0;
+                            cui_badge(ui, mver,
+                                      .tone = outdated ? CUI_TONE_WARNING : CUI_TONE_NEUTRAL,
+                                      .size = CUI_SIZE_SM);
+                        }
+                        if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_CHECKING) {
+                            cui_badge(ui, "Checking Mcode...", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                        } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_UPDATING) {
+                            char ulbl[80];
+                            if (w->app_update_target[0]) {
+                                snprintf(ulbl, sizeof ulbl, "Updating to %s...", w->app_update_target);
+                            } else {
+                                snprintf(ulbl, sizeof ulbl, "Updating Mcode...");
+                            }
+                            cui_badge(ui, ulbl, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                        } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_QUEUED) {
+                            cui_badge(ui, "Update queued", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                        } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_RESTARTING) {
+                            cui_badge(ui, "Restarting...", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                        } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_UP_TO_DATE) {
+                            cui_badge(ui, "Up to date", .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
+                        } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR) {
+                            cui_badge(ui, "Update failed", .tone = CUI_TONE_DANGER, .size = CUI_SIZE_SM);
                         }
                         cui_spacer(ui);
                         if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
@@ -927,6 +1013,14 @@ void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
                                        .size = CUI_SIZE_SM, .icon = CUI_ICON_PLUS)) {
                             mcode_ui_open_remote_project_modal(app, wid_copy);
                         }
+                    }
+
+                    if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR && w->app_update_error[0]) {
+                        cui_text(ui, w->app_update_error, .size = 11.5f,
+                                 .color = CUI_COLOR_DANGER, .width = CUI_FILL);
+                    } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_QUEUED) {
+                        cui_text(ui, "Mcode update will install and restart once active sessions finish.",
+                                 .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
                     }
 
                     cui_separator(ui);

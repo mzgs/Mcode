@@ -9339,7 +9339,7 @@ int main(int argc, char **argv) {
                 }
             }
 
-            /* 1. Settings -> Remote screenshots (Dark & Light) */
+            /* 1. Settings -> Remote screenshots (Dark & Light) + Update All Clients interaction */
             h.chrome.settings_section = SETTINGS_SECTION_REMOTE;
             h.chrome.settings_open = true;
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
@@ -9351,6 +9351,86 @@ int main(int argc, char **argv) {
             cui_scroll_to(h.ui, "settings-page", 0.0f);
             step_frames(&h, 4);
             save_screenshot(&h, "109_remote_settings_light.png");
+
+            /* Click "Update All Clients" in Settings -> Remote and verify roundtrip to worker */
+            {
+                const mcode_remote_worker *ww = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                CHECK(ww != NULL && ww->supports_app_update_rpc && ww->app_version[0] != '\0');
+
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                cui_scroll_to(h.ui, "settings-page", 0.0f);
+                step_frames(&h, 3);
+
+                cui_id set_dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+                cui_push_id_int(h.ui, (int)set_dlg_id);
+                cui_rect r_upd_all = cui_get_rect(h.ui, cui_make_id(h.ui, "###update-all-clients"));
+                cui_pop_id(h.ui);
+                CHECK(r_upd_all.w > 90.0f && r_upd_all.h >= 24.0f);
+
+                if (r_upd_all.w > 90.0f) {
+                    click_rect_center(&h, r_upd_all);
+                    step_frames(&h, 2);
+                    CHECK(strstr(h.chrome.last_notify_message, "Checking Mcode updates on 1 remote host") != NULL ||
+                          strstr(h.chrome.last_notify_message, "--no-auto-update") != NULL);
+
+                    bool saw_worker_reply = false;
+                    for (int wi = 0; wi < 80; ++wi) {
+                        step_frames(&h, 1);
+                        ww = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                        if (ww && ww->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR &&
+                            strstr(ww->app_update_error, "--no-auto-update") != NULL) {
+                            saw_worker_reply = true;
+                            break;
+                        }
+#ifdef _WIN32
+                        Sleep(15);
+#else
+                        usleep(15000);
+#endif
+                    }
+                    CHECK(saw_worker_reply);
+                    CHECK(strstr(h.chrome.last_notify_message, "--no-auto-update") != NULL);
+
+                    /* Verify Updating state renders loading button & badge cleanly, then test legacy warning */
+                    mcode_remote_worker *wmut = (mcode_remote_worker *)mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                    if (wmut) {
+                        wmut->app_update_state = MCODE_REMOTE_APP_UPDATE_UPDATING;
+                        snprintf(wmut->app_update_target, sizeof wmut->app_update_target, "v0.1.30");
+                        wmut->app_update_error[0] = '\0';
+                        step_frames(&h, 3);
+                        /* Clicking while loading is ignored */
+                        uint64_t seq_before = h.chrome.last_notify_seq;
+                        cui_push_id_int(h.ui, (int)set_dlg_id);
+                        r_upd_all = cui_get_rect(h.ui, cui_make_id(h.ui, "###update-all-clients"));
+                        cui_pop_id(h.ui);
+                        if (r_upd_all.w > 90.0f) {
+                            click_rect_center(&h, r_upd_all);
+                            step_frames(&h, 2);
+                        }
+                        CHECK(h.chrome.last_notify_seq == seq_before);
+
+                        /* Legacy worker shows helpful warning toast on click */
+                        wmut->app_update_state = MCODE_REMOTE_APP_UPDATE_IDLE;
+                        wmut->supports_app_update_rpc = false;
+                        step_frames(&h, 2);
+                        cui_push_id_int(h.ui, (int)set_dlg_id);
+                        r_upd_all = cui_get_rect(h.ui, cui_make_id(h.ui, "###update-all-clients"));
+                        cui_pop_id(h.ui);
+                        if (r_upd_all.w > 90.0f) {
+                            click_rect_center(&h, r_upd_all);
+                            step_frames(&h, 2);
+                        }
+                        CHECK(strstr(h.chrome.last_notify_message, "older mcode --serve") != NULL);
+                        CHECK(h.chrome.last_notify_tone == CUI_TONE_WARNING);
+
+                        /* Restore clean state */
+                        wmut->supports_app_update_rpc = true;
+                        wmut->app_update_target[0] = '\0';
+                        wmut->app_update_error[0] = '\0';
+                        wmut->app_update_state = MCODE_REMOTE_APP_UPDATE_IDLE;
+                    }
+                }
+            }
 
             h.chrome.settings_open = false;
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;

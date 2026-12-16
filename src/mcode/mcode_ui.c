@@ -6486,7 +6486,7 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         }
         char rem_notice[256] = "";
         cui_tone rem_tone = CUI_TONE_INFO;
-        if (mcode_remote_take_notice(app->remote, rem_notice, sizeof rem_notice, &rem_tone)) {
+        while (mcode_remote_take_notice(app->remote, rem_notice, sizeof rem_notice, &rem_tone)) {
             app_chrome_notify(app->chrome, ui, rem_notice, rem_tone);
         }
         if (rem_sel[0]) {

@@ -7,6 +7,7 @@
 #endif
 #endif
 
+#include "app_config.h"
 #include "mcode_agent.h"
 #include "mcode_cli_updates.h"
 #include "mcode_crypto.h"
@@ -4670,6 +4671,9 @@ static void test_remote_relay_serve_and_client(void) {
     CHECK(mcode_remote_worker_count(rc) == 1);
     const mcode_remote_worker *w = mcode_remote_worker_at(rc, 0);
     CHECK(w != NULL && strcmp(w->name, "win-pc") == 0);
+    CHECK(w != NULL && w->supports_app_update_rpc);
+    CHECK(w != NULL && strcmp(w->app_version, APP_VERSION) == 0);
+    CHECK(w != NULL && w->app_update_state == MCODE_REMOTE_APP_UPDATE_IDLE);
 
     /* Check remote CLI update-check RPC cleanly */
     CHECK(mcode_remote_check_cli_updates(rc, "win-pc"));
@@ -5893,6 +5897,126 @@ static void test_serve_auto_update_cli_and_schedule(void) {
     CHECK(mcode_serve_app_update_due(1000000, 1000000 + day, 400.0, 400.0));
 }
 
+static void test_remote_update_all_workers(void) {
+    char tmp[MCODE_PATH_MAX];
+    make_temp_dir(tmp, sizeof tmp, "remote_upd_all");
+
+    const char *key = "mcr_test_update_all_workers_00000000000000000000000000000001";
+    char err[256] = "";
+    int port = 0;
+    mcode_relay *relay = mcode_relay_start("127.0.0.1", 0, key, false, &port, err, sizeof err);
+    CHECK(relay != NULL && port > 0);
+    if (!relay) return;
+
+    mcode_serve_opts opts1, opts2;
+    memset(&opts1, 0, sizeof opts1);
+    snprintf(opts1.relay_addr, sizeof opts1.relay_addr, "127.0.0.1:%d", port);
+    snprintf(opts1.auth_key, sizeof opts1.auth_key, "%s", key);
+    snprintf(opts1.worker_name, sizeof opts1.worker_name, "win-pc");
+    snprintf(opts1.worker_id, sizeof opts1.worker_id, "win-pc");
+    snprintf(opts1.settings_path, sizeof opts1.settings_path, "%s/w1-settings.json", tmp);
+    snprintf(opts1.db_path, sizeof opts1.db_path, "%s/w1.db", tmp);
+    opts1.skip_update_check = true;
+
+    opts2 = opts1;
+    snprintf(opts2.worker_name, sizeof opts2.worker_name, "linux-box");
+    snprintf(opts2.worker_id, sizeof opts2.worker_id, "linux-box");
+    snprintf(opts2.settings_path, sizeof opts2.settings_path, "%s/w2-settings.json", tmp);
+    snprintf(opts2.db_path, sizeof opts2.db_path, "%s/w2.db", tmp);
+
+    mcode_serve *srv1 = mcode_serve_start(&opts1, err, sizeof err);
+    mcode_serve *srv2 = mcode_serve_start(&opts2, err, sizeof err);
+    CHECK(srv1 != NULL && srv2 != NULL);
+    if (!srv1 || !srv2) {
+        mcode_serve_stop(srv1);
+        mcode_serve_stop(srv2);
+        mcode_relay_stop(relay);
+        return;
+    }
+
+    mcode_remote_client *rc = mcode_remote_create();
+    CHECK(rc != NULL);
+    mcode_remote_configure(rc, true, opts1.relay_addr, key);
+    mcode_store cl_store;
+    mcode_store_init(&cl_store);
+
+    for (int i = 0; i < 160; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        const mcode_remote_worker *w1 = mcode_remote_find_worker(rc, "win-pc");
+        const mcode_remote_worker *w2 = mcode_remote_find_worker(rc, "linux-box");
+        if (w1 && w1->state_synced && w2 && w2->state_synced) break;
+        remote_test_sleep_ms(25);
+    }
+    CHECK(mcode_remote_worker_count(rc) == 2);
+    const mcode_remote_worker *w1 = mcode_remote_find_worker(rc, "win-pc");
+    const mcode_remote_worker *w2 = mcode_remote_find_worker(rc, "linux-box");
+    CHECK(w1 && w1->supports_app_update_rpc && strcmp(w1->app_version, APP_VERSION) == 0);
+    CHECK(w2 && w2->supports_app_update_rpc && strcmp(w2->app_version, APP_VERSION) == 0);
+
+    /* Trigger Update All Clients -> contacts both hosts and marks both checking optimistically */
+    int unsupported = -1, busy = -1;
+    int sent = mcode_remote_update_all_workers(rc, &unsupported, &busy);
+    CHECK(sent == 2 && unsupported == 0 && busy == 0);
+    w1 = mcode_remote_find_worker(rc, "win-pc");
+    w2 = mcode_remote_find_worker(rc, "linux-box");
+    CHECK(w1 && w1->app_update_state == MCODE_REMOTE_APP_UPDATE_CHECKING);
+    CHECK(w2 && w2->app_update_state == MCODE_REMOTE_APP_UPDATE_CHECKING);
+
+    /* Immediate second call skips both while checking */
+    sent = mcode_remote_update_all_workers(rc, &unsupported, &busy);
+    CHECK(sent == 0 && unsupported == 0 && busy == 2);
+
+    /* Both workers respond cleanly (--no-auto-update) and FIFO notice queue preserves both notices */
+    bool got_w1_notice = false, got_w2_notice = false;
+    for (int i = 0; i < 120; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        char nbuf[256] = "";
+        cui_tone nt = CUI_TONE_INFO;
+        while (mcode_remote_take_notice(rc, nbuf, sizeof nbuf, &nt)) {
+            if (strstr(nbuf, "win-pc") && strstr(nbuf, "--no-auto-update")) {
+                got_w1_notice = true;
+                CHECK(nt == CUI_TONE_WARNING);
+            }
+            if (strstr(nbuf, "linux-box") && strstr(nbuf, "--no-auto-update")) {
+                got_w2_notice = true;
+                CHECK(nt == CUI_TONE_WARNING);
+            }
+        }
+        w1 = mcode_remote_find_worker(rc, "win-pc");
+        w2 = mcode_remote_find_worker(rc, "linux-box");
+        if (got_w1_notice && got_w2_notice &&
+            w1 && w1->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR &&
+            w2 && w2->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR) {
+            break;
+        }
+        remote_test_sleep_ms(25);
+    }
+    CHECK(got_w1_notice && got_w2_notice);
+    w1 = mcode_remote_find_worker(rc, "win-pc");
+    w2 = mcode_remote_find_worker(rc, "linux-box");
+    CHECK(w1 && w1->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR &&
+          strstr(w1->app_update_error, "--no-auto-update") != NULL);
+    CHECK(w2 && w2->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR &&
+          strstr(w2->app_update_error, "--no-auto-update") != NULL);
+
+    /* Legacy worker without app_update_rpc is skipped and counted as unsupported */
+    {
+        mcode_remote_worker *legacy = (mcode_remote_worker *)mcode_remote_find_worker(rc, "linux-box");
+        if (legacy) {
+            legacy->supports_app_update_rpc = false;
+            legacy->app_update_state = MCODE_REMOTE_APP_UPDATE_IDLE;
+        }
+        sent = mcode_remote_update_all_workers(rc, &unsupported, &busy);
+        CHECK(sent == 1 && unsupported == 1 && busy == 0);
+    }
+
+    mcode_remote_destroy(rc);
+    mcode_store_free(&cl_store);
+    mcode_serve_stop(srv1);
+    mcode_serve_stop(srv2);
+    mcode_relay_stop(relay);
+}
+
 static void test_remote_images(void) {
     /* 1. Cross-OS file:// URI parser + magic byte guard */
     char out[MCODE_PATH_MAX] = "";
@@ -6088,6 +6212,7 @@ static void test_remote_images(void) {
 
 int main(void) {
     test_serve_auto_update_cli_and_schedule();
+    test_remote_update_all_workers();
     test_remote_crypto_and_net();
     test_remote_relay_serve_and_client();
     test_remote_workspace_git_and_files();

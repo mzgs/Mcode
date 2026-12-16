@@ -68,12 +68,39 @@ struct mcode_remote_client {
     char *pending_prompt;
     mcode_remote_auth_prompt auth_prompt;
     mcode_remote_clone_state clone;
-    bool has_notice;
-    char notice_msg[256];
-    cui_tone notice_tone;
+    struct {
+        char msg[256];
+        cui_tone tone;
+    } notices[MCODE_MAX_REMOTE_WORKERS];
+    int notice_head;
+    int notice_count;
     rem_ws_node *ws_head;
     rem_ws_node *ws_tail;
 };
+
+static void remote_push_notice(mcode_remote_client *rc, const char *msg, cui_tone tone) {
+    if (!rc || !msg || !msg[0]) return;
+    int cap = (int)(sizeof rc->notices / sizeof rc->notices[0]);
+    if (rc->notice_count >= cap) {
+        rc->notice_head = (rc->notice_head + 1) % cap;
+        rc->notice_count--;
+    }
+    int slot = (rc->notice_head + rc->notice_count) % cap;
+    snprintf(rc->notices[slot].msg, sizeof rc->notices[slot].msg, "%s", msg);
+    rc->notices[slot].tone = tone;
+    rc->notice_count++;
+}
+
+static mcode_remote_app_update_state parse_app_update_state(const char *s) {
+    if (!s || !s[0]) return MCODE_REMOTE_APP_UPDATE_IDLE;
+    if (strcmp(s, "checking") == 0) return MCODE_REMOTE_APP_UPDATE_CHECKING;
+    if (strcmp(s, "updating") == 0) return MCODE_REMOTE_APP_UPDATE_UPDATING;
+    if (strcmp(s, "queued") == 0) return MCODE_REMOTE_APP_UPDATE_QUEUED;
+    if (strcmp(s, "restarting") == 0) return MCODE_REMOTE_APP_UPDATE_RESTARTING;
+    if (strcmp(s, "up_to_date") == 0) return MCODE_REMOTE_APP_UPDATE_UP_TO_DATE;
+    if (strcmp(s, "error") == 0) return MCODE_REMOTE_APP_UPDATE_ERROR;
+    return MCODE_REMOTE_APP_UPDATE_IDLE;
+}
 
 static void ws_event_push(mcode_remote_client *rc, const mcode_remote_ws_event *ev) {
     if (!rc || !ev) return;
@@ -689,6 +716,8 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     snprintf(w->name, sizeof w->name, "%s", jstr_or(wo, "name", w->id));
                     snprintf(w->os, sizeof w->os, "%s", jstr_or(wo, "os", w->os));
                     snprintf(w->hostname, sizeof w->hostname, "%s", jstr_or(wo, "hostname", w->hostname));
+                    snprintf(w->app_version, sizeof w->app_version, "%s",
+                             jstr_or(wo, "app_version", ""));
                     snprintf(w->default_project_dir, sizeof w->default_project_dir, "%s",
                              jstr_or(wo, "default_project_dir", ""));
                     yyjson_val *gha = yyjson_obj_get(wo, "github_auth");
@@ -701,6 +730,15 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     w->supports_terminal_rpc = yyjson_is_bool(trpc) && yyjson_get_bool(trpc);
                     yyjson_val *irpc = yyjson_obj_get(wo, "image_rpc");
                     w->supports_image_rpc = yyjson_is_bool(irpc) && yyjson_get_bool(irpc);
+                    yyjson_val *aurpc = yyjson_obj_get(wo, "app_update_rpc");
+                    w->supports_app_update_rpc = yyjson_is_bool(aurpc) && yyjson_get_bool(aurpc);
+                    yyjson_val *csu = yyjson_obj_get(wo, "can_self_update");
+                    w->can_self_update = yyjson_is_bool(csu) && yyjson_get_bool(csu);
+                    w->app_update_state = parse_app_update_state(jstr_or(wo, "app_update_state", ""));
+                    snprintf(w->app_update_target, sizeof w->app_update_target, "%s",
+                             jstr_or(wo, "app_update_target", ""));
+                    snprintf(w->app_update_error, sizeof w->app_update_error, "%s",
+                             jstr_or(wo, "app_update_error", ""));
                     yyjson_val *clis = yyjson_obj_get(wo, "clis");
                     if (yyjson_is_arr(clis)) {
                         for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) {
@@ -874,12 +912,11 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             const char *msg = jstr_or(root, "message", "");
             const char *tone = jstr_or(root, "tone", "info");
             if (msg[0]) {
-                rc->has_notice = true;
-                snprintf(rc->notice_msg, sizeof rc->notice_msg, "%s", msg);
-                if (strcmp(tone, "success") == 0) rc->notice_tone = CUI_TONE_SUCCESS;
-                else if (strcmp(tone, "danger") == 0) rc->notice_tone = CUI_TONE_DANGER;
-                else if (strcmp(tone, "warning") == 0) rc->notice_tone = CUI_TONE_WARNING;
-                else rc->notice_tone = CUI_TONE_INFO;
+                cui_tone nt = CUI_TONE_INFO;
+                if (strcmp(tone, "success") == 0) nt = CUI_TONE_SUCCESS;
+                else if (strcmp(tone, "danger") == 0) nt = CUI_TONE_DANGER;
+                else if (strcmp(tone, "warning") == 0) nt = CUI_TONE_WARNING;
+                remote_push_notice(rc, msg, nt);
                 changed = true;
             }
         } else if (strcmp(type, "auth.login_prompt") == 0 && from[0]) {
@@ -913,9 +950,7 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 snprintf(rc->auth_prompt.message, sizeof rc->auth_prompt.message, "%s", msg);
                 if (ok) rc->auth_prompt.active = false;
             }
-            rc->has_notice = true;
-            snprintf(rc->notice_msg, sizeof rc->notice_msg, "%s", msg);
-            rc->notice_tone = ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER;
+            remote_push_notice(rc, msg, ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
             changed = true;
         } else if (strcmp(type, "project.clone_status") == 0 && from[0]) {
             if (rc->clone.active && strcmp(rc->clone.worker_id, from) == 0) {
@@ -1833,6 +1868,57 @@ bool mcode_remote_check_cli_updates(mcode_remote_client *rc, const char *worker_
     return ok;
 }
 
+bool mcode_remote_update_worker(mcode_remote_client *rc, const char *worker_id) {
+    if (!rc || !worker_id || !worker_id[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "app.update");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    if (ok) {
+        mcode_remote_worker *w = find_worker_mut(rc, worker_id);
+        if (w) {
+            w->app_update_state = MCODE_REMOTE_APP_UPDATE_CHECKING;
+            w->app_update_error[0] = '\0';
+        }
+    }
+    return ok;
+}
+
+int mcode_remote_update_all_workers(mcode_remote_client *rc,
+                                    int *out_unsupported,
+                                    int *out_already_busy) {
+    if (out_unsupported) *out_unsupported = 0;
+    if (out_already_busy) *out_already_busy = 0;
+    if (!rc || rc->worker_count <= 0) return 0;
+
+    int sent = 0;
+    int unsupported = 0;
+    int busy = 0;
+    for (int i = 0; i < rc->worker_count; ++i) {
+        const mcode_remote_worker *w = &rc->workers[i];
+        if (!w->online || !w->id[0]) continue;
+        if (w->state_synced && !w->supports_app_update_rpc) {
+            unsupported++;
+            continue;
+        }
+        if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_CHECKING ||
+            w->app_update_state == MCODE_REMOTE_APP_UPDATE_UPDATING ||
+            w->app_update_state == MCODE_REMOTE_APP_UPDATE_RESTARTING) {
+            busy++;
+            continue;
+        }
+        if (mcode_remote_update_worker(rc, w->id)) {
+            sent++;
+        }
+    }
+    if (out_unsupported) *out_unsupported = unsupported;
+    if (out_already_busy) *out_already_busy = busy;
+    return sent;
+}
+
 bool mcode_remote_sync_codex_auth(mcode_remote_client *rc, const char *worker_id,
                                   const char *home_override, char *err_out, size_t err_cap) {
     if (err_out && err_cap) err_out[0] = '\0';
@@ -2019,11 +2105,14 @@ void mcode_remote_auth_prompt_clear(mcode_remote_client *rc) {
 
 bool mcode_remote_take_notice(mcode_remote_client *rc, char *msg_out, size_t msg_cap,
                               cui_tone *tone_out) {
-    if (!rc || !rc->has_notice) return false;
-    if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "%s", rc->notice_msg);
-    if (tone_out) *tone_out = rc->notice_tone;
-    rc->has_notice = false;
-    rc->notice_msg[0] = '\0';
+    if (!rc || rc->notice_count <= 0) return false;
+    int cap = (int)(sizeof rc->notices / sizeof rc->notices[0]);
+    int slot = rc->notice_head;
+    if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "%s", rc->notices[slot].msg);
+    if (tone_out) *tone_out = rc->notices[slot].tone;
+    rc->notices[slot].msg[0] = '\0';
+    rc->notice_head = (rc->notice_head + 1) % cap;
+    rc->notice_count--;
     return true;
 }
 

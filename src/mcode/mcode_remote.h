@@ -19,11 +19,22 @@ typedef enum {
     MCODE_REMOTE_ERROR,
 } mcode_remote_status;
 
+typedef enum {
+    MCODE_REMOTE_APP_UPDATE_IDLE = 0,
+    MCODE_REMOTE_APP_UPDATE_CHECKING,
+    MCODE_REMOTE_APP_UPDATE_UPDATING,
+    MCODE_REMOTE_APP_UPDATE_QUEUED,
+    MCODE_REMOTE_APP_UPDATE_RESTARTING,
+    MCODE_REMOTE_APP_UPDATE_UP_TO_DATE,
+    MCODE_REMOTE_APP_UPDATE_ERROR,
+} mcode_remote_app_update_state;
+
 typedef struct {
     char id[MCODE_ID_MAX];
     char name[96];
     char os[32];
     char hostname[96];
+    char app_version[32];
     bool clis[APP_AGENT_COUNT];
     bool cli_installing[APP_AGENT_COUNT];
     bool cli_updating[APP_AGENT_COUNT];
@@ -39,6 +50,11 @@ typedef struct {
     bool supports_workspace_rpc;
     bool supports_terminal_rpc;
     bool supports_image_rpc;
+    bool supports_app_update_rpc;
+    bool can_self_update;
+    mcode_remote_app_update_state app_update_state;
+    char app_update_target[64];
+    char app_update_error[192];
     bool has_projects_order;
     uint64_t projects_order_hash;
 } mcode_remote_worker;
@@ -269,6 +285,10 @@ bool mcode_remote_question(mcode_remote_client *rc, const mcode_thread *thread, 
 bool mcode_remote_install_cli(mcode_remote_client *rc, const char *worker_id, app_agent_kind agent);
 bool mcode_remote_update_cli(mcode_remote_client *rc, const char *worker_id, app_agent_kind agent);
 bool mcode_remote_check_cli_updates(mcode_remote_client *rc, const char *worker_id);
+bool mcode_remote_update_worker(mcode_remote_client *rc, const char *worker_id);
+int mcode_remote_update_all_workers(mcode_remote_client *rc,
+                                    int *out_unsupported,
+                                    int *out_already_busy);
 bool mcode_remote_sync_codex_auth(mcode_remote_client *rc, const char *worker_id,
                                   const char *home_override, char *err_out, size_t err_cap);
 bool mcode_remote_sync_agy_auth(mcode_remote_client *rc, const char *worker_id,
