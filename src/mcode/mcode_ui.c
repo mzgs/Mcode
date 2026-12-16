@@ -1753,15 +1753,22 @@ void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first
     }
 }
 
-static void append_shell_quoted(mcode_str *out, const char *s, bool is_win) {
+static void append_shell_quoted(mcode_str *out, const char *s, bool is_ps, bool is_cmd) {
     if (!out || !s) return;
-    if (is_win) {
+    if (is_cmd) {
         mcode_str_append(out, "\"", 1);
         for (const char *p = s; *p; ++p) {
             if (*p == '"') mcode_str_append(out, "\"\"", 2);
             else mcode_str_append(out, p, 1);
         }
         mcode_str_append(out, "\"", 1);
+    } else if (is_ps) {
+        mcode_str_append(out, "'", 1);
+        for (const char *p = s; *p; ++p) {
+            if (*p == '\'') mcode_str_append(out, "''", 2);
+            else mcode_str_append(out, p, 1);
+        }
+        mcode_str_append(out, "'", 1);
     } else {
         mcode_str_append(out, "'", 1);
         for (const char *p = s; *p; ++p) {
@@ -1850,22 +1857,26 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
     if (!term) return;
 
     bool target_win = false;
+    bool target_ps = false;
     if (tab && tab->is_remote) {
         const mcode_remote_worker *rw = app->remote
             ? mcode_remote_find_worker(app->remote, tab->remote.worker_id) : NULL;
         target_win = (rw && strcmp(rw->os, "windows") == 0);
+        target_ps = target_win;
     } else {
 #ifdef _WIN32
         target_win = true;
+        target_ps = mcode_default_terminal_shell(NULL, 0);
 #endif
     }
 
     mcode_str line;
     mcode_str_init(&line);
     if (cwd && cwd[0] && tab && strcmp(tab->cwd, cwd) != 0) {
-        mcode_str_append_cstr(&line, target_win ? "cd /d " : "cd ");
-        append_shell_quoted(&line, cwd, target_win);
-        mcode_str_append_cstr(&line, " && ");
+        mcode_str_append_cstr(&line, target_ps ? "Set-Location -LiteralPath "
+                                               : (target_win ? "cd /d " : "cd "));
+        append_shell_quoted(&line, cwd, target_ps, target_win && !target_ps);
+        mcode_str_append_cstr(&line, target_ps ? "; " : " && ");
         snprintf(tab->cwd, sizeof tab->cwd, "%s", cwd);
     }
     mcode_str_append_cstr(&line, cmd);

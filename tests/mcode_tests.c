@@ -5655,6 +5655,19 @@ static void test_remote_workspace_git_and_files(void) {
 }
 
 static void test_remote_terminal(void) {
+    /* 0. Default terminal shell resolution (PowerShell on Windows, default on POSIX) */
+    {
+        char sh[MCODE_PATH_MAX] = "";
+        bool has_ps = mcode_default_terminal_shell(sh, sizeof sh);
+#ifdef _WIN32
+        CHECK(has_ps && sh[0] != '\0');
+        CHECK(strstr(sh, "pwsh") != NULL || strstr(sh, "powershell") != NULL ||
+              strstr(sh, "PowerShell") != NULL);
+#else
+        CHECK(!has_ps && sh[0] == '\0');
+#endif
+    }
+
     /* 1. Base64 helper round-trip & trust-boundary checks */
     {
         const uint8_t bin[] = { 0x00, 0x01, 0x7f, 0x80, 0xff, 'A', 'z', '\x1b', '[', '3', '1', 'm' };

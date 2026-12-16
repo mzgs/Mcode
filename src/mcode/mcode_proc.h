@@ -62,6 +62,11 @@ bool mcode_proc_run_capture_limit(const char *const *argv, const char *cwd,
  * Returns true if executable was found and writes its resolved path to out. */
 bool mcode_find_executable(const char *name_or_path, char *out, size_t cap);
 
+/* Resolve the preferred interactive terminal shell on Windows (pwsh.exe -> powershell.exe).
+ * Returns true and writes the path to out on Windows when PowerShell is available;
+ * returns false on POSIX or when neither PowerShell binary is found (caller keeps default). */
+bool mcode_default_terminal_shell(char *out, size_t cap);
+
 /* Launch a detached child process (e.g. an external editor) without waiting for it to exit.
  * Returns true if the executable started cleanly; otherwise writes an error message to err. */
 bool mcode_proc_launch_detached(const char *const *argv, const char *cwd,

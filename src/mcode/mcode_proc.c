@@ -1736,3 +1736,27 @@ bool mcode_proc_run_capture_limit(const char *const *argv, const char *cwd,
     return proc_run_capture_internal(argv, cwd, NULL, merge_stderr, max_bytes,
                                      out_exit, out_buf, out_len);
 }
+
+bool mcode_default_terminal_shell(char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+#ifdef _WIN32
+    char tmp[MCODE_PATH_MAX];
+    char *dst = (out && cap > 0) ? out : tmp;
+    size_t dcap = (out && cap > 0) ? cap : sizeof tmp;
+    if (mcode_find_executable("pwsh.exe", dst, dcap)) return true;
+    const char *pf = getenv("ProgramFiles");
+    if (pf && pf[0]) {
+        char cand[MCODE_PATH_MAX];
+        snprintf(cand, sizeof cand, "%s\\PowerShell\\7\\pwsh.exe", pf);
+        if (mcode_find_executable(cand, dst, dcap)) return true;
+    }
+    if (mcode_find_executable("powershell.exe", dst, dcap)) return true;
+    const char *sysroot = getenv("SystemRoot");
+    if (sysroot && sysroot[0]) {
+        char cand[MCODE_PATH_MAX];
+        snprintf(cand, sizeof cand, "%s\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", sysroot);
+        if (mcode_find_executable(cand, dst, dcap)) return true;
+    }
+#endif
+    return false;
+}

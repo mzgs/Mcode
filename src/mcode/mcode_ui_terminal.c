@@ -320,8 +320,16 @@ bool mcode_ui_add_terminal_tab_cmd(mcode_app *app, const char *cwd, const char *
         }
     } else {
         cui_vterm_desc desc = make_term_desc(cwd);
-        if (exe && exe[0]) desc.shell = exe;
-        if (argv && argv[0]) desc.argv = argv;
+        char shell_buf[MCODE_PATH_MAX];
+        const char *shell_argv[3] = { NULL, "-NoLogo", NULL };
+        if (exe && exe[0]) {
+            desc.shell = exe;
+            if (argv && argv[0]) desc.argv = argv;
+        } else if (mcode_default_terminal_shell(shell_buf, sizeof shell_buf)) {
+            shell_argv[0] = shell_buf;
+            desc.shell = shell_buf;
+            desc.argv = shell_argv;
+        }
         mcode_git_auth_env ga;
         memset(&ga, 0, sizeof ga);
         if (app->chrome && app->chrome->settings.mcode.github_token[0]) {
@@ -673,6 +681,13 @@ bool mcode_ui_restart_active_terminal(mcode_app *app, const char *project_id, co
         return true;
     }
     cui_vterm_desc desc = make_term_desc(cwd);
+    char shell_buf[MCODE_PATH_MAX];
+    const char *shell_argv[3] = { NULL, "-NoLogo", NULL };
+    if (mcode_default_terminal_shell(shell_buf, sizeof shell_buf)) {
+        shell_argv[0] = shell_buf;
+        desc.shell = shell_buf;
+        desc.argv = shell_argv;
+    }
     if (tab->session) {
         cui_vterm_restart(tab->session, &desc);
     } else {

@@ -2790,6 +2790,13 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
 
                 cui_vterm_desc desc;
                 memset(&desc, 0, sizeof desc);
+                char shell_buf[MCODE_PATH_MAX];
+                const char *shell_argv[3] = { NULL, "-NoLogo", NULL };
+                if (mcode_default_terminal_shell(shell_buf, sizeof shell_buf)) {
+                    shell_argv[0] = shell_buf;
+                    desc.shell = shell_buf;
+                    desc.argv = shell_argv;
+                }
                 desc.cwd = wd;
                 desc.cols = cols;
                 desc.rows = rows;
