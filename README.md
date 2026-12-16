@@ -84,7 +84,7 @@ This installs the headless `mcode-relay` service (`systemd`, port `7420`), gener
   curl -fsSL https://raw.githubusercontent.com/mzgs/Mcode/main/install-worker.sh | sh -s -- --relay <vps-ip>:7420 --key <auth-key> --name dev-box
   ```
 
-Both installers automatically download Mcode, store the auth key in a private user-only file (`~/.mcode/worker.key`), start the headless worker immediately, and re-start it automatically on reboot/logon. Pass `-Uninstall` (Windows) or `--uninstall` (macOS/Linux) anytime to remove the background service.
+Both installers automatically download Mcode, store the auth key in a private user-only file (`~/.mcode/worker.key`), start the headless worker immediately, and re-start it automatically on reboot/logon. Once running, the worker checks GitHub Releases every day and automatically updates and restarts itself when idle (pass `--no-auto-update` to disable). Pass `-Uninstall` (Windows) or `--uninstall` (macOS/Linux) anytime to remove the background service.
 
 **3. Connect from Mcode on your Mac / laptop:**
 

@@ -4,6 +4,7 @@
 
 #include "mcode_serve.h"
 #include "app_chrome.h"
+#include "app_config.h"
 #include "app_log.h"
 #include "mcode_agent.h"
 #include "mcode_cli_updates.h"
@@ -14,7 +15,9 @@
 #include "mcode_remote_proto.h"
 #include "mcode_store.h"
 #include "mcode_thread.h"
+#include "platform.h"
 #include "settings.h"
+#include "updater.h"
 #include <cui/cui_vterm.h>
 #include <yyjson.h>
 #include <ctype.h>
@@ -23,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -31,7 +35,6 @@
 #include <windows.h>
 static void serve_sleep_ms(int ms) { Sleep((DWORD)ms); }
 #else
-#include <time.h>
 static void serve_sleep_ms(int ms) {
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
@@ -152,6 +155,19 @@ struct mcode_serve {
 
     serve_msg *inbox_head;
     serve_msg *inbox_tail;
+
+    /* Automatic daily Mcode self-update */
+    app_updater *app_updater;
+    char update_stamp_path[MCODE_PATH_MAX];
+    int64_t last_app_update_check_epoch;
+    double next_app_update_retry_mono;
+    double last_app_update_poll_mono;
+    int app_update_backoff_sec;
+    bool app_update_check_in_flight;
+    bool app_update_install_in_flight;
+    bool app_update_waiting_idle_logged;
+    bool update_relaunch_pending;
+    char update_relaunch_path[4096];
 
     mcode_thread_handle net_thread;
     mcode_thread_handle work_thread;
@@ -681,6 +697,238 @@ static void serve_save_store(mcode_serve *s, bool force) {
     }
     s->store_dirty = false;
     s->last_save_mono = now;
+}
+
+bool mcode_serve_app_update_due(int64_t last_checked_epoch, int64_t now_epoch,
+                                double now_mono, double retry_after_mono) {
+    if (retry_after_mono > 0.0 && now_mono < retry_after_mono) return false;
+    return app_updater_check_due(last_checked_epoch, now_epoch);
+}
+
+static void serve_build_update_stamp_path(const mcode_serve *s, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!s) return;
+    if (s->db_path[0]) {
+        const char *slash = strrchr(s->db_path, '/');
+        const char *bslash = strrchr(s->db_path, '\\');
+        if (bslash && (!slash || bslash > slash)) slash = bslash;
+        if (slash && slash > s->db_path) {
+            int n = snprintf(out, cap, "%.*s/worker-last-update-check",
+                             (int)(slash - s->db_path), s->db_path);
+            if (n > 0 && (size_t)n < cap) return;
+            out[0] = '\0';
+        }
+    }
+    char dir[MCODE_PATH_MAX] = "";
+    const char *spath = s->opts.settings_path[0] ? s->opts.settings_path : NULL;
+    if (app_settings_dir(dir, sizeof dir, spath, true) && dir[0]) {
+        int n = snprintf(out, cap, "%s/worker-last-update-check", dir);
+        if (n <= 0 || (size_t)n >= cap) out[0] = '\0';
+    }
+}
+
+static int64_t serve_read_update_stamp(const char *path) {
+    if (!path || !path[0]) return 0;
+#ifdef _WIN32
+    wchar_t wpath[MCODE_PATH_MAX];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, (int)(sizeof wpath / sizeof wpath[0])) <= 0) {
+        return 0;
+    }
+    FILE *f = _wfopen(wpath, L"rb");
+#else
+    FILE *f = fopen(path, "rb");
+#endif
+    if (!f) return 0;
+    char buf[64] = "";
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    char *end = NULL;
+    long long v = strtoll(buf, &end, 10);
+    if (end == buf || v <= 0) return 0;
+    return (int64_t)v;
+}
+
+static void serve_write_update_stamp(const char *path, int64_t epoch) {
+    if (!path || !path[0] || epoch <= 0) return;
+    char tmp[MCODE_PATH_MAX + 16];
+    int n = snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (n <= 0 || (size_t)n >= sizeof tmp) return;
+#ifdef _WIN32
+    wchar_t wtmp[MCODE_PATH_MAX + 16], wdst[MCODE_PATH_MAX];
+    if (MultiByteToWideChar(CP_UTF8, 0, tmp, -1, wtmp, (int)(sizeof wtmp / sizeof wtmp[0])) <= 0 ||
+        MultiByteToWideChar(CP_UTF8, 0, path, -1, wdst, (int)(sizeof wdst / sizeof wdst[0])) <= 0) {
+        return;
+    }
+    FILE *f = _wfopen(wtmp, L"wb");
+    if (!f) return;
+    bool ok = fprintf(f, "%lld\n", (long long)epoch) > 0;
+    if (fclose(f) != 0) ok = false;
+    if (!ok || !MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING)) {
+        (void)DeleteFileW(wtmp);
+    }
+#else
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    bool ok = fprintf(f, "%lld\n", (long long)epoch) > 0;
+    if (fclose(f) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        (void)remove(tmp);
+    }
+#endif
+}
+
+static bool serve_is_busy(mcode_serve *s) {
+    if (!s) return false;
+    for (int i = 0; i < s->store.thread_count; ++i) {
+        if (s->store.threads[i].active_run) return true;
+    }
+    for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
+        if (s->terms[i].active) return true;
+    }
+    if (s->login_proc || s->clone_proc || s->git_op) return true;
+    if (mcode_cli_updates_is_busy(&s->cli_updates)) return true;
+    mcode_mutex_lock(&s->mu);
+    bool busy = s->pr_running || (s->inbox_head != NULL);
+    mcode_mutex_unlock(&s->mu);
+    return busy;
+}
+
+static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
+    if (!s || !s->app_updater) return false;
+
+    bool active_phase = s->app_update_check_in_flight || s->app_update_install_in_flight;
+    double interval = active_phase ? 0.25 : 5.0;
+    if (s->last_app_update_poll_mono > 0.0 && (now_mono - s->last_app_update_poll_mono) < interval) {
+        return false;
+    }
+    s->last_app_update_poll_mono = now_mono;
+
+    app_update_snapshot snap;
+    app_updater_snapshot(s->app_updater, &snap);
+    int64_t now_epoch = (int64_t)time(NULL);
+
+    if (s->app_update_check_in_flight) {
+        if (snap.state == APP_UPDATE_CHECKING) return false;
+        s->app_update_check_in_flight = false;
+        if (snap.state == APP_UPDATE_UP_TO_DATE) {
+            s->app_update_backoff_sec = 0;
+            s->next_app_update_retry_mono = 0.0;
+            if (now_epoch > 0) {
+                s->last_app_update_check_epoch = now_epoch;
+                serve_write_update_stamp(s->update_stamp_path, now_epoch);
+            }
+            if (s->opts.verbose) {
+                fprintf(stderr, "[mcode-serve] Mcode v%s is up to date.\n", APP_VERSION);
+                fflush(stderr);
+            }
+            return false;
+        } else if (snap.state == APP_UPDATE_AVAILABLE && snap.has_update) {
+            s->app_update_backoff_sec = 0;
+            s->next_app_update_retry_mono = 0.0;
+            s->app_update_waiting_idle_logged = false;
+            fprintf(stderr, "[mcode-serve] Mcode update available: %s (current v%s)\n",
+                    snap.latest_tag[0] ? snap.latest_tag : snap.latest_version, APP_VERSION);
+            fflush(stderr);
+        } else {
+            s->app_update_backoff_sec = (s->app_update_backoff_sec <= 0) ? 300
+                : (s->app_update_backoff_sec < 900 ? 900 : 3600);
+            s->next_app_update_retry_mono = now_mono + (double)s->app_update_backoff_sec;
+            fprintf(stderr, "[mcode-serve] Update check failed (%s); retrying in %ds\n",
+                    snap.error[0] ? snap.error : "unknown error", s->app_update_backoff_sec);
+            fflush(stderr);
+            return false;
+        }
+    }
+
+    if (s->app_update_install_in_flight) {
+        if (snap.state == APP_UPDATE_UPDATING) return false;
+        s->app_update_install_in_flight = false;
+        if (snap.state == APP_UPDATE_READY_TO_RELAUNCH) {
+            s->app_update_waiting_idle_logged = false;
+        } else {
+            fprintf(stderr, "[mcode-serve] Auto-update install failed: %s\n",
+                    snap.error[0] ? snap.error : "unknown error");
+            fflush(stderr);
+            return false;
+        }
+    }
+
+    if (snap.state == APP_UPDATE_AVAILABLE && snap.has_update) {
+        if (s->next_app_update_retry_mono > 0.0 && now_mono < s->next_app_update_retry_mono) {
+            return false;
+        }
+        if (serve_is_busy(s)) {
+            if (!s->app_update_waiting_idle_logged) {
+                fprintf(stderr, "[mcode-serve] Deferring Mcode update %s until active sessions finish.\n",
+                        snap.latest_tag[0] ? snap.latest_tag : snap.latest_version);
+                fflush(stderr);
+                s->app_update_waiting_idle_logged = true;
+            }
+            return false;
+        }
+        /* Persist check time before replacing files so a failed swap cannot restart-loop. */
+        if (now_epoch > 0) {
+            s->last_app_update_check_epoch = now_epoch;
+            serve_write_update_stamp(s->update_stamp_path, now_epoch);
+        }
+        fprintf(stderr, "[mcode-serve] Installing Mcode update %s...\n",
+                snap.latest_tag[0] ? snap.latest_tag : snap.latest_version);
+        fflush(stderr);
+        if (app_updater_start_install(s->app_updater)) {
+            s->app_update_install_in_flight = true;
+        } else {
+            s->next_app_update_retry_mono = now_mono + 300.0;
+            fprintf(stderr, "[mcode-serve] Could not start Mcode update download.\n");
+            fflush(stderr);
+        }
+        return false;
+    }
+
+    if (snap.state == APP_UPDATE_READY_TO_RELAUNCH) {
+        if (serve_is_busy(s)) {
+            if (!s->app_update_waiting_idle_logged) {
+                fprintf(stderr, "[mcode-serve] Update %s staged; waiting for active sessions to finish before restart.\n",
+                        snap.latest_tag[0] ? snap.latest_tag : snap.latest_version);
+                fflush(stderr);
+                s->app_update_waiting_idle_logged = true;
+            }
+            return false;
+        }
+        const char *ver = snap.latest_tag[0] ? snap.latest_tag : snap.latest_version;
+        char msg[192];
+        snprintf(msg, sizeof msg, "%s: Updated Mcode to %s; restarting worker...",
+                 s->worker_name, ver[0] ? ver : "latest");
+        serve_send_notice(s, "*", "info", msg);
+        serve_save_store(s, true);
+        fprintf(stderr, "[mcode-serve] Installed Mcode %s; restarting worker...\n",
+                ver[0] ? ver : "latest");
+        fflush(stderr);
+
+        mcode_mutex_lock(&s->mu);
+        snprintf(s->update_relaunch_path, sizeof s->update_relaunch_path, "%s", snap.relaunch_path);
+        s->update_relaunch_pending = true;
+        s->stop = true;
+        s->work_wake = true;
+        mcode_cond_broadcast(&s->work_cv);
+        mcode_mutex_unlock(&s->mu);
+        return true;
+    }
+
+    if (mcode_serve_app_update_due(s->last_app_update_check_epoch, now_epoch,
+                                   now_mono, s->next_app_update_retry_mono)) {
+        if (app_updater_check(s->app_updater)) {
+            s->app_update_check_in_flight = true;
+            if (s->opts.verbose) {
+                fprintf(stderr, "[mcode-serve] Checking for Mcode updates...\n");
+                fflush(stderr);
+            }
+        } else {
+            s->next_app_update_retry_mono = now_mono + 300.0;
+        }
+    }
+    return false;
 }
 
 static bool serve_start_turn(mcode_serve *s, mcode_thread *t, const char *prompt,
@@ -3066,6 +3314,11 @@ static void *serve_work_thread_fn(void *arg) {
             }
         }
 
+        /* 5. Daily Mcode self-update check and idle restart */
+        if (serve_poll_app_updater(s, now)) {
+            break;
+        }
+
         serve_save_store(s, false);
         mcode_mutex_lock(&s->mu);
         if (!s->stop && !s->work_wake && !s->inbox_head) {
@@ -3114,7 +3367,11 @@ bool mcode_serve_parse_cli(int argc, char **argv, mcode_serve_opts *out,
     if (!serve) return false;
 
     if (out) memset(out, 0, sizeof *out);
-    if (out) out->verbose = true;
+    if (out) {
+        out->verbose = true;
+        out->relaunch_argc = argc;
+        out->relaunch_argv = argv;
+    }
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--serve") == 0) {
@@ -3123,6 +3380,8 @@ bool mcode_serve_parse_cli(int argc, char **argv, mcode_serve_opts *out,
             if (out_help) *out_help = true;
         } else if (strcmp(argv[i], "--quiet") == 0) {
             if (out) out->verbose = false;
+        } else if (strcmp(argv[i], "--no-auto-update") == 0) {
+            if (out) out->skip_update_check = true;
         } else if (strcmp(argv[i], "--relay") == 0 && i + 1 < argc) {
             if (out) snprintf(out->relay_addr, sizeof out->relay_addr, "%s", argv[++i]);
         } else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) {
@@ -3262,8 +3521,18 @@ mcode_serve *mcode_serve_start(const mcode_serve_opts *opts, char *err, size_t e
     mcode_mutex_init(&s->mu);
     mcode_cond_init(&s->work_cv);
 
+    if (!s->opts.skip_update_check && app_updater_configured() && app_updater_can_self_update()) {
+        s->app_updater = app_updater_create(APP_GITHUB_REPO, APP_VERSION);
+        if (s->app_updater) {
+            serve_build_update_stamp_path(s, s->update_stamp_path, sizeof s->update_stamp_path);
+            s->last_app_update_check_epoch = serve_read_update_stamp(s->update_stamp_path);
+            s->next_app_update_retry_mono = mcode_now_mono() + 5.0;
+        }
+    }
+
     if (!mcode_thread_create(&s->work_thread, serve_work_thread_fn, s)) {
         if (err && err_cap) snprintf(err, err_cap, "Failed to start worker thread.");
+        if (s->app_updater) app_updater_destroy(s->app_updater);
         mcode_cond_destroy(&s->work_cv);
         mcode_mutex_destroy(&s->mu);
         mcode_store_free(&s->store);
@@ -3279,6 +3548,7 @@ mcode_serve *mcode_serve_start(const mcode_serve_opts *opts, char *err, size_t e
         mcode_cond_broadcast(&s->work_cv);
         mcode_mutex_unlock(&s->mu);
         mcode_thread_join(s->work_thread);
+        if (s->app_updater) app_updater_destroy(s->app_updater);
         mcode_cond_destroy(&s->work_cv);
         mcode_mutex_destroy(&s->mu);
         mcode_store_free(&s->store);
@@ -3324,6 +3594,10 @@ void mcode_serve_stop(mcode_serve *s) {
         mcode_thread_join(s->pr_thread);
         s->pr_thread_joinable = false;
     }
+    if (s->app_updater) {
+        app_updater_destroy(s->app_updater);
+        s->app_updater = NULL;
+    }
 
     serve_msg *m = inbox_pop_all(s);
     while (m) {
@@ -3343,6 +3617,17 @@ void mcode_serve_stop(mcode_serve *s) {
     mcode_mutex_destroy(&s->mu);
     memset(s->opts.auth_key, 0, sizeof s->opts.auth_key);
     free(s);
+}
+
+static bool serve_wants_relaunch(mcode_serve *s, char *out_path, size_t cap) {
+    if (!s) return false;
+    mcode_mutex_lock(&s->mu);
+    bool pending = s->update_relaunch_pending;
+    if (pending && out_path && cap > 0) {
+        snprintf(out_path, cap, "%s", s->update_relaunch_path);
+    }
+    mcode_mutex_unlock(&s->mu);
+    return pending;
 }
 
 int mcode_serve_run(const mcode_serve_opts *opts) {
@@ -3368,11 +3653,25 @@ int mcode_serve_run(const mcode_serve_opts *opts) {
             srv->worker_name, srv->host, srv->port, srv->db_path);
     fflush(stderr);
 
-    while (!g_cli_stop) {
+    while (!g_cli_stop && !serve_wants_relaunch(srv, NULL, 0)) {
         serve_sleep_ms(100);
     }
 
-    fprintf(stderr, "[mcode-serve] shutting down...\n");
+    char relaunch_path[4096] = "";
+    bool do_relaunch = !g_cli_stop &&
+                       serve_wants_relaunch(srv, relaunch_path, sizeof relaunch_path);
+
+    fprintf(stderr, "[mcode-serve] %s\n",
+            do_relaunch ? "restarting after update..." : "shutting down...");
+    fflush(stderr);
     mcode_serve_stop(srv);
+
+    if (do_relaunch && relaunch_path[0]) {
+        if (!app_updater_relaunch_argv(relaunch_path, opts->relaunch_argc, opts->relaunch_argv)) {
+            fprintf(stderr, "[mcode-serve] relaunch failed; exiting for service manager restart.\n");
+            fflush(stderr);
+            return 1;
+        }
+    }
     return 0;
 }

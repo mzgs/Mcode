@@ -49,6 +49,8 @@ if ($Uninstall) {
     Stop-ExistingWorker
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     if (Test-Path $KeyFile) { Remove-Item -Force $KeyFile -ErrorAction SilentlyContinue }
+    $StampFile = Join-Path $McodeDir "worker-last-update-check"
+    if (Test-Path $StampFile) { Remove-Item -Force $StampFile -ErrorAction SilentlyContinue }
     Write-Host "Mcode Worker uninstalled (Mcode app files in $InstallDir were kept)."
     return
 }
@@ -184,6 +186,7 @@ Write-Host "  Binary   : $ExePath"
 Write-Host "  Worker   : $Name"
 Write-Host "  Relay    : $Relay"
 Write-Host "  Startup  : Windows Scheduled Task '$TaskName' (auto-starts at logon)"
+Write-Host "  Updates  : Automatic daily check & self-update (when idle)"
 Write-Host ""
 Write-Host "  Open Mcode on your Mac/laptop -> Settings -> Remote -> '$Name' will appear."
 Write-Host "  To uninstall later: re-run this script with -Uninstall"

@@ -598,3 +598,98 @@ bool app_updater_relaunch(const char *relaunch_path) {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
 }
+
+bool app_updater_quote_win32_args(int argc, char *const *argv, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    if (argc <= 0 || !argv) return true;
+
+    size_t pos = 0;
+    for (int i = 0; i < argc; ++i) {
+        const char *arg = argv[i] ? argv[i] : "";
+        if (i > 0) {
+            if (pos + 1 >= cap) { out[0] = '\0'; return false; }
+            out[pos++] = ' ';
+        }
+        bool need_quote = (arg[0] == '\0');
+        for (const char *p = arg; !need_quote && *p; ++p) {
+            if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\v' || *p == '"') {
+                need_quote = true;
+            }
+        }
+        if (!need_quote) {
+            size_t len = strlen(arg);
+            if (pos + len >= cap) { out[0] = '\0'; return false; }
+            memcpy(out + pos, arg, len);
+            pos += len;
+            continue;
+        }
+        if (pos + 1 >= cap) { out[0] = '\0'; return false; }
+        out[pos++] = '"';
+        for (const char *p = arg; *p; ) {
+            size_t bs = 0;
+            while (*p == '\\') { ++bs; ++p; }
+            if (*p == '\0') {
+                if (pos + bs * 2 >= cap) { out[0] = '\0'; return false; }
+                memset(out + pos, '\\', bs * 2);
+                pos += bs * 2;
+            } else if (*p == '"') {
+                if (pos + bs * 2 + 2 >= cap) { out[0] = '\0'; return false; }
+                memset(out + pos, '\\', bs * 2 + 1);
+                pos += bs * 2 + 1;
+                out[pos++] = '"';
+                ++p;
+            } else {
+                if (pos + bs + 1 >= cap) { out[0] = '\0'; return false; }
+                memset(out + pos, '\\', bs);
+                pos += bs;
+                out[pos++] = *p++;
+            }
+        }
+        if (pos + 1 >= cap) { out[0] = '\0'; return false; }
+        out[pos++] = '"';
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+bool app_updater_relaunch_argv(const char *relaunch_path, int argc, char *const *argv) {
+    if (!relaunch_path || !relaunch_path[0]) return false;
+#ifdef _WIN32
+    char quoted[8192] = "";
+    if (argc > 1 && argv) {
+        if (!app_updater_quote_win32_args(argc - 1, argv + 1, quoted, sizeof quoted)) {
+            return false;
+        }
+    }
+    return app_updater_win32_relaunch_argv(relaunch_path, quoted);
+#else
+    char exec_path[4096];
+    if (!app_updater_resolve_relaunch_exe(relaunch_path, exec_path, sizeof exec_path)) {
+        return false;
+    }
+    int count = (argc > 0 && argv) ? argc : 1;
+    char **exec_argv = (char **)calloc((size_t)count + 1, sizeof(char *));
+    if (!exec_argv) return false;
+    exec_argv[0] = exec_path;
+    for (int i = 1; i < count; ++i) {
+        exec_argv[i] = argv[i];
+    }
+    exec_argv[count] = NULL;
+
+    /* Mark fds >= 3 CLOEXEC rather than closing directly so macOS guarded fds never trigger EXC_GUARD. */
+    long limit = sysconf(_SC_OPEN_MAX);
+    int max_fd = limit < STDERR_FILENO + 1 ? 256 : (limit > 4096 ? 4096 : (int)limit);
+    for (int fd = STDERR_FILENO + 1; fd < max_fd; ++fd) {
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0 && !(fl & FD_CLOEXEC)) {
+            (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+        }
+    }
+    fflush(stdout);
+    fflush(stderr);
+    execv(exec_path, exec_argv);
+    free(exec_argv);
+    return false;
+#endif
+}

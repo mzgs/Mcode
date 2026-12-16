@@ -64,7 +64,7 @@ if [ "$UNINSTALL" = "1" ]; then
             systemctl --user daemon-reload 2>/dev/null || true
         fi
     fi
-    rm -f "$KEY_FILE"
+    rm -f "$KEY_FILE" "$MCODE_DIR/worker-last-update-check"
     echo "Mcode Worker uninstalled."
     exit 0
 fi
@@ -224,6 +224,7 @@ echo "  Binary  : $MCODE_BIN"
 echo "  Worker  : $NAME"
 echo "  Relay   : $RELAY"
 echo "  Service : $SERVICE_NOTE"
+echo "  Updates : Automatic daily check & self-update (when idle)"
 echo ""
 echo "  Open Mcode on another machine -> Settings -> Remote -> '$NAME' will appear."
 echo "  To uninstall later: re-run with --uninstall"

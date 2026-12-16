@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct {
     char relay_addr[256];
@@ -13,11 +14,17 @@ typedef struct {
     char settings_path[1024];
     char db_path[1024];
     char home_override[1024]; /* Optional: override home dir for auth.json tests */
-    bool skip_update_check;   /* Optional: disable auto network CLI update checks in tests */
+    bool skip_update_check;   /* Optional: disable auto network CLI and app update checks */
     bool verbose;
+    int relaunch_argc;        /* Captured CLI args for in-place restart after self-update */
+    char **relaunch_argv;
 } mcode_serve_opts;
 
 typedef struct mcode_serve mcode_serve;
+
+/* Pure scheduling helper: true when a daily app update check should run now. */
+bool mcode_serve_app_update_due(int64_t last_checked_epoch, int64_t now_epoch,
+                                double now_mono, double retry_after_mono);
 
 /* Inspect argc/argv for `--serve`. Returns true if `--serve` mode was requested
  * (in which case main() should run mcode_serve_run() and exit without opening a GUI). */

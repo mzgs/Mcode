@@ -5837,7 +5837,37 @@ static void test_remote_terminal(void) {
     mcode_relay_stop(relay);
 }
 
+static void test_serve_auto_update_cli_and_schedule(void) {
+    char *argv_default[] = {
+        "/opt/mcode", "--serve", "--relay", "1.2.3.4:7420", "--key-file", "/tmp/worker.key"
+    };
+    mcode_serve_opts opts;
+    bool help = false;
+    char err[128] = "";
+    CHECK(mcode_serve_parse_cli(6, argv_default, &opts, &help, err, sizeof err));
+    CHECK(!help && err[0] == '\0');
+    CHECK(!opts.skip_update_check);
+    CHECK(opts.relaunch_argc == 6 && opts.relaunch_argv == argv_default);
+
+    char *argv_disabled[] = {
+        "/opt/mcode", "--serve", "--relay", "1.2.3.4:7420", "--key", "mcr_abc", "--no-auto-update"
+    };
+    CHECK(mcode_serve_parse_cli(7, argv_disabled, &opts, &help, err, sizeof err));
+    CHECK(!help && err[0] == '\0');
+    CHECK(opts.skip_update_check);
+    CHECK(opts.relaunch_argc == 7 && opts.relaunch_argv == argv_disabled);
+
+    const int64_t day = 24 * 60 * 60;
+    CHECK(mcode_serve_app_update_due(0, 1000000, 10.0, 5.0));
+    CHECK(!mcode_serve_app_update_due(0, 1000000, 3.0, 5.0));
+    CHECK(!mcode_serve_app_update_due(1000000, 1000000 + 3600, 100.0, 0.0));
+    CHECK(mcode_serve_app_update_due(1000000, 1000000 + day, 100.0, 0.0));
+    CHECK(!mcode_serve_app_update_due(1000000, 1000000 + day, 100.0, 400.0));
+    CHECK(mcode_serve_app_update_due(1000000, 1000000 + day, 400.0, 400.0));
+}
+
 int main(void) {
+    test_serve_auto_update_cli_and_schedule();
     test_remote_crypto_and_net();
     test_remote_relay_serve_and_client();
     test_remote_workspace_git_and_files();

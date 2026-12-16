@@ -1436,6 +1436,21 @@ bool app_updater_install_release(const char *repo, const char *tag,
     return ok;
 }
 
+bool app_updater_resolve_relaunch_exe(const char *relaunch_path, char *exe_path, size_t cap) {
+    if (!relaunch_path || !relaunch_path[0] || !exe_path || cap == 0) return false;
+    int n = snprintf(exe_path, cap, "%s", relaunch_path);
+    if (n <= 0 || (size_t)n >= cap) {
+        exe_path[0] = '\0';
+        return false;
+    }
+    struct stat st;
+    if (stat(exe_path, &st) != 0 || !S_ISREG(st.st_mode) || access(exe_path, X_OK) != 0) {
+        exe_path[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
 const char *app_reveal_in_file_manager_label(void) {
     return "Show in File Manager";
 }

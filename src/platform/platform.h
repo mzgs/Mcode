@@ -140,6 +140,16 @@ bool app_updater_install_release(const char *repo, const char *tag,
                                  app_updater_abort_fn should_abort, void *abort_user,
                                  char *err, size_t err_cap);
 
+#ifdef _WIN32
+/* Spawn a detached helper that waits for this process to exit, swaps the staged
+ * executable from relaunch_path's staging directory, and relaunches with quoted_args. */
+bool app_updater_win32_relaunch_argv(const char *relaunch_path, const char *quoted_args);
+#else
+/* Resolve the executable binary to execv() from an install_release relaunch_path
+ * (e.g. Contents/MacOS/<CFBundleExecutable> inside a macOS .app bundle). */
+bool app_updater_resolve_relaunch_exe(const char *relaunch_path, char *exe_path, size_t cap);
+#endif
+
 #ifdef __APPLE__
 /* Verify staged_bundle's code signature against installed_bundle's signing identity. */
 bool macos_updater_verify_bundle_signature(const char *installed_bundle,

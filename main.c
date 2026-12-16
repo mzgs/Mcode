@@ -34,6 +34,7 @@ int main(int argc, char **argv) {
                     "  --id <worker-id>     Stable worker ID (default: derived from name)\n"
                     "  --settings <path>    Custom settings.json path\n"
                     "  --db <path>          Custom mcode.db path\n"
+                    "  --no-auto-update     Disable automatic daily self-updates\n"
                     "  --quiet              Reduce log output\n");
             return 0;
         }

@@ -1641,6 +1641,45 @@ bool app_updater_install_release(const char *repo, const char *tag,
     }
 }
 
+bool app_updater_resolve_relaunch_exe(const char *relaunch_path, char *exe_path, size_t cap) {
+    if (!relaunch_path || !relaunch_path[0] || !exe_path || cap == 0) return false;
+    exe_path[0] = '\0';
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *path = [fm stringWithFileSystemRepresentation:relaunch_path
+                                                         length:strlen(relaunch_path)];
+        if (!path.length) return false;
+        while (path.length > 1 && [path hasSuffix:@"/"]) {
+            path = [path substringToIndex:path.length - 1];
+        }
+        NSString *binPath = path;
+        if ([path hasSuffix:@".app"]) {
+            /* Read Info.plist directly so a freshly swapped bundle is never served from NSBundle's cache. */
+            NSString *plistPath = [path stringByAppendingPathComponent:@"Contents/Info.plist"];
+            NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+            id rawExec = plist[@"CFBundleExecutable"];
+            if (![rawExec isKindOfClass:[NSString class]]) return false;
+            NSString *execName = (NSString *)rawExec;
+            if (!execName.length || [execName containsString:@"/"] ||
+                [execName isEqualToString:@"."] || [execName isEqualToString:@".."]) {
+                return false;
+            }
+            binPath = [[path stringByAppendingPathComponent:@"Contents/MacOS"]
+                stringByAppendingPathComponent:execName];
+        }
+        if (![binPath getFileSystemRepresentation:exe_path maxLength:cap]) {
+            exe_path[0] = '\0';
+            return false;
+        }
+        struct stat st;
+        if (stat(exe_path, &st) != 0 || !S_ISREG(st.st_mode) || access(exe_path, X_OK) != 0) {
+            exe_path[0] = '\0';
+            return false;
+        }
+        return true;
+    }
+}
+
 struct app_fs_watch {
     FSEventStreamRef stream;
     void *queue_ref;

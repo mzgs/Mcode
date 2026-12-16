@@ -52,4 +52,12 @@ void app_updater_snapshot(app_updater *updater, app_update_snapshot *out);
 /* Spawn a detached helper that waits for this process to exit and launches path. */
 bool app_updater_relaunch(const char *relaunch_path);
 
+/* Format argv[0..argc-1] into a Win32 CommandLineToArgvW-compatible argument string. */
+bool app_updater_quote_win32_args(int argc, char *const *argv, char *out, size_t cap);
+
+/* Relaunch the updated binary preserving argv[1..argc-1] (e.g. headless `--serve`).
+ * On POSIX this replaces the current process via execv() and only returns on failure.
+ * On Windows this spawns a detached swap-and-relaunch helper so the caller can exit. */
+bool app_updater_relaunch_argv(const char *relaunch_path, int argc, char *const *argv);
+
 #endif

@@ -1353,6 +1353,123 @@ bool app_updater_install_release(const char *repo, const char *tag,
     return ok;
 }
 
+bool app_updater_win32_relaunch_argv(const char *relaunch_path, const char *quoted_args) {
+    if (!relaunch_path || !relaunch_path[0]) return false;
+
+    wchar_t work_dir[MAX_PATH] = { 0 };
+    if (MultiByteToWideChar(CP_UTF8, 0, relaunch_path, -1, work_dir, MAX_PATH) <= 0) return false;
+    wchar_t *sep = wcsrchr(work_dir, L'\\');
+    wchar_t *fsep = wcsrchr(work_dir, L'/');
+    if (fsep && (!sep || fsep > sep)) sep = fsep;
+    if (!sep || sep == work_dir) return false;
+    *sep = L'\0';
+
+    wchar_t search[MAX_PATH] = { 0 }, new_exe[MAX_PATH] = L"";
+    int sn = swprintf(search, MAX_PATH, L"%ls\\extract\\*.exe", work_dir);
+    if (sn <= 0 || sn >= MAX_PATH) return false;
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileW(search, &fd);
+    if (fh != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            int en = swprintf(new_exe, MAX_PATH, L"%ls\\extract\\%ls", work_dir, fd.cFileName);
+            if (en <= 0 || en >= MAX_PATH) new_exe[0] = L'\0';
+            break;
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+    if (!new_exe[0]) return false;
+
+    wchar_t cur_exe[MAX_PATH] = { 0 }, cur_dir[MAX_PATH] = { 0 }, ps_exe[MAX_PATH] = { 0 };
+    if (!win32_exe_paths(cur_exe, MAX_PATH, cur_dir, MAX_PATH) ||
+        !win32_powershell_exe(ps_exe, MAX_PATH)) {
+        return false;
+    }
+
+    wchar_t dat_w[MAX_PATH] = { 0 };
+    int dn = swprintf(dat_w, MAX_PATH, L"%ls\\relaunch.dat", work_dir);
+    if (dn <= 0 || dn >= MAX_PATH) return false;
+
+    char new_u8[1024] = "", cur_u8[1024] = "", work_u8[1024] = "", dat_u8[1024] = "";
+    char new_b64[1600] = "", cur_b64[1600] = "", work_b64[1600] = "", dat_b64[1600] = "";
+    if (WideCharToMultiByte(CP_UTF8, 0, new_exe, -1, new_u8, (int)sizeof new_u8, NULL, NULL) <= 0 ||
+        WideCharToMultiByte(CP_UTF8, 0, cur_exe, -1, cur_u8, (int)sizeof cur_u8, NULL, NULL) <= 0 ||
+        WideCharToMultiByte(CP_UTF8, 0, work_dir, -1, work_u8, (int)sizeof work_u8, NULL, NULL) <= 0 ||
+        WideCharToMultiByte(CP_UTF8, 0, dat_w, -1, dat_u8, (int)sizeof dat_u8, NULL, NULL) <= 0 ||
+        !win32_b64_encode(new_u8, new_b64, sizeof new_b64) ||
+        !win32_b64_encode(cur_u8, cur_b64, sizeof cur_b64) ||
+        !win32_b64_encode(work_u8, work_b64, sizeof work_b64) ||
+        !win32_b64_encode(dat_u8, dat_b64, sizeof dat_b64)) {
+        return false;
+    }
+
+    const char *args_str = quoted_args ? quoted_args : "";
+    size_t args_len = strlen(args_str);
+    size_t args_b64_cap = ((args_len + 2) / 3) * 4 + 1;
+    char *args_b64 = (char *)malloc(args_b64_cap);
+    if (!args_b64) return false;
+    bool b64_ok = win32_b64_encode(args_str, args_b64, args_b64_cap);
+
+    FILE *df = b64_ok ? _wfopen(dat_w, L"wb") : NULL;
+    bool wrote = false;
+    if (df) {
+        wrote = fprintf(df, "%s\n%s\n%s\n%s\n", new_b64, cur_b64, work_b64, args_b64) > 0;
+        if (fclose(df) != 0) wrote = false;
+    }
+    free(args_b64);
+    if (!wrote) return false;
+
+    DWORD pid = GetCurrentProcessId();
+    char cmd_u8[4096];
+    int cn = snprintf(
+        cmd_u8, sizeof cmd_u8,
+        "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \""
+        "$ErrorActionPreference='SilentlyContinue';"
+        "try{Wait-Process -Id %lu -Timeout 60}catch{};"
+        "$f=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'));"
+        "$l=[IO.File]::ReadAllLines($f);"
+        "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l[0]));"
+        "$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l[1]));"
+        "$w=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l[2]));"
+        "$a='';if($l.Length -ge 4 -and $l[3]){$a=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l[3]))};"
+        "for($i=0;$i -lt 20;$i++){try{Move-Item -LiteralPath $s -Destination $d -Force -ErrorAction Stop;break}catch{Start-Sleep -Milliseconds 500}};"
+        "$ok=$false;"
+        "try{"
+        "$t=Get-ScheduledTask -TaskName 'McodeWorker' -ErrorAction Stop;"
+        "$act=$t.Actions|Select-Object -First 1;"
+        "if($act -and ($act.Execute -ieq $d) -and ($act.Arguments.Replace([char]34,'').Trim() -eq $a.Replace([char]34,'').Trim())){"
+        "for($j=0;$j -lt 20;$j++){if((Get-ScheduledTask -TaskName 'McodeWorker').State -ne 'Running'){break};Start-Sleep -Milliseconds 250};"
+        "Start-ScheduledTask -TaskName 'McodeWorker' -ErrorAction Stop;"
+        "Start-Sleep -Milliseconds 300;"
+        "if((Get-ScheduledTask -TaskName 'McodeWorker').State -eq 'Running'){$ok=$true}"
+        "}"
+        "}catch{};"
+        "if(-not $ok){"
+        "$p=New-Object System.Diagnostics.ProcessStartInfo;"
+        "$p.FileName=$d;$p.Arguments=$a;$p.UseShellExecute=$false;$p.CreateNoWindow=$true;"
+        "[System.Diagnostics.Process]::Start($p)|Out-Null"
+        "};"
+        "Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue\"",
+        (unsigned long)pid, dat_b64);
+    if (cn <= 0 || (size_t)cn >= sizeof cmd_u8) return false;
+
+    wchar_t wcmd[4096];
+    if (MultiByteToWideChar(CP_UTF8, 0, cmd_u8, -1, wcmd, 4096) <= 0) return false;
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si);
+    ZeroMemory(&pi, sizeof pi);
+    si.cb = sizeof si;
+    if (!CreateProcessW(ps_exe, wcmd, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 struct app_fs_watch {
     HANDLE dir_handle;
     HANDLE stop_event;
