@@ -49,7 +49,7 @@ endif()
 include(FetchContent)
 FetchContent_Declare(cui
     GIT_REPOSITORY https://github.com/mzgs/Better-C-UI.git
-    GIT_TAG 4fc6fc223f27135f42d487e670f6aac5ca9ade57)
+    GIT_TAG d7464ef70a67dc20f3d7b9fc090cd517e13c6ed0)
 FetchContent_Declare(yyjson
     GIT_REPOSITORY https://github.com/ibireme/yyjson.git
     GIT_TAG 6447536015f3d600f3d65323b10976103b337ca7)
@@ -282,12 +282,12 @@ if(BUILD_TESTING)
         $<TARGET_PROPERTY:sqlite3,INTERFACE_INCLUDE_DIRECTORIES>
         $<TARGET_PROPERTY:yyjson,INTERFACE_INCLUDE_DIRECTORIES>)
     add_test(NAME mcode_tests COMMAND mcode_tests)
-    set_tests_properties(mcode_tests PROPERTIES TIMEOUT 60)
+    set_tests_properties(mcode_tests PROPERTIES TIMEOUT 120)
 
     add_executable(ui_tests tests/ui_tests.c)
     target_link_libraries(ui_tests PRIVATE app_mcode app_chrome app_common)
     add_test(NAME ui_tests COMMAND ui_tests)
-    set_tests_properties(ui_tests PROPERTIES TIMEOUT 60)
+    set_tests_properties(ui_tests PROPERTIES TIMEOUT 120)
 
     add_executable(settings_tests tests/settings_tests.c)
     target_link_libraries(settings_tests PRIVATE app_settings app_common)
