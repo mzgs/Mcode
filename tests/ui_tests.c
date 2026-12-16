@@ -10965,6 +10965,98 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Interactive test: Command Palette "Collapse All Projects" */
+    {
+        h.mcode.store.show_sidebar = true;
+        h.mcode.thread_search[0] = '\0';
+        h.chrome.settings_open = false;
+        h.chrome.palette_open = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+
+        CHECK(h.mcode.store.project_count >= 2);
+        for (int i = 0; i < h.mcode.store.project_count; ++i) {
+            h.mcode.store.projects[i].collapsed = false;
+        }
+        char active_tid[MCODE_ID_MAX] = "";
+        char active_pid[MCODE_ID_MAX] = "";
+        for (int i = h.mcode.store.thread_count - 1; i >= 0; --i) {
+            const mcode_thread *t = &h.mcode.store.threads[i];
+            if (!t->is_draft && !mcode_thread_is_comparison_child(t) &&
+                t->state != MCODE_THREAD_SETTLED) {
+                snprintf(active_tid, sizeof active_tid, "%s", t->id);
+                snprintf(active_pid, sizeof active_pid, "%s", t->project_id);
+                break;
+            }
+        }
+        CHECK(active_tid[0] != '\0');
+        if (active_tid[0]) {
+            mcode_ui_promote_project(&h.mcode, active_pid);
+            mcode_ui_select_thread(&h.mcode, active_tid);
+        }
+        step_frames(&h, 3);
+
+        /* Scroll sidebar to top so expanded project + thread row are visible */
+        cui_rect sb_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sidebar-threads"));
+        if (sb_r.w > 100.0f && sb_r.h > 200.0f) {
+            cui_input_mouse_move(h.ui, sb_r.x + sb_r.w * 0.5f, sb_r.y + sb_r.h * 0.5f);
+            for (int sc = 0; sc < 25; ++sc) {
+                cui_input_scroll(h.ui, 0.0f, 240.0f);
+                step_frame(&h);
+            }
+            step_frames(&h, 2);
+        }
+
+        cui_rect p1_before = {0};
+        if (h.mcode.store.project_count >= 2) {
+            cui_push_id(h.ui, h.mcode.store.projects[1].id);
+            p1_before = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            CHECK(p1_before.w > 80.0f && p1_before.h >= 20.0f);
+        }
+
+        h.mcode.state_dirty = false;
+        press_key(&h, CUI_KEY_K, CUI_MOD_PRIMARY);
+        CHECK(h.chrome.palette_open);
+        type_text(&h, "Collapse All Projects");
+        save_screenshot(&h, "136_palette_collapse_all_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        save_screenshot(&h, "137_palette_collapse_all_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        press_key(&h, CUI_KEY_ENTER, 0);
+        CHECK(!h.chrome.palette_open);
+        CHECK(h.mcode.state_dirty);
+        for (int i = 0; i < h.mcode.store.project_count; ++i) {
+            CHECK(h.mcode.store.projects[i].collapsed);
+        }
+        if (active_tid[0]) CHECK_STR(h.mcode.store.selected_thread_id, active_tid);
+
+        step_frames(&h, 3);
+        if (h.mcode.store.project_count >= 2) {
+            cui_push_id(h.ui, h.mcode.store.projects[1].id);
+            cui_rect p1_after = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            CHECK(p1_after.w > 80.0f && p1_after.y < p1_before.y - 40.0f);
+        }
+        save_screenshot(&h, "138_sidebar_collapsed_all_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        save_screenshot(&h, "139_sidebar_collapsed_all_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Running again when all projects are already collapsed is a clean no-op */
+        h.mcode.state_dirty = false;
+        press_key(&h, CUI_KEY_K, CUI_MOD_PRIMARY);
+        type_text(&h, "Collapse All Projects");
+        press_key(&h, CUI_KEY_ENTER, 0);
+        CHECK(!h.chrome.palette_open);
+        CHECK(!h.mcode.state_dirty);
+        for (int i = 0; i < h.mcode.store.project_count; ++i) {
+            CHECK(h.mcode.store.projects[i].collapsed);
+        }
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);
@@ -10988,6 +11080,9 @@ int main(int argc, char **argv) {
         mcode_store_init(&reloaded);
         CHECK(mcode_store_load(&reloaded, db_path));
         CHECK(reloaded.project_count >= 1 && reloaded.thread_count >= 1);
+        for (int i = 0; i < reloaded.project_count; ++i) {
+            CHECK(reloaded.projects[i].collapsed);
+        }
         if (renamed_tid[0]) {
             mcode_thread *rt = mcode_store_find_or_load_thread(&reloaded, renamed_tid);
             CHECK(rt != NULL);

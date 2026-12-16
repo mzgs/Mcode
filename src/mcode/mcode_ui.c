@@ -7539,6 +7539,21 @@ static void on_palette_provider_test(cui_ctx *ui, void *user) {
     cui_request_redraw(ui);
 }
 
+static void on_palette_collapse_all_projects(cui_ctx *ui, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app) return;
+    bool changed_local = false;
+    for (int i = 0; i < app->store.project_count; ++i) {
+        mcode_project *p = &app->store.projects[i];
+        if (!p->collapsed) {
+            p->collapsed = true;
+            if (!mcode_project_is_remote(p)) changed_local = true;
+        }
+    }
+    if (changed_local) mcode_ui_mark_dirty(app);
+    if (ui) cui_request_redraw(ui);
+}
+
 void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
@@ -7549,6 +7564,13 @@ void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
             .icon = CUI_ICON_LAYERS,
             .group = "Projects",
             .on_trigger = on_palette_provider_test,
+            .user = app,
+        });
+        app_palette_add(builder, &(app_palette_command){
+            .title = "Collapse All Projects",
+            .icon = CUI_ICON_MINIMIZE_2,
+            .group = "Projects",
+            .on_trigger = on_palette_collapse_all_projects,
             .user = app,
         });
     }
