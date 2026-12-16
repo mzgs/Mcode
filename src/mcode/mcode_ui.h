@@ -166,6 +166,9 @@ typedef struct {
     char remote_error[192];
     void *remote_cb_ctx;
     mcode_str remote_pending_in;
+
+    char *pending_cmd;
+    double pending_cmd_at;
 } mcode_term_tab;
 
 typedef enum {

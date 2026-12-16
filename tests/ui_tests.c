@@ -7013,10 +7013,11 @@ int main(int argc, char **argv) {
                 mcode_quick_action saved_action0 = p0->actions[0];
                 snprintf(p0->actions[0].name, sizeof p0->actions[0].name, "EchoCheck");
 #ifdef _WIN32
+                wait_win_term_prompt(&h);
                 bool win_ps_qa = mcode_default_terminal_shell(NULL, 0);
                 snprintf(p0->actions[0].command, sizeof p0->actions[0].command, "%s",
                          win_ps_qa ? "echo ('QA_'+'CANCEL_OK_77')" : "echo QA_^CANCEL_OK_77");
-                const char *qa_block = "ping -n 30 127.0.0.1 >nul\r";
+                const char *qa_block = win_ps_qa ? "Start-Sleep 30\r" : "ping -n 30 127.0.0.1 >nul\r";
 #else
                 snprintf(p0->actions[0].command, sizeof p0->actions[0].command, "echo QA_\"\"CANCEL_OK_77");
                 const char *qa_block = "sleep 30\r";
@@ -7032,7 +7033,7 @@ int main(int argc, char **argv) {
                     for (int wi = 0; wi < 150; ++wi) {
                         step_frames(&h, 1);
 #ifdef _WIN32
-                        if (wi >= 15) break;
+                        if (wi >= 20) break;
                         Sleep(20);
 #else
                         int cpid = cui_vterm_child_pid(qa_ts), fpid = cui_vterm_fg_pid(qa_ts);

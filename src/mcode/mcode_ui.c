@@ -1977,10 +1977,6 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
 
     mcode_str line;
     mcode_str_init(&line);
-    /* Cancel any running command or partial input in an existing shell before running. */
-    if (!restarted && app->term_next_num == prev_term_num) {
-        mcode_str_append(&line, "\x03", 1);
-    }
     if (cwd && cwd[0] && tab && strcmp(tab->cwd, cwd) != 0) {
         mcode_str_append_cstr(&line, target_ps ? "Set-Location -LiteralPath "
                                                : (target_win ? "cd /d " : "cd "));
@@ -1992,7 +1988,29 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
     mcode_str_append(&line, "\r", 1);
 
     cui_vterm_scroll_to_bottom(term);
-    cui_vterm_write(term, line.data, line.len);
+    bool skip_ctrl_c = restarted || (app->term_next_num != prev_term_num) ||
+                       (tab && tab->is_remote && !tab->remote_ready);
+    if (tab && !skip_ctrl_c) {
+        /* Send Ctrl+C first, then dispatch the command after a short settle so shells
+         * (GNU Readline TCIFLUSH on Linux, ConPTY/PSReadLine on Windows) don't drop it. */
+        free(tab->pending_cmd);
+        tab->pending_cmd = (char *)malloc(line.len + 1);
+        if (tab->pending_cmd) {
+            memcpy(tab->pending_cmd, line.data, line.len + 1);
+            tab->pending_cmd_at = mcode_now_mono() + 0.20;
+            cui_vterm_write(term, "\x03", 1);
+        } else {
+            cui_vterm_write(term, "\x03", 1);
+            cui_vterm_write(term, line.data, line.len);
+        }
+    } else {
+        if (tab) {
+            free(tab->pending_cmd);
+            tab->pending_cmd = NULL;
+            tab->pending_cmd_at = 0.0;
+        }
+        cui_vterm_write(term, line.data, line.len);
+    }
     mcode_str_free(&line);
     if (ui) cui_request_redraw(ui);
 }

@@ -119,6 +119,9 @@ static void destroy_term_tab_resources(mcode_app *app, mcode_term_tab *tab) {
     free(tab->remote_cb_ctx);
     tab->remote_cb_ctx = NULL;
     mcode_str_free(&tab->remote_pending_in);
+    free(tab->pending_cmd);
+    tab->pending_cmd = NULL;
+    tab->pending_cmd_at = 0.0;
 }
 
 static bool term_tab_is_exited(const mcode_term_tab *tab) {
@@ -455,11 +458,36 @@ bool mcode_ui_poll_terminals(mcode_app *app, bool *out_any_visible_running) {
     if (!app) return false;
     bool dirty = false;
     bool vis_run = false;
+    double now = mcode_now_mono();
     for (int i = 0; i < app->term_count; ++i) {
         mcode_term_tab *tab = &app->terms[i];
         cui_vterm_session *s = tab->session;
         if (!s) continue;
         if (cui_vterm_poll(s)) dirty = true;
+        if (tab->pending_cmd) {
+            if (term_tab_is_exited(tab)) {
+                free(tab->pending_cmd);
+                tab->pending_cmd = NULL;
+                tab->pending_cmd_at = 0.0;
+            } else {
+                bool still_busy = false;
+                if (!tab->is_remote && now < tab->pending_cmd_at + 2.0) {
+                    int cpid = cui_vterm_child_pid(s);
+                    int fpid = cui_vterm_fg_pid(s);
+                    if (cpid > 0 && fpid > 0 && fpid != cpid) still_busy = true;
+                }
+                if (now >= tab->pending_cmd_at && !still_busy) {
+                    cui_vterm_scroll_to_bottom(s);
+                    cui_vterm_write(s, tab->pending_cmd, strlen(tab->pending_cmd));
+                    free(tab->pending_cmd);
+                    tab->pending_cmd = NULL;
+                    tab->pending_cmd_at = 0.0;
+                    dirty = true;
+                } else {
+                    vis_run = true;
+                }
+            }
+        }
         if (app->store.show_terminal_panel) {
             bool running = tab->is_remote ? (tab->remote_ready || tab->remote_connecting)
                                           : cui_vterm_is_running(s);
@@ -642,6 +670,9 @@ bool mcode_ui_restart_active_terminal(mcode_app *app, const char *project_id, co
     if (!tab || !mcode_ui_term_tab_matches(tab, project_id, cwd)) {
         return mcode_ui_ensure_terminal_for(app, project_id, cwd, true);
     }
+    free(tab->pending_cmd);
+    tab->pending_cmd = NULL;
+    tab->pending_cmd_at = 0.0;
     if (tab->is_remote) {
         if (!mcode_ui_remote_term_is_ready(app, &tab->remote)) {
             snprintf(tab->remote_error, sizeof tab->remote_error,
