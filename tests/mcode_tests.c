@@ -4900,6 +4900,9 @@ static void test_remote_relay_serve_and_client(void) {
         const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "win-pc");
         CHECK(ww != NULL && ww->default_project_dir[0] != '\0');
 
+        /* Drain notices queued by earlier RPCs so we wait for project.create's notice */
+        while (mcode_remote_take_notice(rc, NULL, 0, NULL)) {}
+
         char create_parent[MCODE_PATH_MAX];
         snprintf(create_parent, sizeof create_parent, "%s/remote-created-root", tmp);
         CHECK(mcode_remote_create_project(rc, "win-pc", create_parent, "  RemoteStarter  ", true));
@@ -4910,9 +4913,11 @@ static void test_remote_relay_serve_and_client(void) {
             (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
             char nbuf[256] = "";
             cui_tone nt = CUI_TONE_INFO;
-            if (mcode_remote_take_notice(rc, nbuf, sizeof nbuf, &nt) && nbuf[0]) {
-                snprintf(notice_msg, sizeof notice_msg, "%s", nbuf);
-                notice_tone = nt;
+            while (mcode_remote_take_notice(rc, nbuf, sizeof nbuf, &nt)) {
+                if (nbuf[0]) {
+                    snprintf(notice_msg, sizeof notice_msg, "%s", nbuf);
+                    notice_tone = nt;
+                }
             }
             for (int pi = 0; pi < cl_store.project_count; ++pi) {
                 if (strcmp(cl_store.projects[pi].name, "RemoteStarter") == 0) {
