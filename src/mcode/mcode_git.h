@@ -216,6 +216,7 @@ typedef enum {
     MCODE_GIT_OP_PUSH,      /* git push (or -u <remote> HEAD without upstream) */
     MCODE_GIT_OP_PULL,      /* git pull --no-edit */
     MCODE_GIT_OP_FETCH,     /* git fetch */
+    MCODE_GIT_OP_COMMIT,    /* local git commit (staged or all) */
 } mcode_git_op_kind;
 
 typedef struct mcode_git_op mcode_git_op;
@@ -223,6 +224,10 @@ typedef struct mcode_git_op mcode_git_op;
 /* Start an asynchronous Git remote operation (sync/publish/push/pull/fetch). */
 mcode_git_op *mcode_git_op_start(mcode_git_op_kind kind, const char *workdir,
                                  const char *remote, bool has_upstream);
+
+/* Start an asynchronous local Git commit (staged changes only or all changes). */
+mcode_git_op *mcode_git_op_start_commit(const char *workdir, const char *message,
+                                        bool staged_only);
 
 /* Poll completion. Returns true once finished and writes result + status/error text. */
 bool mcode_git_op_poll(mcode_git_op *op, bool *ok_out, char *msg_out, size_t msg_cap);

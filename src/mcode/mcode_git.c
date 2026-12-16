@@ -1862,6 +1862,8 @@ struct mcode_git_op {
     char workdir[MCODE_PATH_MAX];
     char remote[64];
     bool has_upstream;
+    char commit_msg[512];
+    bool staged_only;
     char github_token[APP_GITHUB_TOKEN_MAX];
 
     mcode_thread_handle thread;
@@ -2224,7 +2226,17 @@ static void *git_op_worker_main(void *arg) {
     int rc = -1;
     char *out = NULL;
 
-    if (op->kind == MCODE_GIT_OP_FETCH) {
+    if (op->kind == MCODE_GIT_OP_COMMIT) {
+        ok = op->staged_only
+            ? mcode_git_commit_staged(op->workdir, op->commit_msg, msg, sizeof msg)
+            : mcode_git_commit_all(op->workdir, op->commit_msg, msg, sizeof msg);
+        if (ok) {
+            snprintf(msg, sizeof msg, "Changes committed.");
+        } else {
+            if (!msg[0]) snprintf(msg, sizeof msg, "Commit failed.");
+            app_log_warn("git commit failed in %s: %s", op->workdir, msg);
+        }
+    } else if (op->kind == MCODE_GIT_OP_FETCH) {
         char up_before[80] = "";
         git_op_rev_parse(op, "@{u}", up_before, sizeof up_before);
 
@@ -2466,7 +2478,8 @@ static void *git_op_worker_main(void *arg) {
 
 mcode_git_op *mcode_git_op_start(mcode_git_op_kind kind, const char *workdir,
                                  const char *remote, bool has_upstream) {
-    if (kind == MCODE_GIT_OP_NONE || !workdir || !workdir[0]) return NULL;
+    if (kind == MCODE_GIT_OP_NONE || kind == MCODE_GIT_OP_COMMIT ||
+        !workdir || !workdir[0]) return NULL;
     mcode_git_op *op = calloc(1, sizeof *op);
     if (!op) return NULL;
     op->kind = kind;
@@ -2475,6 +2488,28 @@ mcode_git_op *mcode_git_op_start(mcode_git_op_kind kind, const char *workdir,
              (remote && remote[0]) ? remote : "origin");
     op->has_upstream = has_upstream;
     (void)mcode_git_get_github_token(op->github_token, sizeof op->github_token);
+    mcode_mutex_init(&op->mu);
+    mcode_cond_init(&op->done_cond);
+
+    if (!mcode_thread_create(&op->thread, git_op_worker_main, op)) {
+        mcode_cond_destroy(&op->done_cond);
+        mcode_mutex_destroy(&op->mu);
+        free(op);
+        return NULL;
+    }
+    op->thread_started = true;
+    return op;
+}
+
+mcode_git_op *mcode_git_op_start_commit(const char *workdir, const char *message,
+                                        bool staged_only) {
+    if (!workdir || !workdir[0] || !message || !message[0]) return NULL;
+    mcode_git_op *op = calloc(1, sizeof *op);
+    if (!op) return NULL;
+    op->kind = MCODE_GIT_OP_COMMIT;
+    snprintf(op->workdir, sizeof op->workdir, "%s", workdir);
+    snprintf(op->commit_msg, sizeof op->commit_msg, "%s", message);
+    op->staged_only = staged_only;
     mcode_mutex_init(&op->mu);
     mcode_cond_init(&op->done_cond);
 

@@ -192,6 +192,12 @@ typedef enum {
 } mcode_commit_gen_target;
 
 typedef enum {
+    MCODE_POST_COMMIT_NONE = 0,
+    MCODE_POST_COMMIT_PUSH,
+    MCODE_POST_COMMIT_SYNC,
+} mcode_post_commit_action;
+
+typedef enum {
     MCODE_DISCARD_ALL = 0,
     MCODE_DISCARD_FILE,
     MCODE_DISCARD_STASH,
@@ -523,6 +529,9 @@ typedef struct {
     mcode_git_op *git_op;
     bool git_op_was_commit_followup;
     bool git_op_from_refresh;
+    bool git_op_commit_from_dialog;
+    mcode_post_commit_action git_op_commit_followup;
+    char git_op_commit_project_id[MCODE_ID_MAX];
     bool staged_expanded;
     uint64_t last_focus_generation;
     double last_focus_refresh_at;

@@ -1042,6 +1042,10 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
                      t->branch[0] ? t->branch : "HEAD");
             cui_secondary(ui, summary);
 
+            bool local_commit_busy = (app->git_op != NULL &&
+                                      mcode_git_op_kind_of(app->git_op) == MCODE_GIT_OP_COMMIT);
+            bool any_commit_busy = app->remote_commit_active || local_commit_busy;
+
             if (t->diff_file_count > 0 || !app->git_dialog_is_pr) {
                 cui_column(ui, .width = CUI_FILL, .gap = 6) {
                     cui_label(ui, "Commit message");
@@ -1049,7 +1053,7 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
                         app, ui, "git-commit-msg", app->commit_msg, sizeof app->commit_msg,
                         "Describe your changes...", CUI_SIZE_MD, 0.0f,
                         (cui_color){ 0 }, (cui_color){ 0 }, 0.0f,
-                        t->workdir, false, t->diff_file_count > 0 && !app->remote_commit_active,
+                        t->workdir, false, t->diff_file_count > 0 && !any_commit_busy,
                         MCODE_COMMIT_GEN_DIALOG);
                 }
             }
@@ -1066,7 +1070,9 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
             if (cui_button(ui, "Cancel")) {
                 app->git_dialog_open = false;
             }
-            bool commit_busy = app->remote_commit_active;
+            bool local_commit_busy = (app->git_op != NULL &&
+                                      mcode_git_op_kind_of(app->git_op) == MCODE_GIT_OP_COMMIT);
+            bool commit_busy = app->remote_commit_active || local_commit_busy;
             bool git_busy = t && (mcode_ui_is_git_op_running(app, t->workdir) ||
                                   commit_busy || app->remote_pr_busy);
             bool msg_blank = mcode_ui_str_is_blank(app->commit_msg);
@@ -1088,8 +1094,10 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
             }
             bool dlg_is_rem = mcode_remote_ws_is_set(&dlg_rem);
             if (t && !app->git_dialog_is_pr) {
-                bool commit_loading = commit_busy && app->remote_commit_from_dialog &&
-                                      !app->remote_commit_dialog_push;
+                bool commit_loading = (app->remote_commit_active && app->remote_commit_from_dialog &&
+                                       !app->remote_commit_dialog_push) ||
+                                      (local_commit_busy && app->git_op_commit_from_dialog &&
+                                       app->git_op_commit_followup == MCODE_POST_COMMIT_NONE);
                 if (cui_button(ui, commit_loading ? "Committing..." : "Commit",
                                .variant = CUI_BUTTON_SECONDARY,
                                .loading = commit_loading,
@@ -1111,24 +1119,15 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
                             app_chrome_notify(app->chrome, ui, "Could not commit on remote host.", CUI_TONE_DANGER);
                         }
                     } else {
-                        char err[256] = "";
-                        bool ok = (staged_count > 0)
-                            ? mcode_git_commit_staged(t->workdir, app->commit_msg, err, sizeof err)
-                            : mcode_git_commit_all(t->workdir, app->commit_msg, err, sizeof err);
-                        if (ok) {
-                            app->commit_msg[0] = '\0';
-                            mcode_ui_promote_project(app, t->project_id);
-                            mcode_ui_refresh_workspace_git(app);
-                            app_chrome_notify(app->chrome, ui, "Changes committed.", CUI_TONE_SUCCESS);
-                            app->git_dialog_open = false;
-                        } else {
-                            mcode_ui_refresh_workspace_git(app);
-                            app_chrome_notify(app->chrome, ui, err[0] ? err : "Commit failed.", CUI_TONE_DANGER);
-                        }
+                        (void)mcode_ui_start_local_commit(app, ui, t->workdir, t->project_id,
+                                                          app->commit_msg, staged_count > 0,
+                                                          true, MCODE_POST_COMMIT_NONE);
                     }
                 }
-                bool push_loading = commit_busy && app->remote_commit_from_dialog &&
-                                    app->remote_commit_dialog_push;
+                bool push_loading = (app->remote_commit_active && app->remote_commit_from_dialog &&
+                                     app->remote_commit_dialog_push) ||
+                                    (local_commit_busy && app->git_op_commit_from_dialog &&
+                                     app->git_op_commit_followup != MCODE_POST_COMMIT_NONE);
                 bool push_dis = git_busy || (t->diff_file_count > 0 && msg_blank);
                 if (cui_button(ui, push_loading ? "Committing..." : "Commit & Push",
                                .variant = push_dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
@@ -1156,31 +1155,12 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
                             app->git_dialog_open = false;
                         }
                     } else {
-                        char err[256] = "";
-                        bool ok = true;
-                        bool committed = false;
                         if (t->diff_file_count > 0) {
-                            ok = (staged_count > 0)
-                                ? mcode_git_commit_staged(t->workdir, app->commit_msg, err, sizeof err)
-                                : mcode_git_commit_all(t->workdir, app->commit_msg, err, sizeof err);
-                            if (ok) {
-                                committed = true;
-                                app->commit_msg[0] = '\0';
-                                mcode_ui_promote_project(app, t->project_id);
-                                mcode_ui_refresh_workspace_git(app);
-                            }
-                        }
-                        if (ok) ok = mcode_git_push(t->workdir, err, sizeof err);
-                        if (ok) {
-                            if (!committed) mcode_ui_promote_project(app, t->project_id);
-                            mcode_ui_refresh_workspace_git(app);
-                            app_chrome_notify(app->chrome, ui,
-                                              committed ? "Committed and pushed." : "Pushed.",
-                                              CUI_TONE_SUCCESS);
+                            (void)mcode_ui_start_local_commit(app, ui, t->workdir, t->project_id,
+                                                              app->commit_msg, staged_count > 0,
+                                                              true, MCODE_POST_COMMIT_PUSH);
+                        } else if (mcode_ui_start_git_op(app, ui, MCODE_GIT_OP_PUSH, t->workdir, false)) {
                             app->git_dialog_open = false;
-                        } else {
-                            mcode_ui_refresh_workspace_git(app);
-                            app_chrome_notify(app->chrome, ui, err[0] ? err : "Push failed.", CUI_TONE_DANGER);
                         }
                     }
                 }

@@ -567,12 +567,6 @@ static void promote_project_for_workdir(mcode_app *app, const char *workdir) {
     }
 }
 
-typedef enum {
-    MCODE_POST_COMMIT_NONE = 0,
-    MCODE_POST_COMMIT_PUSH,
-    MCODE_POST_COMMIT_SYNC,
-} mcode_post_commit_action;
-
 static void format_sync_changes_text(const mcode_git_sync_status *sync, char *out, size_t cap) {
     if (!out || cap == 0) return;
     if (sync && sync->behind > 0 && sync->ahead > 0) {
@@ -631,38 +625,8 @@ static void perform_sidebar_commit(mcode_app *app, cui_ctx *ui, const char *work
         return;
     }
 
-    char err[256] = "";
-    bool ok = (staged_count > 0)
-        ? mcode_git_commit_staged(workdir, app->sidebar_commit_msg, err, sizeof err)
-        : mcode_git_commit_all(workdir, app->sidebar_commit_msg, err, sizeof err);
-    if (ok) {
-        if (app->commit_gen_run && app->commit_gen_target == MCODE_COMMIT_GEN_SIDEBAR) {
-            mcode_ui_cancel_commit_msg_gen(app);
-        }
-        app->sidebar_commit_msg[0] = '\0';
-        promote_project_for_workdir(app, workdir);
-        mcode_ui_refresh_workspace_git(app);
-        if (post_action == MCODE_POST_COMMIT_PUSH || post_action == MCODE_POST_COMMIT_SYNC) {
-            bool need_publish = (app->git_sync.valid && strcmp(app->git_workdir, workdir) == 0 &&
-                                 !app->git_sync.has_upstream && !app->git_sync.is_unborn &&
-                                 !app->git_sync.is_detached && app->git_sync.has_remote);
-            mcode_git_op_kind op_kind = need_publish
-                ? MCODE_GIT_OP_PUBLISH
-                : (post_action == MCODE_POST_COMMIT_SYNC ? MCODE_GIT_OP_SYNC : MCODE_GIT_OP_PUSH);
-            if (!mcode_ui_start_git_op(app, ui, op_kind, workdir, true) && ui) {
-                app_chrome_notify(app->chrome, ui, "Changes committed.", CUI_TONE_SUCCESS);
-            }
-        } else if (ui) {
-            app_chrome_notify(app->chrome, ui, "Changes committed.", CUI_TONE_SUCCESS);
-        }
-    } else {
-        mcode_ui_refresh_workspace_git(app);
-        if (ui) {
-            app_chrome_notify(app->chrome, ui,
-                              err[0] ? err : "Commit failed.",
-                              CUI_TONE_DANGER);
-        }
-    }
+    (void)mcode_ui_start_local_commit(app, ui, workdir, NULL, app->sidebar_commit_msg,
+                                      staged_count > 0, false, post_action);
 }
 
 static void draw_diff_line_stats(cui_ctx *ui, int added, int removed) {
@@ -854,7 +818,8 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
     count_git_groups(app, &staged_count, &unstaged_count);
     int change_count = app->git_file_count;
     bool has_changes = (change_count > 0);
-    bool commit_busy = mcode_ui_is_remote_commit_running(app, workdir);
+    bool commit_busy = mcode_ui_is_remote_commit_running(app, workdir) ||
+                       (mcode_ui_active_git_op_kind(app, workdir) == MCODE_GIT_OP_COMMIT);
     bool op_busy = mcode_ui_is_git_op_running(app, workdir);
     bool can_sync = (sync != NULL && sync->has_upstream && (sync->ahead > 0 || sync->behind > 0));
     bool can_publish = (sync != NULL && !sync->has_upstream && !sync->is_unborn &&

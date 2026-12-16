@@ -657,6 +657,61 @@ bool mcode_ui_start_git_op(mcode_app *app, cui_ctx *ui, mcode_git_op_kind kind,
     app->git_op = op;
     app->git_op_was_commit_followup = commit_followup;
     app->git_op_from_refresh = false;
+    app->git_op_commit_from_dialog = false;
+    app->git_op_commit_followup = MCODE_POST_COMMIT_NONE;
+    app->git_op_commit_project_id[0] = '\0';
+    if (ui) cui_request_redraw(ui);
+    return true;
+}
+
+bool mcode_ui_start_local_commit(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                 const char *project_id, const char *message,
+                                 bool staged_only, bool from_dialog,
+                                 mcode_post_commit_action post_action) {
+    if (!app || !workdir || !workdir[0] || !message || !message[0]) return false;
+    if (app->git_op) {
+        if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              "A Git operation is already in progress.", CUI_TONE_INFO);
+        }
+        return false;
+    }
+
+    char norm_wd[MCODE_PATH_MAX] = "";
+    mcode_normalize_path(norm_wd, sizeof norm_wd, workdir);
+    const char *use_wd = norm_wd[0] ? norm_wd : workdir;
+
+    mcode_git_op *op = mcode_git_op_start_commit(use_wd, message, staged_only);
+    if (!op) {
+        if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              "Could not start Git commit.", CUI_TONE_DANGER);
+        }
+        return false;
+    }
+
+    app->git_op = op;
+    app->git_op_was_commit_followup = false;
+    app->git_op_from_refresh = false;
+    app->git_op_commit_from_dialog = from_dialog;
+    app->git_op_commit_followup = post_action;
+    if (project_id && project_id[0]) {
+        snprintf(app->git_op_commit_project_id, sizeof app->git_op_commit_project_id, "%s", project_id);
+    } else {
+        app->git_op_commit_project_id[0] = '\0';
+        mcode_project *p = mcode_store_find_project_by_path(&app->store, use_wd);
+        if (p) {
+            snprintf(app->git_op_commit_project_id, sizeof app->git_op_commit_project_id, "%s", p->id);
+        } else {
+            mcode_thread *t = mcode_store_selected_thread(&app->store);
+            if (t && t->project_id[0]) {
+                snprintf(app->git_op_commit_project_id, sizeof app->git_op_commit_project_id, "%s", t->project_id);
+            } else if (app->store.selected_project_id[0]) {
+                snprintf(app->git_op_commit_project_id, sizeof app->git_op_commit_project_id,
+                         "%s", app->store.selected_project_id);
+            }
+        }
+    }
     if (ui) cui_request_redraw(ui);
     return true;
 }
@@ -3834,6 +3889,9 @@ void mcode_app_shutdown(mcode_app *app) {
         app->git_op = NULL;
         app->git_op_was_commit_followup = false;
         app->git_op_from_refresh = false;
+        app->git_op_commit_from_dialog = false;
+        app->git_op_commit_followup = MCODE_POST_COMMIT_NONE;
+        app->git_op_commit_project_id[0] = '\0';
     }
     for (int i = 0; i < app->store.thread_count; ++i) {
         if (app->store.threads[i].title_run) {
@@ -4179,8 +4237,9 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     bool term_visible_running = false;
     bool term_dirty = mcode_ui_poll_terminals(app, &term_visible_running);
 
-    /* Poll async git remote operation (sync / publish / push / pull / fetch) */
+    /* Poll async git operation (commit / sync / publish / push / pull / fetch) */
     bool git_op_running = false;
+    bool local_commit_running = false;
     if (app->git_op) {
         bool ok = false;
         char msg[256] = "";
@@ -4190,64 +4249,134 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
             snprintf(op_wd, sizeof op_wd, "%s", mcode_git_op_workdir(app->git_op));
             bool was_commit_followup = app->git_op_was_commit_followup;
             bool was_refresh = app->git_op_from_refresh;
+            bool commit_from_dialog = app->git_op_commit_from_dialog;
+            mcode_post_commit_action commit_followup = app->git_op_commit_followup;
+            char commit_pid[MCODE_ID_MAX];
+            snprintf(commit_pid, sizeof commit_pid, "%s", app->git_op_commit_project_id);
 
             mcode_git_op_destroy(app->git_op);
             app->git_op = NULL;
             app->git_op_was_commit_followup = false;
             app->git_op_from_refresh = false;
+            app->git_op_commit_from_dialog = false;
+            app->git_op_commit_followup = MCODE_POST_COMMIT_NONE;
+            app->git_op_commit_project_id[0] = '\0';
             any_finished = true;
 
-            if (ok && op_wd[0] && !was_refresh) {
-                mcode_project *p = mcode_store_find_project_by_path(&app->store, op_wd);
-                if (p) {
-                    char pid[MCODE_ID_MAX];
-                    snprintf(pid, sizeof pid, "%s", p->id);
-                    mcode_ui_promote_project(app, pid);
+            if (kind == MCODE_GIT_OP_COMMIT) {
+                bool same_wd = (!op_wd[0] || strcmp(app->git_workdir, op_wd) == 0);
+                mcode_thread *sel_t = mcode_store_selected_thread(&app->store);
+                bool matches_sel_thread = false;
+                if (sel_t && sel_t->workdir[0] && op_wd[0]) {
+                    char sel_wd[MCODE_PATH_MAX] = "";
+                    mcode_normalize_path(sel_wd, sizeof sel_wd, sel_t->workdir);
+                    matches_sel_thread = (strcmp(sel_wd, op_wd) == 0);
                 }
-            }
-            bool same_wd = (!op_wd[0] || strcmp(app->git_workdir, op_wd) == 0);
-            if (same_wd) {
-                mcode_ui_refresh_workspace_git(app);
-            }
-            if (ui) {
-                if (was_refresh) {
-                    if (same_wd) {
-                        if (ok && app->git_sync.valid && app->git_sync.has_upstream &&
-                            app->git_sync.behind > 0 && msg[0]) {
-                            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
-                        } else if (!ok) {
-                            char err_buf[300];
-                            if (msg[0]) {
-                                snprintf(err_buf, sizeof err_buf, "Remote check failed: %s", msg);
-                            } else {
-                                snprintf(err_buf, sizeof err_buf, "Remote check failed.");
-                            }
-                            app_chrome_notify(app->chrome, ui, err_buf, CUI_TONE_WARNING);
+                if (ok) {
+                    if (commit_from_dialog) {
+                        app->commit_msg[0] = '\0';
+                        app->git_dialog_open = false;
+                    } else {
+                        if (app->commit_gen_run && app->commit_gen_target == MCODE_COMMIT_GEN_SIDEBAR) {
+                            mcode_ui_cancel_commit_msg_gen(app);
                         }
+                        app->sidebar_commit_msg[0] = '\0';
+                    }
+                    if (commit_pid[0]) {
+                        mcode_ui_promote_project(app, commit_pid);
+                    } else if (op_wd[0]) {
+                        mcode_project *p = mcode_store_find_project_by_path(&app->store, op_wd);
+                        if (p) {
+                            char pid[MCODE_ID_MAX];
+                            snprintf(pid, sizeof pid, "%s", p->id);
+                            mcode_ui_promote_project(app, pid);
+                        }
+                    }
+                    if (same_wd || matches_sel_thread) {
+                        mcode_ui_refresh_workspace_git(app);
+                    }
+                    if (commit_followup == MCODE_POST_COMMIT_PUSH ||
+                        commit_followup == MCODE_POST_COMMIT_SYNC) {
+                        bool need_publish = (app->git_sync.valid && strcmp(app->git_workdir, op_wd) == 0 &&
+                                             !app->git_sync.has_upstream && !app->git_sync.is_unborn &&
+                                             !app->git_sync.is_detached && app->git_sync.has_remote);
+                        mcode_git_op_kind next_kind = need_publish
+                            ? MCODE_GIT_OP_PUBLISH
+                            : (commit_followup == MCODE_POST_COMMIT_SYNC ? MCODE_GIT_OP_SYNC : MCODE_GIT_OP_PUSH);
+                        if (mcode_ui_start_git_op(app, ui, next_kind, op_wd, true)) {
+                            git_op_running = true;
+                        } else if (ui) {
+                            app_chrome_notify(app->chrome, ui, "Changes committed.", CUI_TONE_SUCCESS);
+                        }
+                    } else if (ui) {
+                        app_chrome_notify(app->chrome, ui, "Changes committed.", CUI_TONE_SUCCESS);
                     }
                 } else {
-                    char toast_buf[256] = "";
-                    const char *toast = msg;
-                    if (was_commit_followup) {
-                        if (msg[0]) {
-                            snprintf(toast_buf, sizeof toast_buf, "Committed \xe2\x80\x94 %s", msg);
-                            toast = toast_buf;
-                        } else if (ok) {
-                            if (kind == MCODE_GIT_OP_SYNC) toast = "Committed and synced.";
-                            else if (kind == MCODE_GIT_OP_PUBLISH) toast = "Committed and published branch.";
-                            else toast = "Committed and pushed.";
-                        } else {
-                            toast = "Committed \xe2\x80\x94 Git operation failed.";
-                        }
-                    } else if (!toast[0]) {
-                        toast = ok ? "Git operation completed." : "Git operation failed.";
+                    if (same_wd || matches_sel_thread) {
+                        mcode_ui_refresh_workspace_git(app);
                     }
-                    app_chrome_notify(app->chrome, ui, toast,
-                                      ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
+                    if (ui) {
+                        app_chrome_notify(app->chrome, ui,
+                                          msg[0] ? msg : "Commit failed.",
+                                          CUI_TONE_DANGER);
+                    }
+                }
+            } else {
+                if (ok && op_wd[0] && !was_refresh) {
+                    mcode_project *p = mcode_store_find_project_by_path(&app->store, op_wd);
+                    if (p) {
+                        char pid[MCODE_ID_MAX];
+                        snprintf(pid, sizeof pid, "%s", p->id);
+                        mcode_ui_promote_project(app, pid);
+                    }
+                }
+                bool same_wd = (!op_wd[0] || strcmp(app->git_workdir, op_wd) == 0);
+                if (same_wd) {
+                    mcode_ui_refresh_workspace_git(app);
+                }
+                if (ui) {
+                    if (was_refresh) {
+                        if (same_wd) {
+                            if (ok && app->git_sync.valid && app->git_sync.has_upstream &&
+                                app->git_sync.behind > 0 && msg[0]) {
+                                app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+                            } else if (!ok) {
+                                char err_buf[300];
+                                if (msg[0]) {
+                                    snprintf(err_buf, sizeof err_buf, "Remote check failed: %s", msg);
+                                } else {
+                                    snprintf(err_buf, sizeof err_buf, "Remote check failed.");
+                                }
+                                app_chrome_notify(app->chrome, ui, err_buf, CUI_TONE_WARNING);
+                            }
+                        }
+                    } else {
+                        char toast_buf[256] = "";
+                        const char *toast = msg;
+                        if (was_commit_followup) {
+                            if (msg[0]) {
+                                snprintf(toast_buf, sizeof toast_buf, "Committed \xe2\x80\x94 %s", msg);
+                                toast = toast_buf;
+                            } else if (ok) {
+                                if (kind == MCODE_GIT_OP_SYNC) toast = "Committed and synced.";
+                                else if (kind == MCODE_GIT_OP_PUBLISH) toast = "Committed and published branch.";
+                                else toast = "Committed and pushed.";
+                            } else {
+                                toast = "Committed \xe2\x80\x94 Git operation failed.";
+                            }
+                        } else if (!toast[0]) {
+                            toast = ok ? "Git operation completed." : "Git operation failed.";
+                        }
+                        app_chrome_notify(app->chrome, ui, toast,
+                                          ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
+                    }
                 }
             }
         } else {
             git_op_running = true;
+            if (mcode_git_op_kind_of(app->git_op) == MCODE_GIT_OP_COMMIT) {
+                local_commit_running = true;
+            }
         }
     }
 
@@ -4486,7 +4615,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
         double last_ev = app->fs_watch_last_event_mono;
         mcode_mutex_unlock(&app->fs_watch_mu);
 
-        if (dirty_seq != app->fs_watch_handled_seq) {
+        if (dirty_seq != app->fs_watch_handled_seq && !local_commit_running) {
             double since_ev = now - last_ev;
             double since_ref = now - app->last_fs_refresh_at;
             if (since_ev >= 0.25 && since_ref >= 0.6) {

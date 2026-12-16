@@ -44,6 +44,10 @@ void mcode_ui_toggle_file_tree_node(mcode_app *app, int node_idx);
 void mcode_ui_load_workspace_diff(mcode_app *app);
 bool mcode_ui_start_git_op(mcode_app *app, cui_ctx *ui, mcode_git_op_kind kind,
                            const char *workdir, bool commit_followup);
+bool mcode_ui_start_local_commit(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                 const char *project_id, const char *message,
+                                 bool staged_only, bool from_dialog,
+                                 mcode_post_commit_action post_action);
 bool mcode_ui_is_git_op_running(const mcode_app *app, const char *workdir);
 bool mcode_ui_is_remote_commit_running(const mcode_app *app, const char *workdir);
 void mcode_ui_clear_remote_commit(mcode_app *app);

@@ -4139,6 +4139,111 @@ int main(int argc, char **argv) {
             CHECK(strncmp(h.chrome.last_notify_message, "Remote check failed:", 20) == 0);
             CHECK(h.chrome.last_notify_tone == CUI_TONE_WARNING);
             CHECK(run_git(sync_local, restore_origin));
+
+            /* 8. Local async commit from sidebar & Commit Changes dialog (loading/disabled + follow-up push) */
+            CHECK(mcode_file_write(sync_local, "local_async.txt", "async local commit\n", 19, err, sizeof err));
+            mcode_ui_refresh_workspace_git(&h.mcode);
+            snprintf(h.mcode.sidebar_commit_msg, sizeof h.mcode.sidebar_commit_msg,
+                     "Local async sidebar commit");
+            step_frames(&h, 3);
+            CHECK(h.mcode.git_file_count >= 1);
+            cui_rect lc_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit###sc-primary-action"));
+            CHECK(lc_btn.w > 40.0f && lc_btn.h >= 20.0f);
+            if (lc_btn.w > 40.0f && lc_btn.h >= 20.0f) {
+                seq0 = h.chrome.last_notify_seq;
+                click_rect_center(&h, lc_btn);
+                CHECK(h.mcode.git_op != NULL);
+                CHECK(mcode_git_op_kind_of(h.mcode.git_op) == MCODE_GIT_OP_COMMIT);
+                CHECK(mcode_ui_is_git_op_running(&h.mcode, h.mcode.git_workdir));
+                CHECK(mcode_ui_active_git_op_kind(&h.mcode, h.mcode.git_workdir) == MCODE_GIT_OP_COMMIT);
+                for (int w = 0; w < 300 && (h.mcode.git_op != NULL || h.chrome.last_notify_seq == seq0); ++w) {
+#ifdef _WIN32
+                    Sleep(10);
+#else
+                    usleep(10000);
+#endif
+                    step_frame(&h);
+                }
+                CHECK(h.mcode.git_op == NULL);
+                CHECK(h.mcode.git_file_count == 0);
+                CHECK(h.mcode.sidebar_commit_msg[0] == '\0');
+                CHECK(h.mcode.git_sync.ahead == 1);
+                CHECK_STR(h.chrome.last_notify_message, "Changes committed.");
+                CHECK(h.chrome.last_notify_tone == CUI_TONE_SUCCESS);
+            }
+
+            /* Local Commit Changes dialog: Commit */
+            CHECK(mcode_file_write(sync_local, "local_dlg.txt", "async dialog commit\n", 20, err, sizeof err));
+            mcode_ui_refresh_workspace_git(&h.mcode);
+            mcode_app_action_commit(h.ui, &h.mcode);
+            snprintf(h.mcode.commit_msg, sizeof h.mcode.commit_msg, "Local async dialog commit");
+            step_frames(&h, 3);
+            {
+                cui_id cdlg_id = cui_make_id(h.ui, "Commit Changes") ^ 0xD1A106u;
+                cui_push_id_int(h.ui, (int)cdlg_id);
+                cui_rect r_dlg_commit = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit"));
+                cui_pop_id(h.ui);
+                CHECK(r_dlg_commit.w > 40.0f && r_dlg_commit.h >= 20.0f);
+                if (r_dlg_commit.w > 40.0f && r_dlg_commit.h >= 20.0f) {
+                    seq0 = h.chrome.last_notify_seq;
+                    click_rect_center(&h, r_dlg_commit);
+                    CHECK(h.mcode.git_op != NULL);
+                    CHECK(mcode_git_op_kind_of(h.mcode.git_op) == MCODE_GIT_OP_COMMIT);
+                    CHECK(h.mcode.git_op_commit_from_dialog);
+                    CHECK(h.mcode.git_op_commit_followup == MCODE_POST_COMMIT_NONE);
+                    for (int w = 0; w < 300 && (h.mcode.git_op != NULL || h.chrome.last_notify_seq == seq0); ++w) {
+#ifdef _WIN32
+                        Sleep(10);
+#else
+                        usleep(10000);
+#endif
+                        step_frame(&h);
+                    }
+                    CHECK(h.mcode.git_op == NULL);
+                    CHECK(!h.mcode.git_dialog_open);
+                    CHECK(h.mcode.commit_msg[0] == '\0');
+                    CHECK(h.mcode.git_file_count == 0);
+                    CHECK(h.mcode.git_sync.ahead == 2);
+                    CHECK_STR(h.chrome.last_notify_message, "Changes committed.");
+                }
+            }
+
+            /* Local Commit Changes dialog: Commit & Push -> async commit then async push */
+            CHECK(mcode_file_write(sync_local, "local_dlg_push.txt", "async dialog push\n", 18, err, sizeof err));
+            mcode_ui_refresh_workspace_git(&h.mcode);
+            mcode_app_action_commit(h.ui, &h.mcode);
+            snprintf(h.mcode.commit_msg, sizeof h.mcode.commit_msg, "Local async dialog commit & push");
+            step_frames(&h, 3);
+            {
+                cui_id cdlg_id = cui_make_id(h.ui, "Commit Changes") ^ 0xD1A106u;
+                cui_push_id_int(h.ui, (int)cdlg_id);
+                cui_rect r_dlg_push = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit & Push"));
+                cui_pop_id(h.ui);
+                CHECK(r_dlg_push.w > 60.0f && r_dlg_push.h >= 20.0f);
+                if (r_dlg_push.w > 60.0f && r_dlg_push.h >= 20.0f) {
+                    seq0 = h.chrome.last_notify_seq;
+                    click_rect_center(&h, r_dlg_push);
+                    CHECK(h.mcode.git_op != NULL);
+                    CHECK(mcode_git_op_kind_of(h.mcode.git_op) == MCODE_GIT_OP_COMMIT);
+                    CHECK(h.mcode.git_op_commit_from_dialog);
+                    CHECK(h.mcode.git_op_commit_followup == MCODE_POST_COMMIT_PUSH);
+                    for (int w = 0; w < 400 && (h.mcode.git_op != NULL || h.mcode.git_sync.ahead > 0 ||
+                                                h.chrome.last_notify_seq == seq0); ++w) {
+#ifdef _WIN32
+                        Sleep(10);
+#else
+                        usleep(10000);
+#endif
+                        step_frame(&h);
+                    }
+                    CHECK(h.mcode.git_op == NULL);
+                    CHECK(!h.mcode.git_dialog_open);
+                    CHECK(h.mcode.commit_msg[0] == '\0');
+                    CHECK(h.mcode.git_file_count == 0);
+                    CHECK(h.mcode.git_sync.ahead == 0);
+                    CHECK(h.chrome.last_notify_tone == CUI_TONE_SUCCESS);
+                }
+            }
         }
     }
 

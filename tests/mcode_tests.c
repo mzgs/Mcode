@@ -1654,6 +1654,36 @@ static void test_git_sync_op_messages(void) {
     CHECK(wait_git_op_result(mcode_git_op_start(MCODE_GIT_OP_SYNC, local, "origin", true),
                              &ok, msg, sizeof msg));
     CHECK(!ok && msg[0] != '\0');
+
+    /* 8. Async local commit op (all + staged-only + invalid args) */
+    CHECK(mcode_git_op_start(MCODE_GIT_OP_COMMIT, local, "origin", true) == NULL);
+    CHECK(mcode_git_op_start_commit(local, "", false) == NULL);
+    CHECK(mcode_file_write(local, "l5.txt", "async all\n", 10, err, sizeof err));
+    {
+        mcode_git_op *cop = mcode_git_op_start_commit(local, "async commit all", false);
+        CHECK(cop != NULL);
+        CHECK(mcode_git_op_kind_of(cop) == MCODE_GIT_OP_COMMIT);
+        CHECK(wait_git_op_result(cop, &ok, msg, sizeof msg));
+        CHECK(ok);
+        CHECK_STR(msg, "Changes committed.");
+    }
+    CHECK(mcode_file_write(local, "l6.txt", "async staged\n", 13, err, sizeof err));
+    CHECK(mcode_file_write(local, "l7.txt", "left unstaged\n", 14, err, sizeof err));
+    CHECK(mcode_git_stage_file(local, "l6.txt", err, sizeof err));
+    {
+        mcode_git_op *cop = mcode_git_op_start_commit(local, "async commit staged", true);
+        CHECK(cop != NULL);
+        CHECK(wait_git_op_result(cop, &ok, msg, sizeof msg));
+        CHECK(ok);
+        CHECK_STR(msg, "Changes committed.");
+    }
+    {
+        mcode_diff_file *rem_files = NULL;
+        int rem_cnt = 0;
+        CHECK(mcode_git_list_changes(local, &rem_files, &rem_cnt, NULL, NULL));
+        CHECK(rem_cnt == 1 && rem_files && strcmp(rem_files[0].path, "l7.txt") == 0);
+        free(rem_files);
+    }
 }
 
 static void write_exec_script(const char *path, const char *body) {
