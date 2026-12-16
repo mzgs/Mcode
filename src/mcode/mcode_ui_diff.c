@@ -604,14 +604,30 @@ static void perform_sidebar_commit(mcode_app *app, cui_ctx *ui, const char *work
     }
 
     if (mcode_remote_ws_is_set(&app->git_remote) && strcmp(app->git_workdir, workdir) == 0) {
+        if (app->remote_commit_active || app->remote_git_op_active) {
+            if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  "A Git operation is already in progress.", CUI_TONE_INFO);
+            }
+            return;
+        }
         const char *followup = (post_action == MCODE_POST_COMMIT_PUSH) ? "push"
                              : (post_action == MCODE_POST_COMMIT_SYNC) ? "sync" : "";
+        char req_id[32] = "";
         if (!mcode_ui_remote_ws_is_ready(app, &app->git_remote) ||
             !mcode_remote_git_action(app->remote, &app->git_remote, "commit", NULL,
                                      app->sidebar_commit_msg, followup,
-                                     staged_count > 0, false, NULL, 0)) {
+                                     staged_count > 0, false, req_id, sizeof req_id)) {
             if (ui) app_chrome_notify(app->chrome, ui, "Could not commit on remote host.", CUI_TONE_DANGER);
+            return;
         }
+        app->remote_commit_active = true;
+        app->remote_commit_from_dialog = false;
+        app->remote_commit_dialog_push = false;
+        app->remote_commit_waiting_status = false;
+        app->remote_commit_ws = app->git_remote;
+        snprintf(app->remote_commit_req, sizeof app->remote_commit_req, "%s", req_id);
+        if (ui) cui_request_redraw(ui);
         return;
     }
 
@@ -838,6 +854,7 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
     count_git_groups(app, &staged_count, &unstaged_count);
     int change_count = app->git_file_count;
     bool has_changes = (change_count > 0);
+    bool commit_busy = mcode_ui_is_remote_commit_running(app, workdir);
     bool op_busy = mcode_ui_is_git_op_running(app, workdir);
     bool can_sync = (sync != NULL && sync->has_upstream && (sync->ahead > 0 || sync->behind > 0));
     bool can_publish = (sync != NULL && !sync->has_upstream && !sync->is_unborn &&
@@ -861,7 +878,7 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
             app, ui, "sc-commit-msg",
             app->sidebar_commit_msg, sizeof app->sidebar_commit_msg,
             placeholder, CUI_SIZE_SM, 13.0f, input_bg, input_bdr, 6.0f,
-            workdir, staged_count > 0, has_changes, MCODE_COMMIT_GEN_SIDEBAR);
+            workdir, staged_count > 0, has_changes && !commit_busy, MCODE_COMMIT_GEN_SIDEBAR);
 
         bool can_commit = (!mcode_ui_str_is_blank(app->sidebar_commit_msg) && has_changes && !op_busy);
         if (can_commit && ((flags & CUI_SUBMITTED) ||
@@ -902,12 +919,16 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
             const char *btn_icon = CUI_ICON_REFRESH_CW;
 
             if (mode == SC_BTN_BUSY) {
-                mcode_git_op_kind opk = mcode_ui_active_git_op_kind(app, workdir);
                 const char *busy_text = "Syncing Changes...";
-                if (opk == MCODE_GIT_OP_PUBLISH) busy_text = "Publishing Branch...";
-                else if (opk == MCODE_GIT_OP_PUSH) busy_text = "Pushing...";
-                else if (opk == MCODE_GIT_OP_PULL) busy_text = "Pulling...";
-                else if (opk == MCODE_GIT_OP_FETCH) busy_text = "Fetching...";
+                if (commit_busy) {
+                    busy_text = "Committing...";
+                } else {
+                    mcode_git_op_kind opk = mcode_ui_active_git_op_kind(app, workdir);
+                    if (opk == MCODE_GIT_OP_PUBLISH) busy_text = "Publishing Branch...";
+                    else if (opk == MCODE_GIT_OP_PUSH) busy_text = "Pushing...";
+                    else if (opk == MCODE_GIT_OP_PULL) busy_text = "Pulling...";
+                    else if (opk == MCODE_GIT_OP_FETCH) busy_text = "Fetching...";
+                }
                 snprintf(btn_label, sizeof btn_label, "%s###sc-primary-action", busy_text);
                 snprintf(btn_tooltip, sizeof btn_tooltip, "%s", busy_text);
                 btn_icon = NULL;
@@ -937,7 +958,8 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
                 }
             }
 
-            bool btn_disabled = (mode == SC_BTN_BUSY) || (app->git_op != NULL) || app->remote_git_op_active;
+            bool btn_disabled = (mode == SC_BTN_BUSY) || (app->git_op != NULL) ||
+                                app->remote_git_op_active || app->remote_commit_active;
             if (cui_button(ui, btn_label,
                            .variant = btn_disabled ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                            .size = CUI_SIZE_SM,

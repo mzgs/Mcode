@@ -10296,6 +10296,65 @@ int main(int argc, char **argv) {
                             CHECK(!h.mcode.file_ctx_open);
                         }
 
+                        /* Verify Committing loading/disabled UI in sidebar & Commit Dialog (dark + light) */
+                        snprintf(h.mcode.sidebar_commit_msg, sizeof h.mcode.sidebar_commit_msg,
+                                 "Remote UI commit");
+                        h.mcode.remote_commit_active = true;
+                        h.mcode.remote_commit_from_dialog = false;
+                        h.mcode.remote_commit_dialog_push = false;
+                        h.mcode.remote_commit_waiting_status = false;
+                        h.mcode.remote_commit_ws = h.mcode.git_remote;
+                        snprintf(h.mcode.remote_commit_req, sizeof h.mcode.remote_commit_req,
+                                 "req-committing-check");
+                        step_frames(&h, 4);
+                        CHECK(mcode_ui_is_remote_commit_running(&h.mcode, h.mcode.git_workdir));
+                        CHECK(mcode_ui_is_git_op_running(&h.mcode, h.mcode.git_workdir));
+                        r_cbtn = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-primary-action"));
+                        CHECK(r_cbtn.w > 120.0f && r_cbtn.h >= 20.0f);
+                        {
+                            uint64_t seq_busy = h.chrome.last_notify_seq;
+                            click_rect_center(&h, r_cbtn);
+                            CHECK(h.chrome.last_notify_seq == seq_busy);
+                            CHECK_STR(h.mcode.remote_commit_req, "req-committing-check");
+                            cui_input_mouse_move(h.ui, 40.0f, 40.0f);
+                            step_frames(&h, 4);
+                            save_screenshot(&h, "132_remote_commit_loading_dark.png");
+                            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                            step_frames(&h, 6);
+                            save_screenshot(&h, "133_remote_commit_loading_light.png");
+                            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                            step_frames(&h, 4);
+                        }
+                        mcode_app_action_commit(h.ui, &h.mcode);
+                        snprintf(h.mcode.commit_msg, sizeof h.mcode.commit_msg, "Remote dialog commit");
+                        h.mcode.remote_commit_from_dialog = true;
+                        h.mcode.remote_commit_dialog_push = false;
+                        step_frames(&h, 6);
+                        {
+                            cui_id cdlg_id = cui_make_id(h.ui, "Commit Changes") ^ 0xD1A106u;
+                            cui_push_id_int(h.ui, (int)cdlg_id);
+                            cui_rect r_committing = cui_get_rect(h.ui, cui_make_id(h.ui, "Committing..."));
+                            cui_rect r_cpush = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit & Push"));
+                            cui_pop_id(h.ui);
+                            CHECK(r_committing.w > 80.0f && r_committing.h >= 20.0f);
+                            CHECK(r_cpush.w > 80.0f && r_cpush.h >= 20.0f);
+                            uint64_t seq_busy = h.chrome.last_notify_seq;
+                            click_rect_center(&h, r_committing);
+                            click_rect_center(&h, r_cpush);
+                            CHECK(h.chrome.last_notify_seq == seq_busy);
+                            CHECK_STR(h.mcode.remote_commit_req, "req-committing-check");
+                            cui_input_mouse_move(h.ui, 40.0f, 40.0f);
+                            step_frames(&h, 4);
+                            save_screenshot(&h, "134_remote_commit_dlg_loading_dark.png");
+                            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                            step_frames(&h, 6);
+                            save_screenshot(&h, "135_remote_commit_dlg_loading_light.png");
+                            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                        }
+                        h.mcode.git_dialog_open = false;
+                        mcode_ui_clear_remote_commit(&h.mcode);
+                        step_frames(&h, 3);
+
                         /* Commit all remote changes from the Source Control sidebar */
                         snprintf(h.mcode.sidebar_commit_msg, sizeof h.mcode.sidebar_commit_msg,
                                  "Remote UI commit");
@@ -10304,11 +10363,15 @@ int main(int argc, char **argv) {
                         CHECK(r_cbtn.w > 40.0f && r_cbtn.h >= 20.0f);
                         if (r_cbtn.w > 40.0f && r_cbtn.h >= 20.0f) {
                             click_rect_center(&h, r_cbtn);
+                            CHECK(h.mcode.remote_commit_active);
+                            CHECK(h.mcode.remote_commit_req[0] != '\0');
+                            CHECK(mcode_ui_is_remote_commit_running(&h.mcode, h.mcode.git_workdir));
                             bool committed = false;
                             for (int i = 0; i < 150; ++i) {
                                 step_frames(&h, 1);
                                 if (h.mcode.git_file_count == 0 &&
-                                    h.mcode.sidebar_commit_msg[0] == '\0') {
+                                    h.mcode.sidebar_commit_msg[0] == '\0' &&
+                                    !h.mcode.remote_commit_active) {
                                     committed = true;
                                     break;
                                 }
@@ -10319,6 +10382,8 @@ int main(int argc, char **argv) {
 #endif
                             }
                             CHECK(committed);
+                            CHECK(!h.mcode.remote_commit_active);
+                            CHECK(!mcode_ui_is_remote_commit_running(&h.mcode, h.mcode.git_workdir));
                         }
 
                         /* Git Tools (History tab) on remote repo -> click latest commit -> MCODE_TAB_COMMIT */
@@ -10374,6 +10439,60 @@ int main(int argc, char **argv) {
                         }
                         h.mcode.git_tools_open = false;
                         step_frames(&h, 2);
+
+                        /* Commit Changes dialog on remote repo -> sets loading/disabled then completes */
+                        CHECK(mcode_file_write(rem_ws_dir, "dialog_change.txt", "from dialog\n", 12, werr, sizeof werr));
+                        mcode_ui_refresh_workspace_git(&h.mcode);
+                        {
+                            bool dlg_dirty = false;
+                            for (int i = 0; i < 120; ++i) {
+                                step_frames(&h, 1);
+                                if (!h.mcode.git_remote_loading && h.mcode.git_file_count >= 1) {
+                                    dlg_dirty = true;
+                                    break;
+                                }
+#ifdef _WIN32
+                                Sleep(20);
+#else
+                                usleep(20000);
+#endif
+                            }
+                            CHECK(dlg_dirty);
+                            if (dlg_dirty) {
+                                mcode_app_action_commit(h.ui, &h.mcode);
+                                snprintf(h.mcode.commit_msg, sizeof h.mcode.commit_msg, "Remote dialog commit");
+                                step_frames(&h, 3);
+                                cui_id cdlg_id = cui_make_id(h.ui, "Commit Changes") ^ 0xD1A106u;
+                                cui_push_id_int(h.ui, (int)cdlg_id);
+                                cui_rect r_dlg_commit = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit"));
+                                cui_pop_id(h.ui);
+                                CHECK(r_dlg_commit.w > 40.0f && r_dlg_commit.h >= 20.0f);
+                                if (r_dlg_commit.w > 40.0f && r_dlg_commit.h >= 20.0f) {
+                                    click_rect_center(&h, r_dlg_commit);
+                                    CHECK(h.mcode.remote_commit_active);
+                                    CHECK(h.mcode.remote_commit_from_dialog);
+                                    CHECK(!h.mcode.remote_commit_dialog_push);
+                                    bool dlg_done = false;
+                                    for (int i = 0; i < 150; ++i) {
+                                        step_frames(&h, 1);
+                                        if (!h.mcode.git_dialog_open &&
+                                            h.mcode.commit_msg[0] == '\0' &&
+                                            h.mcode.git_file_count == 0 &&
+                                            !h.mcode.remote_commit_active) {
+                                            dlg_done = true;
+                                            break;
+                                        }
+#ifdef _WIN32
+                                        Sleep(20);
+#else
+                                        usleep(20000);
+#endif
+                                    }
+                                    CHECK(dlg_done);
+                                    CHECK(!h.mcode.remote_commit_active);
+                                }
+                            }
+                        }
 
                         /* Quick Open on remote repo */
                         mcode_ui_open_quick_open(&h.mcode, h.ui);

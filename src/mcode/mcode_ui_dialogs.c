@@ -1049,7 +1049,7 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
                         app, ui, "git-commit-msg", app->commit_msg, sizeof app->commit_msg,
                         "Describe your changes...", CUI_SIZE_MD, 0.0f,
                         (cui_color){ 0 }, (cui_color){ 0 }, 0.0f,
-                        t->workdir, false, t->diff_file_count > 0,
+                        t->workdir, false, t->diff_file_count > 0 && !app->remote_commit_active,
                         MCODE_COMMIT_GEN_DIALOG);
                 }
             }
@@ -1066,7 +1066,9 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
             if (cui_button(ui, "Cancel")) {
                 app->git_dialog_open = false;
             }
-            bool git_busy = t && (mcode_ui_is_git_op_running(app, t->workdir) || app->remote_pr_busy);
+            bool commit_busy = app->remote_commit_active;
+            bool git_busy = t && (mcode_ui_is_git_op_running(app, t->workdir) ||
+                                  commit_busy || app->remote_pr_busy);
             bool msg_blank = mcode_ui_str_is_blank(app->commit_msg);
             int staged_count = 0;
             if (t && strcmp(app->git_workdir, t->workdir) == 0) {
@@ -1076,22 +1078,35 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
             }
             mcode_remote_ws_ref dlg_rem;
             memset(&dlg_rem, 0, sizeof dlg_rem);
-            if (t && mcode_thread_is_remote(t)) {
-                const mcode_project *tp = mcode_store_find_project(&app->store, t->project_id);
-                snprintf(dlg_rem.worker_id, sizeof dlg_rem.worker_id, "%s", t->remote_worker_id);
+            const mcode_project *tp = t ? mcode_store_find_project(&app->store, t->project_id) : NULL;
+            if (t && (mcode_thread_is_remote(t) || mcode_project_is_remote(tp))) {
+                const char *wid = t->remote_worker_id[0] ? t->remote_worker_id
+                                : (tp ? tp->remote_worker_id : "");
+                snprintf(dlg_rem.worker_id, sizeof dlg_rem.worker_id, "%s", wid);
                 if (tp) snprintf(dlg_rem.project_id, sizeof dlg_rem.project_id, "%s", tp->remote_project_id);
                 if (!t->is_draft) snprintf(dlg_rem.thread_id, sizeof dlg_rem.thread_id, "%s", t->remote_thread_id);
             }
             bool dlg_is_rem = mcode_remote_ws_is_set(&dlg_rem);
             if (t && !app->git_dialog_is_pr) {
-                if (cui_button(ui, "Commit", .variant = CUI_BUTTON_SECONDARY,
+                bool commit_loading = commit_busy && app->remote_commit_from_dialog &&
+                                      !app->remote_commit_dialog_push;
+                if (cui_button(ui, commit_loading ? "Committing..." : "Commit",
+                               .variant = CUI_BUTTON_SECONDARY,
+                               .loading = commit_loading,
                                .disabled = git_busy || msg_blank || t->diff_file_count == 0)) {
                     if (dlg_is_rem) {
+                        char req_id[32] = "";
                         if (mcode_ui_remote_ws_is_ready(app, &dlg_rem) &&
                             mcode_remote_git_action(app->remote, &dlg_rem, "commit", NULL,
                                                     app->commit_msg, "", staged_count > 0, false,
-                                                    app->remote_commit_req, sizeof app->remote_commit_req)) {
+                                                    req_id, sizeof req_id)) {
+                            app->remote_commit_active = true;
                             app->remote_commit_from_dialog = true;
+                            app->remote_commit_dialog_push = false;
+                            app->remote_commit_waiting_status = false;
+                            app->remote_commit_ws = dlg_rem;
+                            snprintf(app->remote_commit_req, sizeof app->remote_commit_req, "%s", req_id);
+                            cui_request_redraw(ui);
                         } else {
                             app_chrome_notify(app->chrome, ui, "Could not commit on remote host.", CUI_TONE_DANGER);
                         }
@@ -1112,18 +1127,28 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
                         }
                     }
                 }
+                bool push_loading = commit_busy && app->remote_commit_from_dialog &&
+                                    app->remote_commit_dialog_push;
                 bool push_dis = git_busy || (t->diff_file_count > 0 && msg_blank);
-                if (cui_button(ui, "Commit & Push",
+                if (cui_button(ui, push_loading ? "Committing..." : "Commit & Push",
                                .variant = push_dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
-                               .icon = CUI_ICON_UPLOAD,
+                               .icon = push_loading ? NULL : CUI_ICON_UPLOAD,
+                               .loading = push_loading,
                                .disabled = push_dis)) {
                     if (dlg_is_rem) {
                         if (t->diff_file_count > 0) {
+                            char req_id[32] = "";
                             if (mcode_ui_remote_ws_is_ready(app, &dlg_rem) &&
                                 mcode_remote_git_action(app->remote, &dlg_rem, "commit", NULL,
                                                         app->commit_msg, "push", staged_count > 0, false,
-                                                        app->remote_commit_req, sizeof app->remote_commit_req)) {
+                                                        req_id, sizeof req_id)) {
+                                app->remote_commit_active = true;
                                 app->remote_commit_from_dialog = true;
+                                app->remote_commit_dialog_push = true;
+                                app->remote_commit_waiting_status = false;
+                                app->remote_commit_ws = dlg_rem;
+                                snprintf(app->remote_commit_req, sizeof app->remote_commit_req, "%s", req_id);
+                                cui_request_redraw(ui);
                             } else {
                                 app_chrome_notify(app->chrome, ui, "Could not commit & push on remote host.", CUI_TONE_DANGER);
                             }

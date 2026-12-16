@@ -306,6 +306,9 @@ void mcode_ui_refresh_workspace_git(mcode_app *app) {
     bool has_ws = mcode_ui_active_workspace(app, norm_root, sizeof norm_root, &is_git, &ws_rem, NULL, NULL);
 
     if (!has_ws || !norm_root[0]) {
+        if (app->remote_commit_active && app->remote_commit_waiting_status) {
+            mcode_ui_clear_remote_commit(app);
+        }
         app->git_workdir[0] = '\0';
         memset(&app->git_remote, 0, sizeof app->git_remote);
         app->git_remote_loading = false;
@@ -331,6 +334,9 @@ void mcode_ui_refresh_workspace_git(mcode_app *app) {
         bool same_ws = mcode_remote_ws_eq(&app->git_remote, &ws_rem) &&
                        strcmp(app->git_workdir, norm_root) == 0;
         if (!same_ws) {
+            if (app->remote_commit_active && app->remote_commit_waiting_status) {
+                mcode_ui_clear_remote_commit(app);
+            }
             if ((app->commit_gen_run || app->commit_gen_remote_pending) &&
                 app->commit_gen_target == MCODE_COMMIT_GEN_SIDEBAR) {
                 mcode_ui_cancel_commit_msg_gen(app);
@@ -356,6 +362,9 @@ void mcode_ui_refresh_workspace_git(mcode_app *app) {
         }
 
         if (!mcode_ui_remote_ws_is_ready(app, &ws_rem)) {
+            if (app->remote_commit_active && app->remote_commit_waiting_status) {
+                mcode_ui_clear_remote_commit(app);
+            }
             app->git_remote_loading = false;
             app->git_remote_loaded = false;
             app->git_remote_status_req[0] = '\0';
@@ -379,9 +388,16 @@ void mcode_ui_refresh_workspace_git(mcode_app *app) {
             app->last_fs_refresh_at = now;
             app->last_remote_ws_poll_at = now;
         } else {
+            if (app->remote_commit_active && app->remote_commit_waiting_status) {
+                mcode_ui_clear_remote_commit(app);
+            }
             app->git_remote_loading = false;
         }
         return;
+    }
+
+    if (app->remote_commit_active && app->remote_commit_waiting_status) {
+        mcode_ui_clear_remote_commit(app);
     }
 
     char prev_path[512] = "";
@@ -531,8 +547,26 @@ static void sync_workspace_fs_watch(mcode_app *app) {
     }
 }
 
+void mcode_ui_clear_remote_commit(mcode_app *app) {
+    if (!app) return;
+    app->remote_commit_active = false;
+    app->remote_commit_from_dialog = false;
+    app->remote_commit_dialog_push = false;
+    app->remote_commit_waiting_status = false;
+    app->remote_commit_req[0] = '\0';
+    memset(&app->remote_commit_ws, 0, sizeof app->remote_commit_ws);
+}
+
+bool mcode_ui_is_remote_commit_running(const mcode_app *app, const char *workdir) {
+    if (!app || !app->remote_commit_active) return false;
+    if (!workdir || !workdir[0]) return true;
+    return mcode_remote_ws_eq(&app->remote_commit_ws, &app->git_remote) &&
+           strcmp(app->git_workdir, workdir) == 0;
+}
+
 bool mcode_ui_is_git_op_running(const mcode_app *app, const char *workdir) {
     if (!app) return false;
+    if (mcode_ui_is_remote_commit_running(app, workdir)) return true;
     if (app->remote_git_op_active) {
         if (!workdir || !workdir[0]) return true;
         if (mcode_remote_ws_eq(&app->remote_git_op_ws, &app->git_remote) &&
@@ -567,7 +601,7 @@ bool mcode_ui_start_git_op(mcode_app *app, cui_ctx *ui, mcode_git_op_kind kind,
                            const char *workdir, bool commit_followup) {
     if (!app || kind == MCODE_GIT_OP_NONE || !workdir || !workdir[0]) return false;
     if (mcode_remote_ws_is_set(&app->git_remote) && strcmp(app->git_workdir, workdir) == 0) {
-        if (app->remote_git_op_active) {
+        if (app->remote_git_op_active || app->remote_commit_active) {
             if (ui) {
                 app_chrome_notify(app->chrome, ui,
                                   "A Git operation is already in progress.", CUI_TONE_INFO);
@@ -4880,7 +4914,7 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
                             mcode_app_action_commit(ui, app);
                             close_actions = true;
                         }
-                        bool git_op_busy = (app->git_op != NULL);
+                        bool git_op_busy = mcode_ui_is_git_op_running(app, thread->workdir);
                         if (app->git_sync.valid && strcmp(app->git_workdir, thread->workdir) == 0) {
                             if (!app->git_sync.has_upstream && !app->git_sync.is_unborn &&
                                 !app->git_sync.is_detached && app->git_sync.has_remote) {
@@ -5777,6 +5811,10 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
             return;
         }
         app->git_remote_loading = false;
+        if (app->remote_commit_active && app->remote_commit_waiting_status &&
+            mcode_remote_ws_eq(&ev->ws, &app->remote_commit_ws)) {
+            mcode_ui_clear_remote_commit(app);
+        }
         if (!ev->ok) {
             if (ui && ev->error[0]) app_chrome_notify(app->chrome, ui, ev->error, CUI_TONE_DANGER);
             return;
@@ -6190,12 +6228,11 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
         bool is_tools = (strncmp(ev->op, "branch_", 7) == 0 ||
                          strncmp(ev->op, "stash_", 6) == 0 ||
                          strcmp(ev->op, "worktree_remove") == 0);
-        bool from_dialog = (is_commit && app->remote_commit_from_dialog &&
-                            ev->req_id[0] && strcmp(app->remote_commit_req, ev->req_id) == 0);
-        if (from_dialog) {
-            app->remote_commit_from_dialog = false;
-            app->remote_commit_req[0] = '\0';
-        }
+        bool matches_commit = (is_commit && app->remote_commit_active &&
+                               !app->remote_commit_waiting_status &&
+                               (!app->remote_commit_req[0] || !ev->req_id[0] ||
+                                strcmp(app->remote_commit_req, ev->req_id) == 0));
+        bool from_dialog = (matches_commit && app->remote_commit_from_dialog);
         if (ev->ok) {
             if (is_commit) {
                 if (from_dialog) {
@@ -6209,6 +6246,7 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
                     app->sidebar_commit_msg[0] = '\0';
                 }
                 if (ev->started_op) {
+                    if (matches_commit) mcode_ui_clear_remote_commit(app);
                     app->remote_git_op_active = true;
                     app->remote_git_op_kind = ev->op_kind;
                     app->remote_git_op_ws = ev->ws;
@@ -6225,6 +6263,17 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
             }
             if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
                 mcode_ui_refresh_workspace_git(app);
+            }
+            if (matches_commit && !ev->started_op) {
+                if (mcode_remote_ws_eq(&ev->ws, &app->git_remote) && app->git_remote_loading) {
+                    /* Hold busy button until post-commit status refresh clears the file list. */
+                    app->remote_commit_waiting_status = true;
+                    app->remote_commit_from_dialog = false;
+                    app->remote_commit_dialog_push = false;
+                    app->remote_commit_req[0] = '\0';
+                } else {
+                    mcode_ui_clear_remote_commit(app);
+                }
             }
             if (strcmp(ev->op, "discard") == 0 || strcmp(ev->op, "discard_all") == 0 ||
                 strcmp(ev->op, "branch_checkout") == 0 || strcmp(ev->op, "stash_pop") == 0 ||
@@ -6246,6 +6295,7 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
                 app_chrome_notify(app->chrome, ui, ev->message, tone);
             }
         } else {
+            if (matches_commit) mcode_ui_clear_remote_commit(app);
             if (is_tools && mcode_remote_ws_eq(&ev->ws, &app->git_tools_remote)) {
                 snprintf(app->git_tools_err, sizeof app->git_tools_err, "%s",
                          ev->error[0] ? ev->error : "Git action failed.");
@@ -6420,6 +6470,12 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
         if (ev->req_id[0] && strcmp(ev->req_id, app->git_remote_status_req) == 0) {
             app->git_remote_loading = false;
             app->git_remote_status_req[0] = '\0';
+            if (app->remote_commit_active && app->remote_commit_waiting_status) {
+                mcode_ui_clear_remote_commit(app);
+            }
+        }
+        if (ev->req_id[0] && strcmp(ev->req_id, app->remote_commit_req) == 0) {
+            mcode_ui_clear_remote_commit(app);
         }
         if (ev->req_id[0] && strcmp(ev->req_id, app->remote_git_op_req) == 0) {
             app->remote_git_op_active = false;
@@ -6528,6 +6584,11 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
                 app->remote_git_op_from_refresh = false;
             }
         }
+        if (app->remote_commit_active &&
+            !mcode_ui_remote_ws_is_ready(app, &app->remote_commit_ws)) {
+            mcode_ui_clear_remote_commit(app);
+            cui_request_redraw(ui);
+        }
         if (rem_err[0]) {
             app_chrome_notify(app->chrome, ui, rem_err, CUI_TONE_DANGER);
         }
@@ -6541,8 +6602,9 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
             cui_request_redraw(ui);
         }
         bool rem_ws_busy = app->git_remote_loading || app->remote_git_op_active ||
-                           app->remote_pr_busy || app->git_tools_loading ||
-                           app->fs_modal_busy || app->project_search_loading ||
+                           app->remote_commit_active || app->remote_pr_busy ||
+                           app->git_tools_loading || app->fs_modal_busy ||
+                           app->project_search_loading ||
                            app->cached_project_files_loading || app->commit_gen_remote_pending;
         for (int ti = 0; !rem_ws_busy && ti < app->tab_count; ++ti) {
             if (app->tabs[ti].remote_loading || app->tabs[ti].remote_saving) rem_ws_busy = true;
@@ -6766,7 +6828,7 @@ void mcode_app_action_refresh_diff(cui_ctx *ui, void *user) {
     /* Fetch remote refs asynchronously so the Sync button reflects external pushes. */
     bool is_remote = mcode_remote_ws_is_set(&app->git_remote);
     if (app->git_workdir[0] && app->git_sync.valid && app->git_sync.has_remote &&
-        !app->git_op && !app->remote_git_op_active &&
+        !app->git_op && !app->remote_git_op_active && !app->remote_commit_active &&
         (!is_remote || mcode_ui_remote_ws_is_ready(app, &app->git_remote))) {
         if (mcode_ui_start_git_op(app, NULL, MCODE_GIT_OP_FETCH, app->git_workdir, false)) {
             if (is_remote) app->remote_git_op_from_refresh = true;

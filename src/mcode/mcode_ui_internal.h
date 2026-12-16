@@ -45,6 +45,8 @@ void mcode_ui_load_workspace_diff(mcode_app *app);
 bool mcode_ui_start_git_op(mcode_app *app, cui_ctx *ui, mcode_git_op_kind kind,
                            const char *workdir, bool commit_followup);
 bool mcode_ui_is_git_op_running(const mcode_app *app, const char *workdir);
+bool mcode_ui_is_remote_commit_running(const mcode_app *app, const char *workdir);
+void mcode_ui_clear_remote_commit(mcode_app *app);
 mcode_git_op_kind mcode_ui_active_git_op_kind(const mcode_app *app, const char *workdir);
 void mcode_ui_open_discard_all_dialog(mcode_app *app, const char *workdir);
 void mcode_ui_open_discard_file_dialog(mcode_app *app, const char *workdir,

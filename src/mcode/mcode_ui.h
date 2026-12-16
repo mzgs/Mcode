@@ -468,8 +468,12 @@ typedef struct {
     char commit_msg[512];
     char pr_title[160];
     char pr_body[2048];
-    char remote_commit_req[32];
+    bool remote_commit_active;
     bool remote_commit_from_dialog;
+    bool remote_commit_dialog_push;
+    bool remote_commit_waiting_status;
+    mcode_remote_ws_ref remote_commit_ws;
+    char remote_commit_req[32];
 
     /* Discard / Drop confirmation dialog state */
     bool discard_dialog_open;
