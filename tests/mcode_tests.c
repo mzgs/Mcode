@@ -5761,7 +5761,7 @@ static void test_remote_terminal(void) {
         if (tid[0]) {
             CHECK(mcode_remote_term_resize(rc, "term-box", tid, 100, 30));
 #ifdef _WIN32
-            const char *cmd = "echo MCODE_REMOTE_TERM_OK_42\r\n";
+            const char *cmd = "echo MCODE_REMOTE_^TERM_OK_42\r";
 #else
             const char *cmd = "printf 'MCODE_REMOTE_TERM_OK_42:%s\\n' \"$PWD\"\r";
 #endif
@@ -5778,8 +5778,7 @@ static void test_remote_terminal(void) {
                         mcode_str_append(&acc, ev.text, ev.text_len);
                         const char *sacc = mcode_str_cstr(&acc);
 #ifdef _WIN32
-                        const char *p1 = strstr(sacc, "MCODE_REMOTE_TERM_OK_42");
-                        if (p1 && strstr(p1 + 23, "MCODE_REMOTE_TERM_OK_42") != NULL) {
+                        if (strstr(sacc, "MCODE_REMOTE_TERM_OK_42") != NULL) {
                             saw_marker = true;
                         }
 #else
