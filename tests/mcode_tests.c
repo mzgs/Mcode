@@ -4141,6 +4141,99 @@ static void test_github_helpers(void) {
         }
         mcode_git_auth_env_free(&aenv);
 
+#ifndef _WIN32
+        /* Duplicate inherited GIT_CONFIG_* extraheaders must never produce duplicate Authorization headers (HTTP 400). */
+        {
+            char *saved_cnt = getenv("GIT_CONFIG_COUNT") ? strdup(getenv("GIT_CONFIG_COUNT")) : NULL;
+            char *saved_k[6] = {0}, *saved_v[6] = {0};
+            for (int i = 0; i < 6; ++i) {
+                char kn[32], vn[32];
+                snprintf(kn, sizeof kn, "GIT_CONFIG_KEY_%d", i);
+                snprintf(vn, sizeof vn, "GIT_CONFIG_VALUE_%d", i);
+                if (getenv(kn)) saved_k[i] = strdup(getenv(kn));
+                if (getenv(vn)) saved_v[i] = strdup(getenv(vn));
+            }
+
+            setenv("GIT_CONFIG_COUNT", "4", 1);
+            setenv("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader", 1);
+            setenv("GIT_CONFIG_VALUE_0", "Authorization: Basic T0xEMQ==", 1);
+            setenv("GIT_CONFIG_KEY_1", "credential.https://github.com.helper", 1);
+            setenv("GIT_CONFIG_VALUE_1", "", 1);
+            setenv("GIT_CONFIG_KEY_2", "http.https://github.com/.extraheader", 1);
+            setenv("GIT_CONFIG_VALUE_2", "Authorization: Basic T0xEMg==", 1);
+            setenv("GIT_CONFIG_KEY_3", "credential.https://github.com.helper", 1);
+            setenv("GIT_CONFIG_VALUE_3", "", 1);
+            unsetenv("GIT_CONFIG_KEY_4");
+            unsetenv("GIT_CONFIG_VALUE_4");
+
+            mcode_git_auth_env dedup;
+            CHECK(mcode_git_auth_env_build(&dedup, "tok456", -1, true, false, false));
+            const char *all_argv[] = {
+                "git", "config", "--get-all", "http.https://github.com/.extraheader", NULL
+            };
+            int arc = -1;
+            char *aout = NULL;
+            CHECK(mcode_proc_run_capture_env(all_argv, NULL, dedup.ptrs, false, &arc, &aout, NULL) && arc == 0);
+            if (aout) {
+                /* Count active (non-empty) headers after the final empty reset line. */
+                int active = 0;
+                bool has_new = false;
+                char *p = aout;
+                while (*p) {
+                    char *nl = strchr(p, '\n');
+                    if (nl) *nl = '\0';
+                    if (p[0] == '\0') {
+                        active = 0;
+                        has_new = false;
+                    } else {
+                        ++active;
+                        if (strstr(p, "Authorization: Basic eC1hY2Nlc3MtdG9rZW46dG9rNDU2")) has_new = true;
+                    }
+                    if (!nl) break;
+                    p = nl + 1;
+                }
+                CHECK(active == 1 && has_new);
+                free(aout);
+            }
+
+            /* Apply dedup env and call build a second time: GIT_CONFIG_COUNT must stay stable (no growth). */
+            for (int i = 0; i < dedup.count; ++i) {
+                char *eq = strchr(dedup.owned[i], '=');
+                if (eq) {
+                    *eq = '\0';
+                    setenv(dedup.owned[i], eq + 1, 1);
+                    *eq = '=';
+                }
+            }
+            const char *cnt_after_1 = getenv("GIT_CONFIG_COUNT");
+            char cnt1_copy[16] = "";
+            if (cnt_after_1) snprintf(cnt1_copy, sizeof cnt1_copy, "%s", cnt_after_1);
+            mcode_git_auth_env_free(&dedup);
+
+            mcode_git_auth_env nested;
+            CHECK(mcode_git_auth_env_build(&nested, "tok789", -1, true, false, false));
+            char expected_cnt[32];
+            snprintf(expected_cnt, sizeof expected_cnt, "GIT_CONFIG_COUNT=%s", cnt1_copy);
+            bool kept_same_count = false;
+            for (int i = 0; i < nested.count; ++i) {
+                if (strcmp(nested.ptrs[i], expected_cnt) == 0) kept_same_count = true;
+            }
+            CHECK(kept_same_count);
+            mcode_git_auth_env_free(&nested);
+
+            /* Restore test process env */
+            if (saved_cnt) { setenv("GIT_CONFIG_COUNT", saved_cnt, 1); free(saved_cnt); }
+            else unsetenv("GIT_CONFIG_COUNT");
+            for (int i = 0; i < 6; ++i) {
+                char kn[32], vn[32];
+                snprintf(kn, sizeof kn, "GIT_CONFIG_KEY_%d", i);
+                snprintf(vn, sizeof vn, "GIT_CONFIG_VALUE_%d", i);
+                if (saved_k[i]) { setenv(kn, saved_k[i], 1); free(saved_k[i]); } else unsetenv(kn);
+                if (saved_v[i]) { setenv(vn, saved_v[i], 1); free(saved_v[i]); } else unsetenv(vn);
+            }
+        }
+#endif
+
         /* HTTP helper enforces HTTPS-only, public hosts, and safe bearer tokens */
         app_http_response resp;
         CHECK(!app_http_https_request("GET", "http://api.github.com/user", "tok123",

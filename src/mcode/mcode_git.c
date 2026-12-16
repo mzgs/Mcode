@@ -146,7 +146,7 @@ static bool git_b64_encode(const unsigned char *src, size_t len, char *dst, size
 }
 
 static bool git_auth_env_add(mcode_git_auth_env *env, const char *kv) {
-    if (!env || !kv || env->count >= 16) return false;
+    if (!env || !kv || env->count >= 24) return false;
     char *copy = strdup(kv);
     if (!copy) return false;
     env->owned[env->count] = copy;
@@ -154,6 +154,16 @@ static bool git_auth_env_add(mcode_git_auth_env *env, const char *kv) {
     env->count++;
     env->ptrs[env->count] = NULL;
     return true;
+}
+
+static bool git_cfg_key_eq_icase(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
 }
 
 static int git_current_env_config_count(void) {
@@ -188,20 +198,93 @@ bool mcode_git_auth_env_build(mcode_git_auth_env *out,
         int rlen = snprintf(raw, sizeof raw, "x-access-token:%s", tok);
         if (rlen > 0 && (size_t)rlen < sizeof raw &&
             git_b64_encode((const unsigned char *)raw, (size_t)rlen, b64, sizeof b64)) {
-            int idx = (base_config_count >= 0) ? base_config_count : git_current_env_config_count();
-            char key_buf[96], val_buf[sizeof b64 + 64];
+            int cur_count = (base_config_count >= 0) ? base_config_count : git_current_env_config_count();
+            int idx = cur_count;
+            int last_hdr = -1;
+            int prev_reset = -1;
+            int cred_slot = -1;
+            bool saw_global_after_hdr = false;
+            if (base_config_count < 0) {
+                for (int i = 0; i < cur_count; ++i) {
+                    char kname[32], vname[32];
+                    snprintf(kname, sizeof kname, "GIT_CONFIG_KEY_%d", i);
+                    snprintf(vname, sizeof vname, "GIT_CONFIG_VALUE_%d", i);
+                    const char *k = getenv(kname);
+                    const char *v = getenv(vname);
+                    if (!k) continue;
+                    if (git_cfg_key_eq_icase(k, "http.https://github.com/.extraheader")) {
+                        if (v && v[0] == '\0') {
+                            prev_reset = i;
+                        } else {
+                            if (last_hdr >= 0 && out->count <= 10) {
+                                /* Neutralize earlier duplicate extraheaders so Git never sends two Authorization headers. */
+                                char nb[64], vb[64];
+                                snprintf(nb, sizeof nb, "GIT_CONFIG_KEY_%d=mcode.unused", last_hdr);
+                                snprintf(vb, sizeof vb, "GIT_CONFIG_VALUE_%d=1", last_hdr);
+                                (void)git_auth_env_add(out, nb);
+                                (void)git_auth_env_add(out, vb);
+                            }
+                            last_hdr = i;
+                            saw_global_after_hdr = false;
+                        }
+                    } else if (git_cfg_key_eq_icase(k, "http.extraheader")) {
+                        prev_reset = -1;
+                        if (last_hdr >= 0) saw_global_after_hdr = true;
+                    } else if (git_cfg_key_eq_icase(k, "credential.https://github.com.helper")) {
+                        if (v && v[0] == '\0') cred_slot = i;
+                    }
+                }
+            }
 
-            snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_KEY_%d=http.https://github.com/.extraheader", idx);
-            snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=Authorization: Basic %s", idx, b64);
-            (void)git_auth_env_add(out, key_buf);
-            (void)git_auth_env_add(out, val_buf);
-            ++idx;
+            char key_buf[96], val_buf[sizeof b64 + 64];
 #ifndef _WIN32
-            snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_KEY_%d=credential.https://github.com.helper", idx);
-            snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=", idx);
-            (void)git_auth_env_add(out, key_buf);
-            (void)git_auth_env_add(out, val_buf);
-            ++idx;
+            if (last_hdr >= 0 && prev_reset >= 0 && prev_reset < last_hdr && !saw_global_after_hdr) {
+                snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=Authorization: Basic %s", last_hdr, b64);
+                (void)git_auth_env_add(out, val_buf);
+            } else {
+                if (last_hdr >= 0 && !saw_global_after_hdr) {
+                    /* Convert inherited extraheader into an empty reset so Git clears all prior Authorization headers. */
+                    snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=", last_hdr);
+                    (void)git_auth_env_add(out, val_buf);
+                } else {
+                    if (last_hdr >= 0 && out->count <= 10) {
+                        char nb[64], vb[64];
+                        snprintf(nb, sizeof nb, "GIT_CONFIG_KEY_%d=mcode.unused", last_hdr);
+                        snprintf(vb, sizeof vb, "GIT_CONFIG_VALUE_%d=1", last_hdr);
+                        (void)git_auth_env_add(out, nb);
+                        (void)git_auth_env_add(out, vb);
+                    }
+                    snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_KEY_%d=http.https://github.com/.extraheader", idx);
+                    snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=", idx);
+                    (void)git_auth_env_add(out, key_buf);
+                    (void)git_auth_env_add(out, val_buf);
+                    ++idx;
+                }
+                snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_KEY_%d=http.https://github.com/.extraheader", idx);
+                snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=Authorization: Basic %s", idx, b64);
+                (void)git_auth_env_add(out, key_buf);
+                (void)git_auth_env_add(out, val_buf);
+                ++idx;
+            }
+            if (cred_slot < 0) {
+                snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_KEY_%d=credential.https://github.com.helper", idx);
+                snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=", idx);
+                (void)git_auth_env_add(out, key_buf);
+                (void)git_auth_env_add(out, val_buf);
+                ++idx;
+            }
+#else
+            /* Win32 CRT drops empty env vars, so reuse an existing slot in-place instead of emitting an empty reset. */
+            if (last_hdr >= 0) {
+                snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=Authorization: Basic %s", last_hdr, b64);
+                (void)git_auth_env_add(out, val_buf);
+            } else {
+                snprintf(key_buf, sizeof key_buf, "GIT_CONFIG_KEY_%d=http.https://github.com/.extraheader", idx);
+                snprintf(val_buf, sizeof val_buf, "GIT_CONFIG_VALUE_%d=Authorization: Basic %s", idx, b64);
+                (void)git_auth_env_add(out, key_buf);
+                (void)git_auth_env_add(out, val_buf);
+                ++idx;
+            }
 #endif
 
             if (rewrite_ssh) {

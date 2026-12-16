@@ -9910,7 +9910,7 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     if (raw_mcp[0]) expand_leading_tilde(raw_mcp, mcp_path_buf, sizeof mcp_path_buf);
     const char *mcp_path = mcp_path_buf;
 
-    char *env_owned[82];
+    char *env_owned[90];
     int env_count = 0;
     if (settings && settings->mcode.env_vars[0]) {
         parse_env_block(settings->mcode.env_vars, env_owned, &env_count, 64);
@@ -9943,14 +9943,14 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
         mcode_git_auth_env ga;
         if (mcode_git_auth_env_build(&ga, settings->mcode.github_token, base_cfg_count,
                                      true, false, !has_gh_tok_override)) {
-            for (int i = 0; i < ga.count && env_count < 82; ++i) {
+            for (int i = 0; i < ga.count && env_count < 90; ++i) {
                 env_owned[env_count++] = ga.owned[i];
                 ga.owned[i] = NULL;
             }
             mcode_git_auth_env_free(&ga);
         }
     }
-    const char *env_ptrs[83];
+    const char *env_ptrs[91];
     for (int i = 0; i < env_count; ++i) env_ptrs[i] = env_owned[i];
     env_ptrs[env_count] = NULL;
 

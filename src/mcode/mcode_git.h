@@ -174,8 +174,8 @@ bool mcode_git_get_github_identity(char *name_out, size_t name_cap,
                                    char *email_out, size_t email_cap);
 
 typedef struct {
-    char *owned[16];
-    const char *ptrs[17];
+    char *owned[24];
+    const char *ptrs[25];
     int count;
 } mcode_git_auth_env;
 
