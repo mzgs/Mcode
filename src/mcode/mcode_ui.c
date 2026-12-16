@@ -1913,6 +1913,8 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
         else if (app->store.project_count > 0) pid = app->store.projects[0].id;
     }
 
+    int prev_term_num = app->term_next_num;
+    bool restarted = false;
     if (!mcode_ui_ensure_terminal_for(app, pid, cwd, true)) {
         if (ui) app_chrome_notify(app->chrome, ui, "Failed to start integrated terminal.", CUI_TONE_DANGER);
         return;
@@ -1944,6 +1946,7 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
                 if (ui) app_chrome_notify(app->chrome, ui, "Failed to restart terminal.", CUI_TONE_DANGER);
                 return;
             }
+            restarted = true;
         } else {
             if (!mcode_ui_add_terminal_tab(app, cwd, pid)) {
                 if (ui) app_chrome_notify(app->chrome, ui,
@@ -1974,6 +1977,10 @@ void mcode_ui_run_terminal_cmd(mcode_app *app, cui_ctx *ui, const char *cmd, con
 
     mcode_str line;
     mcode_str_init(&line);
+    /* Cancel any running command or partial input in an existing shell before running. */
+    if (!restarted && app->term_next_num == prev_term_num) {
+        mcode_str_append(&line, "\x03", 1);
+    }
     if (cwd && cwd[0] && tab && strcmp(tab->cwd, cwd) != 0) {
         mcode_str_append_cstr(&line, target_ps ? "Set-Location -LiteralPath "
                                                : (target_win ? "cd /d " : "cd "));

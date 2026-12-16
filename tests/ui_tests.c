@@ -7007,6 +7007,64 @@ int main(int argc, char **argv) {
                 step_frames(&h, 2);
             }
 
+            /* Clicking a terminal quick action sends Ctrl+C first to cancel a running command */
+            {
+                int saved_action_count = p0->action_count;
+                mcode_quick_action saved_action0 = p0->actions[0];
+                snprintf(p0->actions[0].name, sizeof p0->actions[0].name, "EchoCheck");
+#ifdef _WIN32
+                bool win_ps_qa = mcode_default_terminal_shell(NULL, 0);
+                snprintf(p0->actions[0].command, sizeof p0->actions[0].command, "%s",
+                         win_ps_qa ? "echo ('QA_'+'CANCEL_OK_77')" : "echo QA_^CANCEL_OK_77");
+                const char *qa_block = "ping -n 30 127.0.0.1 >nul\r";
+#else
+                snprintf(p0->actions[0].command, sizeof p0->actions[0].command, "echo QA_\"\"CANCEL_OK_77");
+                const char *qa_block = "sleep 30\r";
+#endif
+                if (p0->action_count < 1) p0->action_count = 1;
+                h.mcode.term_search_open = false;
+                step_frames(&h, 3);
+
+                cui_vterm_session *qa_ts = mcode_ui_active_terminal(&h.mcode);
+                CHECK(qa_ts != NULL);
+                if (qa_ts) {
+                    cui_vterm_write(qa_ts, qa_block, strlen(qa_block));
+                    for (int wi = 0; wi < 150; ++wi) {
+                        step_frames(&h, 1);
+#ifdef _WIN32
+                        if (wi >= 15) break;
+                        Sleep(20);
+#else
+                        int cpid = cui_vterm_child_pid(qa_ts), fpid = cui_vterm_fg_pid(qa_ts);
+                        if (cpid > 0 && fpid > 0 && fpid != cpid) break;
+                        usleep(20000);
+#endif
+                    }
+                    cui_push_id_int(h.ui, 100);
+                    cui_rect qa_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "EchoCheck"));
+                    cui_pop_id(h.ui);
+                    CHECK(qa_btn.w > 30.0f && qa_btn.h > 14.0f);
+                    click_rect_center(&h, qa_btn);
+
+                    bool saw_qa_out = false;
+                    for (int wi = 0; wi < 200 && !saw_qa_out; ++wi) {
+                        step_frames(&h, 1);
+                        char *scr = cui_vterm_copy_screen(qa_ts);
+                        if (scr && strstr(scr, "QA_CANCEL_OK_77") != NULL) saw_qa_out = true;
+                        free(scr);
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
+                    }
+                    CHECK(saw_qa_out);
+                }
+                p0->actions[0] = saved_action0;
+                p0->action_count = saved_action_count;
+                step_frames(&h, 2);
+            }
+
             /* Exited terminal tab displays Restart button cleanly in both themes */
 #ifndef _WIN32
             {
