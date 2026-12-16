@@ -310,6 +310,21 @@ static cui_vterm_session *replace_active_term_headless(ui_harness *h) {
     return vt;
 }
 
+#ifdef _WIN32
+/* Wait briefly for PowerShell/cmd prompt on ConPTY so early keystrokes aren't dropped. */
+static void wait_win_term_prompt(ui_harness *h) {
+    for (int i = 0; i < 150; ++i) {
+        step_frames(h, 1);
+        cui_vterm_session *ts = mcode_ui_active_terminal(&h->mcode);
+        char *scr = ts ? cui_vterm_copy_screen(ts) : NULL;
+        bool ready = (scr && strchr(scr, '>') != NULL);
+        free(scr);
+        if (ready) break;
+        Sleep(20);
+    }
+}
+#endif
+
 static const char *s_fake_clip_text = "";
 static char s_fake_clip_set_buf[MCODE_PATH_MAX] = "";
 static const char *fake_get_clipboard(void *user) { (void)user; return s_fake_clip_text; }
@@ -10277,16 +10292,19 @@ int main(int argc, char **argv) {
                                 CHECK(mcode_ui_terminal_is_focused(&h.mcode, h.ui));
 
                                 /* Type a real command into the focused remote terminal widget.
-                                 * Escape a character inside the input so the literal marker only
-                                 * appears once the shell executes it (immune to line-wrapping). */
+                                 * Split/escape the marker inside the input so the literal marker
+                                 * only appears once the shell executes it (immune to line-wrapping). */
 #ifdef _WIN32
-                                type_text(&h, "echo MCODE_UI_^REM_TERM_77");
+                                wait_win_term_prompt(&h);
+                                bool win_ps = mcode_default_terminal_shell(NULL, 0);
+                                type_text(&h, win_ps ? "echo ('MCODE_UI_'+'REM_TERM_77')"
+                                                     : "echo MCODE_UI_^REM_TERM_77");
 #else
                                 type_text(&h, "echo MCODE_UI_\"\"REM_TERM_77");
 #endif
                                 press_key(&h, CUI_KEY_ENTER, 0);
                                 bool saw_out = false;
-                                for (int i = 0; i < 150 && !saw_out; ++i) {
+                                for (int i = 0; i < 250 && !saw_out; ++i) {
                                     step_frames(&h, 1);
                                     cui_vterm_session *ts = mcode_ui_active_terminal(&h.mcode);
                                     char *scr = ts ? cui_vterm_copy_screen(ts) : NULL;
@@ -10355,13 +10373,15 @@ int main(int argc, char **argv) {
                                     CHECK(h.mcode.terms[0].is_remote && h.mcode.terms[0].remote_ready);
 
 #ifdef _WIN32
-                                    type_text(&h, "echo SHIFTED_^REMOTE_OK_88");
+                                    wait_win_term_prompt(&h);
+                                    type_text(&h, win_ps ? "echo ('SHIFTED_'+'REMOTE_OK_88')"
+                                                         : "echo SHIFTED_^REMOTE_OK_88");
 #else
                                     type_text(&h, "echo SHIFTED_\"\"REMOTE_OK_88");
 #endif
                                     press_key(&h, CUI_KEY_ENTER, 0);
                                     bool saw_shifted = false;
-                                    for (int i = 0; i < 150 && !saw_shifted; ++i) {
+                                    for (int i = 0; i < 250 && !saw_shifted; ++i) {
                                         step_frames(&h, 1);
                                         cui_vterm_session *ts2 = mcode_ui_active_terminal(&h.mcode);
                                         char *scr2 = ts2 ? cui_vterm_copy_screen(ts2) : NULL;
@@ -10379,12 +10399,16 @@ int main(int argc, char **argv) {
 
                                     /* Quick action command routes to remote tab when cwd matches remote project */
 #ifdef _WIN32
-                                    mcode_ui_run_terminal_cmd(&h.mcode, h.ui, "echo QUICK_^REM_99", rem_ws_dir);
+                                    mcode_ui_run_terminal_cmd(
+                                        &h.mcode, h.ui,
+                                        win_ps ? "echo ('QUICK_'+'REM_99')"
+                                               : "echo QUICK_^REM_99",
+                                        rem_ws_dir);
 #else
                                     mcode_ui_run_terminal_cmd(&h.mcode, h.ui, "echo QUICK_\"\"REM_99", rem_ws_dir);
 #endif
                                     bool saw_quick = false;
-                                    for (int i = 0; i < 150 && !saw_quick; ++i) {
+                                    for (int i = 0; i < 250 && !saw_quick; ++i) {
                                         step_frames(&h, 1);
                                         cui_vterm_session *ts3 = mcode_ui_active_terminal(&h.mcode);
                                         char *scr3 = ts3 ? cui_vterm_copy_screen(ts3) : NULL;

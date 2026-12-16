@@ -5773,17 +5773,32 @@ static void test_remote_terminal(void) {
 
         if (tid[0]) {
             CHECK(mcode_remote_term_resize(rc, "term-box", tid, 100, 30));
+            mcode_str acc;
+            mcode_str_init(&acc);
 #ifdef _WIN32
-            const char *cmd = "echo MCODE_REMOTE_^TERM_OK_42\r";
+            /* Wait briefly for PowerShell/ConPTY prompt initialization before sending input. */
+            for (int wi = 0; wi < 150; ++wi) {
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+                while (mcode_remote_take_ws_event(rc, &ev)) {
+                    if (ev.kind == MCODE_REM_WS_TERM_OUTPUT &&
+                        strcmp(ev.term_id, tid) == 0 && ev.text && ev.text_len > 0) {
+                        mcode_str_append(&acc, ev.text, ev.text_len);
+                    }
+                    mcode_remote_ws_event_free(&ev);
+                }
+                if (strstr(mcode_str_cstr(&acc), "proj_alpha") != NULL) break;
+                remote_test_sleep_ms(20);
+            }
+            const char *cmd = mcode_default_terminal_shell(NULL, 0)
+                ? "echo ('MCODE_REMOTE_'+'TERM_OK_42')\r"
+                : "echo MCODE_REMOTE_^TERM_OK_42\r";
 #else
             const char *cmd = "printf 'MCODE_REMOTE_TERM_OK_42:%s\\n' \"$PWD\"\r";
 #endif
             CHECK(mcode_remote_term_input(rc, "term-box", tid, cmd, strlen(cmd)));
 
-            mcode_str acc;
-            mcode_str_init(&acc);
             bool saw_marker = false;
-            for (int i = 0; i < 200 && !saw_marker; ++i) {
+            for (int i = 0; i < 250 && !saw_marker; ++i) {
                 (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
                 while (mcode_remote_take_ws_event(rc, &ev)) {
                     if (ev.kind == MCODE_REM_WS_TERM_OUTPUT &&
