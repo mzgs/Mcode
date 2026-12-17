@@ -8,6 +8,7 @@
 #include "platform.h"
 #include <ctype.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1246,8 +1247,10 @@ static void draw_change_group_header(mcode_app *app, cui_ctx *ui, const char *wo
 
 /* Returns true if the list was mutated (e.g. stage/unstage triggered a refresh). */
 static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workdir,
-                                  bool want_staged) {
+                                  bool want_staged, float list_w) {
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    float font_scale = (cui_theme_get(ui)->font_scale > 0.0f)
+        ? cui_theme_get(ui)->font_scale : 1.0f;
     bool mutated = false;
 
     for (int i = 0; i < app->git_file_count; ++i) {
@@ -1285,6 +1288,24 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
             : (any_hov ? right_hover_bg(ui, dark ? 0.065f : 0.045f)
                        : CUI_RGBA(0x00000001u));
 
+        const char *st_lbl = display_git_status_letter(f->status, f->untracked);
+        cui_font name_font = selected ? CUI_FONT_MEDIUM : CUI_FONT_BODY;
+        bool show_btns = any_hov && workdir && workdir[0];
+        bool show_dir = (dir_part[0] != '\0');
+        if (show_dir && list_w > 0.0f) {
+            float btns_w = show_btns ? (want_staged ? 22.0f : 44.0f) : 0.0f;
+            float st_w = ceilf(cui_measure_text(ui, CUI_FONT_MEDIUM, 11.5f * font_scale,
+                                                st_lbl, -1).width * 4.0f) / 4.0f;
+            float name_w = ceilf(cui_measure_text(ui, name_font, 13.0f * font_scale,
+                                                  base_name, -1).width * 4.0f) / 4.0f;
+            float dir_pref = ceilf(cui_measure_text(ui, CUI_FONT_BODY, 11.5f * font_scale,
+                                                    dir_part, -1).width * 4.0f) / 4.0f;
+            /* Hide dir_part when less than CUI's nowrap minimum remains so it never shrinks base_name. */
+            float dir_min = fminf(dir_pref, ceilf(11.5f * font_scale * 2.5f * 4.0f) / 4.0f);
+            float avail_w = list_w - btns_w - 44.0f - st_w;
+            show_dir = (avail_w >= name_w + 6.0f + dir_min + 0.5f);
+        }
+
         cui_row(ui, .width = CUI_FILL, .gap = 2, .align = CUI_ALIGN_CENTER) {
             bool clicked = cui_card_begin(ui, &(cui_card_opts){
                 .id = "row",
@@ -1303,21 +1324,23 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
             draw_file_type_icon(ui, base_name, false);
 
             cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER, .clip = true) {
-                cui_text(ui, base_name,
-                         .font = selected ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
-                         .size = 13.0f,
-                         .color = selected ? CUI_COLOR_FOREGROUND
-                                           : cui_mix(cui_color_of(ui, CUI_COLOR_FOREGROUND),
-                                                     cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY),
-                                                     0.20f),
-                         .nowrap = true);
-                if (dir_part[0]) {
+                cui_box(ui, .id = "fname") {
+                    cui_text(ui, base_name,
+                             .font = name_font,
+                             .size = 13.0f,
+                             .color = selected ? CUI_COLOR_FOREGROUND
+                                               : cui_mix(cui_color_of(ui, CUI_COLOR_FOREGROUND),
+                                                         cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY),
+                                                         0.20f),
+                             .nowrap = true);
+                }
+                if (show_dir) {
                     cui_text(ui, dir_part, .size = 11.5f,
-                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                             .color = CUI_COLOR_TEXT_MUTED,
+                             .width = CUI_FILL, .nowrap = true);
                 }
             }
 
-            const char *st_lbl = display_git_status_letter(f->status, f->untracked);
             cui_text(ui, st_lbl, .font = CUI_FONT_MEDIUM, .size = 11.5f,
                      .color = color_for_git_status_char(ui, st_lbl[0]),
                      .nowrap = true);
@@ -1421,7 +1444,9 @@ static void draw_source_control_lists(mcode_app *app, cui_ctx *ui, mcode_project
 
     cui_scroll(ui, .id = "sc-changes-scroll", .width = CUI_FILL, .height = CUI_FILL,
                .gap = 0, .fade_edges = true, .fade_color = bg) {
-        cui_column(ui, .width = CUI_FILL, .pad_left = 4, .pad_right = 10,
+        cui_rect col_r = cui_get_rect(ui, cui_make_id(ui, "sc-changes-col"));
+        float list_w = col_r.w > 14.0f ? col_r.w - 14.0f : 0.0f;
+        cui_column(ui, .id = "sc-changes-col", .width = CUI_FILL, .pad_left = 4, .pad_right = 10,
                    .pad_top = 0, .pad_bottom = 6, .gap = 1) {
             bool mutated = false;
             if (staged_count > 0) {
@@ -1429,7 +1454,7 @@ static void draw_source_control_lists(mcode_app *app, cui_ctx *ui, mcode_project
                                          "Staged Changes", staged_count,
                                          &app->staged_expanded, true, false);
                 if (app->staged_expanded) {
-                    mutated = draw_change_file_rows(app, ui, workdir, true);
+                    mutated = draw_change_file_rows(app, ui, workdir, true, list_w);
                 }
                 cui_gap(ui, 3);
             }
@@ -1442,7 +1467,7 @@ static void draw_source_control_lists(mcode_app *app, cui_ctx *ui, mcode_project
                                              &app->store.changes_expanded, false, true);
                 }
                 if (app->store.changes_expanded && unstaged_count > 0) {
-                    (void)draw_change_file_rows(app, ui, workdir, false);
+                    (void)draw_change_file_rows(app, ui, workdir, false, list_w);
                 }
             }
         }

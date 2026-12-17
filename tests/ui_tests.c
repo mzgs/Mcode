@@ -11977,6 +11977,176 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Interactive test: Changes panel always keeps file names full before shrinking/hiding dir path */
+    {
+        char deep_dir[MCODE_PATH_MAX];
+        make_temp_dir(deep_dir, sizeof deep_dir, "changes-full-names");
+        const char *const git_init[] = { "git", "init", "-b", "main", NULL };
+        const char *const git_email[] = { "git", "config", "user.email", "test@mcode.dev", NULL };
+        const char *const git_name[] = { "git", "config", "user.name", "Mcode Test", NULL };
+        const char *const git_add[] = { "git", "add", "-A", NULL };
+        const char *const git_commit[] = { "git", "commit", "-m", "initial", NULL };
+        CHECK(run_git(deep_dir, git_init));
+        CHECK(run_git(deep_dir, git_email));
+        CHECK(run_git(deep_dir, git_name));
+
+        static const char *const deep_files[] = {
+            "app/src/main/java/descargar/musica/mp3/AppOpenAdManager.kt",
+            "app/src/main/java/descargar/musica/mp3/MainActivity.kt",
+            "app/src/main/java/descargar/musica/mp3/PlayerActivity.kt",
+            "app/src/main/java/descargar/musica/mp3/PlaylistDetailActivity.kt",
+            "app/src/main/java/descargar/musica/mp3/AppOpenAdManagerHelper.kt",
+            "app/src/main/java/descargar/musica/mp3/PlaylistDetailViewModelFactoryImpl.kt",
+        };
+        for (int fi = 0; fi < (int)(sizeof deep_files / sizeof deep_files[0]); ++fi) {
+            CHECK(mcode_file_write(deep_dir, deep_files[fi], "class Initial {}\n", 17, NULL, 0));
+        }
+        CHECK(run_git(deep_dir, git_add));
+        CHECK(run_git(deep_dir, git_commit));
+        for (int fi = 0; fi < (int)(sizeof deep_files / sizeof deep_files[0]); ++fi) {
+            CHECK(mcode_file_write(deep_dir, deep_files[fi], "class Updated {}\n", 17, NULL, 0));
+        }
+
+        float saved_diff_ratio = h.mcode.store.diff_ratio;
+        float saved_right_split = h.mcode.store.right_split_ratio;
+        bool saved_show_diff = h.mcode.store.show_diff_panel;
+        bool saved_changes_exp = h.mcode.store.changes_expanded;
+
+        mcode_project *dp = mcode_store_add_project(&h.mcode.store, deep_dir, "changes-full-names");
+        CHECK(dp != NULL);
+        char dp_id[MCODE_ID_MAX] = "";
+        if (dp) snprintf(dp_id, sizeof dp_id, "%s", dp->id);
+        mcode_thread *dt = dp ? mcode_store_add_thread(&h.mcode.store, dp,
+                                                       "Full file names check",
+                                                       APP_AGENT_CLAUDE, "", false,
+                                                       deep_dir, "") : NULL;
+        CHECK(dt != NULL);
+        if (dt) {
+            dt->is_draft = false;
+            mcode_ui_select_thread(&h.mcode, dt->id);
+        }
+        h.mcode.active_tab = -1;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.changes_expanded = true;
+        h.mcode.store.diff_ratio = 0.72f;
+        h.mcode.store.right_split_ratio = 0.70f;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 6);
+
+        CHECK(h.mcode.git_file_count == 6);
+        float fscale = (cui_theme_get(h.ui)->font_scale > 0.0f)
+            ? cui_theme_get(h.ui)->font_scale : 1.0f;
+        int playlist_idx = -1;
+        int tight_idx = -1;
+        int very_long_idx = -1;
+        for (int i = 0; i < h.mcode.git_file_count; ++i) {
+            const char *p = h.mcode.git_files[i].path;
+            const char *slash = strrchr(p, '/');
+            const char *base = slash ? slash + 1 : p;
+            if (strcmp(base, "PlaylistDetailActivity.kt") == 0) playlist_idx = i;
+            if (strcmp(base, "AppOpenAdManagerHelper.kt") == 0) tight_idx = i;
+            if (strcmp(base, "PlaylistDetailViewModelFactoryImpl.kt") == 0) very_long_idx = i;
+
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, i);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+
+            float full_w = ceilf(cui_measure_text(h.ui, CUI_FONT_BODY, 13.0f * fscale,
+                                                  base, -1).width * 4.0f) / 4.0f;
+            CHECK(row_r.w > 100.0f);
+            CHECK(fn_r.x + fn_r.w <= row_r.x + row_r.w - 10.0f);
+            if (i != very_long_idx) {
+                CHECK(fn_r.w >= full_w - 0.5f);
+            } else {
+                /* Wider than the sidebar itself: still gets the full available row width (dir hidden). */
+                CHECK(fn_r.w > 180.0f);
+            }
+        }
+
+        save_screenshot(&h, "140_changes_full_filenames_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        save_screenshot(&h, "141_changes_full_filenames_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Hovering a row reveals Discard + Stage buttons without truncating the file name */
+        CHECK(playlist_idx >= 0);
+        if (playlist_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, playlist_idx);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            cui_input_mouse_move(h.ui, row_r.x + row_r.w * 0.4f, row_r.y + row_r.h * 0.5f);
+            step_frames(&h, 3);
+
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, playlist_idx);
+            cui_rect fn_hov = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_rect stg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "stgbtn"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            float full_w = ceilf(cui_measure_text(h.ui, CUI_FONT_BODY, 13.0f * fscale,
+                                                  "PlaylistDetailActivity.kt", -1).width * 4.0f) / 4.0f;
+            CHECK(stg_r.w >= 18.0f);
+            CHECK(fn_hov.w >= full_w - 0.5f);
+            cui_input_mouse_move(h.ui, 10.0f, 10.0f);
+            step_frames(&h, 2);
+        }
+
+        /* At minimum right-sidebar width (248px), names that fit stay full and overlong names
+         * hide dir_part and stay clipped cleanly inside the row card without pushing M out. */
+        h.mcode.store.diff_ratio = 0.90f;
+        step_frames(&h, 4);
+        if (playlist_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, playlist_idx);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            float full_w = ceilf(cui_measure_text(h.ui, CUI_FONT_BODY, 13.0f * fscale,
+                                                  "PlaylistDetailActivity.kt", -1).width * 4.0f) / 4.0f;
+            CHECK(fn_r.w >= full_w - 0.5f);
+            CHECK(fn_r.x + fn_r.w <= row_r.x + row_r.w - 10.0f);
+        }
+        CHECK(tight_idx >= 0);
+        if (tight_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, tight_idx);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(fn_r.w > 150.0f);
+            CHECK(fn_r.x + fn_r.w <= row_r.x + row_r.w - 10.0f);
+        }
+        if (very_long_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, very_long_idx);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(fn_r.w > 120.0f);
+            CHECK(fn_r.x + fn_r.w <= row_r.x + row_r.w - 10.0f);
+        }
+        save_screenshot(&h, "142_changes_full_filenames_narrow_dark.png");
+
+        h.mcode.store.diff_ratio = saved_diff_ratio;
+        h.mcode.store.right_split_ratio = saved_right_split;
+        h.mcode.store.show_diff_panel = saved_show_diff;
+        h.mcode.store.changes_expanded = saved_changes_exp;
+        if (dp_id[0]) {
+            CHECK(mcode_store_remove_project(&h.mcode.store, dp_id));
+            step_frames(&h, 2);
+        }
+    }
+
     /* Interactive test: Command Palette "Collapse All Projects" */
     {
         h.mcode.store.show_sidebar = true;
