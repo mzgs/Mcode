@@ -244,6 +244,8 @@ typedef struct {
     char state_path[MCODE_PATH_MAX];
     bool state_dirty;
     double state_dirty_since;
+    bool remote_config_dirty;
+    double remote_config_dirty_since;
 
     mcode_cli_status cli_status;
     double cli_checked_at;

@@ -4899,6 +4899,164 @@ static void test_remote_relay_serve_and_client(void) {
         mcode_store_free(&verify_wk);
     }
 
+    /* Update remote project quick actions & overrides and verify persistence in worker DB & fresh client */
+    {
+        const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "win-pc");
+        CHECK(ww != NULL && ww->supports_project_config_rpc);
+        CHECK(cl_store.project_count == 1 && cl_store.projects[0].action_count >= 1);
+
+        /* Protocol unit checks: missing actions keeps local, empty actions clears, dirty/pending protects */
+        {
+            mcode_project tmp_p;
+            memset(&tmp_p, 0, sizeof tmp_p);
+            tmp_p.action_count = 1;
+            snprintf(tmp_p.actions[0].name, sizeof tmp_p.actions[0].name, "Keep");
+            snprintf(tmp_p.actions[0].command, sizeof tmp_p.actions[0].command, "echo keep");
+            snprintf(tmp_p.custom_instructions, sizeof tmp_p.custom_instructions, "Orig");
+
+            const char *ljson = "{\"id\":\"p1\",\"name\":\"Old\",\"path\":\"/p\"}";
+            yyjson_doc *ldoc = yyjson_read(ljson, strlen(ljson), 0);
+            CHECK(ldoc != NULL);
+            mcode_remote_apply_project(&tmp_p, yyjson_doc_get_root(ldoc), "w1", "W1");
+            yyjson_doc_free(ldoc);
+            CHECK(tmp_p.action_count == 1);
+            CHECK_STR(tmp_p.actions[0].name, "Keep");
+            CHECK_STR(tmp_p.custom_instructions, "Orig");
+
+            tmp_p.remote_config_dirty = true;
+            const char *cjson = "{\"id\":\"p1\",\"name\":\"Old\",\"path\":\"/p\",\"actions\":[],\"custom_instructions\":\"Over\"}";
+            yyjson_doc *cdoc = yyjson_read(cjson, strlen(cjson), 0);
+            CHECK(cdoc != NULL);
+            mcode_remote_apply_project(&tmp_p, yyjson_doc_get_root(cdoc), "w1", "W1");
+            CHECK(tmp_p.action_count == 1);
+            CHECK_STR(tmp_p.custom_instructions, "Orig");
+            tmp_p.remote_config_dirty = false;
+            snprintf(tmp_p.remote_config_pending_req, sizeof tmp_p.remote_config_pending_req, "pc-99");
+            mcode_remote_apply_project(&tmp_p, yyjson_doc_get_root(cdoc), "w1", "W1");
+            CHECK(tmp_p.action_count == 1);
+            tmp_p.remote_config_pending_req[0] = '\0';
+            mcode_remote_apply_project(&tmp_p, yyjson_doc_get_root(cdoc), "w1", "W1");
+            yyjson_doc_free(cdoc);
+            CHECK(tmp_p.action_count == 0);
+            CHECK_STR(tmp_p.custom_instructions, "Over");
+        }
+
+        mcode_project *rp = &cl_store.projects[0];
+        rp->action_count = 2;
+        snprintf(rp->actions[0].name, sizeof rp->actions[0].name, "Build");
+        snprintf(rp->actions[0].command, sizeof rp->actions[0].command, "cmake --build build");
+        snprintf(rp->actions[1].name, sizeof rp->actions[1].name, "Lint");
+        snprintf(rp->actions[1].command, sizeof rp->actions[1].command, "npm run lint");
+        snprintf(rp->custom_instructions, sizeof rp->custom_instructions, "Prefer small diffs.");
+        snprintf(rp->env_vars, sizeof rp->env_vars, "APP_ENV=remote");
+        snprintf(rp->mcp_config_path, sizeof rp->mcp_config_path, "/srv/mcp.json");
+
+        char cfg_req[32] = "";
+        CHECK(mcode_remote_update_project_config(rc, rp, cfg_req, sizeof cfg_req));
+        CHECK(cfg_req[0] != '\0');
+        snprintf(rp->remote_config_pending_req, sizeof rp->remote_config_pending_req, "%s", cfg_req);
+        bool cfg_acked = false;
+        for (int i = 0; i < 120; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            if (cl_store.project_count == 1 && cl_store.projects[0].remote_config_pending_req[0] == '\0') {
+                cfg_acked = true;
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(cfg_acked);
+
+        /* Verify persisted in worker SQLite DB */
+        {
+            mcode_store verify_wk;
+            mcode_store_init(&verify_wk);
+            CHECK(mcode_store_load(&verify_wk, wk_db));
+            CHECK(verify_wk.project_count == 1);
+            if (verify_wk.project_count == 1) {
+                CHECK(verify_wk.projects[0].action_count == 2);
+                CHECK_STR(verify_wk.projects[0].actions[0].name, "Build");
+                CHECK_STR(verify_wk.projects[0].actions[0].command, "cmake --build build");
+                CHECK_STR(verify_wk.projects[0].actions[1].name, "Lint");
+                CHECK_STR(verify_wk.projects[0].actions[1].command, "npm run lint");
+                CHECK_STR(verify_wk.projects[0].custom_instructions, "Prefer small diffs.");
+                CHECK_STR(verify_wk.projects[0].env_vars, "APP_ENV=remote");
+                CHECK_STR(verify_wk.projects[0].mcp_config_path, "/srv/mcp.json");
+            }
+            mcode_store_free(&verify_wk);
+        }
+
+        /* Simulate a full Mcode client restart with a brand-new remote client & empty store */
+        {
+            mcode_store fresh_store;
+            mcode_store_init(&fresh_store);
+            mcode_remote_client *rc2 = mcode_remote_create();
+            mcode_remote_configure(rc2, true, sopts.relay_addr, key);
+            bool fresh_synced = false;
+            for (int i = 0; i < 160; ++i) {
+                (void)mcode_remote_poll(rc2, &fresh_store, NULL, 0, NULL, 0);
+                if (fresh_store.project_count == 1 && fresh_store.projects[0].action_count == 2) {
+                    fresh_synced = true;
+                    break;
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(fresh_synced);
+            if (fresh_store.project_count == 1) {
+                CHECK_STR(fresh_store.projects[0].actions[0].name, "Build");
+                CHECK_STR(fresh_store.projects[0].actions[0].command, "cmake --build build");
+                CHECK_STR(fresh_store.projects[0].actions[1].name, "Lint");
+                CHECK_STR(fresh_store.projects[0].actions[1].command, "npm run lint");
+                CHECK_STR(fresh_store.projects[0].custom_instructions, "Prefer small diffs.");
+                CHECK_STR(fresh_store.projects[0].env_vars, "APP_ENV=remote");
+                CHECK_STR(fresh_store.projects[0].mcp_config_path, "/srv/mcp.json");
+            }
+            mcode_remote_destroy(rc2);
+            mcode_store_free(&fresh_store);
+        }
+
+        /* Clearing all quick actions must persist as 0 actions (not revert to defaults) */
+        rp = &cl_store.projects[0];
+        rp->action_count = 0;
+        CHECK(mcode_remote_update_project_config(rc, rp, cfg_req, sizeof cfg_req));
+        snprintf(rp->remote_config_pending_req, sizeof rp->remote_config_pending_req, "%s", cfg_req);
+        bool clear_acked = false;
+        for (int i = 0; i < 120; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            if (cl_store.project_count == 1 && cl_store.projects[0].remote_config_pending_req[0] == '\0') {
+                clear_acked = true;
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(clear_acked);
+        CHECK(cl_store.projects[0].action_count == 0);
+        {
+            mcode_store verify_wk;
+            mcode_store_init(&verify_wk);
+            CHECK(mcode_store_load(&verify_wk, wk_db));
+            CHECK(verify_wk.project_count == 1 && verify_wk.projects[0].action_count == 0);
+            mcode_store_free(&verify_wk);
+        }
+
+        /* Restore 2 actions so reconnect catch-up at end of test also verifies them */
+        rp = &cl_store.projects[0];
+        rp->action_count = 2;
+        snprintf(rp->actions[0].name, sizeof rp->actions[0].name, "Build");
+        snprintf(rp->actions[0].command, sizeof rp->actions[0].command, "cmake --build build");
+        snprintf(rp->actions[1].name, sizeof rp->actions[1].name, "Lint");
+        snprintf(rp->actions[1].command, sizeof rp->actions[1].command, "npm run lint");
+        CHECK(mcode_remote_update_project_config(rc, rp, cfg_req, sizeof cfg_req));
+        snprintf(rp->remote_config_pending_req, sizeof rp->remote_config_pending_req, "%s", cfg_req);
+        for (int i = 0; i < 120; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            if (cl_store.project_count == 1 && cl_store.projects[0].remote_config_pending_req[0] == '\0') {
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(cl_store.projects[0].remote_config_pending_req[0] == '\0');
+    }
+
     /* Local store save must NOT persist remote mirrors */
     CHECK(mcode_store_save(&cl_store, cl_db));
     {
@@ -5287,6 +5445,10 @@ static void test_remote_relay_serve_and_client(void) {
     if (cl_store.project_count == 2) {
         CHECK_STR(cl_store.projects[0].name, "SecondRemote");
         CHECK_STR(cl_store.projects[1].name, "Renamed WinRepo");
+        CHECK(cl_store.projects[1].action_count == 2);
+        CHECK_STR(cl_store.projects[1].actions[0].name, "Build");
+        CHECK_STR(cl_store.projects[1].actions[1].name, "Lint");
+        CHECK_STR(cl_store.projects[1].custom_instructions, "Prefer small diffs.");
     }
 #endif
 

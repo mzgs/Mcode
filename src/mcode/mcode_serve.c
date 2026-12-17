@@ -706,6 +706,7 @@ static void serve_send_state(mcode_serve *s, const char *to, const char *req_id)
     yyjson_mut_obj_add_bool(doc, wk, "workspace_rpc", true);
     yyjson_mut_obj_add_bool(doc, wk, "terminal_rpc", true);
     yyjson_mut_obj_add_bool(doc, wk, "image_rpc", true);
+    yyjson_mut_obj_add_bool(doc, wk, "project_config_rpc", true);
     yyjson_mut_obj_add_str(doc, wk, "app_version", APP_VERSION);
     yyjson_mut_obj_add_bool(doc, wk, "app_update_rpc", true);
     yyjson_mut_obj_add_bool(doc, wk, "can_self_update", s->app_updater != NULL);
@@ -2050,6 +2051,18 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
         } else {
             snprintf(p->name, sizeof p->name, "%.*s", (int)nlen, name);
             (void)mcode_store_move_project_to_top(&s->store, pid);
+            s->store.revision++;
+            s->store_dirty = true;
+            serve_save_store(s, true);
+            serve_send_state(s, "*", req_id);
+        }
+    } else if (strcmp(type, "project.update_config") == 0) {
+        const char *pid = jstr_or(root, "project_id", "");
+        mcode_project *p = pid[0] ? mcode_store_find_project(&s->store, pid) : NULL;
+        if (!p) {
+            serve_send_error(s, from, req_id, "Project not found on remote host.");
+        } else {
+            mcode_remote_apply_project_config(p, root);
             s->store.revision++;
             s->store_dirty = true;
             serve_save_store(s, true);

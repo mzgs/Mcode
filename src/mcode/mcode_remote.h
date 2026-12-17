@@ -50,6 +50,7 @@ typedef struct {
     bool supports_workspace_rpc;
     bool supports_terminal_rpc;
     bool supports_image_rpc;
+    bool supports_project_config_rpc;
     bool supports_app_update_rpc;
     bool can_self_update;
     mcode_remote_app_update_state app_update_state;
@@ -258,6 +259,9 @@ const mcode_remote_clone_state *mcode_remote_clone_state_get(const mcode_remote_
 void mcode_remote_clone_state_clear(mcode_remote_client *rc);
 bool mcode_remote_rename_project(mcode_remote_client *rc, const char *worker_id,
                                  const char *remote_project_id, const char *name);
+bool mcode_remote_update_project_config(mcode_remote_client *rc,
+                                        const mcode_project *proj,
+                                        char *req_id_out, size_t req_id_cap);
 bool mcode_remote_remove_project(mcode_remote_client *rc, const char *worker_id,
                                  const char *remote_project_id);
 bool mcode_remote_create_thread(mcode_remote_client *rc, const char *worker_id,

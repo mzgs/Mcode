@@ -1227,6 +1227,7 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
 }
 
 static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
+    bool was_open = app->actions_dialog_open;
     mcode_project *proj = app->actions_project_id[0]
         ? mcode_store_find_project(&app->store, app->actions_project_id) : NULL;
     if (!proj) {
@@ -1249,6 +1250,12 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
                .description = proj_name[0] ? proj_name : NULL,
                .width = 540) {
         if (proj) {
+            bool is_remote = mcode_project_is_remote(proj);
+            const mcode_remote_worker *rw = (is_remote && app->remote)
+                ? mcode_remote_find_worker(app->remote, proj->remote_worker_id) : NULL;
+            bool rem_legacy = is_remote && rw && rw->online && rw->state_synced &&
+                              !rw->supports_project_config_rpc;
+
             cui_scroll(ui, .id = "proj-actions-scroll", .width = CUI_FILL,
                        .height = CUI_PX(430), .gap = 10) {
                 char short_p[MCODE_PATH_MAX];
@@ -1272,6 +1279,21 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
 
                 if (proj) {
                     cui_separator(ui);
+                    if (rem_legacy) {
+                        const char *wname = proj->remote_worker_name[0] ? proj->remote_worker_name
+                                          : (rw && rw->name[0]) ? rw->name : "remote machine";
+                        char warn[220];
+                        snprintf(warn, sizeof warn,
+                                 "Update Mcode on %s to edit and save remote project quick actions & overrides.",
+                                 wname);
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                            cui_icon(ui, CUI_ICON_TRIANGLE_ALERT, 14, CUI_COLOR_WARNING);
+                            cui_text(ui, warn, .size = 12, .color = CUI_COLOR_TEXT_MUTED,
+                                     .width = CUI_FILL);
+                        }
+                    }
+
+                    cui_push_disabled(ui, rem_legacy);
                     cui_text(ui, "Quick Actions", .font = CUI_FONT_MEDIUM);
 
                     int remove_idx = -1;
@@ -1288,14 +1310,29 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
                         cui_pop_id(ui);
                     }
                     if (remove_idx >= 0) {
+                        mcode_quick_action removed = proj->actions[remove_idx];
                         if (remove_idx + 1 < proj->action_count) {
                             memmove(&proj->actions[remove_idx], &proj->actions[remove_idx + 1],
                                     (size_t)(proj->action_count - remove_idx - 1) * sizeof proj->actions[0]);
                         }
                         proj->action_count--;
-                        mcode_ui_promote_project(app, proj_id);
-                        proj = mcode_store_find_project(&app->store, proj_id);
-                        mcode_ui_mark_dirty(app);
+                        if (is_remote) {
+                            if (mcode_ui_flush_remote_project_config(app, ui, proj)) {
+                                mcode_ui_promote_project(app, proj_id);
+                                proj = mcode_store_find_project(&app->store, proj_id);
+                            } else {
+                                if (remove_idx < proj->action_count) {
+                                    memmove(&proj->actions[remove_idx + 1], &proj->actions[remove_idx],
+                                            (size_t)(proj->action_count - remove_idx) * sizeof proj->actions[0]);
+                                }
+                                proj->actions[remove_idx] = removed;
+                                proj->action_count++;
+                            }
+                        } else {
+                            mcode_ui_promote_project(app, proj_id);
+                            proj = mcode_store_find_project(&app->store, proj_id);
+                            mcode_ui_mark_dirty(app);
+                        }
                     }
 
                     if (proj && proj->action_count < MCODE_MAX_QUICK_ACTIONS) {
@@ -1309,11 +1346,22 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
                                 mcode_quick_action *a = &proj->actions[proj->action_count++];
                                 snprintf(a->name, sizeof a->name, "%s", app->qa_new_name);
                                 snprintf(a->command, sizeof a->command, "%s", app->qa_new_cmd);
-                                app->qa_new_name[0] = '\0';
-                                app->qa_new_cmd[0] = '\0';
-                                mcode_ui_promote_project(app, proj_id);
-                                proj = mcode_store_find_project(&app->store, proj_id);
-                                mcode_ui_mark_dirty(app);
+                                if (is_remote) {
+                                    if (mcode_ui_flush_remote_project_config(app, ui, proj)) {
+                                        app->qa_new_name[0] = '\0';
+                                        app->qa_new_cmd[0] = '\0';
+                                        mcode_ui_promote_project(app, proj_id);
+                                        proj = mcode_store_find_project(&app->store, proj_id);
+                                    } else {
+                                        proj->action_count--;
+                                    }
+                                } else {
+                                    app->qa_new_name[0] = '\0';
+                                    app->qa_new_cmd[0] = '\0';
+                                    mcode_ui_promote_project(app, proj_id);
+                                    proj = mcode_store_find_project(&app->store, proj_id);
+                                    mcode_ui_mark_dirty(app);
+                                }
                             }
                         }
                     }
@@ -1321,19 +1369,20 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
                     if (proj) {
                         cui_separator(ui);
                         cui_text(ui, "Project Agent Overrides", .font = CUI_FONT_MEDIUM);
+                        bool overrides_changed = false;
                         if (cui_textarea(ui, "proj-inst", proj->custom_instructions,
                                          sizeof proj->custom_instructions,
                                          .label = "Custom Instructions (appended to global)",
                                          .placeholder = "Project-specific coding conventions or context...",
                                          .height = 68, .width = CUI_FILL) & CUI_CHANGED) {
-                            mcode_ui_mark_dirty(app);
+                            overrides_changed = true;
                         }
                         if (cui_textarea(ui, "proj-env", proj->env_vars,
                                          sizeof proj->env_vars,
                                          .label = "Environment Variables (KEY=VALUE per line)",
                                          .placeholder = "API_BASE_URL=...\nNODE_ENV=development",
                                          .height = 60, .width = CUI_FILL) & CUI_CHANGED) {
-                            mcode_ui_mark_dirty(app);
+                            overrides_changed = true;
                         }
                         cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_END) {
                             if (cui_input(ui, "proj-mcp", proj->mcp_config_path,
@@ -1341,10 +1390,10 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
                                           .label = "MCP Config File (optional)",
                                           .placeholder = "/path/to/mcp.json",
                                           .width = CUI_FILL) & CUI_CHANGED) {
-                                mcode_ui_mark_dirty(app);
+                                overrides_changed = true;
                             }
-                            if (cui_button(ui, "Browse", .variant = CUI_BUTTON_SECONDARY,
-                                           .size = CUI_SIZE_SM)) {
+                            if (!is_remote && cui_button(ui, "Browse", .variant = CUI_BUTTON_SECONDARY,
+                                                         .size = CUI_SIZE_SM)) {
                                 char picked[MCODE_PATH_MAX] = "";
                                 cui_file_dialog_opts opts = {
                                     .kind = CUI_FILE_OPEN,
@@ -1352,11 +1401,22 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
                                 };
                                 if (cui_app_file_dialog(NULL, &opts, picked, sizeof picked) && picked[0]) {
                                     snprintf(proj->mcp_config_path, sizeof proj->mcp_config_path, "%s", picked);
-                                    mcode_ui_mark_dirty(app);
+                                    overrides_changed = true;
                                 }
                             }
                         }
+                        if (overrides_changed) {
+                            if (is_remote) {
+                                proj->remote_config_dirty = true;
+                                app->remote_config_dirty = true;
+                                app->remote_config_dirty_since = mcode_now_mono();
+                                app->store.revision++;
+                            } else {
+                                mcode_ui_mark_dirty(app);
+                            }
+                        }
                     }
+                    cui_pop_disabled(ui);
                 }
             }
         }
@@ -1365,6 +1425,13 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
             if (cui_button(ui, "Done", .variant = CUI_BUTTON_PRIMARY)) {
                 app->actions_dialog_open = false;
             }
+        }
+    }
+
+    if (was_open && !app->actions_dialog_open && proj_id[0]) {
+        mcode_project *closed_proj = mcode_store_find_project(&app->store, proj_id);
+        if (closed_proj && mcode_project_is_remote(closed_proj) && closed_proj->remote_config_dirty) {
+            (void)mcode_ui_flush_remote_project_config(app, ui, closed_proj);
         }
     }
 }

@@ -9958,6 +9958,152 @@ int main(int argc, char **argv) {
                 CHECK(saw_disconnect);
                 CHECK(rename_persisted);
 
+                /* Add & remove quick actions and edit overrides on remote project via Project Quick Actions
+                 * dialog, capture dark/light screenshots, and verify persistence across reconnect. */
+                {
+                    mcode_project *rp_qa = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                    CHECK(rp_qa != NULL);
+                    int initial_actions = rp_qa ? rp_qa->action_count : 0;
+                    CHECK(initial_actions >= 1);
+
+                    mcode_ui_open_project_actions_for(&h.mcode, h.ui, rem_local_pid);
+                    step_frames(&h, 3);
+                    CHECK(h.mcode.actions_dialog_open);
+
+                    /* Fill Label & Shell command and click Add */
+                    cui_id qa_dlg_id = cui_make_id(h.ui, "Project Quick Actions") ^ 0xD1A106u;
+                    cui_push_id_int(h.ui, (int)qa_dlg_id);
+                    cui_rect r_name = cui_get_rect(h.ui, cui_make_id(h.ui, "qa-name"));
+                    cui_rect r_cmd = cui_get_rect(h.ui, cui_make_id(h.ui, "qa-cmd"));
+                    cui_rect r_browse = cui_get_rect(h.ui, cui_make_id(h.ui, "Browse"));
+                    cui_pop_id(h.ui);
+                    CHECK(r_name.w > 40.0f && r_name.h > 16.0f);
+                    CHECK(r_cmd.w > 40.0f && r_cmd.h > 16.0f);
+                    CHECK(r_browse.w == 0.0f); /* Local file Browse button is hidden on remote projects */
+
+                    click_rect_center(&h, r_name);
+                    type_text(&h, "Lint");
+                    step_frames(&h, 2);
+                    click_rect_center(&h, r_cmd);
+                    type_text(&h, "npm run lint");
+                    step_frames(&h, 2);
+
+                    cui_push_id_int(h.ui, (int)qa_dlg_id);
+                    cui_rect r_add = cui_get_rect(h.ui, cui_make_id(h.ui, "Add"));
+                    cui_pop_id(h.ui);
+                    CHECK(r_add.w > 20.0f && r_add.h > 16.0f);
+                    if (r_add.w > 20.0f && r_add.h > 16.0f) {
+                        click_rect_center(&h, r_add);
+                        step_frames(&h, 3);
+                    }
+                    rp_qa = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                    CHECK(rp_qa != NULL && rp_qa->action_count == initial_actions + 1);
+
+                    /* Add a temporary second action and remove it via the Trash icon button */
+                    cui_push_id_int(h.ui, (int)qa_dlg_id);
+                    r_name = cui_get_rect(h.ui, cui_make_id(h.ui, "qa-name"));
+                    r_cmd = cui_get_rect(h.ui, cui_make_id(h.ui, "qa-cmd"));
+                    cui_pop_id(h.ui);
+                    click_rect_center(&h, r_name);
+                    type_text(&h, "DropMe");
+                    step_frames(&h, 2);
+                    click_rect_center(&h, r_cmd);
+                    type_text(&h, "echo drop");
+                    step_frames(&h, 2);
+                    cui_push_id_int(h.ui, (int)qa_dlg_id);
+                    r_add = cui_get_rect(h.ui, cui_make_id(h.ui, "Add"));
+                    cui_pop_id(h.ui);
+                    if (r_add.w > 20.0f && r_add.h > 16.0f) {
+                        click_rect_center(&h, r_add);
+                        step_frames(&h, 3);
+                    }
+                    rp_qa = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                    CHECK(rp_qa != NULL && rp_qa->action_count == initial_actions + 2);
+                    if (rp_qa && rp_qa->action_count == initial_actions + 2) {
+                        cui_push_id_int(h.ui, (int)qa_dlg_id);
+                        cui_push_id_int(h.ui, rp_qa->action_count - 1);
+                        cui_push_id(h.ui, "Remove action");
+                        cui_rect r_del = cui_get_rect(h.ui, cui_make_id(h.ui, CUI_ICON_TRASH_2));
+                        cui_pop_id(h.ui);
+                        cui_pop_id(h.ui);
+                        cui_pop_id(h.ui);
+                        CHECK(r_del.w > 12.0f && r_del.h > 12.0f);
+                        if (r_del.w > 12.0f && r_del.h > 12.0f) {
+                            click_rect_center(&h, r_del);
+                            step_frames(&h, 3);
+                        }
+                    }
+                    rp_qa = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                    CHECK(rp_qa != NULL && rp_qa->action_count == initial_actions + 1);
+
+                    /* Edit project custom instructions */
+                    cui_push_id_int(h.ui, (int)qa_dlg_id);
+                    cui_rect r_inst = cui_get_rect(h.ui, cui_make_id(h.ui, "proj-inst"));
+                    cui_pop_id(h.ui);
+                    CHECK(r_inst.w > 80.0f && r_inst.h > 24.0f);
+                    if (r_inst.w > 80.0f && r_inst.h > 24.0f) {
+                        click_rect_center(&h, r_inst);
+                        type_text(&h, "Remote rules");
+                        step_frames(&h, 2);
+                    }
+
+                    /* Capture dark & light screenshots of remote Project Quick Actions dialog */
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "140_remote_quick_actions_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "141_remote_quick_actions_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+
+                    /* Click Done to close & flush pending remote override edits */
+                    cui_push_id_int(h.ui, (int)qa_dlg_id);
+                    cui_rect r_done = cui_get_rect(h.ui, cui_make_id(h.ui, "Done"));
+                    cui_pop_id(h.ui);
+                    CHECK(r_done.w > 20.0f && r_done.h > 16.0f);
+                    if (r_done.w > 20.0f && r_done.h > 16.0f) {
+                        click_rect_center(&h, r_done);
+                        step_frames(&h, 2);
+                    }
+                    CHECK(!h.mcode.actions_dialog_open);
+
+                    /* Let worker persist & echo state before forcing reconnect */
+                    for (int i = 0; i < 20; ++i) {
+                        step_frames(&h, 1);
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
+                    }
+
+                    /* Force full reconnect (drops remote mirrors & reloads from worker SQLite DB) */
+                    mcode_remote_reconnect(h.mcode.remote);
+                    bool qa_saw_disconnect = false;
+                    bool qa_persisted = false;
+                    for (int i = 0; i < 200; ++i) {
+                        step_frames(&h, 1);
+                        mcode_project *rp_check = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                        if (!rp_check) {
+                            qa_saw_disconnect = true;
+                        } else if (qa_saw_disconnect && rp_check->action_count == initial_actions + 1 &&
+                                   strcmp(rp_check->actions[rp_check->action_count - 1].name, "Lint") == 0 &&
+                                   strcmp(rp_check->actions[rp_check->action_count - 1].command, "npm run lint") == 0 &&
+                                   strcmp(rp_check->custom_instructions, "Remote rules") == 0) {
+                            qa_persisted = true;
+                            break;
+                        }
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
+                    }
+                    CHECK(qa_saw_disconnect);
+                    CHECK(qa_persisted);
+                }
+
                 /* Clicking a remote project in the sidebar (or its "+" button) must open
                  * an unsent draft without creating or saving a remote thread until a message is sent. */
                 cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);

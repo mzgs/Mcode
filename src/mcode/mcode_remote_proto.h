@@ -21,6 +21,13 @@ void mcode_remote_make_local_id(const char *worker_id, const char *remote_id,
 /* Serialize a project summary object into `doc`. */
 yyjson_mut_val *mcode_remote_json_project(yyjson_mut_doc *doc, const mcode_project *p);
 
+/* Append project quick actions & agent override fields into `obj`. */
+void mcode_remote_json_project_config(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+                                      const mcode_project *p);
+
+/* Apply project quick actions & agent override fields present in `obj` into `dst`. */
+void mcode_remote_apply_project_config(mcode_project *dst, yyjson_val *obj);
+
 /* Serialize a thread header (metadata + live running/approval/question flags). */
 yyjson_mut_val *mcode_remote_json_thread_header(yyjson_mut_doc *doc, const mcode_thread *t);
 

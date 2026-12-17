@@ -77,6 +77,8 @@ typedef struct {
     char remote_worker_id[MCODE_ID_MAX];
     char remote_worker_name[96];
     char remote_project_id[MCODE_ID_MAX];
+    bool remote_config_dirty;
+    char remote_config_pending_req[32];
 } mcode_project;
 
 typedef enum {

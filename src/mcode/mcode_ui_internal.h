@@ -14,6 +14,8 @@ static inline cui_color mcode_ui_chrome_input_bg(cui_ctx *ui) {
 }
 
 void mcode_ui_mark_dirty(mcode_app *app);
+bool mcode_ui_flush_remote_project_config(mcode_app *app, cui_ctx *ui, mcode_project *proj);
+void mcode_ui_flush_dirty_remote_projects(mcode_app *app, cui_ctx *ui);
 void mcode_ui_focus_composer(mcode_app *app, cui_ctx *ui);
 void mcode_ui_select_thread(mcode_app *app, const char *thread_id);
 

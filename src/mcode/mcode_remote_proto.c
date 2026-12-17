@@ -78,6 +78,25 @@ static bool jbool(yyjson_val *obj, const char *key, bool fallback) {
     return yyjson_is_bool(v) ? yyjson_get_bool(v) : fallback;
 }
 
+void mcode_remote_json_project_config(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+                                      const mcode_project *p) {
+    if (!doc || !obj || !p) return;
+    yyjson_mut_val *acts = yyjson_mut_arr(doc);
+    int n = p->action_count;
+    if (n < 0) n = 0;
+    if (n > MCODE_MAX_QUICK_ACTIONS) n = MCODE_MAX_QUICK_ACTIONS;
+    for (int i = 0; i < n; ++i) {
+        yyjson_mut_val *ao = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, ao, "name", p->actions[i].name);
+        yyjson_mut_obj_add_strcpy(doc, ao, "command", p->actions[i].command);
+        yyjson_mut_arr_append(acts, ao);
+    }
+    yyjson_mut_obj_add_val(doc, obj, "actions", acts);
+    yyjson_mut_obj_add_strcpy(doc, obj, "custom_instructions", p->custom_instructions);
+    yyjson_mut_obj_add_strcpy(doc, obj, "env_vars", p->env_vars);
+    yyjson_mut_obj_add_strcpy(doc, obj, "mcp_config_path", p->mcp_config_path);
+}
+
 yyjson_mut_val *mcode_remote_json_project(yyjson_mut_doc *doc, const mcode_project *p) {
     yyjson_mut_val *o = yyjson_mut_obj(doc);
     if (!o || !p) return o;
@@ -87,6 +106,7 @@ yyjson_mut_val *mcode_remote_json_project(yyjson_mut_doc *doc, const mcode_proje
     yyjson_mut_obj_add_strcpy(doc, o, "default_branch", p->default_branch);
     yyjson_mut_obj_add_strcpy(doc, o, "remote_url", p->remote_url);
     yyjson_mut_obj_add_bool(doc, o, "is_git_repo", p->is_git_repo);
+    mcode_remote_json_project_config(doc, o, p);
     return o;
 }
 
@@ -265,6 +285,40 @@ yyjson_mut_val *mcode_remote_json_question_answers(yyjson_mut_doc *doc,
     return arr;
 }
 
+void mcode_remote_apply_project_config(mcode_project *dst, yyjson_val *obj) {
+    if (!dst || !yyjson_is_obj(obj)) return;
+    yyjson_val *acts = yyjson_obj_get(obj, "actions");
+    if (yyjson_is_arr(acts)) {
+        dst->action_count = 0;
+        size_t i = 0, max = 0;
+        yyjson_val *av = NULL;
+        yyjson_arr_foreach(acts, i, max, av) {
+            if (dst->action_count >= MCODE_MAX_QUICK_ACTIONS) break;
+            if (!yyjson_is_obj(av)) continue;
+            const char *name = jstr(av, "name", "");
+            const char *cmd = jstr(av, "command", "");
+            if (!name[0] && !cmd[0]) continue;
+            mcode_quick_action *a = &dst->actions[dst->action_count++];
+            snprintf(a->name, sizeof a->name, "%s", name[0] ? name : "Action");
+            snprintf(a->command, sizeof a->command, "%s", cmd);
+        }
+    }
+    yyjson_val *ci = yyjson_obj_get(obj, "custom_instructions");
+    if (yyjson_is_str(ci)) {
+        snprintf(dst->custom_instructions, sizeof dst->custom_instructions, "%s",
+                 yyjson_get_str(ci));
+    }
+    yyjson_val *ev = yyjson_obj_get(obj, "env_vars");
+    if (yyjson_is_str(ev)) {
+        snprintf(dst->env_vars, sizeof dst->env_vars, "%s", yyjson_get_str(ev));
+    }
+    yyjson_val *mcp = yyjson_obj_get(obj, "mcp_config_path");
+    if (yyjson_is_str(mcp)) {
+        snprintf(dst->mcp_config_path, sizeof dst->mcp_config_path, "%s",
+                 yyjson_get_str(mcp));
+    }
+}
+
 void mcode_remote_apply_project(mcode_project *dst, yyjson_val *obj,
                                 const char *worker_id, const char *worker_name) {
     if (!dst || !yyjson_is_obj(obj)) return;
@@ -279,6 +333,10 @@ void mcode_remote_apply_project(mcode_project *dst, yyjson_val *obj,
     snprintf(dst->remote_url, sizeof dst->remote_url, "%s", jstr(obj, "remote_url", ""));
     dst->is_git_repo = jbool(obj, "is_git_repo", false);
     dst->open_cursor_exhausted = true;
+    /* Keep unsent local edits or in-flight RPC changes from being clobbered by stale snapshots. */
+    if (!dst->remote_config_dirty && !dst->remote_config_pending_req[0]) {
+        mcode_remote_apply_project_config(dst, obj);
+    }
 }
 
 void mcode_remote_apply_thread_header(mcode_thread *dst, yyjson_val *obj,

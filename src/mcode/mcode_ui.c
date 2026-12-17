@@ -40,6 +40,42 @@ void mcode_ui_mark_dirty(mcode_app *app) {
     app->store.revision++;
 }
 
+bool mcode_ui_flush_remote_project_config(mcode_app *app, cui_ctx *ui, mcode_project *proj) {
+    if (!app || !proj || !mcode_project_is_remote(proj)) return false;
+    const mcode_remote_worker *rw = app->remote
+        ? mcode_remote_find_worker(app->remote, proj->remote_worker_id) : NULL;
+    if (rw && rw->online && rw->state_synced && !rw->supports_project_config_rpc) {
+        proj->remote_config_dirty = false;
+        if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              "Update Mcode on this remote machine to save project quick actions & config.",
+                              CUI_TONE_WARNING);
+        }
+        return false;
+    }
+    char req_id[32] = "";
+    if (!mcode_remote_update_project_config(app->remote, proj, req_id, sizeof req_id)) {
+        if (ui) {
+            app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+        }
+        return false;
+    }
+    proj->remote_config_dirty = false;
+    snprintf(proj->remote_config_pending_req, sizeof proj->remote_config_pending_req, "%s", req_id);
+    app->store.revision++;
+    return true;
+}
+
+void mcode_ui_flush_dirty_remote_projects(mcode_app *app, cui_ctx *ui) {
+    if (!app || !app->remote) return;
+    for (int i = 0; i < app->store.project_count; ++i) {
+        mcode_project *p = &app->store.projects[i];
+        if (mcode_project_is_remote(p) && p->remote_config_dirty) {
+            (void)mcode_ui_flush_remote_project_config(app, ui, p);
+        }
+    }
+}
+
 void mcode_ui_focus_composer(mcode_app *app, cui_ctx *ui) {
     if (!app) return;
     app->composer_want_focus = true;
@@ -2213,6 +2249,10 @@ void mcode_ui_init_project_git(mcode_app *app, cui_ctx *ui, mcode_project *proj)
 
 void mcode_ui_open_project_actions_for(mcode_app *app, cui_ctx *ui, const char *project_id) {
     if (!app) return;
+    if (app->remote_config_dirty) {
+        app->remote_config_dirty = false;
+        mcode_ui_flush_dirty_remote_projects(app, ui);
+    }
     if (app->store.project_count == 0) {
         if (ui) app_chrome_notify(app->chrome, ui, "Add a project first.", CUI_TONE_WARNING);
         return;
@@ -3831,6 +3871,8 @@ void mcode_app_shutdown(mcode_app *app) {
         app_chrome_set_cli_install_action(app->chrome, NULL, NULL);
     }
     if (app->remote) {
+        app->remote_config_dirty = false;
+        mcode_ui_flush_dirty_remote_projects(app, NULL);
         mcode_remote_destroy(app->remote);
         app->remote = NULL;
     }
@@ -4736,6 +4778,10 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     if (app->state_dirty && (now - app->state_dirty_since) >= 0.45 && app->state_path[0]) {
         mcode_store_save(&app->store, app->state_path);
         app->state_dirty = false;
+    }
+    if (app->remote_config_dirty && (now - app->remote_config_dirty_since) >= 0.45) {
+        app->remote_config_dirty = false;
+        mcode_ui_flush_dirty_remote_projects(app, ui);
     }
 
     if (out_running_count) *out_running_count = running;

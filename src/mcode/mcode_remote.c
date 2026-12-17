@@ -474,7 +474,8 @@ static void remove_worker_mirrors(mcode_store *store, const char *worker_id) {
 }
 
 static mcode_project *upsert_remote_project(mcode_store *store, yyjson_val *pobj,
-                                            const char *worker_id, const char *worker_name) {
+                                            const char *worker_id, const char *worker_name,
+                                            const char *req_id) {
     yyjson_val *idv = yyjson_obj_get(pobj, "id");
     if (!yyjson_is_str(idv)) return NULL;
     char local_id[MCODE_ID_MAX];
@@ -483,6 +484,10 @@ static mcode_project *upsert_remote_project(mcode_store *store, yyjson_val *pobj
     mcode_project *existing = mcode_store_find_project(store, local_id);
     if (existing) {
         bool collapsed = existing->collapsed;
+        if (existing->remote_config_pending_req[0] && req_id && req_id[0] &&
+            strcmp(existing->remote_config_pending_req, req_id) == 0) {
+            existing->remote_config_pending_req[0] = '\0';
+        }
         mcode_remote_apply_project(existing, pobj, worker_id, worker_name);
         existing->collapsed = collapsed;
         store->revision++;
@@ -730,6 +735,8 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     w->supports_terminal_rpc = yyjson_is_bool(trpc) && yyjson_get_bool(trpc);
                     yyjson_val *irpc = yyjson_obj_get(wo, "image_rpc");
                     w->supports_image_rpc = yyjson_is_bool(irpc) && yyjson_get_bool(irpc);
+                    yyjson_val *pcrpc = yyjson_obj_get(wo, "project_config_rpc");
+                    w->supports_project_config_rpc = yyjson_is_bool(pcrpc) && yyjson_get_bool(pcrpc);
                     yyjson_val *aurpc = yyjson_obj_get(wo, "app_update_rpc");
                     w->supports_app_update_rpc = yyjson_is_bool(aurpc) && yyjson_get_bool(aurpc);
                     yyjson_val *csu = yyjson_obj_get(wo, "can_self_update");
@@ -802,7 +809,7 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     size_t i = 0, max = 0;
                     yyjson_val *pv = NULL;
                     yyjson_arr_foreach(projs, i, max, pv) {
-                        (void)upsert_remote_project(store, pv, w->id, w->name);
+                        (void)upsert_remote_project(store, pv, w->id, w->name, req_id);
                     }
                     bool any_added = (store->project_count > count_before);
                     /* Prune projects no longer on worker */
@@ -1510,6 +1517,18 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             } else if (err_out && err_cap) {
                 snprintf(err_out, err_cap, "%s", msg);
             }
+            if (req_id[0]) {
+                for (int pi = 0; pi < store->project_count; ++pi) {
+                    mcode_project *p = &store->projects[pi];
+                    if (mcode_project_is_remote(p) &&
+                        strcmp(p->remote_config_pending_req, req_id) == 0) {
+                        p->remote_config_pending_req[0] = '\0';
+                        if (p->remote_worker_id[0]) {
+                            request_worker_state(rc, p->remote_worker_id);
+                        }
+                    }
+                }
+            }
             if (req_id[0] && strcmp(req_id, rc->pending_select_req) == 0) {
                 if (rc->pending_draft_id[0]) {
                     mcode_thread *dt = mcode_store_find_thread(store, rc->pending_draft_id);
@@ -1632,6 +1651,31 @@ bool mcode_remote_rename_project(mcode_remote_client *rc, const char *worker_id,
     yyjson_mut_obj_add_strcpy(doc, root, "name", name);
     bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+bool mcode_remote_update_project_config(mcode_remote_client *rc,
+                                        const mcode_project *proj,
+                                        char *req_id_out, size_t req_id_cap) {
+    if (req_id_out && req_id_cap) req_id_out[0] = '\0';
+    if (!rc || !proj || !mcode_project_is_remote(proj) || !proj->remote_project_id[0]) {
+        return false;
+    }
+    char req[32];
+    snprintf(req, sizeof req, "pc-%llu", (unsigned long long)++rc->req_seq);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "project.update_config");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", proj->remote_worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "req_id", req);
+    yyjson_mut_obj_add_strcpy(doc, root, "project_id", proj->remote_project_id);
+    mcode_remote_json_project_config(doc, root, proj);
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    if (ok && req_id_out && req_id_cap) {
+        snprintf(req_id_out, req_id_cap, "%s", req);
+    }
     return ok;
 }
 
