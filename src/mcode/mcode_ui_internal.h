@@ -221,6 +221,7 @@ bool mcode_ui_send_snippet_to_chat(mcode_app *app, cui_ctx *ui,
 bool mcode_ui_images_poll(mcode_app *app, bool *out_loading);
 bool mcode_image_is_http_url(const char *s);
 bool mcode_image_has_supported_ext(const char *path);
+bool mcode_media_has_external_ext(const char *path);
 const char *mcode_image_display_label(const char *abs_path, const char *caption);
 bool mcode_ui_resolve_local_path(const char *raw_link, const char *workdir,
                                  bool strip_line_suffix,
@@ -262,6 +263,8 @@ void mcode_ui_keep_thread_scrolls_alive(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
+typedef bool (*mcode_open_url_fn)(const char *url, void *user);
+void mcode_ui_set_test_open_url(mcode_open_url_fn fn, void *user);
 bool mcode_ui_open_chat_file(mcode_app *app, cui_ctx *ui,
                              const char *full_path, const char *workdir, int line);
 bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,

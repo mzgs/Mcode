@@ -135,12 +135,12 @@ static bool ext_is_icase(const char *ext, size_t n, const char *lit) {
     return strlen(lit) == n && starts_with_icase(ext, lit);
 }
 
-bool mcode_image_has_supported_ext(const char *path) {
+static bool extract_path_ext(const char *path, const char **out_ext, size_t *out_len) {
     if (!path || !path[0]) return false;
     size_t len = 0;
     while (path[len] && path[len] != '?' && path[len] != '#') ++len;
     while (len > 0 && isspace((unsigned char)path[len - 1])) --len;
-    if (len < 4) return false;
+    if (len < 3) return false;
 
     const char *dot = NULL;
     for (size_t i = len; i > 0; --i) {
@@ -151,15 +151,41 @@ bool mcode_image_has_supported_ext(const char *path) {
             break;
         }
     }
-    if (!dot) return false;
+    if (!dot || dot == path || dot[-1] == '/' || dot[-1] == '\\') return false;
     const char *ext = dot + 1;
     size_t ext_len = (size_t)((path + len) - ext);
+    if (ext_len == 0) return false;
+    *out_ext = ext;
+    *out_len = ext_len;
+    return true;
+}
+
+bool mcode_image_has_supported_ext(const char *path) {
+    const char *ext = NULL;
+    size_t ext_len = 0;
+    if (!extract_path_ext(path, &ext, &ext_len)) return false;
     return ext_is_icase(ext, ext_len, "png") || ext_is_icase(ext, ext_len, "jpg") ||
            ext_is_icase(ext, ext_len, "jpeg") || ext_is_icase(ext, ext_len, "webp") ||
            ext_is_icase(ext, ext_len, "gif") || ext_is_icase(ext, ext_len, "bmp") ||
            ext_is_icase(ext, ext_len, "tif") || ext_is_icase(ext, ext_len, "tiff") ||
            ext_is_icase(ext, ext_len, "heic") || ext_is_icase(ext, ext_len, "heif") ||
            ext_is_icase(ext, ext_len, "avif") || ext_is_icase(ext, ext_len, "ico");
+}
+
+bool mcode_media_has_external_ext(const char *path) {
+    const char *ext = NULL;
+    size_t ext_len = 0;
+    if (!extract_path_ext(path, &ext, &ext_len)) return false;
+    /* Deliberately exclude .ts/.mts (TypeScript) even though MPEG-TS reuses them. */
+    static const char *const k_exts[] = {
+        "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "ogv", "mpeg", "mpg", "3gp",
+        "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "aiff", "aif", "wma",
+        "pdf",
+    };
+    for (size_t i = 0; i < sizeof(k_exts) / sizeof(k_exts[0]); ++i) {
+        if (ext_is_icase(ext, ext_len, k_exts[i])) return true;
+    }
+    return false;
 }
 
 bool mcode_ui_resolve_local_path(const char *raw_link, const char *workdir,

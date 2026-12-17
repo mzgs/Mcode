@@ -255,6 +255,20 @@ static void drag_mouse(ui_harness *h, float x0, float y0, float x1, float y1, in
     step_frame(h);
 }
 
+typedef struct {
+    int calls;
+    bool allow;
+    char last_url[MCODE_PATH_MAX];
+} test_open_url_capture;
+
+static bool test_capture_open_url(const char *url, void *user) {
+    test_open_url_capture *cap = (test_open_url_capture *)user;
+    if (!cap) return false;
+    cap->calls++;
+    snprintf(cap->last_url, sizeof cap->last_url, "%s", url ? url : "");
+    return cap->allow;
+}
+
 static void focus_composer_and_type(ui_harness *h, mcode_thread *t, const char *txt) {
     t->composer_draft[0] = '\0';
     mcode_ui_focus_composer(&h->mcode, h->ui);
@@ -11805,6 +11819,161 @@ int main(int argc, char **argv) {
             CHECK(!any_remote_left);
             mcode_serve_stop(srv);
             if (relay) mcode_relay_stop(relay);
+        }
+    }
+
+    /* Interactive test: Video/audio/PDF links in chat open directly externally */
+    {
+        /* 1. Extension matcher checks (video, audio, PDF vs code/images/edge cases) */
+        CHECK(mcode_media_has_external_ext("ep03_california_hsr_1080p.mp4"));
+        CHECK(mcode_media_has_external_ext("/tmp/clip.MOV"));
+        CHECK(mcode_media_has_external_ext("C:\\videos\\demo (1).mkv"));
+        CHECK(mcode_media_has_external_ext("clips/demo.webm#t=10"));
+        CHECK(mcode_media_has_external_ext("clips/demo.m4v?dl=1 "));
+        CHECK(mcode_media_has_external_ext("audio/voice.mp3"));
+        CHECK(mcode_media_has_external_ext("audio/take.wav"));
+        CHECK(mcode_media_has_external_ext("docs/report.pdf"));
+        CHECK(!mcode_media_has_external_ext(NULL));
+        CHECK(!mcode_media_has_external_ext(""));
+        CHECK(!mcode_media_has_external_ext("mp4"));
+        CHECK(!mcode_media_has_external_ext(".mp4"));
+        CHECK(!mcode_media_has_external_ext("/tmp/.mp4"));
+        CHECK(!mcode_media_has_external_ext("/tmp/dir.mp4/notes.txt"));
+        CHECK(!mcode_media_has_external_ext("src/app.ts"));
+        CHECK(!mcode_media_has_external_ext("src/module.mts"));
+        CHECK(!mcode_media_has_external_ext("src/main.c"));
+        CHECK(!mcode_media_has_external_ext("assets/logo.png"));
+
+        /* 2. End-to-end chat markdown link click & context menu on a local .mp4 */
+        char media_dir[MCODE_PATH_MAX];
+        make_temp_dir(media_dir, sizeof media_dir, "chat-media");
+        char mp4_path[MCODE_PATH_MAX + 64];
+        snprintf(mp4_path, sizeof mp4_path, "%s/ep03_california_hsr_1080p.mp4", media_dir);
+        {
+            FILE *vf = fopen(mp4_path, "wb");
+            CHECK(vf != NULL);
+            if (vf) {
+                const uint8_t ftyp[] = { 0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm' };
+                (void)fwrite(ftyp, 1, sizeof ftyp, vf);
+                fclose(vf);
+            }
+        }
+        char src_path[MCODE_PATH_MAX + 64];
+        snprintf(src_path, sizeof src_path, "%s/notes.c", media_dir);
+        write_text_file(src_path, "int main(void) { return 0; }\n");
+
+        mcode_project *mp = mcode_store_add_project(&h.mcode.store, media_dir, "chat-media");
+        CHECK(mp != NULL);
+        char mp_id[MCODE_ID_MAX] = "";
+        if (mp) snprintf(mp_id, sizeof mp_id, "%s", mp->id);
+        mcode_thread *mt = mp ? mcode_store_add_thread(&h.mcode.store, mp,
+                                                       "Rendered video export",
+                                                       APP_AGENT_CLAUDE, "", false,
+                                                       media_dir, "") : NULL;
+        CHECK(mt != NULL);
+        char mt_id[MCODE_ID_MAX] = "";
+        if (mt) {
+            snprintf(mt_id, sizeof mt_id, "%s", mt->id);
+            mt->is_draft = false;
+            mcode_turn *turn = mcode_thread_add_turn(mt, "render the episode video");
+            CHECK(turn != NULL);
+            if (turn) {
+                turn->running = false;
+                mcode_block *tb = mcode_turn_add_block(turn, MCODE_BLOCK_TEXT);
+                CHECK(tb != NULL);
+                if (tb) {
+                    const char *md_link =
+                        "[ep03_california_hsr_1080p.mp4](ep03_california_hsr_1080p.mp4)";
+                    mcode_str_append(&tb->text, md_link, strlen(md_link));
+                }
+            }
+        }
+
+        h.mcode.active_tab = -1;
+        h.mcode.store.show_terminal_panel = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        if (mt_id[0]) mcode_ui_select_thread(&h.mcode, mt_id);
+        step_frames(&h, 4);
+
+        cui_rect md_r = { 0 };
+        if (mt_id[0]) {
+            cui_push_id(h.ui, "thread-transcript");
+            cui_push_id(h.ui, mt_id);
+            cui_push_id_int(h.ui, 0);
+            md_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+        }
+        CHECK(md_r.w > 40.0f && md_r.h > 10.0f);
+
+        test_open_url_capture cap;
+        memset(&cap, 0, sizeof cap);
+        cap.allow = true;
+        mcode_ui_set_test_open_url(test_capture_open_url, &cap);
+
+        int tabs_before = h.mcode.tab_count;
+        float link_x = md_r.x + 28.0f;
+        float link_y = md_r.y + md_r.h * 0.5f;
+
+        /* Left-clicking the video link opens externally directly with no inspector tab. */
+        cui_input_mouse_move(h.ui, link_x, link_y);
+        step_frame(&h);
+        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+        step_frame(&h);
+        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+        step_frames(&h, 2);
+        CHECK(cap.calls == 1);
+        CHECK(strstr(cap.last_url, "ep03_california_hsr_1080p.mp4") != NULL);
+        CHECK(h.mcode.active_tab == -1);
+        CHECK(h.mcode.tab_count == tabs_before);
+
+        /* Right-clicking the video link shows "Open Externally" at the top (no "Open / Edit"). */
+        right_click_point(&h, link_x, link_y);
+        step_frames(&h, 3);
+        CHECK(h.mcode.file_ctx_open);
+        cui_rect menu_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+        cui_rect ext_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-ext"));
+        CHECK(menu_r.w > 80.0f && ext_r.w > 80.0f && ext_r.h >= 20.0f);
+        CHECK(ext_r.y - menu_r.y < 14.0f);
+
+        save_screenshot(&h, "140_chat_video_ctx_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "141_chat_video_ctx_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        click_rect_center(&h, ext_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.file_ctx_open);
+        CHECK(cap.calls == 2);
+        CHECK(h.mcode.active_tab == -1);
+
+        /* Failure from OS opener reports a warning toast instead of opening a binary tab. */
+        cap.allow = false;
+        uint64_t nseq = h.chrome.last_notify_seq;
+        CHECK(mcode_ui_open_chat_file(&h.mcode, h.ui, mp4_path, media_dir, 0));
+        step_frames(&h, 2);
+        CHECK(cap.calls == 3);
+        CHECK(h.chrome.last_notify_seq > nseq);
+        CHECK_STR(h.chrome.last_notify_message, "Could not open file externally.");
+        CHECK(h.mcode.active_tab == -1);
+
+        /* Regular source files in chat still open in the in-app editor tab, not externally. */
+        cap.allow = true;
+        int calls_before_c = cap.calls;
+        CHECK(mcode_ui_open_chat_file(&h.mcode, h.ui, src_path, media_dir, 0));
+        step_frames(&h, 2);
+        CHECK(cap.calls == calls_before_c);
+        CHECK(h.mcode.active_tab >= 0 && h.mcode.tab_count == tabs_before + 1);
+        mcode_ui_close_inspector_tab(&h.mcode, h.mcode.active_tab);
+        step_frames(&h, 2);
+
+        mcode_ui_set_test_open_url(NULL, NULL);
+        if (mp_id[0]) {
+            CHECK(mcode_store_remove_project(&h.mcode.store, mp_id));
+            step_frames(&h, 2);
         }
     }
 

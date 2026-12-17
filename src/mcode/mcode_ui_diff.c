@@ -485,6 +485,19 @@ static void open_chat_file_in_editor(mcode_app *app, cui_ctx *ui,
     mcode_ui_open_file_at_line(app, ui, dir, sep + 1, line);
 }
 
+static mcode_open_url_fn s_test_open_url_fn = NULL;
+static void *s_test_open_url_user = NULL;
+
+void mcode_ui_set_test_open_url(mcode_open_url_fn fn, void *user) {
+    s_test_open_url_fn = fn;
+    s_test_open_url_user = user;
+}
+
+static bool open_external_url(const char *url) {
+    if (s_test_open_url_fn) return s_test_open_url_fn(url, s_test_open_url_user);
+    return cui_app_open_url(url);
+}
+
 bool mcode_ui_open_chat_file(mcode_app *app, cui_ctx *ui,
                              const char *full_path, const char *workdir, int line) {
     if (!app || !ui || !full_path || !full_path[0]) return false;
@@ -498,8 +511,10 @@ bool mcode_ui_open_chat_file(mcode_app *app, cui_ctx *ui,
                                   rel, sizeof rel, &is_dir)) {
         return false;
     }
-    if (is_dir) {
-        cui_app_open_url(norm_full);
+    if (is_dir || mcode_media_has_external_ext(norm_full)) {
+        if (!open_external_url(norm_full)) {
+            app_chrome_notify(app->chrome, ui, "Could not open file externally.", CUI_TONE_WARNING);
+        }
         return true;
     }
     open_chat_file_in_editor(app, ui, norm_full, rel[0] ? norm_wd : "", rel, line);
@@ -2955,6 +2970,8 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         close_now = true;
                     }
                 } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT && full_path[0]) {
+                    bool is_ext_media = !app->file_ctx_is_dir && !app->file_ctx_is_image &&
+                                        mcode_media_has_external_ext(full_path);
                     if (!app->file_ctx_is_dir) {
                         if (app->file_ctx_is_image) {
                             if (draw_context_menu_item(ui, "chat-preview", CUI_ICON_MAXIMIZE_2,
@@ -2962,6 +2979,16 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 mcode_ui_open_image_lightbox(
                                     app, full_path,
                                     app->file_ctx_label[0] ? app->file_ctx_label : NULL);
+                                close_now = true;
+                            }
+                        } else if (is_ext_media) {
+                            if (draw_context_menu_item(ui, "chat-ext", CUI_ICON_EXTERNAL_LINK,
+                                                       "Open Externally", false)) {
+                                if (!open_external_url(full_path)) {
+                                    app_chrome_notify(app->chrome, ui,
+                                                      "Could not open file externally.",
+                                                      CUI_TONE_WARNING);
+                                }
                                 close_now = true;
                             }
                         } else {
@@ -2996,15 +3023,19 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         reveal_in_file_manager(app, ui, full_path);
                         close_now = true;
                     }
-                    if (draw_context_menu_item(ui, "chat-editor", CUI_ICON_CODE,
+                    if (!is_ext_media &&
+                        draw_context_menu_item(ui, "chat-editor", CUI_ICON_CODE,
                                                ed_lbl, false)) {
                         mcode_ui_open_in_editor(app, ui, full_path, workdir,
                                                 app->file_ctx_line, app->file_ctx_is_dir);
                         close_now = true;
                     }
-                    if (draw_context_menu_item(ui, "chat-ext", CUI_ICON_EXTERNAL_LINK,
+                    if (!is_ext_media &&
+                        draw_context_menu_item(ui, "chat-ext", CUI_ICON_EXTERNAL_LINK,
                                                "Open Externally", false)) {
-                        cui_app_open_url(full_path);
+                        if (!open_external_url(full_path)) {
+                            app_chrome_notify(app->chrome, ui, "Could not open file externally.", CUI_TONE_WARNING);
+                        }
                         close_now = true;
                     }
                     draw_context_menu_sep(ui);
