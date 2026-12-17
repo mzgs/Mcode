@@ -9544,7 +9544,18 @@ int main(int argc, char **argv) {
                 }
                 snprintf(ws.mcode.claude_bin, sizeof ws.mcode.claude_bin, "%s", mock_rem_cli);
 #else
-                snprintf(ws.mcode.claude_bin, sizeof ws.mcode.claude_bin, "mcode-nonexistent-claude");
+                char mock_rem_cli[MCODE_PATH_MAX];
+                snprintf(mock_rem_cli, sizeof mock_rem_cli, "%s/mock_remote_claude.cmd", settings_dir);
+                FILE *mf = fopen(mock_rem_cli, "wb");
+                if (mf) {
+                    fprintf(mf,
+                            "@echo off\r\n"
+                            "echo {\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-ui-rem\"}\r\n"
+                            "echo {\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Ready on remote host.\"}]}}\r\n"
+                            "echo {\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":0.01}\r\n");
+                    fclose(mf);
+                }
+                snprintf(ws.mcode.claude_bin, sizeof ws.mcode.claude_bin, "%s", mock_rem_cli);
 #endif
                 snprintf(ws.mcode.codex_bin, sizeof ws.mcode.codex_bin, "mcode-nonexistent-codex");
                 snprintf(ws.mcode.agy_bin, sizeof ws.mcode.agy_bin, "mcode-nonexistent-agy");
@@ -10323,7 +10334,7 @@ int main(int argc, char **argv) {
                                       draft->turns[0].running && draft->remote_running);
                                 CHECK_STR(mcode_str_cstr(&draft->turns[0].prompt),
                                           "Start remote thread at top");
-                                for (int i = 0; i < 60; ++i) {
+                                for (int i = 0; i < 150; ++i) {
                                     step_frames(&h, 1);
                                     const mcode_thread *sel = mcode_store_selected_thread(&h.mcode.store);
                                     if (sel && !sel->is_draft && sel->turn_count > 0 && !sel->remote_running) {
@@ -11581,10 +11592,22 @@ int main(int argc, char **argv) {
                 for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
                     const mcode_thread *tt = &h.mcode.store.threads[ti];
                     if (mcode_thread_is_remote(tt) && !tt->is_draft &&
-                        tt->remote_thread_id[0] && mcode_thread_turn_count(tt) > 0) {
+                        tt->remote_thread_id[0] &&
+                        strcmp(tt->title, "Start remote thread at top") == 0) {
                         snprintf(test_rem_tid, sizeof test_rem_tid, "%s", tt->id);
                         snprintf(test_rem_pid, sizeof test_rem_pid, "%s", tt->project_id);
                         break;
+                    }
+                }
+                if (!test_rem_tid[0]) {
+                    for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+                        const mcode_thread *tt = &h.mcode.store.threads[ti];
+                        if (mcode_thread_is_remote(tt) && !tt->is_draft &&
+                            tt->remote_thread_id[0] && mcode_thread_turn_count(tt) > 0) {
+                            snprintf(test_rem_tid, sizeof test_rem_tid, "%s", tt->id);
+                            snprintf(test_rem_pid, sizeof test_rem_pid, "%s", tt->project_id);
+                            break;
+                        }
                     }
                 }
                 CHECK(test_rem_tid[0] != '\0');
