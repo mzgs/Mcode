@@ -35,6 +35,7 @@
 #include <windows.h>
 static void serve_sleep_ms(int ms) { Sleep((DWORD)ms); }
 #else
+#include <unistd.h>
 static void serve_sleep_ms(int ms) {
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
@@ -49,7 +50,24 @@ typedef struct serve_msg {
 
 enum {
     MCODE_SERVE_MAX_TERMS = 16,
+    MCODE_SERVE_MAX_UPLOADS = 16,
+    MCODE_SERVE_UPLOAD_TTL_SEC = 120,
 };
+
+typedef struct {
+    bool active;
+    bool complete;
+    char from[64];
+    char upload_id[64];
+    char name[128];
+    char saved_path[MCODE_PATH_MAX];
+    int next_chunk;
+    int chunk_count;
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+    double updated_mono;
+} serve_image_upload;
 
 typedef struct {
     bool active;
@@ -152,6 +170,10 @@ struct mcode_serve {
 
     serve_term_slot terms[MCODE_SERVE_MAX_TERMS];
     uint64_t term_seq;
+
+    serve_image_upload uploads[MCODE_SERVE_MAX_UPLOADS];
+    uint64_t upload_seq;
+    double last_upload_prune_mono;
 
     serve_msg *inbox_head;
     serve_msg *inbox_tail;
@@ -706,6 +728,7 @@ static void serve_send_state(mcode_serve *s, const char *to, const char *req_id)
     yyjson_mut_obj_add_bool(doc, wk, "workspace_rpc", true);
     yyjson_mut_obj_add_bool(doc, wk, "terminal_rpc", true);
     yyjson_mut_obj_add_bool(doc, wk, "image_rpc", true);
+    yyjson_mut_obj_add_bool(doc, wk, "prompt_image_rpc", true);
     yyjson_mut_obj_add_bool(doc, wk, "project_config_rpc", true);
     yyjson_mut_obj_add_str(doc, wk, "app_version", APP_VERSION);
     yyjson_mut_obj_add_bool(doc, wk, "app_update_rpc", true);
@@ -1067,12 +1090,38 @@ static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
     return false;
 }
 
+static bool serve_str_is_blank(const char *s) {
+    if (!s) return true;
+    while (*s) {
+        if (!isspace((unsigned char)*s)) return false;
+        ++s;
+    }
+    return true;
+}
+
+static const char *serve_image_title_label(const char *path) {
+    if (!path || !path[0]) return "Image";
+    if (strstr(path, "/pasted_images/paste_") != NULL ||
+        strstr(path, "\\pasted_images\\paste_") != NULL) {
+        return "Pasted image";
+    }
+    const char *sl = strrchr(path, '/');
+    const char *bs = strrchr(path, '\\');
+    const char *sep = (bs && (!sl || bs > sl)) ? bs : sl;
+    const char *base = sep ? (sep + 1) : path;
+    return base[0] ? base : "Image";
+}
+
 static bool serve_start_turn(mcode_serve *s, mcode_thread *t, const char *prompt,
+                             const char *const *images, int image_count,
                              bool is_steer, char *err, size_t err_cap) {
-    if (!t || !prompt || !prompt[0]) {
+    bool blank_text = serve_str_is_blank(prompt);
+    bool has_imgs = (images && image_count > 0);
+    if (!t || (blank_text && !has_imgs)) {
         if (err && err_cap) snprintf(err, err_cap, "Prompt is empty.");
         return false;
     }
+    if (!prompt) prompt = "";
     if (t->active_run) {
         if (err && err_cap) snprintf(err, err_cap, "Thread already has an active turn.");
         return false;
@@ -1087,7 +1136,7 @@ static bool serve_start_turn(mcode_serve *s, mcode_thread *t, const char *prompt
 
     const mcode_project *proj = mcode_store_find_project(&s->store, t->project_id);
     if (!mcode_agent_start_ex(t, &s->settings, proj, &s->commands,
-                              prompt, NULL, 0, err, err_cap)) {
+                              prompt, images, image_count, err, err_cap)) {
         return false;
     }
     if (is_steer && t->turn_count > 0) {
@@ -1101,6 +1150,12 @@ static bool serve_start_turn(mcode_serve *s, mcode_thread *t, const char *prompt
         while (n > 0 && ((unsigned char)p[n] & 0xC0) == 0x80) --n;
         if (n > 0) {
             snprintf(t->title, sizeof t->title, "%.*s%s", (int)n, p, p[n] ? "..." : "");
+        } else if (has_imgs) {
+            if (image_count == 1) {
+                snprintf(t->title, sizeof t->title, "%s", serve_image_title_label(images[0]));
+            } else {
+                snprintf(t->title, sizeof t->title, "%d images", image_count);
+            }
         }
     }
     t->updated_at = mcode_now_epoch();
@@ -1270,6 +1325,341 @@ static bool serve_read_image_file(const char *raw_path, const char *workdir,
     *out_len = n;
     *out_sz = (int64_t)n;
     return n > 0;
+}
+
+static void serve_upload_clear_slot(serve_image_upload *slot, bool unlink_file) {
+    if (!slot) return;
+    free(slot->buf);
+    if (unlink_file && slot->saved_path[0]) {
+        (void)remove(slot->saved_path);
+    }
+    memset(slot, 0, sizeof *slot);
+}
+
+static void serve_uploads_clear_all(mcode_serve *s) {
+    if (!s) return;
+    for (int i = 0; i < MCODE_SERVE_MAX_UPLOADS; ++i) {
+        if (s->uploads[i].active) serve_upload_clear_slot(&s->uploads[i], true);
+    }
+}
+
+static void serve_uploads_gc(mcode_serve *s, double now) {
+    if (!s) return;
+    for (int i = 0; i < MCODE_SERVE_MAX_UPLOADS; ++i) {
+        if (s->uploads[i].active && (now - s->uploads[i].updated_mono) > (double)MCODE_SERVE_UPLOAD_TTL_SEC) {
+            serve_upload_clear_slot(&s->uploads[i], true);
+        }
+    }
+}
+
+static bool serve_upload_id_valid(const char *id) {
+    if (!id || !id[0]) return false;
+    size_t len = strlen(id);
+    if (len >= 64) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)id[i];
+        if (!isalnum(c) && c != '-' && c != '_') return false;
+    }
+    return true;
+}
+
+static bool serve_resolve_upload_dir(const mcode_serve *s, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    char base[MCODE_PATH_MAX] = "";
+    if (s && s->db_path[0]) {
+        const char *slash = strrchr(s->db_path, '/');
+        const char *bslash = strrchr(s->db_path, '\\');
+        if (bslash && (!slash || bslash > slash)) slash = bslash;
+        if (slash && slash > s->db_path) {
+            snprintf(base, sizeof base, "%.*s", (int)(slash - s->db_path), s->db_path);
+        }
+    }
+    if (!base[0]) {
+        const char *spath = (s && s->opts.settings_path[0]) ? s->opts.settings_path : NULL;
+        (void)app_settings_dir(base, sizeof base, spath, true);
+    }
+    if (!base[0]) return false;
+    int n = snprintf(out, cap, "%s/pasted_images", base);
+    if (n <= 0 || (size_t)n >= cap) { out[0] = '\0'; return false; }
+#ifdef _WIN32
+    return mcode_mkdir_p(out);
+#else
+    struct stat st;
+    if (lstat(out, &st) == 0) {
+        if (!S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+            out[0] = '\0';
+            return false;
+        }
+        return true;
+    }
+    if (!mcode_mkdir_p(base)) { out[0] = '\0'; return false; }
+    if (mkdir(out, 0700) != 0) {
+        if (lstat(out, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) {
+            out[0] = '\0';
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+static bool serve_save_uploaded_image(mcode_serve *s, const uint8_t *buf, size_t len,
+                                      const char *raw_name, char *out_path, size_t out_cap) {
+    if (out_path && out_cap) out_path[0] = '\0';
+    if (!s || !buf || len == 0 || len > SERVE_REMOTE_IMAGE_MAX_BYTES || !out_path || out_cap == 0) {
+        return false;
+    }
+    const char *ext = mcode_image_ext_from_magic(buf, len, raw_name);
+    if (!ext) return false;
+
+    char dir[MCODE_PATH_MAX] = "";
+    if (!serve_resolve_upload_dir(s, dir, sizeof dir)) return false;
+
+    const char *base = (raw_name && raw_name[0]) ? raw_name : "";
+    const char *sl = strrchr(base, '/');
+    const char *bs = strrchr(base, '\\');
+    const char *sep = (bs && (!sl || bs > sl)) ? bs : sl;
+    if (sep) base = sep + 1;
+    const char *dot = strrchr(base, '.');
+    size_t stem_len = dot ? (size_t)(dot - base) : strlen(base);
+
+    char safe_stem[56] = "";
+    if ((stem_len == 5 && strncmp(base, "paste", 5) == 0) ||
+        (stem_len > 6 && strncmp(base, "paste_", 6) == 0)) {
+        snprintf(safe_stem, sizeof safe_stem, "paste");
+    } else {
+        size_t w = 0;
+        for (size_t i = 0; i < stem_len && w + 1 < 48; ++i) {
+            unsigned char c = (unsigned char)base[i];
+            if (isalnum(c) || c == '-' || c == '_') safe_stem[w++] = (char)c;
+        }
+        safe_stem[w] = '\0';
+        if (!safe_stem[0]) snprintf(safe_stem, sizeof safe_stem, "image");
+    }
+
+    int pn = snprintf(out_path, out_cap, "%s/%s_%llx_%llu.%s",
+                      dir, safe_stem, (unsigned long long)mcode_now_epoch(),
+                      (unsigned long long)++s->upload_seq, ext);
+    if (pn <= 0 || (size_t)pn >= out_cap) { out_path[0] = '\0'; return false; }
+
+#ifdef _WIN32
+    wchar_t wp[MCODE_PATH_MAX];
+    FILE *fp = (MultiByteToWideChar(CP_UTF8, 0, out_path, -1, wp, MCODE_PATH_MAX) > 0)
+        ? _wfopen(wp, L"wb") : NULL;
+#else
+    FILE *fp = fopen(out_path, "wb");
+#endif
+    if (!fp) { out_path[0] = '\0'; return false; }
+    bool ok = (fwrite(buf, 1, len, fp) == len);
+    if (fclose(fp) != 0) ok = false;
+    if (!ok) {
+        (void)remove(out_path);
+        out_path[0] = '\0';
+        return false;
+    }
+
+    double now = mcode_now_mono();
+    if (s->last_upload_prune_mono == 0.0 || (now - s->last_upload_prune_mono) >= 600.0) {
+        s->last_upload_prune_mono = now;
+        (void)mcode_images_prune_dir(dir, 100u * 1024u * 1024u, 90LL * 24LL * 3600LL);
+    }
+    return true;
+}
+
+static void serve_handle_image_upload(mcode_serve *s, const char *from, yyjson_val *root) {
+    if (!s || !from || !from[0] || !root) return;
+    const char *uid = jstr_or(root, "upload_id", "");
+    const char *name = jstr_or(root, "name", "");
+    int cidx = (int)ji64_or(root, "chunk_index", -1);
+    int ccnt = (int)ji64_or(root, "chunk_count", 0);
+    yyjson_val *dv = yyjson_obj_get(root, "data");
+    if (!serve_upload_id_valid(uid) || ccnt < 1 || ccnt > 32 || cidx < 0 || cidx >= ccnt ||
+        !yyjson_is_str(dv)) {
+        return;
+    }
+
+    double now = mcode_now_mono();
+    serve_uploads_gc(s, now);
+
+    size_t raw_len = 0;
+    uint8_t *raw = mcode_b64_decode_alloc(yyjson_get_str(dv), yyjson_get_len(dv),
+                                          SERVE_REMOTE_IMAGE_CHUNK_BYTES + 4096, &raw_len);
+    if (!raw) return;
+
+    int match = -1, empty = -1, oldest = 0;
+    for (int i = 0; i < MCODE_SERVE_MAX_UPLOADS; ++i) {
+        if (!s->uploads[i].active) {
+            if (empty < 0) empty = i;
+        } else {
+            if (strcmp(s->uploads[i].from, from) == 0 &&
+                strcmp(s->uploads[i].upload_id, uid) == 0) {
+                match = i;
+                break;
+            }
+            if (s->uploads[i].updated_mono < s->uploads[oldest].updated_mono) oldest = i;
+        }
+    }
+
+    serve_image_upload *slot = NULL;
+    if (cidx == 0) {
+        int idx = (match >= 0) ? match : (empty >= 0 ? empty : oldest);
+        slot = &s->uploads[idx];
+        serve_upload_clear_slot(slot, true);
+        slot->active = true;
+        snprintf(slot->from, sizeof slot->from, "%s", from);
+        snprintf(slot->upload_id, sizeof slot->upload_id, "%s", uid);
+        snprintf(slot->name, sizeof slot->name, "%s", name);
+        slot->chunk_count = ccnt;
+        slot->next_chunk = 1;
+        slot->buf = raw;
+        slot->len = raw_len;
+        slot->cap = raw_len;
+        slot->updated_mono = now;
+    } else {
+        if (match < 0) { free(raw); return; }
+        slot = &s->uploads[match];
+        if (slot->complete || slot->chunk_count != ccnt || slot->next_chunk != cidx ||
+            slot->len + raw_len > SERVE_REMOTE_IMAGE_MAX_BYTES) {
+            free(raw);
+            serve_upload_clear_slot(slot, true);
+            return;
+        }
+        size_t need = slot->len + raw_len;
+        if (need > slot->cap) {
+            uint8_t *grown = (uint8_t *)realloc(slot->buf, need);
+            if (!grown) {
+                free(raw);
+                serve_upload_clear_slot(slot, true);
+                return;
+            }
+            slot->buf = grown;
+            slot->cap = need;
+        }
+        if (raw_len > 0) memcpy(slot->buf + slot->len, raw, raw_len);
+        slot->len = need;
+        slot->next_chunk++;
+        slot->updated_mono = now;
+        free(raw);
+    }
+
+    if (slot->next_chunk == slot->chunk_count) {
+        char saved[MCODE_PATH_MAX] = "";
+        bool ok = serve_save_uploaded_image(s, slot->buf, slot->len, slot->name, saved, sizeof saved);
+        free(slot->buf);
+        slot->buf = NULL;
+        slot->len = 0;
+        slot->cap = 0;
+        if (ok) {
+            snprintf(slot->saved_path, sizeof slot->saved_path, "%s", saved);
+            slot->complete = true;
+            slot->updated_mono = now;
+        } else {
+            serve_upload_clear_slot(slot, true);
+        }
+    }
+}
+
+static bool serve_resolve_existing_image_path(const char *raw_path, const char *workdir,
+                                              char *out_path, size_t out_cap) {
+    if (out_path && out_cap) out_path[0] = '\0';
+    if (!raw_path || !raw_path[0] || !out_path || out_cap == 0) return false;
+    char parsed[MCODE_PATH_MAX] = "";
+    if (!mcode_image_parse_path_candidate(raw_path, parsed, sizeof parsed)) return false;
+
+    char path[MCODE_PATH_MAX] = "";
+    if (parsed[0] == '~' && (parsed[1] == '/' || parsed[1] == '\\' || parsed[1] == '\0')) {
+        const char *home = mcode_home_dir();
+        snprintf(path, sizeof path, "%s%s", (home && home[0]) ? home : "",
+                 parsed + (home && home[0] ? 1 : 0));
+    } else if (parsed[0] == '/' || parsed[0] == '\\' ||
+               (isalpha((unsigned char)parsed[0]) && parsed[1] == ':' &&
+                (parsed[2] == '/' || parsed[2] == '\\'))) {
+        snprintf(path, sizeof path, "%s", parsed);
+    } else if (workdir && workdir[0]) {
+        size_t wl = strlen(workdir);
+        while (wl > 1 && (workdir[wl - 1] == '/' || workdir[wl - 1] == '\\')) --wl;
+        const char *rel = (parsed[0] == '.' && (parsed[1] == '/' || parsed[1] == '\\'))
+            ? parsed + 2 : parsed;
+        if (snprintf(path, sizeof path, "%.*s/%s", (int)wl, workdir, rel) >= (int)sizeof path) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    int64_t fsz = 0;
+#ifdef _WIN32
+    wchar_t wp[MCODE_PATH_MAX];
+    struct _stat64 st;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, MCODE_PATH_MAX) <= 0 ||
+        _wstat64(wp, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) return false;
+    fsz = (int64_t)st.st_size;
+    FILE *fp = (fsz > 0 && fsz <= SERVE_REMOTE_IMAGE_MAX_BYTES) ? _wfopen(wp, L"rb") : NULL;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    fsz = (int64_t)st.st_size;
+    FILE *fp = (fsz > 0 && fsz <= SERVE_REMOTE_IMAGE_MAX_BYTES) ? fopen(path, "rb") : NULL;
+#endif
+    if (!fp) return false;
+    uint8_t hdr[16];
+    size_t hn = fread(hdr, 1, sizeof hdr, fp);
+    fclose(fp);
+    if (!mcode_image_bytes_have_magic(hdr, hn, path)) return false;
+    snprintf(out_path, out_cap, "%s", path);
+    return true;
+}
+
+static bool serve_resolve_rpc_images(mcode_serve *s, const char *from, const char *workdir,
+                                     yyjson_val *root, mcode_image_list *out_imgs,
+                                     char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!out_imgs) return false;
+    mcode_image_list_clear(out_imgs);
+    yyjson_val *arr = yyjson_obj_get(root, "images");
+    if (!yyjson_is_arr(arr) || yyjson_arr_size(arr) == 0) return true;
+
+    serve_uploads_gc(s, mcode_now_mono());
+
+    size_t idx = 0, max = 0;
+    yyjson_val *iv = NULL;
+    yyjson_arr_foreach(arr, idx, max, iv) {
+        if (out_imgs->count >= MCODE_MAX_PROMPT_IMAGES) break;
+        const char *uid = yyjson_is_obj(iv) ? jstr_or(iv, "upload_id", "") : "";
+        const char *raw_path = yyjson_is_str(iv) ? yyjson_get_str(iv)
+                             : (yyjson_is_obj(iv) ? jstr_or(iv, "path", "") : "");
+        if (uid[0]) {
+            int found = -1;
+            for (int si = 0; si < MCODE_SERVE_MAX_UPLOADS; ++si) {
+                if (s->uploads[si].active && s->uploads[si].complete &&
+                    s->uploads[si].saved_path[0] &&
+                    strcmp(s->uploads[si].from, from) == 0 &&
+                    strcmp(s->uploads[si].upload_id, uid) == 0) {
+                    found = si;
+                    break;
+                }
+            }
+            if (found < 0) {
+                if (err && err_cap) {
+                    snprintf(err, err_cap, "Uploaded image was incomplete or expired. Please try again.");
+                }
+                return false;
+            }
+            (void)mcode_image_list_add(out_imgs, s->uploads[found].saved_path);
+            serve_upload_clear_slot(&s->uploads[found], false);
+        } else if (raw_path[0]) {
+            char resolved[MCODE_PATH_MAX] = "";
+            if (!serve_resolve_existing_image_path(raw_path, workdir, resolved, sizeof resolved)) {
+                if (err && err_cap) {
+                    snprintf(err, err_cap, "Attached image was not found on remote host.");
+                }
+                return false;
+            }
+            (void)mcode_image_list_add(out_imgs, resolved);
+        }
+    }
+    return true;
 }
 
 static void serve_truncate_utf8_cap(char *s, size_t max_bytes, const char *suffix) {
@@ -2098,9 +2488,18 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
                 if (effort[0]) {
                     snprintf(t->reasoning_effort, sizeof t->reasoning_effort, "%s", effort);
                 }
-                if (prompt[0]) {
+                yyjson_val *imgs_v = yyjson_obj_get(root, "images");
+                bool has_imgs_arg = yyjson_is_arr(imgs_v) && yyjson_arr_size(imgs_v) > 0;
+                if (!serve_str_is_blank(prompt) || has_imgs_arg) {
                     char err[256] = "";
-                    if (!serve_start_turn(s, t, prompt, false, err, sizeof err)) {
+                    mcode_image_list imgs;
+                    mcode_image_list_init(&imgs);
+                    bool ok_turn = serve_resolve_rpc_images(s, from, t->workdir, root, &imgs, err, sizeof err) &&
+                                   serve_start_turn(s, t, prompt,
+                                                    (const char *const *)imgs.items, imgs.count,
+                                                    false, err, sizeof err);
+                    mcode_image_list_free(&imgs);
+                    if (!ok_turn) {
                         mcode_store_remove_thread(&s->store, t->id);
                         serve_send_error(s, from, req_id, err[0] ? err : "Could not start agent turn.");
                     } else {
@@ -2159,7 +2558,14 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
                 t->auto_approve = (t->perm_mode == MCODE_PERM_FULL_ACCESS);
             }
             char err[256] = "";
-            if (!serve_start_turn(s, t, prompt, false, err, sizeof err)) {
+            mcode_image_list imgs;
+            mcode_image_list_init(&imgs);
+            bool ok_turn = serve_resolve_rpc_images(s, from, t->workdir, root, &imgs, err, sizeof err) &&
+                           serve_start_turn(s, t, prompt,
+                                            (const char *const *)imgs.items, imgs.count,
+                                            false, err, sizeof err);
+            mcode_image_list_free(&imgs);
+            if (!ok_turn) {
                 serve_send_error(s, from, req_id, err[0] ? err : "Could not start agent turn.");
             } else {
                 serve_send_thread_snapshot(s, t, "*", req_id);
@@ -2172,33 +2578,64 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
         mcode_thread *t = mcode_store_find_thread(&s->store, tid);
         if (!t) {
             serve_send_error(s, from, req_id, "Thread not found.");
-        } else if (!t->active_run) {
-            char err[256] = "";
-            if (!serve_start_turn(s, t, prompt, false, err, sizeof err)) {
-                serve_send_error(s, from, req_id, err[0] ? err : "Could not start agent turn.");
-            } else {
-                serve_send_thread_snapshot(s, t, "*", req_id);
-                serve_send_state(s, "*", NULL);
-            }
         } else {
-            mcode_steer_result res = mcode_agent_steer(t->active_run, t, &s->commands, prompt, NULL, 0);
-            if (res == MCODE_STEER_INJECTED) {
-                if (t->turn_count > 0) {
-                    mcode_turn *ct = &t->turns[t->turn_count - 1];
-                    mcode_turn_finish_reasoning(ct);
-                    mcode_block *b = mcode_turn_add_block(ct, MCODE_BLOCK_STEER);
-                    if (b) mcode_str_set(&b->text, prompt);
+            char err[256] = "";
+            mcode_image_list imgs;
+            mcode_image_list_init(&imgs);
+            if (!serve_resolve_rpc_images(s, from, t->workdir, root, &imgs, err, sizeof err)) {
+                serve_send_error(s, from, req_id, err[0] ? err : "Attached image could not be loaded.");
+            } else if (!t->active_run) {
+                if (!serve_start_turn(s, t, prompt, (const char *const *)imgs.items, imgs.count,
+                                      false, err, sizeof err)) {
+                    serve_send_error(s, from, req_id, err[0] ? err : "Could not start agent turn.");
+                } else {
+                    serve_send_thread_snapshot(s, t, "*", req_id);
+                    serve_send_state(s, "*", NULL);
                 }
-                snprintf(t->status_text, sizeof t->status_text, "Steering...");
-                t->turns_dirty = true;
-                s->store_dirty = true;
-            } else if (res == MCODE_STEER_INTERRUPTING) {
-                mcode_str_set(&t->pending_steer, prompt);
-                t->steer_pending = true;
-                snprintf(t->status_text, sizeof t->status_text, "Steering — redirecting...");
+            } else if (serve_str_is_blank(prompt) && imgs.count == 0) {
+                serve_send_error(s, from, req_id, "Prompt is empty.");
+            } else {
+                mcode_steer_result res = mcode_agent_steer(t->active_run, t, &s->commands, prompt,
+                                                           (const char *const *)imgs.items, imgs.count);
+                if (res == MCODE_STEER_INJECTED) {
+                    if (t->turn_count > 0) {
+                        mcode_turn *ct = &t->turns[t->turn_count - 1];
+                        mcode_turn_finish_reasoning(ct);
+                        mcode_block *b = mcode_turn_add_block(ct, MCODE_BLOCK_STEER);
+                        if (b) {
+                            mcode_str_set(&b->text, prompt);
+                            if (imgs.count > 0) mcode_image_list_copy(&b->images, &imgs);
+                        }
+                    }
+                    snprintf(t->status_text, sizeof t->status_text, "Steering...");
+                    t->turns_dirty = true;
+                    s->store_dirty = true;
+                    serve_send_thread_snapshot(s, t, "*", req_id);
+                } else if (res == MCODE_STEER_INTERRUPTING) {
+                    if (!serve_str_is_blank(prompt)) {
+                        if (t->steer_pending && t->pending_steer.len > 0) {
+                            mcode_str_append_cstr(&t->pending_steer, "\n\n");
+                            mcode_str_append_cstr(&t->pending_steer, prompt);
+                        } else {
+                            mcode_str_set(&t->pending_steer, prompt);
+                        }
+                    }
+                    if (imgs.count > 0) {
+                        if (!t->steer_pending) mcode_image_list_clear(&t->pending_steer_images);
+                        mcode_image_list_append_from(&t->pending_steer_images,
+                                                     (const char *const *)imgs.items, imgs.count);
+                    }
+                    t->steer_pending = true;
+                    snprintf(t->status_text, sizeof t->status_text, "Steering — redirecting...");
+                    serve_send_thread_snapshot(s, t, "*", req_id);
+                } else {
+                    serve_send_error(s, from, req_id, "Could not steer active turn.");
+                }
             }
-            serve_send_thread_snapshot(s, t, "*", req_id);
+            mcode_image_list_free(&imgs);
         }
+    } else if (strcmp(type, "img.upload") == 0) {
+        serve_handle_image_upload(s, from, root);
     } else if (strcmp(type, "turn.stop") == 0) {
         const char *tid = jstr_or(root, "thread_id", "");
         mcode_thread *t = mcode_store_find_thread(&s->store, tid);
@@ -2206,6 +2643,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             t->stop_requested = true;
             t->steer_pending = false;
             mcode_str_clear(&t->pending_steer);
+            mcode_image_list_clear(&t->pending_steer_images);
             mcode_agent_stop(t->active_run);
             snprintf(t->status_text, sizeof t->status_text, "Stopping...");
             serve_send_thread_snapshot(s, t, "*", req_id);
@@ -2240,7 +2678,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
                                             mcode_str_cstr(&ans), NULL, 0);
                 } else if (has_ans) {
                     char err[128] = "";
-                    (void)serve_start_turn(s, t, mcode_str_cstr(&ans), false, err, sizeof err);
+                    (void)serve_start_turn(s, t, mcode_str_cstr(&ans), NULL, 0, false, err, sizeof err);
                 }
                 mcode_str_free(&ans);
             } else if (t->active_run) {
@@ -3398,6 +3836,7 @@ static void *serve_work_thread_fn(void *arg) {
         if (stopping) break;
         if (s->was_connected && !is_connected) {
             serve_term_close_all(s);
+            serve_uploads_clear_all(s);
         }
         s->was_connected = is_connected;
 
@@ -3433,15 +3872,23 @@ static void *serve_work_thread_fn(void *arg) {
                 t->turns_dirty = true;
                 s->store_dirty = true;
 
-                if (!was_stopped && t->steer_pending && t->pending_steer.len > 0) {
+                if (!was_stopped && t->steer_pending &&
+                    (t->pending_steer.len > 0 || t->pending_steer_images.count > 0)) {
                     char *sp = strdup(mcode_str_cstr(&t->pending_steer));
+                    mcode_image_list simgs;
+                    mcode_image_list_init(&simgs);
+                    mcode_image_list_copy(&simgs, &t->pending_steer_images);
                     t->steer_pending = false;
                     mcode_str_clear(&t->pending_steer);
+                    mcode_image_list_clear(&t->pending_steer_images);
                     if (sp) {
                         char err[128] = "";
-                        (void)serve_start_turn(s, t, sp, true, err, sizeof err);
+                        (void)serve_start_turn(s, t, sp,
+                                               (const char *const *)simgs.items, simgs.count,
+                                               true, err, sizeof err);
                         free(sp);
                     }
+                    mcode_image_list_free(&simgs);
                 }
                 serve_save_store(s, true);
             } else if (changed) {
@@ -3988,6 +4435,7 @@ void mcode_serve_stop(mcode_serve *s) {
         m = next;
     }
 
+    serve_uploads_clear_all(s);
     mcode_str_free(&s->login_buf);
     mcode_cli_updates_free(&s->cli_updates);
     mcode_command_catalog_free(&s->commands);

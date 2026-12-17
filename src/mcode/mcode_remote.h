@@ -50,6 +50,7 @@ typedef struct {
     bool supports_workspace_rpc;
     bool supports_terminal_rpc;
     bool supports_image_rpc;
+    bool supports_prompt_image_rpc;
     bool supports_project_config_rpc;
     bool supports_app_update_rpc;
     bool can_self_update;
@@ -271,15 +272,21 @@ bool mcode_remote_create_thread(mcode_remote_client *rc, const char *worker_id,
 bool mcode_remote_create_thread_and_start(mcode_remote_client *rc,
                                           const mcode_project *proj,
                                           const mcode_thread *draft,
-                                          const char *prompt);
+                                          const char *prompt,
+                                          const char *const *images, int image_count,
+                                          char *err_out, size_t err_cap);
 bool mcode_remote_fetch_thread(mcode_remote_client *rc, const char *worker_id,
                                const char *remote_thread_id);
 bool mcode_remote_delete_thread(mcode_remote_client *rc, const char *worker_id,
                                 const char *remote_thread_id);
 bool mcode_remote_start_turn(mcode_remote_client *rc, const mcode_thread *thread,
-                             const char *prompt);
+                             const char *prompt,
+                             const char *const *images, int image_count,
+                             char *err_out, size_t err_cap);
 bool mcode_remote_steer_turn(mcode_remote_client *rc, const mcode_thread *thread,
-                             const char *prompt);
+                             const char *prompt,
+                             const char *const *images, int image_count,
+                             char *err_out, size_t err_cap);
 bool mcode_remote_stop_turn(mcode_remote_client *rc, const mcode_thread *thread);
 bool mcode_remote_approve(mcode_remote_client *rc, const mcode_thread *thread,
                           mcode_approval_decision decision);

@@ -3942,6 +3942,13 @@ static bool append_attached_path_to_draft_ex(mcode_thread *thread, const char *f
     return true;
 }
 
+static bool path_is_absolute_or_home(const char *p) {
+    if (!p || !p[0]) return false;
+    if (p[0] == '/' || p[0] == '\\') return true;
+    if (p[0] == '~' && (p[1] == '/' || p[1] == '\\')) return true;
+    return isalpha((unsigned char)p[0]) && p[1] == ':' && (p[2] == '/' || p[2] == '\\');
+}
+
 bool mcode_ui_attach_composer_path(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                    const char *fpath, bool *out_was_image) {
     if (out_was_image) *out_was_image = false;
@@ -3949,7 +3956,11 @@ bool mcode_ui_attach_composer_path(mcode_app *app, cui_ctx *ui, mcode_thread *th
     if (mcode_image_has_supported_ext(fpath)) {
         if (out_was_image) *out_was_image = true;
         char resolved[MCODE_PATH_MAX] = "";
-        if (!mcode_ui_resolve_local_path(fpath, thread->workdir, false, resolved, sizeof resolved)) {
+        bool remote = mcode_thread_is_remote(thread);
+        bool try_local = !remote || path_is_absolute_or_home(fpath);
+        if (!try_local ||
+            !mcode_ui_resolve_local_path(fpath, remote ? NULL : thread->workdir,
+                                         false, resolved, sizeof resolved)) {
             snprintf(resolved, sizeof resolved, "%s", fpath);
         }
         if (!mcode_image_list_add(&thread->composer_images, resolved)) {
@@ -4690,10 +4701,14 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
         const char *rel = app->cached_project_files[items[picked_slot]];
         if (mcode_image_has_supported_ext(rel)) {
             char resolved[MCODE_PATH_MAX] = "";
-            mcode_project *proj = mcode_store_find_project(&app->store, thread->project_id);
-            const char *root = thread->workdir[0] ? thread->workdir : (proj ? proj->path : "");
-            if (!mcode_ui_resolve_local_path(rel, root, false, resolved, sizeof resolved)) {
+            if (mcode_thread_is_remote(thread)) {
                 snprintf(resolved, sizeof resolved, "%s", rel);
+            } else {
+                mcode_project *proj = mcode_store_find_project(&app->store, thread->project_id);
+                const char *root = thread->workdir[0] ? thread->workdir : (proj ? proj->path : "");
+                if (!mcode_ui_resolve_local_path(rel, root, false, resolved, sizeof resolved)) {
+                    snprintf(resolved, sizeof resolved, "%s", rel);
+                }
             }
             if (mcode_ui_attach_composer_path(app, ui, thread, resolved, NULL)) {
                 thread->composer_draft[tok_start] = '\0';
@@ -4750,10 +4765,26 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         cui_row(ui, .width = CUI_FILL, .gap = 6, .wrap = true, .align = CUI_ALIGN_START) {
             for (int ci = 0; ci < thread->composer_images.count; ++ci) {
                 const char *img_path = thread->composer_images.items[ci];
+                char resolved_draft[MCODE_PATH_MAX] = "";
+                char draft_lbl[160] = "";
+                const char *preview_path = img_path;
+                const char *preview_cap = NULL;
+                if (mcode_thread_is_remote(thread) &&
+                    (!path_is_absolute_or_home(img_path) ||
+                     !mcode_ui_resolve_local_path(img_path, NULL, false,
+                                                  resolved_draft, sizeof resolved_draft))) {
+                    bool loading = false;
+                    if (mcode_ui_resolve_thread_image(app, ui, thread, img_path, false,
+                                                      resolved_draft, sizeof resolved_draft,
+                                                      &loading, draft_lbl, sizeof draft_lbl)) {
+                        preview_path = resolved_draft;
+                        if (draft_lbl[0]) preview_cap = draft_lbl;
+                    }
+                }
                 char did[32];
                 snprintf(did, sizeof did, "draft-img-%d", ci);
                 bool rm = false;
-                if (!mcode_ui_draw_image_preview_card_ex(app, ui, did, img_path, NULL,
+                if (!mcode_ui_draw_image_preview_card_ex(app, ui, did, preview_path, preview_cap,
                                                          96.0f, 64.0f, true, &rm)) {
                     const char *lbl = mcode_image_display_label(img_path, NULL);
                     cui_push_id(ui, did);

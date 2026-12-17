@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -66,6 +67,7 @@ struct mcode_remote_client {
     char pending_select_req[32];
     char pending_draft_id[MCODE_ID_MAX];
     char *pending_prompt;
+    mcode_image_list pending_images;
     mcode_remote_auth_prompt auth_prompt;
     mcode_remote_clone_state clone;
     struct {
@@ -375,6 +377,7 @@ void mcode_remote_destroy(mcode_remote_client *rc) {
     mcode_mutex_destroy(&rc->mu);
     free(rc->pending_prompt);
     rc->pending_prompt = NULL;
+    mcode_image_list_free(&rc->pending_images);
     memset(rc->auth_key, 0, sizeof rc->auth_key);
     free(rc);
 }
@@ -648,6 +651,7 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             rc->pending_draft_id[0] = '\0';
             free(rc->pending_prompt);
             rc->pending_prompt = NULL;
+            mcode_image_list_clear(&rc->pending_images);
             if (rc->worker_count > 0) {
                 remove_worker_mirrors(store, NULL);
                 rc->worker_count = 0;
@@ -735,6 +739,8 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     w->supports_terminal_rpc = yyjson_is_bool(trpc) && yyjson_get_bool(trpc);
                     yyjson_val *irpc = yyjson_obj_get(wo, "image_rpc");
                     w->supports_image_rpc = yyjson_is_bool(irpc) && yyjson_get_bool(irpc);
+                    yyjson_val *pirpc = yyjson_obj_get(wo, "prompt_image_rpc");
+                    w->supports_prompt_image_rpc = yyjson_is_bool(pirpc) && yyjson_get_bool(pirpc);
                     yyjson_val *pcrpc = yyjson_obj_get(wo, "project_config_rpc");
                     w->supports_project_config_rpc = yyjson_is_bool(pcrpc) && yyjson_get_bool(pcrpc);
                     yyjson_val *aurpc = yyjson_obj_get(wo, "app_update_rpc");
@@ -895,9 +901,12 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 }
                 if (mt && req_id[0] && strcmp(req_id, rc->pending_select_req) == 0) {
                     /* Fallback for older workers that ignore `prompt` on `thread.create`. */
-                    if (rc->pending_prompt && rc->pending_prompt[0] &&
+                    if (((rc->pending_prompt && rc->pending_prompt[0]) || rc->pending_images.count > 0) &&
                         mt->turn_count == 0 && !mt->remote_running) {
-                        if (mcode_remote_start_turn(rc, mt, rc->pending_prompt)) {
+                        if (mcode_remote_start_turn(rc, mt,
+                                                    rc->pending_prompt ? rc->pending_prompt : "",
+                                                    (const char *const *)rc->pending_images.items,
+                                                    rc->pending_images.count, NULL, 0)) {
                             mt->remote_running = true;
                             snprintf(mt->status_text, sizeof mt->status_text, "Starting on %s...",
                                      mt->remote_worker_name[0] ? mt->remote_worker_name : "remote host");
@@ -912,6 +921,7 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     rc->pending_draft_id[0] = '\0';
                     free(rc->pending_prompt);
                     rc->pending_prompt = NULL;
+                    mcode_image_list_clear(&rc->pending_images);
                 }
                 changed = true;
             }
@@ -1539,12 +1549,16 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                             snprintf(dt->composer_draft, sizeof dt->composer_draft, "%s",
                                      rc->pending_prompt);
                         }
+                        if (rc->pending_images.count > 0 && dt->composer_images.count == 0) {
+                            mcode_image_list_copy(&dt->composer_images, &rc->pending_images);
+                        }
                     }
                 }
                 rc->pending_select_req[0] = '\0';
                 rc->pending_draft_id[0] = '\0';
                 free(rc->pending_prompt);
                 rc->pending_prompt = NULL;
+                mcode_image_list_clear(&rc->pending_images);
             }
             changed = true;
         }
@@ -1718,16 +1732,227 @@ bool mcode_remote_create_thread(mcode_remote_client *rc, const char *worker_id,
         rc->pending_draft_id[0] = '\0';
         free(rc->pending_prompt);
         rc->pending_prompt = NULL;
+        mcode_image_list_clear(&rc->pending_images);
     }
     return ok;
+}
+
+enum {
+    MCODE_REMOTE_PROMPT_IMAGE_MAX_BYTES = 15 * 1024 * 1024,
+    MCODE_REMOTE_UPLOAD_CHUNK_BYTES = 1536 * 1024,
+};
+
+static bool remote_str_is_blank(const char *s) {
+    if (!s) return true;
+    while (*s) {
+        if (!isspace((unsigned char)*s)) return false;
+        ++s;
+    }
+    return true;
+}
+
+static bool remote_is_abs_path(const char *p) {
+    if (!p || !p[0]) return false;
+    if (p[0] == '/' || p[0] == '\\') return true;
+    return isalpha((unsigned char)p[0]) && p[1] == ':' && (p[2] == '/' || p[2] == '\\');
+}
+
+static const char *remote_path_basename(const char *p) {
+    if (!p) return "";
+    const char *sl = strrchr(p, '/');
+    const char *bs = strrchr(p, '\\');
+    const char *sep = (bs && (!sl || bs > sl)) ? bs : sl;
+    return sep ? (sep + 1) : p;
+}
+
+static bool remote_read_local_image(const char *path, bool *out_exists,
+                                    uint8_t **out_buf, size_t *out_len,
+                                    char *err_out, size_t err_cap) {
+    *out_exists = false;
+    *out_buf = NULL;
+    *out_len = 0;
+    if (!remote_is_abs_path(path)) return true;
+
+    int64_t fsz = -1;
+#ifdef _WIN32
+    wchar_t wp[MCODE_PATH_MAX];
+    struct _stat64 st;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, MCODE_PATH_MAX) <= 0 ||
+        _wstat64(wp, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG) {
+        return true;
+    }
+    fsz = (int64_t)st.st_size;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return true;
+    }
+    fsz = (int64_t)st.st_size;
+#endif
+    *out_exists = true;
+    if (fsz <= 0) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "Attached image file is empty.");
+        return false;
+    }
+    if (fsz > MCODE_REMOTE_PROMPT_IMAGE_MAX_BYTES) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "Attached image exceeds 15 MB limit.");
+        return false;
+    }
+
+#ifdef _WIN32
+    FILE *fp = _wfopen(wp, L"rb");
+#else
+    FILE *fp = fopen(path, "rb");
+#endif
+    if (!fp) {
+        if (err_out && err_cap) snprintf(err_out, err_cap, "Could not read attached image.");
+        return false;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (!buf) {
+        fclose(fp);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "Out of memory reading attached image.");
+        return false;
+    }
+    size_t got = fread(buf, 1, (size_t)fsz, fp);
+    fclose(fp);
+    if (got == 0 || !mcode_image_bytes_have_magic(buf, got, path)) {
+        free(buf);
+        if (err_out && err_cap) snprintf(err_out, err_cap, "Unsupported or invalid image file.");
+        return false;
+    }
+    *out_buf = buf;
+    *out_len = got;
+    return true;
+}
+
+typedef struct {
+    bool is_local;
+    const char *raw_path;
+    uint8_t *buf;
+    size_t len;
+} remote_staged_image;
+
+/* Validate local image files, upload them in chunks over the ordered relay stream,
+ * and append the resolved "images" array to `root`.
+ * shortcut: sends img.upload chunks synchronously on the caller thread like fs.write;
+ *           upgrade to an async upload queue if large multi-MB uploads over slow WAN links stall UI frames. */
+static bool remote_attach_prompt_images(mcode_remote_client *rc, const char *worker_id,
+                                        bool blank_prompt,
+                                        const char *const *images, int image_count,
+                                        yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                        char *err_out, size_t err_cap) {
+    bool has_imgs = (images && image_count > 0);
+    if (!has_imgs && !blank_prompt) return true;
+
+    const mcode_remote_worker *w = mcode_remote_find_worker(rc, worker_id);
+    if (w && w->state_synced && !w->supports_prompt_image_rpc) {
+        if (err_out && err_cap) {
+            snprintf(err_out, err_cap,
+                     "Remote host needs an Mcode update to support image prompts.");
+        }
+        return false;
+    }
+    if (!has_imgs) return true;
+
+    remote_staged_image staged[MCODE_MAX_PROMPT_IMAGES];
+    memset(staged, 0, sizeof staged);
+    int staged_count = 0;
+    int lim = image_count > MCODE_MAX_PROMPT_IMAGES ? MCODE_MAX_PROMPT_IMAGES : image_count;
+    bool ok = true;
+
+    for (int i = 0; i < lim; ++i) {
+        if (!images[i] || !images[i][0]) continue;
+        remote_staged_image *st = &staged[staged_count];
+        st->raw_path = images[i];
+        if (!remote_read_local_image(images[i], &st->is_local, &st->buf, &st->len,
+                                     err_out, err_cap)) {
+            ok = false;
+            break;
+        }
+        staged_count++;
+    }
+    if (!ok) {
+        for (int i = 0; i < staged_count; ++i) free(staged[i].buf);
+        return false;
+    }
+    if (staged_count == 0) {
+        if (blank_prompt) {
+            if (err_out && err_cap) snprintf(err_out, err_cap, "Prompt is empty.");
+            return false;
+        }
+        return true;
+    }
+
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    for (int i = 0; i < staged_count && ok; ++i) {
+        if (staged[i].is_local) {
+            char uid[48];
+            snprintf(uid, sizeof uid, "img-%llu-%d", (unsigned long long)++rc->req_seq, i);
+            const char *base = remote_path_basename(staged[i].raw_path);
+            int nchunks = (int)((staged[i].len + MCODE_REMOTE_UPLOAD_CHUNK_BYTES - 1) /
+                                MCODE_REMOTE_UPLOAD_CHUNK_BYTES);
+            if (nchunks < 1) nchunks = 1;
+            for (int ci = 0; ci < nchunks; ++ci) {
+                size_t off = (size_t)ci * MCODE_REMOTE_UPLOAD_CHUNK_BYTES;
+                size_t clen = (staged[i].len - off > MCODE_REMOTE_UPLOAD_CHUNK_BYTES)
+                    ? MCODE_REMOTE_UPLOAD_CHUNK_BYTES : (staged[i].len - off);
+                size_t b64_len = 0;
+                char *b64 = mcode_b64_encode_alloc(staged[i].buf + off, clen, &b64_len);
+                if (!b64) {
+                    if (err_out && err_cap) snprintf(err_out, err_cap, "Out of memory encoding image.");
+                    ok = false;
+                    break;
+                }
+                yyjson_mut_doc *udoc = yyjson_mut_doc_new(NULL);
+                yyjson_mut_val *uroot = yyjson_mut_obj(udoc);
+                yyjson_mut_doc_set_root(udoc, uroot);
+                yyjson_mut_obj_add_str(udoc, uroot, "type", "img.upload");
+                yyjson_mut_obj_add_strcpy(udoc, uroot, "to", worker_id);
+                yyjson_mut_obj_add_strcpy(udoc, uroot, "upload_id", uid);
+                if (base[0]) yyjson_mut_obj_add_strcpy(udoc, uroot, "name", base);
+                yyjson_mut_obj_add_int(udoc, uroot, "chunk_index", ci);
+                yyjson_mut_obj_add_int(udoc, uroot, "chunk_count", nchunks);
+                yyjson_mut_obj_add_strncpy(udoc, uroot, "data", b64, b64_len);
+                bool sent = send_doc(rc, udoc);
+                yyjson_mut_doc_free(udoc);
+                free(b64);
+                if (!sent) {
+                    if (err_out && err_cap) snprintf(err_out, err_cap, "Remote relay is not connected.");
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                yyjson_mut_val *io = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, io, "upload_id", uid);
+                yyjson_mut_arr_append(arr, io);
+            }
+        } else {
+            yyjson_mut_val *io = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, io, "path", staged[i].raw_path);
+            yyjson_mut_arr_append(arr, io);
+        }
+    }
+    for (int i = 0; i < staged_count; ++i) free(staged[i].buf);
+    if (!ok) return false;
+    yyjson_mut_obj_add_val(doc, root, "images", arr);
+    return true;
 }
 
 bool mcode_remote_create_thread_and_start(mcode_remote_client *rc,
                                           const mcode_project *proj,
                                           const mcode_thread *draft,
-                                          const char *prompt) {
+                                          const char *prompt,
+                                          const char *const *images, int image_count,
+                                          char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = '\0';
+    bool blank_prompt = remote_str_is_blank(prompt);
+    bool has_imgs = (images && image_count > 0);
     if (!rc || !proj || !mcode_project_is_remote(proj) || !proj->remote_project_id[0] ||
-        !draft || !prompt || !prompt[0]) return false;
+        !draft || (blank_prompt && !has_imgs)) return false;
+    if (!prompt) prompt = "";
+
     char req[sizeof rc->pending_select_req];
     snprintf(req, sizeof req, "ct-%llu", (unsigned long long)++rc->req_seq);
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -1745,15 +1970,26 @@ bool mcode_remote_create_thread_and_start(mcode_remote_client *rc,
     }
     yyjson_mut_obj_add_int(doc, root, "perm_mode", (int)draft->perm_mode);
     yyjson_mut_obj_add_strcpy(doc, root, "prompt", prompt);
+    if (!remote_attach_prompt_images(rc, proj->remote_worker_id, blank_prompt,
+                                     images, image_count, doc, root, err_out, err_cap)) {
+        yyjson_mut_doc_free(doc);
+        return false;
+    }
     bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
-    if (ok) {
-        snprintf(rc->pending_select_req, sizeof rc->pending_select_req, "%s", req);
-        snprintf(rc->pending_draft_id, sizeof rc->pending_draft_id, "%s", draft->id);
-        free(rc->pending_prompt);
-        rc->pending_prompt = strdup(prompt);
+    if (!ok) {
+        if (err_out && err_cap && !err_out[0]) {
+            snprintf(err_out, err_cap, "Remote relay is not connected.");
+        }
+        return false;
     }
-    return ok;
+    snprintf(rc->pending_select_req, sizeof rc->pending_select_req, "%s", req);
+    snprintf(rc->pending_draft_id, sizeof rc->pending_draft_id, "%s", draft->id);
+    free(rc->pending_prompt);
+    rc->pending_prompt = strdup(prompt);
+    mcode_image_list_clear(&rc->pending_images);
+    if (has_imgs) mcode_image_list_append_from(&rc->pending_images, images, image_count);
+    return true;
 }
 
 bool mcode_remote_fetch_thread(mcode_remote_client *rc, const char *worker_id,
@@ -1785,9 +2021,16 @@ bool mcode_remote_delete_thread(mcode_remote_client *rc, const char *worker_id,
 }
 
 bool mcode_remote_start_turn(mcode_remote_client *rc, const mcode_thread *thread,
-                             const char *prompt) {
+                             const char *prompt,
+                             const char *const *images, int image_count,
+                             char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = '\0';
+    bool blank_prompt = remote_str_is_blank(prompt);
+    bool has_imgs = (images && image_count > 0);
     if (!rc || !thread || !mcode_thread_is_remote(thread) || !thread->remote_thread_id[0] ||
-        !prompt || !prompt[0]) return false;
+        (blank_prompt && !has_imgs)) return false;
+    if (!prompt) prompt = "";
+
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -1799,15 +2042,30 @@ bool mcode_remote_start_turn(mcode_remote_client *rc, const mcode_thread *thread
     yyjson_mut_obj_add_strcpy(doc, root, "model", thread->model);
     yyjson_mut_obj_add_strcpy(doc, root, "reasoning_effort", thread->reasoning_effort);
     yyjson_mut_obj_add_int(doc, root, "perm_mode", (int)thread->perm_mode);
+    if (!remote_attach_prompt_images(rc, thread->remote_worker_id, blank_prompt,
+                                     images, image_count, doc, root, err_out, err_cap)) {
+        yyjson_mut_doc_free(doc);
+        return false;
+    }
     bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
+    if (!ok && err_out && err_cap && !err_out[0]) {
+        snprintf(err_out, err_cap, "Remote relay is not connected.");
+    }
     return ok;
 }
 
 bool mcode_remote_steer_turn(mcode_remote_client *rc, const mcode_thread *thread,
-                             const char *prompt) {
+                             const char *prompt,
+                             const char *const *images, int image_count,
+                             char *err_out, size_t err_cap) {
+    if (err_out && err_cap) err_out[0] = '\0';
+    bool blank_prompt = remote_str_is_blank(prompt);
+    bool has_imgs = (images && image_count > 0);
     if (!rc || !thread || !mcode_thread_is_remote(thread) || !thread->remote_thread_id[0] ||
-        !prompt || !prompt[0]) return false;
+        (blank_prompt && !has_imgs)) return false;
+    if (!prompt) prompt = "";
+
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -1815,8 +2073,16 @@ bool mcode_remote_steer_turn(mcode_remote_client *rc, const mcode_thread *thread
     yyjson_mut_obj_add_strcpy(doc, root, "to", thread->remote_worker_id);
     yyjson_mut_obj_add_strcpy(doc, root, "thread_id", thread->remote_thread_id);
     yyjson_mut_obj_add_strcpy(doc, root, "prompt", prompt);
+    if (!remote_attach_prompt_images(rc, thread->remote_worker_id, blank_prompt,
+                                     images, image_count, doc, root, err_out, err_cap)) {
+        yyjson_mut_doc_free(doc);
+        return false;
+    }
     bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
+    if (!ok && err_out && err_cap && !err_out[0]) {
+        snprintf(err_out, err_cap, "Remote relay is not connected.");
+    }
     return ok;
 }
 

@@ -201,7 +201,6 @@ void mcode_ui_draw_provider_icon(mcode_app *app, cui_ctx *ui, app_agent_kind age
 void mcode_ui_images_begin_frame(mcode_app *app, cui_ctx *ui);
 void mcode_ui_images_shutdown(mcode_app *app);
 void mcode_ui_images_prune_cache(mcode_app *app);
-int mcode_images_prune_dir(const char *dir, size_t max_bytes, int64_t max_age_sec);
 bool mcode_ui_paste_clipboard_image(mcode_app *app, char *out_path, size_t out_cap);
 void mcode_ui_set_test_clipboard_files(const char *const *paths, int count);
 bool mcode_ui_attach_composer_path(mcode_app *app, cui_ctx *ui, mcode_thread *thread,

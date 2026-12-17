@@ -2173,26 +2173,31 @@ bool mcode_image_parse_path_candidate(const char *raw_link, char *out_path, size
     return out_path[0] != '\0';
 }
 
-bool mcode_image_bytes_have_magic(const uint8_t *buf, size_t len, const char *path_opt) {
-    if (!buf || len < 4) return false;
-    if (len >= 8 && memcmp(buf, "\x89PNG\r\n\x1a\n", 8) == 0) return true;
-    if (buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) return true;
-    if (len >= 6 && (memcmp(buf, "GIF87a", 6) == 0 || memcmp(buf, "GIF89a", 6) == 0)) return true;
-    if (len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0) return true;
+const char *mcode_image_ext_from_magic(const uint8_t *buf, size_t len, const char *path_opt) {
+    if (!buf || len < 4) return NULL;
+    if (len >= 8 && memcmp(buf, "\x89PNG\r\n\x1a\n", 8) == 0) return "png";
+    if (buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF) return "jpg";
+    if (len >= 6 && (memcmp(buf, "GIF87a", 6) == 0 || memcmp(buf, "GIF89a", 6) == 0)) return "gif";
+    if (len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0) return "webp";
     if ((buf[0] == 'I' && buf[1] == 'I' && buf[2] == 42 && buf[3] == 0) ||
-        (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0 && buf[3] == 42)) return true;
-    if (buf[0] == 0 && buf[1] == 0 && buf[2] == 1 && buf[3] == 0) return true;
+        (buf[0] == 'M' && buf[1] == 'M' && buf[2] == 0 && buf[3] == 42)) return "tiff";
+    if (buf[0] == 0 && buf[1] == 0 && buf[2] == 1 && buf[3] == 0) return "ico";
     if (len >= 12 && memcmp(buf + 4, "ftyp", 4) == 0) {
-        static const char *const k_img[] = {
-            "avif", "avis", "heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1",
+        if (memcmp(buf + 8, "avif", 4) == 0 || memcmp(buf + 8, "avis", 4) == 0) return "avif";
+        static const char *const k_heic[] = {
+            "heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1",
         };
-        for (size_t i = 0; i < sizeof k_img / sizeof k_img[0]; ++i) {
-            if (memcmp(buf + 8, k_img[i], 4) == 0) return true;
+        for (size_t i = 0; i < sizeof k_heic / sizeof k_heic[0]; ++i) {
+            if (memcmp(buf + 8, k_heic[i], 4) == 0) return "heic";
         }
     }
     if (len >= 14 && buf[0] == 'B' && buf[1] == 'M' && path_opt) {
         size_t n = strlen(path_opt);
-        if (n >= 4 && path_starts_icase(path_opt + n - 4, ".bmp")) return true;
+        if (n >= 4 && path_starts_icase(path_opt + n - 4, ".bmp")) return "bmp";
     }
-    return false;
+    return NULL;
+}
+
+bool mcode_image_bytes_have_magic(const uint8_t *buf, size_t len, const char *path_opt) {
+    return mcode_image_ext_from_magic(buf, len, path_opt) != NULL;
 }

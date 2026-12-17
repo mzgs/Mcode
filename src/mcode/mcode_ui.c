@@ -2987,26 +2987,26 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     if (!prompt) prompt = "";
 
     if (mcode_thread_is_remote(thread)) {
-        if (blank_text) {
-            if (ui) app_chrome_notify(app->chrome, ui, "Image-only remote prompts are not supported yet.", CUI_TONE_WARNING);
-            return false;
-        }
-        if (has_imgs && ui) {
-            app_chrome_notify(app->chrome, ui, "Attached images are skipped on remote threads in V1.", CUI_TONE_WARNING);
-        }
+        char rem_err[256] = "";
         if (thread->is_draft || !thread->remote_thread_id[0]) {
             mcode_project *proj = mcode_store_find_project(&app->store, thread->project_id);
             if (!proj || !mcode_project_is_remote(proj)) {
                 if (ui) app_chrome_notify(app->chrome, ui, "Remote project is no longer available.", CUI_TONE_DANGER);
                 return false;
             }
-            if (!mcode_remote_create_thread_and_start(app->remote, proj, thread, prompt)) {
-                if (ui) app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+            if (!mcode_remote_create_thread_and_start(app->remote, proj, thread, prompt,
+                                                      images, image_count, rem_err, sizeof rem_err)) {
+                if (ui) app_chrome_notify(app->chrome, ui,
+                                          rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                          CUI_TONE_DANGER);
                 return false;
             }
             proj->collapsed = false;
-        } else if (!mcode_remote_start_turn(app->remote, thread, prompt)) {
-            if (ui) app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+        } else if (!mcode_remote_start_turn(app->remote, thread, prompt,
+                                            images, image_count, rem_err, sizeof rem_err)) {
+            if (ui) app_chrome_notify(app->chrome, ui,
+                                      rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                      CUI_TONE_DANGER);
             return false;
         }
         thread->remote_running = true;
@@ -3344,10 +3344,22 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
     if (mcode_thread_is_remote(thread)) {
         if (thread->is_draft || !thread->remote_thread_id[0]) {
             if (ui) app_chrome_notify(app->chrome, ui, "Waiting for remote thread to start...", CUI_TONE_INFO);
+            if (!thread->composer_draft[0] && thread->composer_images.count == 0) {
+                snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", prompt);
+                if (has_imgs) mcode_image_list_append_from(&thread->composer_images, images, image_count);
+            }
             return;
         }
-        if (!mcode_remote_steer_turn(app->remote, thread, prompt)) {
-            if (ui) app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+        char rem_err[256] = "";
+        if (!mcode_remote_steer_turn(app->remote, thread, prompt,
+                                     images, image_count, rem_err, sizeof rem_err)) {
+            if (ui) app_chrome_notify(app->chrome, ui,
+                                      rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                      CUI_TONE_DANGER);
+            if (!thread->composer_draft[0] && thread->composer_images.count == 0) {
+                snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", prompt);
+                if (has_imgs) mcode_image_list_append_from(&thread->composer_images, images, image_count);
+            }
             return;
         }
         snprintf(thread->status_text, sizeof thread->status_text, "Steering...");

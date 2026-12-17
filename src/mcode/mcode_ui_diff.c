@@ -2691,7 +2691,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                             }
                         }
                         {
-                            bool is_img = !ctx_remote && !app->file_ctx_is_dir && mcode_image_has_supported_ext(rel_path);
+                            bool is_img = !app->file_ctx_is_dir && mcode_image_has_supported_ext(rel_path);
                             if (draw_context_menu_item(ui, "fs-send-chat", CUI_ICON_MESSAGE_SQUARE,
                                                        is_img ? "Attach to Chat" : "Mention in Chat",
                                                        false)) {
@@ -2771,7 +2771,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         }
                     }
                     {
-                        bool is_img = !ctx_remote && !app->file_ctx_is_deleted && mcode_image_has_supported_ext(rel_path);
+                        bool is_img = !app->file_ctx_is_deleted && mcode_image_has_supported_ext(rel_path);
                         if (draw_context_menu_item(ui, "chg-send-chat", CUI_ICON_MESSAGE_SQUARE,
                                                    is_img ? "Attach to Chat" : "Mention in Chat",
                                                    false)) {

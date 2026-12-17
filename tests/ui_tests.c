@@ -11261,6 +11261,143 @@ int main(int argc, char **argv) {
                                     step_frames(&h, 2);
                                 }
                             }
+
+#ifndef _WIN32
+                            /* 5. Remote prompt images UI flow: image-only & text+image submission via composer */
+                            {
+                                while (h.mcode.tab_count > 0) {
+                                    mcode_ui_close_inspector_tab(&h.mcode, h.mcode.tab_count - 1);
+                                }
+                                h.mcode.store.show_diff_panel = false;
+                                mcode_ui_select_thread(&h.mcode, rge_tid);
+                                /* Let any prior test toasts expire so cmp-img-send is unobstructed
+                                 * and we can assert zero warning toasts are shown on remote image send. */
+                                cui_input_mouse_move(h.ui, 10.0f, 10.0f);
+                                for (int ti = 0; ti < 10; ++ti) {
+                                    cui_begin_frame(h.ui, 1.0f);
+                                    app_chrome_begin_frame(&h.chrome, h.ui);
+                                    mcode_app_frame(&h.mcode, h.ui);
+                                    app_chrome_end_frame(&h.chrome, h.ui);
+                                    cui_end_frame(h.ui);
+                                }
+                                step_frames(&h, 3);
+
+                                mcode_thread *rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                CHECK(rth != NULL && mcode_thread_is_remote(rth));
+                                if (rth) {
+                                    char client_shot[MCODE_PATH_MAX];
+                                    snprintf(client_shot, sizeof client_shot, "%s/client_upload_shot.png", scratch_dir);
+                                    write_test_png(client_shot, 42, 134, 218, 255, 224, 96);
+
+                                    /* Attach local image and send image-only prompt via cmp-img-send */
+                                    uint64_t notify_before = h.chrome.last_notify_seq;
+                                    bool was_img = false;
+                                    CHECK(mcode_ui_attach_composer_path(&h.mcode, h.ui, rth, client_shot, &was_img));
+                                    CHECK(was_img && rth->composer_images.count == 1);
+                                    step_frames(&h, 4);
+                                    cui_rect send_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-img-send"));
+                                    CHECK(send_r.w >= 30.0f && send_r.h >= 30.0f);
+                                    click_rect_center(&h, send_r);
+                                    step_frames(&h, 2);
+
+                                    rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                    CHECK(rth != NULL && rth->composer_images.count == 0);
+                                    CHECK(h.chrome.last_notify_seq == notify_before);
+                                    bool turn0_done = false;
+                                    for (int i = 0; i < 200 && !turn0_done; ++i) {
+                                        step_frames(&h, 1);
+                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                        if (rth && rth->turn_count == 1 && !rth->remote_running &&
+                                            rth->turns[0].prompt_images.count == 1 &&
+                                            strstr(rth->turns[0].prompt_images.items[0], "client_upload_shot") != NULL) {
+                                            turn0_done = true;
+                                        } else {
+                                            usleep(20000);
+                                        }
+                                    }
+                                    CHECK(turn0_done);
+
+                                    /* Now send text + attached local image via Enter key */
+                                    rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                    if (rth) {
+                                        uint64_t notify_before2 = h.chrome.last_notify_seq;
+                                        CHECK(mcode_ui_attach_composer_path(&h.mcode, h.ui, rth, dark_shot, &was_img));
+                                        focus_composer_and_type(&h, rth, "Check this remote screenshot");
+                                        press_key(&h, CUI_KEY_ENTER, 0);
+                                        step_frames(&h, 2);
+                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                        CHECK(rth != NULL && rth->composer_images.count == 0 &&
+                                              rth->composer_draft[0] == '\0');
+                                        CHECK(h.chrome.last_notify_seq == notify_before2);
+                                        bool turn1_done = false;
+                                        for (int i = 0; i < 200 && !turn1_done; ++i) {
+                                            step_frames(&h, 1);
+                                            rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                            if (rth && rth->turn_count == 2 && !rth->remote_running &&
+                                                rth->turns[1].prompt_images.count == 1) {
+                                                turn1_done = true;
+                                            } else {
+                                                usleep(20000);
+                                            }
+                                        }
+                                        CHECK(turn1_done);
+
+                                        /* Wait for uploaded prompt image thumbnails to load back via fs.read_image */
+                                        bool thumbs_ready = false;
+                                        for (int i = 0; i < 200 && !thumbs_ready; ++i) {
+                                            step_frames(&h, 1);
+                                            rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                            if (!rth) break;
+                                            cui_push_id(h.ui, "thread-transcript");
+                                            cui_push_id(h.ui, rth->id);
+                                            cui_push_id_int(h.ui, 1);
+                                            cui_push_id(h.ui, rth->id);
+                                            cui_push_id(h.ui, "user-msg");
+                                            cui_rect uimg = cui_get_rect(h.ui, cui_make_id(h.ui, "uimg-0"));
+                                            cui_pop_id(h.ui); cui_pop_id(h.ui);
+                                            cui_pop_id(h.ui); cui_pop_id(h.ui); cui_pop_id(h.ui);
+                                            if (uimg.w > 40.0f && uimg.h > 40.0f) thumbs_ready = true;
+                                            else usleep(20000);
+                                        }
+                                        CHECK(thumbs_ready);
+                                        if (thumbs_ready) {
+                                            cui_input_mouse_move(h.ui, 10.0f, 10.0f);
+                                            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                            step_frames(&h, 4);
+                                            save_screenshot(&h, "140_remote_prompt_images_dark.png");
+                                            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                                            step_frames(&h, 4);
+                                            save_screenshot(&h, "141_remote_prompt_images_light.png");
+                                            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                            step_frames(&h, 2);
+                                        }
+
+                                        /* Outdated worker without supports_prompt_image_rpc preserves composer images
+                                         * and shows an actionable update-needed toast. */
+                                        mcode_remote_worker *w_old = (mcode_remote_worker *)mcode_remote_find_worker(
+                                            h.mcode.remote, "win-pc");
+                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                        if (w_old && rth) {
+                                            uint64_t notify_old = h.chrome.last_notify_seq;
+                                            w_old->supports_prompt_image_rpc = false;
+                                            CHECK(mcode_ui_attach_composer_path(&h.mcode, h.ui, rth, client_shot, NULL));
+                                            step_frames(&h, 3);
+                                            cui_rect osend = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-img-send"));
+                                            CHECK(osend.w >= 30.0f);
+                                            click_rect_center(&h, osend);
+                                            step_frames(&h, 3);
+                                            rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                            CHECK(rth != NULL && rth->composer_images.count == 1 && !rth->remote_running);
+                                            CHECK(h.chrome.last_notify_seq > notify_old &&
+                                                  strstr(h.chrome.last_notify_message, "update") != NULL);
+                                            mcode_image_list_clear(&rth->composer_images);
+                                            w_old->supports_prompt_image_rpc = true;
+                                            step_frames(&h, 2);
+                                        }
+                                    }
+                                }
+                            }
+#endif
                         }
                     }
                 }

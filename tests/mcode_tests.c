@@ -5244,7 +5244,7 @@ static void test_remote_relay_serve_and_client(void) {
 
 #ifndef _WIN32
     /* Start a real remote turn and verify streaming output arrives and completes */
-    CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Say hello"));
+    CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Say hello", NULL, 0, NULL, 0));
     bool got_reply = false;
     for (int i = 0; i < 200; ++i) {
         (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
@@ -5279,7 +5279,7 @@ static void test_remote_relay_serve_and_client(void) {
             char draft_id[MCODE_ID_MAX];
             snprintf(draft_id, sizeof draft_id, "%s", draft->id);
 
-            CHECK(mcode_remote_create_thread_and_start(rc, rp, draft, "Draft first message"));
+            CHECK(mcode_remote_create_thread_and_start(rc, rp, draft, "Draft first message", NULL, 0, NULL, 0));
             char new_sel[MCODE_ID_MAX] = "";
             bool draft_got_reply = false;
             for (int i = 0; i < 200; ++i) {
@@ -5333,7 +5333,7 @@ static void test_remote_relay_serve_and_client(void) {
             char err_did[MCODE_ID_MAX];
             snprintf(err_did, sizeof err_did, "%s", err_draft->id);
 
-            CHECK(mcode_remote_create_thread_and_start(rc, &bogus_proj, err_draft, "Keep my prompt"));
+            CHECK(mcode_remote_create_thread_and_start(rc, &bogus_proj, err_draft, "Keep my prompt", NULL, 0, NULL, 0));
             char rem_err[192] = "";
             for (int i = 0; i < 120 && !rem_err[0]; ++i) {
                 (void)mcode_remote_poll(rc, &cl_store, rem_err, sizeof rem_err, NULL, 0);
@@ -5371,7 +5371,7 @@ static void test_remote_relay_serve_and_client(void) {
         CHECK(second_at_top);
 
         /* Start a turn on an existing thread in the lower project (Renamed WinRepo) */
-        CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Promote via turn"));
+        CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Promote via turn", NULL, 0, NULL, 0));
         bool promoted_by_turn = false;
         for (int i = 0; i < 200; ++i) {
             (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
@@ -5404,7 +5404,7 @@ static void test_remote_relay_serve_and_client(void) {
             char sec_draft_id[MCODE_ID_MAX];
             snprintf(sec_draft_id, sizeof sec_draft_id, "%s", sec_draft->id);
 
-            CHECK(mcode_remote_create_thread_and_start(rc, sec_p, sec_draft, "Start on SecondRemote"));
+            CHECK(mcode_remote_create_thread_and_start(rc, sec_p, sec_draft, "Start on SecondRemote", NULL, 0, NULL, 0));
             char sec_sel[MCODE_ID_MAX] = "";
             bool promoted_by_new_thread = false;
             for (int i = 0; i < 200; ++i) {
@@ -6407,6 +6407,347 @@ static void test_remote_images(void) {
     mcode_relay_stop(relay);
 }
 
+static void test_remote_prompt_images(void) {
+#ifndef _WIN32
+    static const uint8_t png1[] = {
+        0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A, 0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+        0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01, 0x08,0x02,0x00,0x00,0x00,0x90,0x77,0x53,
+        0xDE,0x00,0x00,0x00,0x0C,0x49,0x44,0x41, 0x54,0x08,0xD7,0x63,0xF8,0xCF,0xC0,0x00,
+        0x00,0x03,0x01,0x01,0x00,0x18,0xDD,0x8D, 0xB0,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,
+        0x44,0xAE,0x42,0x60,0x82
+    };
+
+    char key[80], err[256] = "";
+    CHECK(mcode_relay_gen_key(key, sizeof key));
+    int port = 0;
+    mcode_relay *relay = mcode_relay_start("127.0.0.1", 0, key, false, &port, err, sizeof err);
+    CHECK(relay && port > 0);
+    if (!relay) return;
+
+    char tmp[MCODE_PATH_MAX], proj[MCODE_PATH_MAX], client_dir[MCODE_PATH_MAX];
+    char wk_dir[MCODE_PATH_MAX], wk_db[MCODE_PATH_MAX], wk_cfg[MCODE_PATH_MAX];
+    char stdin_log[MCODE_PATH_MAX], hold_flag[MCODE_PATH_MAX], mock_cli[MCODE_PATH_MAX];
+    make_temp_dir(tmp, sizeof tmp, "rem_pimg");
+    snprintf(proj, sizeof proj, "%s/repo", tmp);
+    snprintf(client_dir, sizeof client_dir, "%s/client_files", tmp);
+    snprintf(wk_dir, sizeof wk_dir, "%s/worker_data", tmp);
+    snprintf(wk_db, sizeof wk_db, "%s/w.db", wk_dir);
+    snprintf(wk_cfg, sizeof wk_cfg, "%s/w.json", wk_dir);
+    snprintf(stdin_log, sizeof stdin_log, "%s/claude_stdin.jsonl", tmp);
+    snprintf(hold_flag, sizeof hold_flag, "%s/hold_turn", tmp);
+    snprintf(mock_cli, sizeof mock_cli, "%s/mock_claude_img.sh", tmp);
+    CHECK(mcode_mkdir_p(proj) && mcode_mkdir_p(client_dir) && mcode_mkdir_p(wk_dir));
+
+    /* Client-only local images (pasted screenshot, multi-chunk > 1.5 MiB PNG, fake PNG)
+     * plus a remote-only image inside the project directory. */
+    char paste_png[MCODE_PATH_MAX], big_png[MCODE_PATH_MAX], bad_png[MCODE_PATH_MAX], proj_png[MCODE_PATH_MAX];
+    snprintf(paste_png, sizeof paste_png, "%s/paste_1234abcd.png", client_dir);
+    snprintf(big_png, sizeof big_png, "%s/chunked_shot.png", client_dir);
+    snprintf(bad_png, sizeof bad_png, "%s/not_image.png", client_dir);
+    snprintf(proj_png, sizeof proj_png, "%s/diagram.png", proj);
+
+    FILE *fp = fopen(paste_png, "wb");
+    if (fp) { fwrite(png1, 1, sizeof png1, fp); fclose(fp); }
+    fp = fopen(proj_png, "wb");
+    if (fp) { fwrite(png1, 1, sizeof png1, fp); fclose(fp); }
+    fp = fopen(bad_png, "wb");
+    if (fp) { fputs("plain text not an image", fp); fclose(fp); }
+
+    const size_t big_sz = 1650 * 1024;
+    uint8_t *big = calloc(1, big_sz);
+    CHECK(big != NULL);
+    if (big) {
+        memcpy(big, png1, sizeof png1);
+        for (size_t i = sizeof png1; i < big_sz; ++i) big[i] = (uint8_t)((i * 7) & 0xFF);
+        fp = fopen(big_png, "wb");
+        if (fp) { fwrite(big, 1, big_sz, fp); fclose(fp); }
+    }
+
+    /* Mock Claude CLI: logs incoming stream-json user messages from stdin and optionally holds
+     * while hold_flag exists so we can exercise live mid-turn steering with attached images. */
+    fp = fopen(mock_cli, "wb");
+    CHECK(fp != NULL);
+    if (fp) {
+        fprintf(fp,
+                "#!/bin/sh\n"
+                "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-img-1\"}'\n"
+                "IFS= read -r line1\n"
+                "printf '%%s\\n' \"$line1\" >> '%s'\n"
+                "if [ -f '%s' ]; then\n"
+                "  IFS= read -r line2\n"
+                "  printf '%%s\\n' \"$line2\" >> '%s'\n"
+                "fi\n"
+                "echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Saw attached image.\"}]}}'\n"
+                "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":0.01}'\n",
+                stdin_log, hold_flag, stdin_log);
+        fclose(fp);
+        chmod(mock_cli, 0755);
+    }
+
+    {
+        app_settings ws;
+        memset(&ws, 0, sizeof ws);
+        ws.mcode.default_agent = APP_AGENT_CLAUDE;
+        snprintf(ws.mcode.claude_bin, sizeof ws.mcode.claude_bin, "%s", mock_cli);
+        snprintf(ws.mcode.codex_bin, sizeof ws.mcode.codex_bin, "mcode-nonexistent-codex");
+        snprintf(ws.mcode.agy_bin, sizeof ws.mcode.agy_bin, "mcode-nonexistent-agy");
+        CHECK(app_settings_save(&ws, wk_cfg));
+    }
+
+    mcode_serve_opts sopts;
+    memset(&sopts, 0, sizeof sopts);
+    snprintf(sopts.relay_addr, sizeof sopts.relay_addr, "127.0.0.1:%d", port);
+    snprintf(sopts.auth_key, sizeof sopts.auth_key, "%s", key);
+    snprintf(sopts.worker_id, sizeof sopts.worker_id, "pimg-w");
+    snprintf(sopts.worker_name, sizeof sopts.worker_name, "PImgW");
+    snprintf(sopts.db_path, sizeof sopts.db_path, "%s", wk_db);
+    snprintf(sopts.settings_path, sizeof sopts.settings_path, "%s", wk_cfg);
+    sopts.skip_update_check = true;
+    mcode_serve *srv = mcode_serve_start(&sopts, err, sizeof err);
+    CHECK(srv != NULL);
+    if (!srv) { free(big); mcode_relay_stop(relay); return; }
+
+    mcode_store st;
+    mcode_store_init(&st);
+    mcode_remote_client *rc = mcode_remote_create();
+    mcode_remote_configure(rc, true, sopts.relay_addr, key);
+
+    bool ready = false;
+    for (int i = 0; i < 150 && !ready; ++i) {
+        (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+        const mcode_remote_worker *w = mcode_remote_find_worker(rc, "pimg-w");
+        if (w && w->online && w->state_synced && w->supports_prompt_image_rpc) ready = true;
+        else remote_test_sleep_ms(20);
+    }
+    CHECK(ready);
+
+    CHECK(mcode_remote_add_project(rc, "pimg-w", proj, "PImgProj"));
+    for (int i = 0; i < 150 && st.project_count == 0; ++i) {
+        (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+        remote_test_sleep_ms(20);
+    }
+    CHECK(st.project_count == 1);
+
+    if (st.project_count == 1) {
+        mcode_project *rp = &st.projects[0];
+
+        /* 1. Image-only draft thread creation: uploads local paste_*.png, auto-titles "Pasted image",
+         * delivers real base64 image to Claude CLI, and can be read back via fs.read_image. */
+        mcode_thread *draft = mcode_store_add_thread(&st, rp, "New thread",
+                                                     APP_AGENT_CLAUDE, "", true,
+                                                     rp->path, rp->default_branch);
+        CHECK(draft != NULL);
+        char tid[MCODE_ID_MAX] = "";
+        if (draft) {
+            draft->is_draft = true;
+            snprintf(draft->remote_worker_id, sizeof draft->remote_worker_id, "%s", rp->remote_worker_id);
+            snprintf(draft->remote_worker_name, sizeof draft->remote_worker_name, "%s", rp->remote_worker_name);
+            draft->remote_thread_id[0] = '\0';
+            draft->remote_hydrated = true;
+            char did[MCODE_ID_MAX];
+            snprintf(did, sizeof did, "%s", draft->id);
+
+            const char *imgs1[] = { paste_png };
+            char perr[256] = "";
+            CHECK(mcode_remote_create_thread_and_start(rc, rp, draft, "", imgs1, 1, perr, sizeof perr));
+            bool done1 = false;
+            for (int i = 0; i < 200; ++i) {
+                char sbuf[MCODE_ID_MAX] = "";
+                (void)mcode_remote_poll(rc, &st, NULL, 0, sbuf, sizeof sbuf);
+                if (sbuf[0]) {
+                    snprintf(tid, sizeof tid, "%s", sbuf);
+                    mcode_store_remove_thread(&st, did);
+                }
+                if (tid[0]) {
+                    const mcode_thread *nt = mcode_store_find_thread(&st, tid);
+                    if (nt && nt->turn_count == 1 && !nt->remote_running) { done1 = true; break; }
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(done1);
+            const mcode_thread *nt = mcode_store_find_thread(&st, tid);
+            CHECK(nt != NULL);
+            if (nt) {
+                CHECK_STR(nt->title, "Pasted image");
+                CHECK(nt->turn_count == 1 && nt->turns[0].prompt_images.count == 1);
+                if (nt->turns[0].prompt_images.count == 1) {
+                    const char *wk_img = nt->turns[0].prompt_images.items[0];
+                    CHECK(strcmp(wk_img, paste_png) != 0);
+                    CHECK(strstr(wk_img, "/pasted_images/paste_") != NULL);
+                    /* Verify the worker-saved image can be fetched back by the client UI */
+                    mcode_remote_ws_ref ws = { .worker_id = "pimg-w" };
+                    snprintf(ws.project_id, sizeof ws.project_id, "%s", rp->remote_project_id);
+                    char req[32];
+                    mcode_remote_ws_event ev;
+                    CHECK(mcode_remote_fs_read_image(rc, &ws, wk_img, NULL, false, 0, 0, 0, req, sizeof req));
+                    CHECK(wait_ws_event(rc, &st, MCODE_REM_WS_IMAGE_READ, req, &ev) && ev.ok &&
+                          ev.text_len == sizeof png1 && memcmp(ev.text, png1, sizeof png1) == 0);
+                    mcode_remote_ws_event_free(&ev);
+                }
+            }
+        }
+
+        /* 2. Text + multi-chunk (>1.5 MiB) local PNG + remote relative path image on turn.start */
+        mcode_thread *thr = tid[0] ? mcode_store_find_thread(&st, tid) : NULL;
+        CHECK(thr != NULL);
+        if (thr && big) {
+            const char *imgs2[] = { big_png, "diagram.png" };
+            char perr[256] = "";
+            CHECK(mcode_remote_start_turn(rc, thr, "Compare both images", imgs2, 2, perr, sizeof perr));
+            bool done2 = false;
+            for (int i = 0; i < 250; ++i) {
+                (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                thr = mcode_store_find_thread(&st, tid);
+                if (thr && thr->turn_count == 2 && !thr->remote_running) { done2 = true; break; }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(done2);
+            if (thr && thr->turn_count == 2) {
+                CHECK_STR(mcode_str_cstr(&thr->turns[1].prompt), "Compare both images");
+                CHECK(thr->turns[1].prompt_images.count == 2);
+                if (thr->turns[1].prompt_images.count == 2) {
+                    /* Verify chunked upload wrote byte-exact 1.65 MiB PNG on worker */
+                    const char *saved_big = thr->turns[1].prompt_images.items[0];
+                    FILE *bf = fopen(saved_big, "rb");
+                    CHECK(bf != NULL);
+                    if (bf) {
+                        uint8_t *rd = malloc(big_sz);
+                        size_t rn = rd ? fread(rd, 1, big_sz, bf) : 0;
+                        fclose(bf);
+                        CHECK(rn == big_sz && memcmp(rd, big, big_sz) == 0);
+                        free(rd);
+                    }
+                    CHECK(strstr(thr->turns[1].prompt_images.items[1], "diagram.png") != NULL);
+                }
+            }
+        }
+
+        /* 3. Live remote steer with an image-only attachment */
+        if (thr) {
+            FILE *hf = fopen(hold_flag, "wb");
+            if (hf) { fputs("hold", hf); fclose(hf); }
+            char perr[256] = "";
+            CHECK(mcode_remote_start_turn(rc, thr, "Hold for steer", NULL, 0, perr, sizeof perr));
+            bool running3 = false;
+            for (int i = 0; i < 150; ++i) {
+                (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                thr = mcode_store_find_thread(&st, tid);
+                if (thr && thr->turn_count == 3 && thr->remote_running) { running3 = true; break; }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(running3);
+            if (running3) {
+                const char *simgs[] = { paste_png };
+                CHECK(mcode_remote_steer_turn(rc, thr, "", simgs, 1, perr, sizeof perr));
+                bool done3 = false;
+                for (int i = 0; i < 200; ++i) {
+                    (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                    thr = mcode_store_find_thread(&st, tid);
+                    if (thr && thr->turn_count == 3 && !thr->remote_running) { done3 = true; break; }
+                    remote_test_sleep_ms(25);
+                }
+                CHECK(done3);
+                bool found_steer_img = false;
+                if (thr && thr->turn_count == 3) {
+                    const mcode_turn *t3 = &thr->turns[2];
+                    for (int bi = 0; bi < t3->block_count; ++bi) {
+                        if (t3->blocks[bi].kind == MCODE_BLOCK_STEER &&
+                            t3->blocks[bi].images.count == 1) {
+                            found_steer_img = true;
+                        }
+                    }
+                }
+                CHECK(found_steer_img);
+            }
+            (void)remove(hold_flag);
+        }
+
+        /* Verify mock Claude CLI actually received base64 image blocks over stdin */
+        {
+            FILE *lf = fopen(stdin_log, "rb");
+            CHECK(lf != NULL);
+            if (lf) {
+                fseek(lf, 0, SEEK_END);
+                long lsz = ftell(lf);
+                fseek(lf, 0, SEEK_SET);
+                char *lbuf = (lsz > 0) ? malloc((size_t)lsz + 1) : NULL;
+                if (lbuf) {
+                    size_t ln = fread(lbuf, 1, (size_t)lsz, lf);
+                    lbuf[ln] = '\0';
+                    CHECK(strstr(lbuf, "\"type\":\"image\"") != NULL);
+                    CHECK(strstr(lbuf, "\"media_type\":\"image/png\"") != NULL);
+                    CHECK(strstr(lbuf, "Compare both images") != NULL);
+                    free(lbuf);
+                }
+                fclose(lf);
+            }
+        }
+
+        /* 4. Validation & error recovery:
+         *    - Non-image local file fails cleanly before upload
+         *    - Legacy worker without supports_prompt_image_rpc returns clear update error
+         *    - Failed image-only draft create restores composer_images on the draft */
+        if (thr) {
+            const char *bad_imgs[] = { bad_png };
+            char verr[256] = "";
+            CHECK(!mcode_remote_start_turn(rc, thr, "", bad_imgs, 1, verr, sizeof verr));
+            CHECK(verr[0] != '\0');
+
+            mcode_remote_worker *wmut = (mcode_remote_worker *)mcode_remote_find_worker(rc, "pimg-w");
+            CHECK(wmut != NULL);
+            if (wmut) {
+                wmut->supports_prompt_image_rpc = false;
+                verr[0] = '\0';
+                const char *ok_imgs[] = { paste_png };
+                CHECK(!mcode_remote_start_turn(rc, thr, "", ok_imgs, 1, verr, sizeof verr));
+                CHECK(strstr(verr, "update") != NULL);
+                wmut->supports_prompt_image_rpc = true;
+            }
+        }
+
+        {
+            mcode_project bogus = *rp;
+            snprintf(bogus.remote_project_id, sizeof bogus.remote_project_id, "missing-img-proj");
+            mcode_thread *edraft = mcode_store_add_thread(&st, rp, "New thread",
+                                                          APP_AGENT_CLAUDE, "", true,
+                                                          rp->path, rp->default_branch);
+            CHECK(edraft != NULL);
+            if (edraft) {
+                edraft->is_draft = true;
+                edraft->remote_running = true;
+                snprintf(edraft->remote_worker_id, sizeof edraft->remote_worker_id, "%s", rp->remote_worker_id);
+                edraft->remote_thread_id[0] = '\0';
+                edraft->remote_hydrated = true;
+                char edid[MCODE_ID_MAX];
+                snprintf(edid, sizeof edid, "%s", edraft->id);
+                const char *ok_imgs[] = { paste_png };
+                char perr[256] = "";
+                CHECK(mcode_remote_create_thread_and_start(rc, &bogus, edraft, "", ok_imgs, 1, perr, sizeof perr));
+                char rerr[192] = "";
+                for (int i = 0; i < 120 && !rerr[0]; ++i) {
+                    (void)mcode_remote_poll(rc, &st, rerr, sizeof rerr, NULL, 0);
+                    remote_test_sleep_ms(25);
+                }
+                CHECK(rerr[0] != '\0');
+                mcode_thread *ed = mcode_store_find_thread(&st, edid);
+                CHECK(ed != NULL);
+                if (ed) {
+                    CHECK(!ed->remote_running);
+                    CHECK(ed->composer_images.count == 1 && strcmp(ed->composer_images.items[0], paste_png) == 0);
+                }
+                mcode_store_remove_thread(&st, edid);
+            }
+        }
+    }
+
+    free(big);
+    mcode_remote_destroy(rc);
+    mcode_store_free(&st);
+    mcode_serve_stop(srv);
+    mcode_relay_stop(relay);
+#endif
+}
+
 int main(void) {
     test_serve_auto_update_cli_and_schedule();
     test_remote_update_all_workers();
@@ -6415,6 +6756,7 @@ int main(void) {
     test_remote_workspace_git_and_files();
     test_remote_terminal();
     test_remote_images();
+    test_remote_prompt_images();
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
     test_prior_context_after_fork_and_rewind();

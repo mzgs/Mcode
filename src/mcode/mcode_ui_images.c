@@ -879,7 +879,7 @@ bool mcode_ui_resolve_thread_image(mcode_app *app, cui_ctx *ui, const mcode_thre
             }
             ready = mcode_ui_resolve_worker_image(app, &ws, parsed, NULL, out_path, out_cap, &loading);
             if ((ready || loading) && out_label && label_cap > 0 && !out_label[0]) {
-                snprintf(out_label, label_cap, "%s", path_basename(parsed));
+                snprintf(out_label, label_cap, "%s", mcode_image_display_label(parsed, NULL));
             }
         }
     } else if (!require_ext || mcode_image_has_supported_ext(raw)) {
