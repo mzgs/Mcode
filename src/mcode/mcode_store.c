@@ -1390,6 +1390,9 @@ bool mcode_store_ensure_turns_loaded(mcode_store *store, mcode_thread *thread) {
         return true;
     }
     if (!store || !store->db || !thread->in_db) {
+        if (mcode_thread_is_remote(thread) && !thread->is_draft && !thread->remote_hydrated) {
+            return false;
+        }
         thread->turns_loaded = true;
         return true;
     }

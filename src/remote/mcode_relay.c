@@ -351,6 +351,7 @@ static void *peer_thread_fn(void *arg) {
     }
 
     int idle_ms = 0;
+    bool ping_sent = false;
     while (ok) {
         mcode_mutex_lock(&r->mu);
         bool stopping = r->stop;
@@ -362,16 +363,18 @@ static void *peer_thread_fn(void *arg) {
         int rr = mcode_conn_recv(&p->conn, 1000, &in_buf, &in_len);
         if (rr == 0) {
             idle_ms += 1000;
-            if (idle_ms == 25000) {
+            if (!ping_sent && idle_ms >= 15000) {
                 static const char ping_msg[] = "{\"type\":\"ping\"}";
                 if (!mcode_conn_send(&p->conn, ping_msg, sizeof(ping_msg) - 1)) break;
-            } else if (idle_ms >= 70000) {
+                ping_sent = true;
+            } else if (idle_ms >= 30000) {
                 break;
             }
             continue;
         }
         if (rr < 0 || !in_buf) break;
         idle_ms = 0;
+        ping_sent = false;
 
         yyjson_doc *idoc = yyjson_read(in_buf, in_len, 0);
         free(in_buf);

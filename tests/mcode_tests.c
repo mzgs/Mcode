@@ -31,12 +31,15 @@
 #include <yyjson.h>
 
 #ifdef _WIN32
+#include <winsock2.h>
 #include <windows.h>
 #include <direct.h>
 #include <process.h>
 #include <sys/stat.h>
 #define getpid _getpid
 #else
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -5499,15 +5502,20 @@ static void test_remote_relay_serve_and_client(void) {
 
     /* Reconnect catch-up: force client disconnect/reconnect and verify projects & order return from worker DB */
     mcode_remote_reconnect(rc);
+    bool saw_disc = false;
     bool reconnected = false;
     for (int i = 0; i < 200; ++i) {
         (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
-        if (mcode_remote_worker_count(rc) == 1 && cl_store.project_count == 2 && cl_store.thread_count == 3) {
+        if (cl_store.project_count == 0) {
+            saw_disc = true;
+        } else if (saw_disc && mcode_remote_worker_count(rc) == 1 &&
+                   cl_store.project_count == 2 && cl_store.thread_count == 3) {
             reconnected = true;
             break;
         }
         remote_test_sleep_ms(25);
     }
+    CHECK(saw_disc);
     CHECK(reconnected);
     if (cl_store.project_count == 2) {
         CHECK_STR(cl_store.projects[0].name, "SecondRemote");
@@ -6815,6 +6823,447 @@ static void test_remote_prompt_images(void) {
 #endif
 }
 
+typedef struct {
+    mcode_sock listen_fd;
+    int port;
+    int target_port;
+    mcode_mutex mu;
+    bool stop;
+    bool reject_new;
+    uint64_t conn_seq;
+    uint64_t freeze_gen;
+    int active_conns;
+    mcode_thread_handle accept_thread;
+    bool started;
+} test_tcp_proxy;
+
+typedef struct {
+    test_tcp_proxy *proxy;
+    mcode_sock client_fd;
+    uint64_t gen;
+} test_proxy_conn_arg;
+
+static bool test_proxy_send_all(mcode_sock fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+#ifdef _WIN32
+        int n = send((SOCKET)fd, buf + off, (int)(len - off), 0);
+#elif defined(MSG_NOSIGNAL)
+        ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+#else
+        ssize_t n = send(fd, buf + off, len - off, 0);
+#endif
+        if (n <= 0) return false;
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static void *test_proxy_conn_fn(void *arg) {
+    test_proxy_conn_arg *ca = (test_proxy_conn_arg *)arg;
+    test_tcp_proxy *p = ca->proxy;
+    mcode_sock cfd = ca->client_fd;
+    uint64_t my_gen = ca->gen;
+    free(ca);
+
+    mcode_sock ufd = mcode_net_connect("127.0.0.1", p->target_port, 2000, NULL, 0);
+    if (ufd == MCODE_SOCK_INVALID) {
+        mcode_net_close(cfd);
+        mcode_mutex_lock(&p->mu);
+        p->active_conns--;
+        mcode_mutex_unlock(&p->mu);
+        return NULL;
+    }
+
+    char buf[4096];
+    for (;;) {
+        mcode_mutex_lock(&p->mu);
+        bool stopping = p->stop;
+        bool frozen = (my_gen <= p->freeze_gen);
+        mcode_mutex_unlock(&p->mu);
+        if (stopping) break;
+        if (frozen) {
+            /* Keep sockets open without forwarding bytes to simulate silent half-open TCP drop */
+            remote_test_sleep_ms(25);
+            continue;
+        }
+        struct pollfd pfds[2];
+        memset(pfds, 0, sizeof pfds);
+#ifdef _WIN32
+        pfds[0].fd = (SOCKET)cfd;
+        pfds[1].fd = (SOCKET)ufd;
+        pfds[0].events = POLLIN;
+        pfds[1].events = POLLIN;
+        int r = WSAPoll(pfds, 2, 25);
+#else
+        pfds[0].fd = cfd;
+        pfds[1].fd = ufd;
+        pfds[0].events = POLLIN;
+        pfds[1].events = POLLIN;
+        int r = poll(pfds, 2, 25);
+#endif
+        if (r == 0) continue;
+        if (r < 0) break;
+        bool failed = false;
+        for (int i = 0; i < 2; ++i) {
+            if (pfds[i].revents & (POLLERR | POLLNVAL)) { failed = true; break; }
+            if (pfds[i].revents & (POLLIN | POLLHUP)) {
+                mcode_sock src = (i == 0) ? cfd : ufd;
+                mcode_sock dst = (i == 0) ? ufd : cfd;
+#ifdef _WIN32
+                int n = recv((SOCKET)src, buf, (int)sizeof buf, 0);
+#else
+                ssize_t n = recv(src, buf, sizeof buf, 0);
+#endif
+                if (n <= 0 || !test_proxy_send_all(dst, buf, (size_t)n)) {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if (failed) break;
+    }
+
+    mcode_net_shutdown(cfd);
+    mcode_net_shutdown(ufd);
+    mcode_net_close(cfd);
+    mcode_net_close(ufd);
+    mcode_mutex_lock(&p->mu);
+    p->active_conns--;
+    mcode_mutex_unlock(&p->mu);
+    return NULL;
+}
+
+static void *test_proxy_accept_fn(void *arg) {
+    test_tcp_proxy *p = (test_tcp_proxy *)arg;
+    for (;;) {
+        mcode_mutex_lock(&p->mu);
+        bool stopping = p->stop;
+        mcode_mutex_unlock(&p->mu);
+        if (stopping) break;
+
+        bool fatal = false;
+        mcode_sock cfd = mcode_net_accept(p->listen_fd, 40, &fatal);
+        if (cfd == MCODE_SOCK_INVALID) {
+            if (fatal) break;
+            continue;
+        }
+        mcode_mutex_lock(&p->mu);
+        bool reject = p->stop || p->reject_new;
+        uint64_t gen = ++p->conn_seq;
+        if (!reject) p->active_conns++;
+        mcode_mutex_unlock(&p->mu);
+        if (reject) {
+            mcode_net_close(cfd);
+            continue;
+        }
+        test_proxy_conn_arg *ca = (test_proxy_conn_arg *)malloc(sizeof *ca);
+        if (!ca) {
+            mcode_net_close(cfd);
+            mcode_mutex_lock(&p->mu);
+            p->active_conns--;
+            mcode_mutex_unlock(&p->mu);
+            continue;
+        }
+        ca->proxy = p;
+        ca->client_fd = cfd;
+        ca->gen = gen;
+        if (!mcode_thread_create(NULL, test_proxy_conn_fn, ca)) {
+            free(ca);
+            mcode_net_close(cfd);
+            mcode_mutex_lock(&p->mu);
+            p->active_conns--;
+            mcode_mutex_unlock(&p->mu);
+        }
+    }
+    return NULL;
+}
+
+static bool test_proxy_start(test_tcp_proxy *p, int target_port) {
+    memset(p, 0, sizeof *p);
+    p->target_port = target_port;
+    p->listen_fd = mcode_net_listen("127.0.0.1", 0, &p->port, NULL, 0);
+    if (p->listen_fd == MCODE_SOCK_INVALID) return false;
+    mcode_mutex_init(&p->mu);
+    if (!mcode_thread_create(&p->accept_thread, test_proxy_accept_fn, p)) {
+        mcode_net_close(p->listen_fd);
+        mcode_mutex_destroy(&p->mu);
+        return false;
+    }
+    p->started = true;
+    return true;
+}
+
+static void test_proxy_freeze_existing(test_tcp_proxy *p) {
+    mcode_mutex_lock(&p->mu);
+    p->freeze_gen = p->conn_seq;
+    mcode_mutex_unlock(&p->mu);
+}
+
+static void test_proxy_set_reject_new(test_tcp_proxy *p, bool reject) {
+    mcode_mutex_lock(&p->mu);
+    p->reject_new = reject;
+    mcode_mutex_unlock(&p->mu);
+}
+
+static void test_proxy_stop(test_tcp_proxy *p) {
+    if (!p || !p->started) return;
+    mcode_mutex_lock(&p->mu);
+    p->stop = true;
+    mcode_mutex_unlock(&p->mu);
+    mcode_net_shutdown(p->listen_fd);
+    mcode_net_close(p->listen_fd);
+    mcode_thread_join(p->accept_thread);
+    for (int i = 0; i < 200; ++i) {
+        mcode_mutex_lock(&p->mu);
+        int left = p->active_conns;
+        mcode_mutex_unlock(&p->mu);
+        if (left <= 0) break;
+        remote_test_sleep_ms(20);
+    }
+    mcode_mutex_destroy(&p->mu);
+    p->started = false;
+}
+
+static void test_remote_network_drop_and_auto_reconnect(void) {
+    char key[80];
+    CHECK(mcode_relay_gen_key(key, sizeof key));
+
+    int relay_port = 0;
+    char err[256] = "";
+    mcode_relay *relay = mcode_relay_start("127.0.0.1", 0, key, false, &relay_port, err, sizeof err);
+    CHECK(relay != NULL && relay_port > 0);
+    if (!relay) return;
+
+    test_tcp_proxy cproxy, wproxy;
+    CHECK(test_proxy_start(&cproxy, relay_port));
+    CHECK(test_proxy_start(&wproxy, relay_port));
+    if (!cproxy.started || !wproxy.started) {
+        test_proxy_stop(&cproxy);
+        test_proxy_stop(&wproxy);
+        mcode_relay_stop(relay);
+        return;
+    }
+
+    char tmp[MCODE_PATH_MAX];
+    make_temp_dir(tmp, sizeof tmp, "remote_net_drop");
+    char proj_dir[MCODE_PATH_MAX], wk_db[MCODE_PATH_MAX], wk_cfg[MCODE_PATH_MAX];
+    snprintf(proj_dir, sizeof proj_dir, "%s/drop_proj", tmp);
+    snprintf(wk_db, sizeof wk_db, "%s/worker.db", tmp);
+    snprintf(wk_cfg, sizeof wk_cfg, "%s/worker.json", tmp);
+    CHECK(mcode_mkdir_p(proj_dir));
+
+    /* Pre-populate worker DB with 1 project and 1 thread containing 2 turns */
+    {
+        mcode_store seed;
+        mcode_store_init(&seed);
+        mcode_project *p = mcode_store_add_project(&seed, proj_dir, "DropProj");
+        CHECK(p != NULL);
+        mcode_thread *t = p ? mcode_store_add_thread(&seed, p, "Persisted Remote Chat",
+                                                     APP_AGENT_CODEX, "", false,
+                                                     proj_dir, "") : NULL;
+        CHECK(t != NULL);
+        if (t) {
+            mcode_turn *t1 = mcode_thread_add_turn(t, "First prompt");
+            if (t1) {
+                mcode_block *b = mcode_turn_add_block(t1, MCODE_BLOCK_TEXT);
+                if (b) mcode_str_set(&b->text, "First answer");
+            }
+            mcode_turn *t2 = mcode_thread_add_turn(t, "Second prompt");
+            if (t2) {
+                mcode_block *b = mcode_turn_add_block(t2, MCODE_BLOCK_TEXT);
+                if (b) mcode_str_set(&b->text, "Second answer");
+            }
+            t->turns_dirty = true;
+        }
+        CHECK(mcode_store_save(&seed, wk_db));
+        mcode_store_free(&seed);
+    }
+
+    mcode_serve_opts sopts;
+    memset(&sopts, 0, sizeof sopts);
+    snprintf(sopts.relay_addr, sizeof sopts.relay_addr, "127.0.0.1:%d", wproxy.port);
+    snprintf(sopts.auth_key, sizeof sopts.auth_key, "%s", key);
+    snprintf(sopts.worker_name, sizeof sopts.worker_name, "drop-box");
+    snprintf(sopts.worker_id, sizeof sopts.worker_id, "drop-box");
+    snprintf(sopts.settings_path, sizeof sopts.settings_path, "%s", wk_cfg);
+    snprintf(sopts.db_path, sizeof sopts.db_path, "%s", wk_db);
+    sopts.skip_update_check = true;
+    sopts.keepalive_idle_ms = 250;
+    sopts.keepalive_timeout_ms = 250;
+
+    mcode_serve *srv = mcode_serve_start(&sopts, err, sizeof err);
+    CHECK(srv != NULL);
+    if (!srv) {
+        test_proxy_stop(&cproxy);
+        test_proxy_stop(&wproxy);
+        mcode_relay_stop(relay);
+        return;
+    }
+
+    mcode_store cl_store;
+    mcode_store_init(&cl_store);
+    mcode_remote_client *rc = mcode_remote_create();
+    CHECK(rc != NULL);
+    mcode_remote_set_keepalive_ms(rc, 250, 250);
+    char caddr[64];
+    snprintf(caddr, sizeof caddr, "127.0.0.1:%d", cproxy.port);
+    mcode_remote_configure(rc, true, caddr, key);
+
+    bool initial_synced = false;
+    for (int i = 0; i < 160; ++i) {
+        (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+        const mcode_remote_worker *w = mcode_remote_find_worker(rc, "drop-box");
+        if (w && w->state_synced && cl_store.project_count == 1 && cl_store.thread_count == 1) {
+            initial_synced = true;
+            break;
+        }
+        remote_test_sleep_ms(25);
+    }
+    CHECK(initial_synced);
+    if (cl_store.thread_count == 1) {
+        CHECK(!cl_store.threads[0].remote_hydrated);
+        CHECK(!cl_store.threads[0].turns_loaded);
+        CHECK(cl_store.threads[0].stored_turn_count == 2);
+        /* Local DB ensure_turns_loaded must NOT falsely mark unhydrated remote thread as loaded */
+        CHECK(!mcode_store_ensure_turns_loaded(&cl_store, &cl_store.threads[0]));
+        CHECK(!cl_store.threads[0].turns_loaded);
+    }
+
+    /* 1. Client silent half-open TCP blackhole while user opens an unhydrated remote thread:
+     *    Client must detect the dead link via ping/pong timeout, auto-reconnect once network is live,
+     *    restore the remote project & selected thread, and hydrate all 2 turns automatically. */
+    if (cl_store.thread_count == 1) {
+        char target_tid[MCODE_ID_MAX];
+        snprintf(target_tid, sizeof target_tid, "%s", cl_store.threads[0].id);
+        snprintf(cl_store.selected_thread_id, sizeof cl_store.selected_thread_id, "%s", target_tid);
+
+        test_proxy_set_reject_new(&cproxy, true);
+        test_proxy_freeze_existing(&cproxy);
+
+        /* Send thread.get into the dead half-open socket (buffers locally, returns true) */
+        (void)mcode_remote_fetch_thread(rc, cl_store.threads[0].remote_worker_id,
+                                        cl_store.threads[0].remote_thread_id);
+        cl_store.threads[0].remote_hydrating = true;
+        cl_store.threads[0].remote_hydrate_req_mono = mcode_now_mono();
+
+        bool saw_disconnect = false;
+        bool recovered_and_hydrated = false;
+        for (int i = 0; i < 240; ++i) {
+            char sel_out[MCODE_ID_MAX] = "";
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, sel_out, sizeof sel_out);
+            if (sel_out[0]) {
+                snprintf(cl_store.selected_thread_id, sizeof cl_store.selected_thread_id, "%s", sel_out);
+            }
+            if (!saw_disconnect && mcode_remote_worker_count(rc) == 0 && cl_store.project_count == 0) {
+                saw_disconnect = true;
+                /* Bring network back live after client detected the drop */
+                test_proxy_set_reject_new(&cproxy, false);
+            }
+            if (saw_disconnect && cl_store.project_count == 1) {
+                mcode_thread *t = mcode_store_find_thread(&cl_store, target_tid);
+                if (t && strcmp(cl_store.selected_thread_id, target_tid) == 0 &&
+                    t->remote_hydrated && t->turn_count == 2) {
+                    recovered_and_hydrated = true;
+                    break;
+                }
+            }
+            remote_test_sleep_ms(25);
+        }
+        test_proxy_set_reject_new(&cproxy, false);
+        CHECK(saw_disconnect);
+        CHECK(recovered_and_hydrated);
+    }
+
+    /* 2. Worker silent half-open TCP blackhole while client stays connected to relay:
+     *    Worker must detect its dead link, reconnect in-place on relay, push fresh state,
+     *    and client's pending thread hydration retry must succeed cleanly. */
+    if (cl_store.thread_count == 1) {
+        mcode_thread *t = &cl_store.threads[0];
+        char target_tid[MCODE_ID_MAX];
+        snprintf(target_tid, sizeof target_tid, "%s", t->id);
+        /* Drop cached turns so client must re-fetch thread.get across the worker drop */
+        for (int k = 0; k < t->turn_count; ++k) mcode_turn_free(&t->turns[k]);
+        free(t->turns);
+        t->turns = NULL;
+        t->turn_count = 0;
+        t->turn_cap = 0;
+        t->turns_loaded = false;
+        t->remote_hydrated = false;
+        t->remote_hydrating = false;
+
+        test_proxy_set_reject_new(&wproxy, true);
+        test_proxy_freeze_existing(&wproxy);
+        bool saw_worker_drop = false;
+        bool worker_rehydrated = false;
+        for (int i = 0; i < 240; ++i) {
+            char sel_out[MCODE_ID_MAX] = "";
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, sel_out, sizeof sel_out);
+            if (sel_out[0]) {
+                snprintf(cl_store.selected_thread_id, sizeof cl_store.selected_thread_id, "%s", sel_out);
+            }
+            if (!saw_worker_drop && !mcode_serve_is_connected(srv)) {
+                saw_worker_drop = true;
+                test_proxy_set_reject_new(&wproxy, false);
+            }
+            mcode_thread *cur = mcode_store_find_thread(&cl_store, target_tid);
+            if (saw_worker_drop && mcode_serve_is_connected(srv) &&
+                cur && cur->remote_hydrated && cur->turn_count == 2) {
+                worker_rehydrated = true;
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        test_proxy_set_reject_new(&wproxy, false);
+        CHECK(saw_worker_drop);
+        CHECK(worker_rehydrated);
+    }
+
+    /* 3. Full relay outage (MCODE_REMOTE_ERROR) -> relay returns -> auto-reconnect without manual trigger */
+    {
+        mcode_relay_stop(relay);
+        relay = NULL;
+
+        bool saw_error = false;
+        for (int i = 0; i < 160; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            if (mcode_remote_get_status(rc, NULL, 0) == MCODE_REMOTE_ERROR &&
+                cl_store.project_count == 0) {
+                saw_error = true;
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(saw_error);
+
+        int restarted_port = 0;
+        relay = mcode_relay_start("127.0.0.1", relay_port, key, false, &restarted_port, err, sizeof err);
+        CHECK(relay != NULL && restarted_port == relay_port);
+        bool auto_recovered = false;
+        for (int i = 0; i < 320; ++i) {
+            char sel_out[MCODE_ID_MAX] = "";
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, sel_out, sizeof sel_out);
+            if (sel_out[0]) {
+                snprintf(cl_store.selected_thread_id, sizeof cl_store.selected_thread_id, "%s", sel_out);
+            }
+            const mcode_remote_worker *w = mcode_remote_find_worker(rc, "drop-box");
+            if (w && w->state_synced && cl_store.project_count == 1 && cl_store.thread_count == 1) {
+                auto_recovered = true;
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(auto_recovered);
+    }
+
+    mcode_remote_destroy(rc);
+    mcode_store_free(&cl_store);
+    mcode_serve_stop(srv);
+    test_proxy_stop(&cproxy);
+    test_proxy_stop(&wproxy);
+    if (relay) mcode_relay_stop(relay);
+}
+
 int main(void) {
     test_serve_auto_update_cli_and_schedule();
     test_remote_update_all_workers();
@@ -6824,6 +7273,7 @@ int main(void) {
     test_remote_terminal();
     test_remote_images();
     test_remote_prompt_images();
+    test_remote_network_drop_and_auto_reconnect();
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
     test_prior_context_after_fork_and_rewind();

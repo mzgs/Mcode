@@ -11574,12 +11574,153 @@ int main(int argc, char **argv) {
                 }
             }
 
+            /* 5. Network drop -> MCODE_REMOTE_ERROR UI wakeup -> auto-reconnect -> click remote thread opens */
+            {
+                char test_rem_tid[MCODE_ID_MAX] = "";
+                char test_rem_pid[MCODE_ID_MAX] = "";
+                for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+                    const mcode_thread *tt = &h.mcode.store.threads[ti];
+                    if (mcode_thread_is_remote(tt) && !tt->is_draft &&
+                        tt->remote_thread_id[0] && mcode_thread_turn_count(tt) > 0) {
+                        snprintf(test_rem_tid, sizeof test_rem_tid, "%s", tt->id);
+                        snprintf(test_rem_pid, sizeof test_rem_pid, "%s", tt->project_id);
+                        break;
+                    }
+                }
+                CHECK(test_rem_tid[0] != '\0');
+                if (test_rem_tid[0]) {
+                    /* Ensure sidebar is visible and a local thread is selected before outage */
+                    h.mcode.store.show_sidebar = true;
+                    h.mcode.thread_search[0] = '\0';
+                    h.chrome.settings_open = false;
+                    h.chrome.palette_open = false;
+                    for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+                        if (!mcode_thread_is_remote(&h.mcode.store.threads[ti]) &&
+                            !h.mcode.store.threads[ti].is_draft) {
+                            mcode_ui_select_thread(&h.mcode, h.mcode.store.threads[ti].id);
+                            break;
+                        }
+                    }
+                    step_frames(&h, 2);
+
+                    /* Simulate full network/relay outage while app stays idle (no manual Reconnect click) */
+                    mcode_relay_stop(relay);
+                    relay = NULL;
+                    bool saw_err_wakeup = false;
+                    for (int i = 0; i < 160; ++i) {
+                        step_frames(&h, 1);
+                        if (mcode_remote_get_status(h.mcode.remote, NULL, 0) == MCODE_REMOTE_ERROR &&
+                            mcode_store_find_project(&h.mcode.store, test_rem_pid) == NULL) {
+                            /* UI must keep scheduling wakeups in MCODE_REMOTE_ERROR so it never sleeps forever */
+                            float wake = cui_next_wakeup(h.ui);
+                            CHECK(wake >= 0.0f && wake <= 0.5f);
+                            saw_err_wakeup = true;
+                            break;
+                        }
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
+                    }
+                    CHECK(saw_err_wakeup);
+
+                    /* Bring relay back live on the same port; remote projects & threads must auto-reappear */
+                    int restarted_port = 0;
+                    relay = mcode_relay_start("127.0.0.1", rport, rkey, false,
+                                              &restarted_port, rerr, sizeof rerr);
+                    CHECK(relay != NULL && restarted_port == rport);
+                    bool rem_reappeared = false;
+                    for (int i = 0; i < 320; ++i) {
+                        step_frames(&h, 1);
+                        mcode_project *rp_back = mcode_store_find_project(&h.mcode.store, test_rem_pid);
+                        mcode_thread *rt_back = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
+                        if (rp_back && rt_back && !rt_back->remote_hydrated) {
+                            rem_reappeared = true;
+                            break;
+                        }
+#ifdef _WIN32
+                        Sleep(25);
+#else
+                        usleep(25000);
+#endif
+                    }
+                    CHECK(rem_reappeared);
+
+                    /* Verify loading placeholder renders cleanly before hydration completes,
+                     * then clicking the remote thread row in the sidebar opens and hydrates it. */
+                    if (rem_reappeared) {
+                        mcode_project *rp_back = mcode_store_find_project(&h.mcode.store, test_rem_pid);
+                        if (rp_back) {
+                            rp_back->collapsed = false;
+                            rp_back->show_all_threads = true;
+                        }
+                        mcode_thread *rt_back = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
+                        CHECK(rt_back != NULL && rt_back->stored_turn_count > 0 && !rt_back->remote_hydrated);
+                        if (rt_back) {
+                            /* Preview & screenshot the unhydrated loading state across dark/light themes */
+                            snprintf(h.mcode.store.selected_thread_id,
+                                     sizeof h.mcode.store.selected_thread_id, "%s", test_rem_tid);
+                            rt_back->remote_hydrating = true;
+                            rt_back->remote_hydrate_req_mono = mcode_now_mono() + 60.0; /* hold loading for screenshot */
+                            cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                            step_frames(&h, 2);
+                            cui_rect r_load = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-thread-loading"));
+                            CHECK(r_load.w > 100.0f && r_load.h > 80.0f);
+                            save_screenshot(&h, "142_remote_thread_loading_dark.png");
+                            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                            step_frames(&h, 2);
+                            save_screenshot(&h, "143_remote_thread_loading_light.png");
+                            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+
+                            /* Simulate a stuck remote_hydrating (below the 2.5s auto-retry threshold, above the
+                             * 1.0s click-retry cooldown) and click the already-selected thread row in the sidebar:
+                             * select_thread() must not early-return before retrying thread.get. */
+                            rt_back->remote_hydrate_req_mono = mcode_now_mono() - 1.2;
+                            cui_push_id(h.ui, "win-pc");
+                            cui_push_id(h.ui, test_rem_pid);
+                            cui_push_id(h.ui, test_rem_tid);
+                            cui_rect r_trow = cui_get_rect(h.ui, cui_make_id(h.ui, "trow"));
+                            cui_pop_id(h.ui);
+                            cui_pop_id(h.ui);
+                            cui_pop_id(h.ui);
+                            CHECK(r_trow.w > 40.0f && r_trow.h >= 20.0f);
+                            if (r_trow.w > 40.0f && r_trow.h >= 20.0f) {
+                                click_rect_center(&h, r_trow);
+                            }
+                            bool opened_ok = false;
+                            for (int i = 0; i < 120; ++i) {
+                                step_frames(&h, 1);
+                                mcode_thread *cur = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
+                                if (cur && cur->remote_hydrated && cur->turn_count > 0) {
+                                    opened_ok = true;
+                                    break;
+                                }
+#ifdef _WIN32
+                                Sleep(20);
+#else
+                                usleep(20000);
+#endif
+                            }
+                            CHECK(opened_ok);
+                            step_frames(&h, 2);
+                            save_screenshot(&h, "144_remote_reconnected_open_dark.png");
+                            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                            step_frames(&h, 2);
+                            save_screenshot(&h, "145_remote_reconnected_open_light.png");
+                            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                        }
+                    }
+                }
+            }
+
             /* Disconnect and clean up */
             h.chrome.settings.mcode.remote_enabled = false;
             mcode_remote_configure(h.mcode.remote, false, "", "");
             step_frames(&h, 2);
             mcode_serve_stop(srv);
-            mcode_relay_stop(relay);
+            if (relay) mcode_relay_stop(relay);
         }
     }
 

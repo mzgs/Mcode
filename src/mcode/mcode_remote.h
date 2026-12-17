@@ -231,6 +231,9 @@ void mcode_remote_configure(mcode_remote_client *rc, bool enabled,
 /* Force an immediate reconnect attempt using the current config. */
 void mcode_remote_reconnect(mcode_remote_client *rc);
 
+/* Override keepalive ping idle threshold and pong deadline in ms (0 = default; used by tests). */
+void mcode_remote_set_keepalive_ms(mcode_remote_client *rc, int idle_ms, int timeout_ms);
+
 /* Poll incoming relay messages on the UI thread and reconcile remote mirrors in `store`.
  * Returns true if any UI-visible state changed.
  * If a remote error arrived, writes it to `err_out`.

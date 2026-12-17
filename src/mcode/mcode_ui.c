@@ -1651,6 +1651,20 @@ static mcode_thread *load_thread_for_selection(mcode_app *app, const char *id) {
     return t;
 }
 
+static void request_remote_thread_hydration(mcode_app *app, mcode_thread *t, bool allow_quick_retry) {
+    if (!app || !app->remote || !t || !mcode_thread_is_remote(t) ||
+        t->is_draft || !t->remote_thread_id[0] || t->remote_hydrated) return;
+    double now = mcode_now_mono();
+    double cooldown = allow_quick_retry ? 1.0 : 2.0;
+    if (t->remote_hydrating && (now - t->remote_hydrate_req_mono) < cooldown) return;
+    if (mcode_remote_fetch_thread(app->remote, t->remote_worker_id, t->remote_thread_id)) {
+        t->remote_hydrating = true;
+        t->remote_hydrate_req_mono = now;
+    } else {
+        t->remote_hydrating = false;
+    }
+}
+
 static void nav_history_jump(mcode_app *app, cui_ctx *ui, int target_idx) {
     if (!app || target_idx < 0 || target_idx >= app->nav_count) return;
     char target_id[MCODE_ID_MAX];
@@ -1672,11 +1686,13 @@ static void nav_history_jump(mcode_app *app, cui_ctx *ui, int target_idx) {
     mcode_ui_focus_composer(app, ui);
     if (!was_selected || strcmp(app->store.selected_thread_id, t->id) != 0) {
         snprintf(app->store.selected_thread_id, sizeof app->store.selected_thread_id, "%s", t->id);
+        request_remote_thread_hydration(app, t, false);
         mcode_ui_close_inspector(app);
         mcode_ui_refresh_workspace_git(app);
-        if (!t->is_draft) mcode_ui_mark_dirty(app);
+        if (!t->is_draft && !mcode_thread_is_remote(t)) mcode_ui_mark_dirty(app);
     } else {
         app->active_tab = -1;
+        request_remote_thread_hydration(app, t, true);
     }
 }
 
@@ -1701,15 +1717,12 @@ static void select_thread(mcode_app *app, const char *thread_id, bool focus_comp
     if (!t->is_draft) nav_history_push(app, t->id);
     if (was_selected && strcmp(app->store.selected_thread_id, t->id) == 0) {
         app->active_tab = -1;
+        request_remote_thread_hydration(app, t, true);
         if (mcode_thread_needs_attention(t)) t->scroll_to_bottom_frames = 3;
         return;
     }
     snprintf(app->store.selected_thread_id, sizeof app->store.selected_thread_id, "%s", t->id);
-    if (mcode_thread_is_remote(t) && !t->is_draft && t->remote_thread_id[0] &&
-        !t->remote_hydrated && !t->remote_hydrating) {
-        t->remote_hydrating = true;
-        (void)mcode_remote_fetch_thread(app->remote, t->remote_worker_id, t->remote_thread_id);
-    }
+    request_remote_thread_hydration(app, t, false);
     if (mcode_thread_needs_attention(t)) t->scroll_to_bottom_frames = 3;
     mcode_ui_close_inspector(app);
     mcode_ui_refresh_workspace_git(app);
@@ -6778,6 +6791,7 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
             if (app->git_remote_loaded || app->git_remote_loading || app->git_file_count > 0) {
                 app->git_remote_loaded = false;
                 app->git_remote_loading = false;
+                app->last_remote_ws_poll_at = 0.0;
                 app->git_remote_status_req[0] = '\0';
                 free(app->git_files);
                 app->git_files = NULL;
@@ -6839,20 +6853,39 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
                 break;
             }
         }
+        bool rem_syncing = false;
+        int rw_n = mcode_remote_worker_count(app->remote);
+        for (int wi = 0; wi < rw_n; ++wi) {
+            const mcode_remote_worker *w = mcode_remote_worker_at(app->remote, wi);
+            if (w && w->online && !w->state_synced) {
+                rem_syncing = true;
+                break;
+            }
+        }
+        const mcode_thread *rem_sel_t = mcode_store_selected_thread(&app->store);
+        if (rem_sel_t && mcode_thread_is_remote(rem_sel_t) && !rem_sel_t->is_draft &&
+            rem_sel_t->remote_thread_id[0] && !rem_sel_t->remote_hydrated) {
+            rem_syncing = true;
+        }
         mcode_remote_status rst = mcode_remote_get_status(app->remote, NULL, 0);
         if (rem_term_active) {
             cui_request_wakeup(ui, 0.016f);
         } else if (rem_ws_busy) {
             cui_request_wakeup(ui, 0.025f);
-        } else if (rem_thread_running) {
+        } else if (rem_thread_running || rem_syncing) {
             cui_request_wakeup(ui, 0.033f);
         } else if (rst == MCODE_REMOTE_CONNECTING || rst == MCODE_REMOTE_CONNECTED) {
             cui_request_wakeup(ui, 0.08f);
+        } else if (rst == MCODE_REMOTE_ERROR) {
+            /* Keep polling while reconnecting so returning networks update the sidebar automatically */
+            cui_request_wakeup(ui, 0.25f);
         }
         if (app->store.show_diff_panel && mcode_remote_ws_is_set(&app->git_remote) &&
             !app->git_remote_loading && mcode_ui_remote_ws_is_ready(app, &app->git_remote)) {
             mcode_thread *rt = mcode_store_selected_thread(&app->store);
-            if (rt && mcode_thread_is_remote(rt) && mcode_thread_is_running(rt)) {
+            if (!app->git_remote_loaded && app->last_remote_ws_poll_at <= 0.0) {
+                mcode_ui_refresh_workspace_git(app);
+            } else if (rt && mcode_thread_is_remote(rt) && mcode_thread_is_running(rt)) {
                 double rnow = mcode_now_mono();
                 if ((rnow - app->last_remote_ws_poll_at) >= 5.0) {
                     mcode_ui_refresh_workspace_git(app);

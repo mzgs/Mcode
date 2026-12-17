@@ -5171,7 +5171,22 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             cui_separator(ui);
         }
 
-        if (thread->turn_count == 0) {
+        if (mcode_thread_is_remote(thread) && !thread->is_draft &&
+            !thread->remote_hydrated && thread->turn_count == 0 &&
+            thread->stored_turn_count > 0) {
+            app->last_chat_scroll_thread_id[0] = '\0';
+            app->chat_find_scroll_pending = false;
+            cui_column(ui, .id = "remote-thread-loading", .width = CUI_FILL, .height = CUI_FILL,
+                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
+                       .pad = 24, .gap = 10) {
+                cui_spinner(ui, 20.0f);
+                char lmsg[160];
+                snprintf(lmsg, sizeof lmsg, "Loading conversation from %s...",
+                         thread->remote_worker_name[0] ? thread->remote_worker_name : "remote host");
+                cui_text(ui, lmsg, .font = CUI_FONT_MEDIUM, .size = 13.5f,
+                         .color = CUI_COLOR_TEXT_SECONDARY);
+            }
+        } else if (thread->turn_count == 0) {
             app->last_chat_scroll_thread_id[0] = '\0';
             app->chat_find_scroll_pending = false;
             const char *proj_name = thread_project_display_name(app, thread);

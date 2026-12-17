@@ -1025,10 +1025,18 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                             int w_projs = draw_project_sections_for(
                                 app, ui, wid_copy, searching, &any_visible);
                             if (w_projs == 0 && !searching) {
-                                cui_row(ui, .width = CUI_FILL, .pad_left = 20, .pad_y = 2) {
-                                    cui_text(ui, "Click + to create or add a project",
-                                             .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
-                                             .nowrap = true);
+                                cui_row(ui, .width = CUI_FILL, .pad_left = 20, .pad_y = 2,
+                                        .gap = 6, .align = CUI_ALIGN_CENTER) {
+                                    if (!w->state_synced) {
+                                        cui_spinner(ui, 11.0f);
+                                        cui_text(ui, "Syncing projects...",
+                                                 .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                                 .nowrap = true);
+                                    } else {
+                                        cui_text(ui, "Click + to create or add a project",
+                                                 .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                                 .nowrap = true);
+                                    }
                                 }
                             }
                             cui_pop_id(ui);

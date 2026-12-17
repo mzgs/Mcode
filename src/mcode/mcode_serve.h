@@ -15,6 +15,8 @@ typedef struct {
     char db_path[1024];
     char home_override[1024]; /* Optional: override home dir for auth.json tests */
     bool skip_update_check;   /* Optional: disable auto network CLI and app update checks */
+    int keepalive_idle_ms;    /* Optional: override ping idle threshold in ms (0 = default) */
+    int keepalive_timeout_ms; /* Optional: override pong deadline in ms (0 = default) */
     bool verbose;
     int relaunch_argc;        /* Captured CLI args for in-place restart after self-update */
     char **relaunch_argv;

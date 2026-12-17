@@ -3694,9 +3694,31 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
     yyjson_doc_free(doc);
 }
 
+static bool serve_backoff_sleep(mcode_serve *s, int *backoff_ms) {
+    int wait_ms = *backoff_ms;
+    for (int waited = 0; waited < wait_ms; waited += 100) {
+        mcode_mutex_lock(&s->mu);
+        bool stopping = s->stop;
+        mcode_mutex_unlock(&s->mu);
+        if (stopping) return false;
+        serve_sleep_ms(100);
+    }
+    if (*backoff_ms < 5000) {
+        *backoff_ms *= 2;
+        if (*backoff_ms > 5000) *backoff_ms = 5000;
+    }
+    return true;
+}
+
 static void *serve_net_thread_fn(void *arg) {
     mcode_serve *s = (mcode_serve *)arg;
     int backoff_ms = 1000;
+    int idle_lim_ms = s->opts.keepalive_idle_ms > 0 ? s->opts.keepalive_idle_ms : 10000;
+    int pong_lim_ms = s->opts.keepalive_timeout_ms > 0 ? s->opts.keepalive_timeout_ms : 6000;
+    int poll_ms = 250;
+    if (idle_lim_ms >= 40 && poll_ms > idle_lim_ms / 2) poll_ms = idle_lim_ms / 2;
+    if (pong_lim_ms >= 40 && poll_ms > pong_lim_ms / 2) poll_ms = pong_lim_ms / 2;
+    if (poll_ms < 20) poll_ms = 20;
 
     for (;;) {
         mcode_mutex_lock(&s->mu);
@@ -3711,31 +3733,15 @@ static void *serve_net_thread_fn(void *arg) {
                 fprintf(stderr, "[mcode-serve] connect %s:%d failed (%s); retrying in %ds\n",
                         s->host, s->port, err, backoff_ms / 1000);
             }
-            for (int waited = 0; waited < backoff_ms; waited += 100) {
-                mcode_mutex_lock(&s->mu);
-                stopping = s->stop;
-                mcode_mutex_unlock(&s->mu);
-                if (stopping) return NULL;
-                serve_sleep_ms(100);
-            }
-            if (backoff_ms < 15000) backoff_ms *= 2;
-            if (backoff_ms > 15000) backoff_ms = 15000;
+            if (!serve_backoff_sleep(s, &backoff_ms)) return NULL;
             continue;
         }
 
-        mcode_conn c;
-        if (!mcode_conn_handshake_client(fd, s->opts.auth_key, 5000, &c, err, sizeof err)) {
+        if (!mcode_conn_handshake_client(fd, s->opts.auth_key, 5000, &s->conn, err, sizeof err)) {
             if (s->opts.verbose) {
                 fprintf(stderr, "[mcode-serve] handshake failed: %s\n", err);
             }
-            for (int waited = 0; waited < backoff_ms; waited += 100) {
-                mcode_mutex_lock(&s->mu);
-                stopping = s->stop;
-                mcode_mutex_unlock(&s->mu);
-                if (stopping) return NULL;
-                serve_sleep_ms(100);
-            }
-            if (backoff_ms < 15000) backoff_ms *= 2;
+            if (!serve_backoff_sleep(s, &backoff_ms)) return NULL;
             continue;
         }
 
@@ -3752,19 +3758,20 @@ static void *serve_net_thread_fn(void *arg) {
         size_t hlen = 0;
         char *hjson = yyjson_mut_write(hdoc, 0, &hlen);
         yyjson_mut_doc_free(hdoc);
-        bool sent = hjson && mcode_conn_send(&c, hjson, hlen);
+        bool sent = hjson && mcode_conn_send(&s->conn, hjson, hlen);
         free(hjson);
 
         if (!sent) {
-            mcode_conn_destroy(&c);
+            mcode_conn_destroy(&s->conn);
+            if (!serve_backoff_sleep(s, &backoff_ms)) return NULL;
             continue;
         }
 
-        backoff_ms = 1000;
         mcode_mutex_lock(&s->mu);
-        s->conn = c;
         s->conn_active = true;
         s->connected = true;
+        s->work_wake = true;
+        mcode_cond_broadcast(&s->work_cv);
         mcode_mutex_unlock(&s->mu);
 
         if (s->opts.verbose) {
@@ -3773,7 +3780,11 @@ static void *serve_net_thread_fn(void *arg) {
             fflush(stderr);
         }
 
-        int idle_ms = 0;
+        double last_rx_mono = mcode_now_mono();
+        int64_t last_wall = mcode_now_epoch();
+        bool ping_pending = false;
+        double ping_sent_mono = 0.0;
+        bool got_any_frame = false;
         for (;;) {
             mcode_mutex_lock(&s->mu);
             stopping = s->stop;
@@ -3782,24 +3793,42 @@ static void *serve_net_thread_fn(void *arg) {
 
             char *buf = NULL;
             size_t len = 0;
-            int r = mcode_conn_recv(&s->conn, 250, &buf, &len);
+            int r = mcode_conn_recv(&s->conn, poll_ms, &buf, &len);
             if (r == 0) {
-                idle_ms += 250;
-                if (idle_ms >= 20000) {
-                    static const char ping_msg[] = "{\"type\":\"ping\"}";
-                    if (!mcode_conn_send(&s->conn, ping_msg, sizeof(ping_msg) - 1)) break;
-                    idle_ms = 0;
+                double now = mcode_now_mono();
+                int64_t wall = mcode_now_epoch();
+                bool woke = (wall - last_wall >= 5 || last_wall - wall >= 5);
+                last_wall = wall;
+                if (!got_any_frame && (now - last_rx_mono) * 1000.0 >= (double)pong_lim_ms) {
+                    break;
+                }
+                if (!ping_pending) {
+                    if (woke || (now - last_rx_mono) * 1000.0 >= (double)idle_lim_ms) {
+                        static const char ping_msg[] = "{\"type\":\"ping\"}";
+                        if (!mcode_conn_send(&s->conn, ping_msg, sizeof(ping_msg) - 1)) break;
+                        ping_pending = true;
+                        ping_sent_mono = now;
+                    }
+                } else if (woke || (now - ping_sent_mono) * 1000.0 >= (double)pong_lim_ms) {
+                    break;
                 }
                 continue;
             }
             if (r < 0 || !buf) break;
-            idle_ms = 0;
+            last_rx_mono = mcode_now_mono();
+            last_wall = mcode_now_epoch();
+            ping_pending = false;
+            if (!got_any_frame) {
+                got_any_frame = true;
+                backoff_ms = 1000;
+            }
 
             /* Fast-path ping/pong right on net thread */
             if (len < 64 && strstr(buf, "\"ping\"")) {
                 static const char pong_msg[] = "{\"type\":\"pong\"}";
-                (void)mcode_conn_send(&s->conn, pong_msg, sizeof(pong_msg) - 1);
+                bool pok = mcode_conn_send(&s->conn, pong_msg, sizeof(pong_msg) - 1);
                 free(buf);
+                if (!pok) break;
                 continue;
             }
             if (len < 64 && strstr(buf, "\"pong\"")) {
@@ -3821,6 +3850,9 @@ static void *serve_net_thread_fn(void *arg) {
         if (!stopping && s->opts.verbose) {
             fprintf(stderr, "[mcode-serve] disconnected from relay; reconnecting...\n");
         }
+        if (!stopping && !got_any_frame) {
+            if (!serve_backoff_sleep(s, &backoff_ms)) return NULL;
+        }
     }
     return NULL;
 }
@@ -3837,6 +3869,9 @@ static void *serve_work_thread_fn(void *arg) {
         if (s->was_connected && !is_connected) {
             serve_term_close_all(s);
             serve_uploads_clear_all(s);
+        } else if (!s->was_connected && is_connected) {
+            /* Push fresh state on connect/reconnect so clients catch up even on in-place worker replacement */
+            serve_send_state(s, "*", NULL);
         }
         s->was_connected = is_connected;
 

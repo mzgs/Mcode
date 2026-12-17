@@ -49,6 +49,9 @@ struct mcode_remote_client {
     bool thread_started;
     bool stop;
     uint64_t reconnect_gen;
+    bool probe_requested;
+    int keepalive_idle_ms;
+    int keepalive_timeout_ms;
 
     mcode_remote_status status;
     char last_error[192];
@@ -62,10 +65,15 @@ struct mcode_remote_client {
 
     /* UI-thread-owned worker list & pending create-thread selection */
     mcode_remote_worker workers[MCODE_MAX_REMOTE_WORKERS];
+    double worker_state_req_mono[MCODE_MAX_REMOTE_WORKERS];
+    int worker_state_req_attempts[MCODE_MAX_REMOTE_WORKERS];
     int worker_count;
     uint64_t req_seq;
     char pending_select_req[32];
     char pending_draft_id[MCODE_ID_MAX];
+    char restore_thread_id[MCODE_ID_MAX];
+    char restore_fallback_id[MCODE_ID_MAX];
+    bool restore_fallback_set;
     char *pending_prompt;
     mcode_image_list pending_images;
     mcode_remote_auth_prompt auth_prompt;
@@ -186,6 +194,25 @@ static bool send_doc(mcode_remote_client *rc, yyjson_mut_doc *doc) {
     return ok;
 }
 
+static void remote_backoff_sleep(mcode_remote_client *rc, uint64_t seen_gen, int *backoff_ms) {
+    int wait_ms = *backoff_ms;
+    bool manual_wake = false;
+    for (int w = 0; w < wait_ms; w += 100) {
+        mcode_mutex_lock(&rc->mu);
+        bool wake = rc->stop || rc->reconnect_gen != seen_gen || !rc->enabled;
+        if (rc->reconnect_gen != seen_gen) manual_wake = true;
+        mcode_mutex_unlock(&rc->mu);
+        if (wake) break;
+        rem_sleep_ms(100);
+    }
+    if (manual_wake) {
+        *backoff_ms = 1000;
+    } else if (*backoff_ms < 5000) {
+        *backoff_ms *= 2;
+        if (*backoff_ms > 5000) *backoff_ms = 5000;
+    }
+}
+
 static void *remote_net_thread_fn(void *arg) {
     mcode_remote_client *rc = (mcode_remote_client *)arg;
     int backoff_ms = 1000;
@@ -236,31 +263,16 @@ static void *remote_net_thread_fn(void *arg) {
             rc->status = MCODE_REMOTE_ERROR;
             snprintf(rc->last_error, sizeof rc->last_error, "%s", err[0] ? err : "Could not connect.");
             mcode_mutex_unlock(&rc->mu);
-            for (int w = 0; w < backoff_ms; w += 100) {
-                mcode_mutex_lock(&rc->mu);
-                bool wake = rc->stop || rc->reconnect_gen != seen_gen || !rc->enabled;
-                mcode_mutex_unlock(&rc->mu);
-                if (wake) break;
-                rem_sleep_ms(100);
-            }
-            if (backoff_ms < 10000) backoff_ms *= 2;
+            remote_backoff_sleep(rc, seen_gen, &backoff_ms);
             continue;
         }
 
-        mcode_conn c;
-        if (!mcode_conn_handshake_client(fd, key, 5000, &c, err, sizeof err)) {
+        if (!mcode_conn_handshake_client(fd, key, 5000, &rc->conn, err, sizeof err)) {
             mcode_mutex_lock(&rc->mu);
             rc->status = MCODE_REMOTE_ERROR;
             snprintf(rc->last_error, sizeof rc->last_error, "%s", err[0] ? err : "Authentication failed.");
             mcode_mutex_unlock(&rc->mu);
-            for (int w = 0; w < backoff_ms; w += 100) {
-                mcode_mutex_lock(&rc->mu);
-                bool wake = rc->stop || rc->reconnect_gen != seen_gen || !rc->enabled;
-                mcode_mutex_unlock(&rc->mu);
-                if (wake) break;
-                rem_sleep_ms(100);
-            }
-            if (backoff_ms < 10000) backoff_ms *= 2;
+            remote_backoff_sleep(rc, seen_gen, &backoff_ms);
             continue;
         }
 
@@ -274,47 +286,82 @@ static void *remote_net_thread_fn(void *arg) {
         size_t hlen = 0;
         char *hjson = yyjson_mut_write(hdoc, 0, &hlen);
         yyjson_mut_doc_free(hdoc);
-        bool sent = hjson && mcode_conn_send(&c, hjson, hlen);
+        bool sent = hjson && mcode_conn_send(&rc->conn, hjson, hlen);
         free(hjson);
         if (!sent) {
-            mcode_conn_destroy(&c);
+            mcode_conn_destroy(&rc->conn);
+            mcode_mutex_lock(&rc->mu);
+            rc->status = MCODE_REMOTE_ERROR;
+            snprintf(rc->last_error, sizeof rc->last_error, "Connection lost during handshake.");
+            mcode_mutex_unlock(&rc->mu);
+            remote_backoff_sleep(rc, seen_gen, &backoff_ms);
             continue;
         }
 
-        backoff_ms = 1000;
         mcode_mutex_lock(&rc->mu);
-        rc->conn = c;
         rc->conn_active = true;
+        rc->probe_requested = false;
         rc->status = MCODE_REMOTE_CONNECTED;
         rc->last_error[0] = '\0';
         mcode_mutex_unlock(&rc->mu);
 
-        int idle_ms = 0;
+        double last_rx_mono = mcode_now_mono();
+        int64_t last_wall = mcode_now_epoch();
+        bool ping_pending = false;
+        double ping_sent_mono = 0.0;
+        bool got_any_frame = false;
         for (;;) {
             mcode_mutex_lock(&rc->mu);
             bool abort_loop = rc->stop || rc->reconnect_gen != seen_gen || !rc->enabled;
+            bool probe_now = rc->probe_requested;
+            rc->probe_requested = false;
+            int idle_lim_ms = rc->keepalive_idle_ms > 0 ? rc->keepalive_idle_ms : 10000;
+            int pong_lim_ms = rc->keepalive_timeout_ms > 0 ? rc->keepalive_timeout_ms : 6000;
             mcode_mutex_unlock(&rc->mu);
             if (abort_loop) break;
 
+            int poll_ms = 200;
+            if (idle_lim_ms >= 40 && poll_ms > idle_lim_ms / 2) poll_ms = idle_lim_ms / 2;
+            if (pong_lim_ms >= 40 && poll_ms > pong_lim_ms / 2) poll_ms = pong_lim_ms / 2;
+            if (poll_ms < 20) poll_ms = 20;
+
             char *buf = NULL;
             size_t len = 0;
-            int r = mcode_conn_recv(&rc->conn, 200, &buf, &len);
+            int r = mcode_conn_recv(&rc->conn, poll_ms, &buf, &len);
             if (r == 0) {
-                idle_ms += 200;
-                if (idle_ms >= 20000) {
-                    static const char ping_msg[] = "{\"type\":\"ping\"}";
-                    if (!mcode_conn_send(&rc->conn, ping_msg, sizeof(ping_msg) - 1)) break;
-                    idle_ms = 0;
+                double now = mcode_now_mono();
+                int64_t wall = mcode_now_epoch();
+                bool woke = (wall - last_wall >= 5 || last_wall - wall >= 5);
+                last_wall = wall;
+                if (!got_any_frame && (now - last_rx_mono) * 1000.0 >= (double)pong_lim_ms) {
+                    break;
+                }
+                if (!ping_pending) {
+                    if (probe_now || woke || (now - last_rx_mono) * 1000.0 >= (double)idle_lim_ms) {
+                        static const char ping_msg[] = "{\"type\":\"ping\"}";
+                        if (!mcode_conn_send(&rc->conn, ping_msg, sizeof(ping_msg) - 1)) break;
+                        ping_pending = true;
+                        ping_sent_mono = now;
+                    }
+                } else if (woke || (now - ping_sent_mono) * 1000.0 >= (double)pong_lim_ms) {
+                    break;
                 }
                 continue;
             }
             if (r < 0 || !buf) break;
-            idle_ms = 0;
+            last_rx_mono = mcode_now_mono();
+            last_wall = mcode_now_epoch();
+            ping_pending = false;
+            if (!got_any_frame) {
+                got_any_frame = true;
+                backoff_ms = 1000;
+            }
 
             if (len < 64 && strstr(buf, "\"ping\"")) {
                 static const char pong_msg[] = "{\"type\":\"pong\"}";
-                (void)mcode_conn_send(&rc->conn, pong_msg, sizeof(pong_msg) - 1);
+                bool pok = mcode_conn_send(&rc->conn, pong_msg, sizeof(pong_msg) - 1);
                 free(buf);
+                if (!pok) break;
                 continue;
             }
             if (len < 64 && strstr(buf, "\"pong\"")) {
@@ -327,7 +374,8 @@ static void *remote_net_thread_fn(void *arg) {
         mcode_mutex_lock(&rc->mu);
         rc->conn_active = false;
         mcode_conn_destroy(&rc->conn);
-        if (rc->enabled && !rc->stop) {
+        bool keep_reconnecting = rc->enabled && !rc->stop;
+        if (keep_reconnecting) {
             rc->status = MCODE_REMOTE_CONNECTING;
         } else {
             rc->status = MCODE_REMOTE_OFF;
@@ -337,6 +385,10 @@ static void *remote_net_thread_fn(void *arg) {
         /* Notify UI thread that connection dropped so stale online flags clear cleanly */
         char *disc = strdup("{\"type\":\"_disconnected\"}");
         if (disc) inbox_push(rc, disc, strlen(disc));
+
+        if (keep_reconnecting && !got_any_frame) {
+            remote_backoff_sleep(rc, seen_gen, &backoff_ms);
+        }
     }
     return NULL;
 }
@@ -409,6 +461,21 @@ void mcode_remote_reconnect(mcode_remote_client *rc) {
     mcode_mutex_unlock(&rc->mu);
 }
 
+void mcode_remote_set_keepalive_ms(mcode_remote_client *rc, int idle_ms, int timeout_ms) {
+    if (!rc) return;
+    mcode_mutex_lock(&rc->mu);
+    rc->keepalive_idle_ms = idle_ms;
+    rc->keepalive_timeout_ms = timeout_ms;
+    mcode_mutex_unlock(&rc->mu);
+}
+
+static void remote_request_probe(mcode_remote_client *rc) {
+    if (!rc) return;
+    mcode_mutex_lock(&rc->mu);
+    if (rc->conn_active) rc->probe_requested = true;
+    mcode_mutex_unlock(&rc->mu);
+}
+
 mcode_remote_status mcode_remote_get_status(const mcode_remote_client *rc,
                                             char *err_out, size_t err_cap) {
     if (err_out && err_cap) err_out[0] = '\0';
@@ -447,33 +514,54 @@ static mcode_remote_worker *find_worker_mut(mcode_remote_client *rc, const char 
     return NULL;
 }
 
-static void request_worker_state(mcode_remote_client *rc, const char *worker_id) {
-    if (!rc || !worker_id || !worker_id[0]) return;
+static bool request_worker_state(mcode_remote_client *rc, const char *worker_id) {
+    if (!rc || !worker_id || !worker_id[0]) return false;
+    char req[32];
+    snprintf(req, sizeof req, "sg-%llu", (unsigned long long)++rc->req_seq);
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "type", "state.get");
     yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
-    (void)send_doc(rc, doc);
+    yyjson_mut_obj_add_strcpy(doc, root, "req_id", req);
+    bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
+    return ok;
 }
 
-static void remove_worker_mirrors(mcode_store *store, const char *worker_id) {
-    if (!store) return;
+static bool remove_worker_mirrors(mcode_remote_client *rc, mcode_store *store,
+                                  const char *worker_id) {
+    if (!store) return false;
+    if (rc) {
+        const mcode_thread *sel = mcode_store_selected_thread(store);
+        if (sel && mcode_thread_is_remote(sel) && !sel->is_draft && sel->remote_thread_id[0] &&
+            (!worker_id || strcmp(sel->remote_worker_id, worker_id) == 0)) {
+            snprintf(rc->restore_thread_id, sizeof rc->restore_thread_id, "%s", sel->id);
+            rc->restore_fallback_set = false;
+        }
+    }
+    bool removed = false;
     for (int i = store->thread_count - 1; i >= 0; --i) {
         const mcode_thread *t = &store->threads[i];
         if (!mcode_thread_is_remote(t)) continue;
         if (!worker_id || strcmp(t->remote_worker_id, worker_id) == 0) {
-            mcode_store_remove_thread(store, t->id);
+            if (mcode_store_remove_thread(store, t->id)) removed = true;
         }
     }
     for (int i = store->project_count - 1; i >= 0; --i) {
         const mcode_project *p = &store->projects[i];
         if (!mcode_project_is_remote(p)) continue;
         if (!worker_id || strcmp(p->remote_worker_id, worker_id) == 0) {
-            mcode_store_remove_project(store, p->id);
+            if (mcode_store_remove_project(store, p->id)) removed = true;
         }
     }
+    if (rc && rc->restore_thread_id[0] && !rc->restore_fallback_set &&
+        strcmp(store->selected_thread_id, rc->restore_thread_id) != 0) {
+        snprintf(rc->restore_fallback_id, sizeof rc->restore_fallback_id, "%s",
+                 store->selected_thread_id);
+        rc->restore_fallback_set = true;
+    }
+    return removed;
 }
 
 static mcode_project *upsert_remote_project(mcode_store *store, yyjson_val *pobj,
@@ -865,9 +953,13 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
     if (select_thread_out && select_thread_cap) select_thread_out[0] = '\0';
     if (!rc || !store) return false;
 
-    rem_msg *msgs = inbox_pop_all(rc);
-    if (!msgs) return false;
+    if (rc->restore_thread_id[0] && rc->restore_fallback_set &&
+        strcmp(store->selected_thread_id, rc->restore_fallback_id) != 0) {
+        rc->restore_thread_id[0] = '\0';
+        rc->restore_fallback_set = false;
+    }
 
+    rem_msg *msgs = inbox_pop_all(rc);
     bool changed = false;
     while (msgs) {
         rem_msg *next = msgs->next;
@@ -888,14 +980,28 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             free(rc->pending_prompt);
             rc->pending_prompt = NULL;
             mcode_image_list_clear(&rc->pending_images);
-            if (rc->worker_count > 0) {
-                remove_worker_mirrors(store, NULL);
+            if (rc->clone.active) {
+                rc->clone.active = false;
+                rc->clone.done = true;
+                rc->clone.ok = false;
+                snprintf(rc->clone.error, sizeof rc->clone.error,
+                         "Connection to remote relay lost during clone.");
+                changed = true;
+            }
+            if (rc->auth_prompt.active) {
+                rc->auth_prompt.active = false;
+                changed = true;
+            }
+            if (remove_worker_mirrors(rc, store, NULL) || rc->worker_count > 0) {
                 rc->worker_count = 0;
+                memset(rc->worker_state_req_mono, 0, sizeof rc->worker_state_req_mono);
+                memset(rc->worker_state_req_attempts, 0, sizeof rc->worker_state_req_attempts);
                 changed = true;
             }
         } else if (strcmp(type, "workers") == 0) {
             yyjson_val *arr = yyjson_obj_get(root, "workers");
             bool seen[MCODE_MAX_REMOTE_WORKERS] = {0};
+            double now = mcode_now_mono();
             if (yyjson_is_arr(arr)) {
                 size_t i = 0, max = 0;
                 yyjson_val *wv = NULL;
@@ -904,13 +1010,14 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     const char *wid = jstr_or(wv, "id", "");
                     if (!wid[0]) continue;
                     mcode_remote_worker *w = find_worker_mut(rc, wid);
-                    bool is_new = false;
                     if (!w) {
                         if (rc->worker_count >= MCODE_MAX_REMOTE_WORKERS) continue;
-                        w = &rc->workers[rc->worker_count++];
+                        int nidx = rc->worker_count++;
+                        w = &rc->workers[nidx];
                         memset(w, 0, sizeof *w);
                         for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) w->cli_auth[ci] = -1;
-                        is_new = true;
+                        rc->worker_state_req_mono[nidx] = 0.0;
+                        rc->worker_state_req_attempts[nidx] = 0;
                     }
                     snprintf(w->id, sizeof w->id, "%s", wid);
                     snprintf(w->name, sizeof w->name, "%s", jstr_or(wv, "name", wid));
@@ -918,9 +1025,12 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     snprintf(w->hostname, sizeof w->hostname, "%s", jstr_or(wv, "hostname", ""));
                     w->online = true;
                     int widx = (int)(w - rc->workers);
-                    if (widx >= 0 && widx < MCODE_MAX_REMOTE_WORKERS) seen[widx] = true;
-                    if (is_new || !w->state_synced) {
-                        request_worker_state(rc, w->id);
+                    if (widx >= 0 && widx < MCODE_MAX_REMOTE_WORKERS) {
+                        seen[widx] = true;
+                        /* Always refresh state on relay worker-list events so in-place worker reconnects resync too */
+                        bool sent = request_worker_state(rc, w->id);
+                        rc->worker_state_req_mono[widx] = now;
+                        rc->worker_state_req_attempts[widx] = sent ? 1 : 0;
                     }
                 }
             }
@@ -938,10 +1048,14 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     if (rc->auth_prompt.active && strcmp(rc->auth_prompt.worker_id, off_id) == 0) {
                         rc->auth_prompt.active = false;
                     }
-                    remove_worker_mirrors(store, off_id);
+                    (void)remove_worker_mirrors(rc, store, off_id);
                     if (i + 1 < rc->worker_count) {
-                        memmove(&rc->workers[i], &rc->workers[i + 1],
-                                (size_t)(rc->worker_count - i - 1) * sizeof rc->workers[0]);
+                        size_t tail = (size_t)(rc->worker_count - i - 1);
+                        memmove(&rc->workers[i], &rc->workers[i + 1], tail * sizeof rc->workers[0]);
+                        memmove(&rc->worker_state_req_mono[i], &rc->worker_state_req_mono[i + 1],
+                                tail * sizeof rc->worker_state_req_mono[0]);
+                        memmove(&rc->worker_state_req_attempts[i], &rc->worker_state_req_attempts[i + 1],
+                                tail * sizeof rc->worker_state_req_attempts[0]);
                     }
                     rc->worker_count--;
                 }
@@ -950,10 +1064,14 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
         } else if (strcmp(type, "state.snapshot") == 0 && from[0]) {
             mcode_remote_worker *w = find_worker_mut(rc, from);
             if (!w && rc->worker_count < MCODE_MAX_REMOTE_WORKERS) {
-                w = &rc->workers[rc->worker_count++];
+                int nidx = rc->worker_count++;
+                w = &rc->workers[nidx];
                 memset(w, 0, sizeof *w);
+                for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) w->cli_auth[ci] = -1;
                 snprintf(w->id, sizeof w->id, "%s", from);
                 w->online = true;
+                rc->worker_state_req_mono[nidx] = 0.0;
+                rc->worker_state_req_attempts[nidx] = 0;
             }
             if (w) {
                 yyjson_val *wo = yyjson_obj_get(root, "worker");
@@ -1041,6 +1159,12 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     }
                 }
                 w->state_synced = true;
+                {
+                    int widx = (int)(w - rc->workers);
+                    if (widx >= 0 && widx < MCODE_MAX_REMOTE_WORKERS) {
+                        rc->worker_state_req_attempts[widx] = 0;
+                    }
+                }
 
                 /* Track live project/thread IDs to prune removed ones */
                 yyjson_val *projs = yyjson_obj_get(root, "projects");
@@ -1078,13 +1202,57 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 }
 
                 if (yyjson_is_arr(thrs)) {
+                    double now = mcode_now_mono();
                     size_t i = 0, max = 0;
                     yyjson_val *tv = NULL;
                     yyjson_arr_foreach(thrs, i, max, tv) {
+                        const char *rtid = jstr_or(tv, "id", "");
+                        bool had_hydrated = false;
+                        int64_t prev_updated_at = 0;
+                        int prev_turns = 0;
+                        bool prev_running = false;
+                        if (rtid[0]) {
+                            char lid[MCODE_ID_MAX];
+                            mcode_remote_make_local_id(w->id, rtid, lid, sizeof lid);
+                            mcode_thread *ex = mcode_store_find_thread(store, lid);
+                            if (ex && ex->remote_hydrated &&
+                                !ex->remote_pending_turn_req[0] &&
+                                !ex->remote_pending_steer_req[0]) {
+                                had_hydrated = true;
+                                prev_updated_at = ex->updated_at;
+                                prev_turns = ex->stored_turn_count;
+                                prev_running = ex->remote_running;
+                            }
+                        }
                         mcode_thread *mt = upsert_remote_thread(store, tv, w->id, w->name, false, NULL);
-                        if (mt && strcmp(store->selected_thread_id, mt->id) == 0 && !mt->remote_hydrated) {
-                            mt->remote_hydrating = true;
-                            mcode_remote_fetch_thread(rc, w->id, mt->remote_thread_id);
+                        if (!mt) continue;
+                        bool header_changed = had_hydrated &&
+                            (mt->updated_at != prev_updated_at ||
+                             mt->stored_turn_count != prev_turns ||
+                             mt->remote_running != prev_running);
+                        if (rc->restore_thread_id[0] && strcmp(mt->id, rc->restore_thread_id) == 0) {
+                            if (select_thread_out && select_thread_cap && !select_thread_out[0] &&
+                                (!rc->restore_fallback_set ||
+                                 strcmp(store->selected_thread_id, rc->restore_fallback_id) == 0)) {
+                                snprintf(select_thread_out, select_thread_cap, "%s", mt->id);
+                            }
+                            rc->restore_thread_id[0] = '\0';
+                            rc->restore_fallback_set = false;
+                        }
+                        if (strcmp(store->selected_thread_id, mt->id) == 0) {
+                            if ((!mt->remote_hydrated &&
+                                 (!mt->remote_hydrating || (now - mt->remote_hydrate_req_mono) >= 1.5)) ||
+                                header_changed) {
+                                if (mcode_remote_fetch_thread(rc, w->id, mt->remote_thread_id)) {
+                                    mt->remote_hydrating = true;
+                                    mt->remote_hydrate_req_mono = now;
+                                } else {
+                                    mt->remote_hydrating = false;
+                                }
+                            }
+                        } else if (header_changed) {
+                            mt->remote_hydrated = false;
+                            mt->remote_hydrating = false;
                         }
                     }
                     /* Prune threads no longer on worker (keep unsent local remote drafts while their project exists) */
@@ -1783,6 +1951,10 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
             }
         } else if (strcmp(type, "error") == 0) {
             const char *msg = jstr_or(root, "message", "Remote request failed.");
+            const char *code = jstr_or(root, "code", "");
+            bool transient_sync_offline =
+                strcmp(code, "offline") == 0 &&
+                (strncmp(req_id, "sg-", 3) == 0 || strncmp(req_id, "tg-", 3) == 0);
             if (strncmp(req_id, "ws-", 3) == 0) {
                 mcode_remote_ws_event ev;
                 memset(&ev, 0, sizeof ev);
@@ -1791,8 +1963,19 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 ev.ok = false;
                 snprintf(ev.error, sizeof ev.error, "%s", msg);
                 ws_event_push(rc, &ev);
-            } else if (err_out && err_cap) {
+            } else if (!transient_sync_offline && err_out && err_cap) {
                 snprintf(err_out, err_cap, "%s", msg);
+            }
+            if (strncmp(req_id, "tg-", 3) == 0 && !transient_sync_offline) {
+                mcode_thread *sel = mcode_store_selected_thread(store);
+                if (sel && mcode_thread_is_remote(sel) && !sel->remote_hydrated &&
+                    (!from[0] || strcmp(sel->remote_worker_id, from) == 0)) {
+                    sel->remote_hydrating = false;
+                    sel->remote_hydrated = true;
+                    if (sel->remote_worker_id[0]) {
+                        (void)request_worker_state(rc, sel->remote_worker_id);
+                    }
+                }
             }
             if (req_id[0]) {
                 for (int pi = 0; pi < store->project_count; ++pi) {
@@ -1845,6 +2028,52 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
         }
 
         yyjson_doc_free(doc);
+    }
+
+    /* Retry pending worker state syncs and selected-thread hydrations, and nudge a keepalive probe
+     * when requests time out so half-open TCP drops recover quickly. */
+    if (mcode_remote_get_status(rc, NULL, 0) == MCODE_REMOTE_CONNECTED) {
+        double now = mcode_now_mono();
+        double retry_sec = 2.5;
+        mcode_mutex_lock(&rc->mu);
+        int kt = rc->keepalive_timeout_ms;
+        mcode_mutex_unlock(&rc->mu);
+        if (kt > 0 && (double)kt / 1000.0 < retry_sec) {
+            retry_sec = (double)kt / 1000.0;
+            if (retry_sec < 0.15) retry_sec = 0.15;
+        }
+
+        for (int wi = 0; wi < rc->worker_count; ++wi) {
+            mcode_remote_worker *w = &rc->workers[wi];
+            if (!w->online || w->state_synced) continue;
+            if (rc->worker_state_req_attempts[wi] == 0 ||
+                (now - rc->worker_state_req_mono[wi]) >= retry_sec) {
+                bool was_retry = rc->worker_state_req_attempts[wi] > 0;
+                if (request_worker_state(rc, w->id)) {
+                    rc->worker_state_req_mono[wi] = now;
+                    rc->worker_state_req_attempts[wi]++;
+                    if (was_retry) remote_request_probe(rc);
+                }
+            }
+        }
+
+        mcode_thread *sel = mcode_store_selected_thread(store);
+        if (sel && mcode_thread_is_remote(sel) && !sel->is_draft &&
+            sel->remote_thread_id[0] && !sel->remote_hydrated) {
+            const mcode_remote_worker *sw = mcode_remote_find_worker(rc, sel->remote_worker_id);
+            if (sw && sw->online &&
+                (!sel->remote_hydrating || (now - sel->remote_hydrate_req_mono) >= retry_sec)) {
+                bool was_retry = sel->remote_hydrating;
+                if (mcode_remote_fetch_thread(rc, sel->remote_worker_id, sel->remote_thread_id)) {
+                    sel->remote_hydrating = true;
+                    sel->remote_hydrate_req_mono = now;
+                    changed = true;
+                    if (was_retry) remote_request_probe(rc);
+                } else {
+                    sel->remote_hydrating = false;
+                }
+            }
+        }
     }
     return changed;
 }
@@ -2276,11 +2505,14 @@ bool mcode_remote_create_thread_and_start(mcode_remote_client *rc,
 bool mcode_remote_fetch_thread(mcode_remote_client *rc, const char *worker_id,
                                const char *remote_thread_id) {
     if (!rc || !worker_id || !worker_id[0] || !remote_thread_id || !remote_thread_id[0]) return false;
+    char req[32];
+    snprintf(req, sizeof req, "tg-%llu", (unsigned long long)++rc->req_seq);
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "type", "thread.get");
     yyjson_mut_obj_add_strcpy(doc, root, "to", worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "req_id", req);
     yyjson_mut_obj_add_strcpy(doc, root, "thread_id", remote_thread_id);
     bool ok = send_doc(rc, doc);
     yyjson_mut_doc_free(doc);
