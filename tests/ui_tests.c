@@ -1282,11 +1282,62 @@ int main(int argc, char **argv) {
     press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY);
     CHECK(!h.mcode.store.show_terminal_panel);
 
-    /* TEST 2: Quick Open ranking (>64 files) + Enter opens editable file tab */
+    /* TEST 2: Quick Open ranking (>64 files) + consistent font across selection + Enter opens editable file tab */
     mcode_ui_focus_composer(&h.mcode, h.ui);
     step_frames(&h, 2);
     press_key(&h, CUI_KEY_P, CUI_MOD_PRIMARY);
     CHECK(h.mcode.quick_open_open && h.mcode.cached_project_file_count >= 80);
+    {
+        cui_id qo_dlg_id = cui_make_id(h.ui, "Quick Open File") ^ 0xD1A106u;
+        cui_push_id_int(h.ui, (int)qo_dlg_id);
+        cui_rect list_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qo-list"));
+        cui_rect r0 = {0}, r1 = {0};
+        get_indexed_id(h.ui, 0, "qo-row", &r0);
+        get_indexed_id(h.ui, 1, "qo-row", &r1);
+        cui_pop_id(h.ui);
+        CHECK(list_r.w > 200.0f && r0.w > 100.0f && r0.h > 16.0f && fabsf(r0.h - r1.h) < 0.5f);
+
+        /* Measure row 0 text glyph bounds while selected vs after moving selection to row 1 */
+        float bounds[2][4] = { { 1e9f, -1e9f, 1e9f, -1e9f }, { 1e9f, -1e9f, 1e9f, -1e9f } };
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) {
+                press_key(&h, CUI_KEY_DOWN, 0);
+                CHECK(h.mcode.quick_open_selected == 1);
+            }
+            const cui_draw_data *dd = cui_get_draw_data(h.ui);
+            CHECK(dd != NULL);
+            if (dd) {
+                for (int ci = 0; ci < dd->command_count; ++ci) {
+                    const cui_draw_cmd *cmd = &dd->commands[ci];
+                    if (fabsf(cmd->clip.x - list_r.x) > 2.0f || fabsf(cmd->clip.y - list_r.y) > 2.0f ||
+                        fabsf(cmd->clip.w - list_r.w) > 2.0f || fabsf(cmd->clip.h - list_r.h) > 2.0f) continue;
+                    for (uint32_t ii = 0; ii < cmd->index_count; ++ii) {
+                        const cui_vertex *v = &dd->vertices[dd->indices[cmd->index_offset + ii]];
+                        if ((int)v->mode != CUI_SHADE_TEXT) continue;
+                        if (v->x < r0.x + 28.0f || v->x > r0.x + r0.w ||
+                            v->y < r0.y || v->y > r0.y + r0.h) continue;
+                        if (v->x < bounds[pass][0]) bounds[pass][0] = v->x;
+                        if (v->x > bounds[pass][1]) bounds[pass][1] = v->x;
+                        if (v->y < bounds[pass][2]) bounds[pass][2] = v->y;
+                        if (v->y > bounds[pass][3]) bounds[pass][3] = v->y;
+                    }
+                }
+            }
+        }
+        float w_sel = bounds[0][1] - bounds[0][0], w_unsel = bounds[1][1] - bounds[1][0];
+        float h_sel = bounds[0][3] - bounds[0][2], h_unsel = bounds[1][3] - bounds[1][2];
+        CHECK(w_sel > 25.0f && w_unsel > 25.0f);
+        CHECK(fabsf(w_sel - w_unsel) < 0.5f);
+        CHECK(fabsf(h_sel - h_unsel) < 0.5f);
+        CHECK(fabsf(bounds[0][0] - bounds[1][0]) < 0.5f);
+
+        save_screenshot(&h, "01b_quick_open_list_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "01c_quick_open_list_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+    }
     type_text(&h, "z_target_needle");
     step_frames(&h, 2);
     save_screenshot(&h, "01_quick_open.png");

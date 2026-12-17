@@ -2175,7 +2175,7 @@ static void draw_quick_open_dialog(mcode_app *app, cui_ctx *ui) {
                     .bg = sel ? sel_bg : CUI_RGBA(0x00000001u),
                 });
                 cui_icon(ui, CUI_ICON_FILE_TEXT, 13, sel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY);
-                cui_text(ui, rel, .font = sel ? CUI_FONT_MEDIUM : CUI_FONT_MONO, .size = 12.5f,
+                cui_text(ui, rel, .font = CUI_FONT_MONO, .size = 12.5f,
                          .color = sel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
                          .width = CUI_FILL, .nowrap = true);
                 cui_card_end(ui);
