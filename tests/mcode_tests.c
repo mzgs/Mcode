@@ -5244,7 +5244,7 @@ static void test_remote_relay_serve_and_client(void) {
 
 #ifndef _WIN32
     /* Start a real remote turn and verify streaming output arrives and completes */
-    CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Say hello", NULL, 0, NULL, 0));
+    CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Say hello", NULL, 0, NULL, 0, NULL, 0));
     bool got_reply = false;
     for (int i = 0; i < 200; ++i) {
         (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
@@ -5334,6 +5334,8 @@ static void test_remote_relay_serve_and_client(void) {
             snprintf(err_did, sizeof err_did, "%s", err_draft->id);
 
             CHECK(mcode_remote_create_thread_and_start(rc, &bogus_proj, err_draft, "Keep my prompt", NULL, 0, NULL, 0));
+            mcode_remote_begin_optimistic_turn(err_draft, "Keep my prompt", NULL, 0, NULL);
+            CHECK(err_draft->turn_count == 1 && err_draft->turns[0].optimistic && err_draft->remote_running);
             char rem_err[192] = "";
             for (int i = 0; i < 120 && !rem_err[0]; ++i) {
                 (void)mcode_remote_poll(rc, &cl_store, rem_err, sizeof rem_err, NULL, 0);
@@ -5344,10 +5346,75 @@ static void test_remote_relay_serve_and_client(void) {
             CHECK(ed != NULL);
             if (ed) {
                 CHECK(!ed->remote_running);
+                CHECK(ed->turn_count == 0);
                 CHECK(strcmp(ed->composer_draft, "Keep my prompt") == 0);
             }
             mcode_store_remove_thread(&cl_store, err_did);
             CHECK(cl_store.thread_count == 2);
+        }
+
+        /* Optimistic turn on an existing remote thread:
+         *  - Immediately appends a running optimistic turn before worker responds
+         *  - Survives a stale thread.get / state.snapshot before confirmation
+         *  - Rolls back cleanly and restores composer_draft when worker returns an error */
+        {
+            mcode_thread *ot = &cl_store.threads[0];
+            int base_turns = ot->turn_count;
+            char opt_req[32] = "";
+            /* Issue a stale thread.get first, then start an optimistic turn right behind it */
+            CHECK(mcode_remote_fetch_thread(rc, ot->remote_worker_id, ot->remote_thread_id));
+            CHECK(mcode_remote_start_turn(rc, ot, "Optimistic follow-up", NULL, 0,
+                                          opt_req, sizeof opt_req, NULL, 0));
+            CHECK(opt_req[0] != '\0');
+            mcode_remote_begin_optimistic_turn(ot, "Optimistic follow-up", NULL, 0, opt_req);
+            CHECK(ot->turn_count == base_turns + 1);
+            CHECK(ot->turns[base_turns].optimistic);
+            CHECK(ot->turns[base_turns].running);
+            CHECK(ot->remote_running);
+            CHECK_STR(mcode_str_cstr(&ot->turns[base_turns].prompt), "Optimistic follow-up");
+
+            bool confirmed_and_done = false;
+            for (int i = 0; i < 200; ++i) {
+                (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+                ot = &cl_store.threads[0];
+                /* Optimistic turn must never vanish even if stale thread.get arrives first */
+                CHECK(ot->turn_count >= base_turns + 1);
+                if (ot->turn_count == base_turns + 1 && !ot->turns[base_turns].optimistic &&
+                    !ot->remote_running) {
+                    confirmed_and_done = true;
+                    break;
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(confirmed_and_done);
+            CHECK(ot->remote_pending_turn_req[0] == '\0');
+
+            /* Error rollback on existing remote thread (missing remote_thread_id) */
+            char saved_rtid[MCODE_ID_MAX];
+            snprintf(saved_rtid, sizeof saved_rtid, "%s", ot->remote_thread_id);
+            snprintf(ot->remote_thread_id, sizeof ot->remote_thread_id, "missing-thread-id");
+            int before_err_turns = ot->turn_count;
+            char err_req[32] = "";
+            CHECK(mcode_remote_start_turn(rc, ot, "Restore failed follow-up", NULL, 0,
+                                          err_req, sizeof err_req, NULL, 0));
+            CHECK(err_req[0] != '\0');
+            mcode_remote_begin_optimistic_turn(ot, "Restore failed follow-up", NULL, 0, err_req);
+            CHECK(ot->turn_count == before_err_turns + 1);
+            CHECK(ot->turns[before_err_turns].optimistic);
+            CHECK(ot->remote_running);
+            char turn_err[192] = "";
+            for (int i = 0; i < 120 && !turn_err[0]; ++i) {
+                (void)mcode_remote_poll(rc, &cl_store, turn_err, sizeof turn_err, NULL, 0);
+                remote_test_sleep_ms(25);
+            }
+            ot = &cl_store.threads[0];
+            snprintf(ot->remote_thread_id, sizeof ot->remote_thread_id, "%s", saved_rtid);
+            CHECK(turn_err[0] != '\0');
+            CHECK(!ot->remote_running);
+            CHECK(ot->turn_count == before_err_turns);
+            CHECK(ot->remote_pending_turn_req[0] == '\0');
+            CHECK_STR(ot->composer_draft, "Restore failed follow-up");
+            ot->composer_draft[0] = '\0';
         }
     }
 
@@ -5371,7 +5438,7 @@ static void test_remote_relay_serve_and_client(void) {
         CHECK(second_at_top);
 
         /* Start a turn on an existing thread in the lower project (Renamed WinRepo) */
-        CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Promote via turn", NULL, 0, NULL, 0));
+        CHECK(mcode_remote_start_turn(rc, &cl_store.threads[0], "Promote via turn", NULL, 0, NULL, 0, NULL, 0));
         bool promoted_by_turn = false;
         for (int i = 0; i < 200; ++i) {
             (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
@@ -6593,7 +6660,7 @@ static void test_remote_prompt_images(void) {
         if (thr && big) {
             const char *imgs2[] = { big_png, "diagram.png" };
             char perr[256] = "";
-            CHECK(mcode_remote_start_turn(rc, thr, "Compare both images", imgs2, 2, perr, sizeof perr));
+            CHECK(mcode_remote_start_turn(rc, thr, "Compare both images", imgs2, 2, NULL, 0, perr, sizeof perr));
             bool done2 = false;
             for (int i = 0; i < 250; ++i) {
                 (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
@@ -6627,7 +6694,7 @@ static void test_remote_prompt_images(void) {
             FILE *hf = fopen(hold_flag, "wb");
             if (hf) { fputs("hold", hf); fclose(hf); }
             char perr[256] = "";
-            CHECK(mcode_remote_start_turn(rc, thr, "Hold for steer", NULL, 0, perr, sizeof perr));
+            CHECK(mcode_remote_start_turn(rc, thr, "Hold for steer", NULL, 0, NULL, 0, perr, sizeof perr));
             bool running3 = false;
             for (int i = 0; i < 150; ++i) {
                 (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
@@ -6638,7 +6705,7 @@ static void test_remote_prompt_images(void) {
             CHECK(running3);
             if (running3) {
                 const char *simgs[] = { paste_png };
-                CHECK(mcode_remote_steer_turn(rc, thr, "", simgs, 1, perr, sizeof perr));
+                CHECK(mcode_remote_steer_turn(rc, thr, "", simgs, 1, NULL, 0, perr, sizeof perr));
                 bool done3 = false;
                 for (int i = 0; i < 200; ++i) {
                     (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
@@ -6690,7 +6757,7 @@ static void test_remote_prompt_images(void) {
         if (thr) {
             const char *bad_imgs[] = { bad_png };
             char verr[256] = "";
-            CHECK(!mcode_remote_start_turn(rc, thr, "", bad_imgs, 1, verr, sizeof verr));
+            CHECK(!mcode_remote_start_turn(rc, thr, "", bad_imgs, 1, NULL, 0, verr, sizeof verr));
             CHECK(verr[0] != '\0');
 
             mcode_remote_worker *wmut = (mcode_remote_worker *)mcode_remote_find_worker(rc, "pimg-w");
@@ -6699,7 +6766,7 @@ static void test_remote_prompt_images(void) {
                 wmut->supports_prompt_image_rpc = false;
                 verr[0] = '\0';
                 const char *ok_imgs[] = { paste_png };
-                CHECK(!mcode_remote_start_turn(rc, thr, "", ok_imgs, 1, verr, sizeof verr));
+                CHECK(!mcode_remote_start_turn(rc, thr, "", ok_imgs, 1, NULL, 0, verr, sizeof verr));
                 CHECK(strstr(verr, "update") != NULL);
                 wmut->supports_prompt_image_rpc = true;
             }

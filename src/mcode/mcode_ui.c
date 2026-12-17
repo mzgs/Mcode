@@ -1603,7 +1603,7 @@ static void discard_draft_threads(mcode_app *app, const char *keep_id) {
         mcode_thread *t = &app->store.threads[i];
         if (!t->is_draft) continue;
         if (keep_id && keep_id[0] && strcmp(t->id, keep_id) == 0) continue;
-        if (t->active_run || t->turn_count > 0) {
+        if (!mcode_thread_is_remote(t) && (t->active_run || t->turn_count > 0)) {
             t->is_draft = false;
             continue;
         }
@@ -2988,6 +2988,7 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
 
     if (mcode_thread_is_remote(thread)) {
         char rem_err[256] = "";
+        char req_id[32] = "";
         if (thread->is_draft || !thread->remote_thread_id[0]) {
             mcode_project *proj = mcode_store_find_project(&app->store, thread->project_id);
             if (!proj || !mcode_project_is_remote(proj)) {
@@ -3003,19 +3004,16 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
             }
             proj->collapsed = false;
         } else if (!mcode_remote_start_turn(app->remote, thread, prompt,
-                                            images, image_count, rem_err, sizeof rem_err)) {
+                                            images, image_count,
+                                            req_id, sizeof req_id, rem_err, sizeof rem_err)) {
             if (ui) app_chrome_notify(app->chrome, ui,
                                       rem_err[0] ? rem_err : "Remote relay is not connected.",
                                       CUI_TONE_DANGER);
             return false;
         }
-        thread->remote_running = true;
-        thread->has_unread = false;
-        thread->stop_requested = false;
-        snprintf(thread->status_text, sizeof thread->status_text, "Starting on %s...",
-                 thread->remote_worker_name[0] ? thread->remote_worker_name : "remote host");
-        thread->scroll_to_bottom_frames = 3;
+        mcode_remote_begin_optimistic_turn(thread, prompt, images, image_count, req_id);
         mcode_ui_promote_project(app, thread->project_id);
+        if (ui) cui_request_redraw(ui);
         return true;
     }
     (void)mcode_store_ensure_turns_loaded(&app->store, thread);
@@ -3351,8 +3349,10 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
             return;
         }
         char rem_err[256] = "";
+        char req_id[32] = "";
         if (!mcode_remote_steer_turn(app->remote, thread, prompt,
-                                     images, image_count, rem_err, sizeof rem_err)) {
+                                     images, image_count,
+                                     req_id, sizeof req_id, rem_err, sizeof rem_err)) {
             if (ui) app_chrome_notify(app->chrome, ui,
                                       rem_err[0] ? rem_err : "Remote relay is not connected.",
                                       CUI_TONE_DANGER);
@@ -3362,8 +3362,8 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
             }
             return;
         }
-        snprintf(thread->status_text, sizeof thread->status_text, "Steering...");
-        thread->scroll_to_bottom_frames = 2;
+        mcode_remote_begin_optimistic_steer(thread, prompt, images, image_count, req_id);
+        if (ui) cui_request_redraw(ui);
         return;
     }
     if (thread->pending_question.active && thread->pending_question.is_async) {
@@ -6831,11 +6831,21 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
                 }
             }
         }
+        bool rem_thread_running = false;
+        for (int ti = 0; ti < app->store.thread_count; ++ti) {
+            const mcode_thread *rt = &app->store.threads[ti];
+            if (mcode_thread_is_remote(rt) && rt->remote_running) {
+                rem_thread_running = true;
+                break;
+            }
+        }
         mcode_remote_status rst = mcode_remote_get_status(app->remote, NULL, 0);
         if (rem_term_active) {
             cui_request_wakeup(ui, 0.016f);
         } else if (rem_ws_busy) {
             cui_request_wakeup(ui, 0.025f);
+        } else if (rem_thread_running) {
+            cui_request_wakeup(ui, 0.033f);
         } else if (rst == MCODE_REMOTE_CONNECTING || rst == MCODE_REMOTE_CONNECTED) {
             cui_request_wakeup(ui, 0.08f);
         }

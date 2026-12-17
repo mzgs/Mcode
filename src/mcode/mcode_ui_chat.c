@@ -1619,9 +1619,12 @@ static void draw_empty_workspace(mcode_app *app, cui_ctx *ui) {
     }
 }
 
+static bool path_is_absolute_or_home(const char *p);
+
 static void draw_user_message(mcode_app *app, cui_ctx *ui, const mcode_thread *thread,
                               const char *text,
-                              const mcode_image_list *attached_images, bool steered) {
+                              const mcode_image_list *attached_images, bool steered,
+                              bool optimistic) {
     if (!text) text = "";
     const char *thread_id = thread ? thread->id : NULL;
     cui_push_id(ui, (thread_id && thread_id[0]) ? thread_id : "thread");
@@ -1636,7 +1639,11 @@ static void draw_user_message(mcode_app *app, cui_ctx *ui, const mcode_thread *t
             char resolved[MCODE_PATH_MAX] = "";
             char lbl[160] = "";
             bool loading = false;
-            if (!mcode_ui_resolve_thread_image(app, ui, thread, raw, false,
+            bool local_opt = optimistic && thread && mcode_thread_is_remote(thread) &&
+                             path_is_absolute_or_home(raw) &&
+                             mcode_ui_resolve_local_path(raw, NULL, false, resolved, sizeof resolved);
+            if (!local_opt &&
+                !mcode_ui_resolve_thread_image(app, ui, thread, raw, false,
                                                resolved, sizeof resolved, &loading, lbl, sizeof lbl)) {
                 snprintf(resolved, sizeof resolved, "%s", raw);
             }
@@ -1921,7 +1928,7 @@ static int draw_turn_block_at(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
         const char *stxt = mcode_str_cstr(&b->text);
         if (stxt[0] || b->images.count > 0) {
             cui_push_id(ui, bid);
-            draw_user_message(app, ui, thread, stxt, &b->images, true);
+            draw_user_message(app, ui, thread, stxt, &b->images, true, b->optimistic);
             cui_pop_id(ui);
         }
     }
@@ -1950,7 +1957,8 @@ static bool draw_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int tur
         }
         /* User prompt bubble */
         draw_user_message(app, ui, thread,
-                          mcode_str_cstr(&turn->prompt), &turn->prompt_images, turn->steered);
+                          mcode_str_cstr(&turn->prompt), &turn->prompt_images,
+                          turn->steered, turn->optimistic);
 
         /* Compute copy target independently of whether work blocks are collapsed. */
         const char *last_text = NULL;

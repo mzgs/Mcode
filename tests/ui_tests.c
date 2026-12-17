@@ -9518,8 +9518,11 @@ int main(int argc, char **argv) {
         CHECK(relay != NULL && rport > 0);
         if (relay) {
             char wk_db[MCODE_PATH_MAX], wk_cfg[MCODE_PATH_MAX];
+            char mock_rem_hold[MCODE_PATH_MAX] = "";
             snprintf(wk_db, sizeof wk_db, "%s/remote-worker.db", settings_dir);
             snprintf(wk_cfg, sizeof wk_cfg, "%s/remote-worker-settings.json", settings_dir);
+            snprintf(mock_rem_hold, sizeof mock_rem_hold, "%s/mock_remote_hold.flag", settings_dir);
+            (void)remove(mock_rem_hold);
             {
                 app_settings ws;
                 memset(&ws, 0, sizeof ws);
@@ -9529,11 +9532,13 @@ int main(int argc, char **argv) {
                 snprintf(mock_rem_cli, sizeof mock_rem_cli, "%s/mock_remote_claude.sh", settings_dir);
                 FILE *mf = fopen(mock_rem_cli, "wb");
                 if (mf) {
-                    fputs("#!/bin/sh\n"
-                          "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-ui-rem\"}'\n"
-                          "echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Ready on remote host.\"}]}}'\n"
-                          "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":0.01}'\n",
-                          mf);
+                    fprintf(mf,
+                            "#!/bin/sh\n"
+                            "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-ui-rem\"}'\n"
+                            "while [ -f '%s' ]; do sleep 0.03; done\n"
+                            "echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Ready on remote host.\"}]}}'\n"
+                            "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"total_cost_usd\":0.01}'\n",
+                            mock_rem_hold);
                     fclose(mf);
                     chmod(mock_rem_cli, 0755);
                 }
@@ -10313,6 +10318,11 @@ int main(int argc, char **argv) {
                                 CHECK(mcode_ui_send_prompt_ex(&h.mcode, h.ui, draft,
                                                               "Start remote thread at top",
                                                               NULL, 0));
+                                /* Sent message must appear immediately before the remote worker replies */
+                                CHECK(draft->turn_count == 1 && draft->turns[0].optimistic &&
+                                      draft->turns[0].running && draft->remote_running);
+                                CHECK_STR(mcode_str_cstr(&draft->turns[0].prompt),
+                                          "Start remote thread at top");
                                 for (int i = 0; i < 60; ++i) {
                                     step_frames(&h, 1);
                                     const mcode_thread *sel = mcode_store_selected_thread(&h.mcode.store);
@@ -10324,6 +10334,15 @@ int main(int argc, char **argv) {
 #else
                                     usleep(20000);
 #endif
+                                }
+                                /* Confirm the temporary remote draft was discarded with no ghost duplicate */
+                                {
+                                    int leftover_drafts = 0;
+                                    for (int di = 0; di < h.mcode.store.thread_count; ++di) {
+                                        const mcode_thread *dt = &h.mcode.store.threads[di];
+                                        if (mcode_thread_is_remote(dt) && dt->is_draft) ++leftover_drafts;
+                                    }
+                                    CHECK(leftover_drafts == 0);
                                 }
                                 cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
                                 step_frames(&h, 4);
@@ -11393,6 +11412,158 @@ int main(int argc, char **argv) {
                                             mcode_image_list_clear(&rth->composer_images);
                                             w_old->supports_prompt_image_rpc = true;
                                             step_frames(&h, 2);
+                                        }
+
+                                        /* Interactive keyboard send on an existing remote thread & a new remote draft:
+                                         * verify sent messages (and live steers) render immediately before the worker responds. */
+                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                        if (rth) {
+                                            mcode_ui_select_thread(&h.mcode, rge_tid);
+                                            step_frames(&h, 3);
+                                            rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                            int before_turns = rth ? rth->turn_count : 0;
+
+                                            FILE *hf = fopen(mock_rem_hold, "wb");
+                                            if (hf) { fputs("hold", hf); fclose(hf); }
+
+                                            mcode_ui_focus_composer(&h.mcode, h.ui);
+                                            step_frames(&h, 1);
+                                            type_text(&h, "Immediate optimistic remote prompt");
+                                            step_frames(&h, 1);
+                                            press_key(&h, CUI_KEY_ENTER, 0);
+
+                                            /* Immediately after Enter (zero sleeps): optimistic turn is already present */
+                                            rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                            CHECK(rth != NULL && rth->turn_count == before_turns + 1);
+                                            if (rth && rth->turn_count == before_turns + 1) {
+                                                CHECK(rth->turns[before_turns].optimistic);
+                                                CHECK(rth->turns[before_turns].running);
+                                                CHECK(rth->remote_running);
+                                                CHECK_STR(mcode_str_cstr(&rth->turns[before_turns].prompt),
+                                                          "Immediate optimistic remote prompt");
+                                                CHECK(rth->composer_draft[0] == '\0');
+                                            }
+
+                                            /* Next frame renders the new user message bubble and live status pill */
+                                            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                            step_frames(&h, 2);
+                                            cui_push_id(h.ui, "thread-transcript");
+                                            cui_push_id(h.ui, rge_tid);
+                                            cui_push_id_int(h.ui, before_turns);
+                                            cui_rect opt_turn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "turn-box"));
+                                            cui_pop_id(h.ui);
+                                            cui_pop_id(h.ui);
+                                            cui_pop_id(h.ui);
+                                            CHECK(opt_turn_r.w > 120.0f && opt_turn_r.h > 20.0f);
+                                            save_screenshot(&h, "142_remote_optimistic_send_dark.png");
+
+                                            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                                            step_frames(&h, 2);
+                                            save_screenshot(&h, "143_remote_optimistic_send_light.png");
+                                            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                            step_frames(&h, 1);
+
+                                            /* Wait for worker confirmation while turn stays running, then test immediate steer */
+                                            bool confirmed_running = false;
+                                            for (int i = 0; i < 120; ++i) {
+                                                step_frames(&h, 1);
+                                                rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                if (rth && rth->turn_count == before_turns + 1 &&
+                                                    !rth->turns[before_turns].optimistic && rth->remote_running) {
+                                                    confirmed_running = true;
+                                                    break;
+                                                }
+                                                usleep(15000);
+                                            }
+                                            CHECK(confirmed_running);
+
+                                            if (confirmed_running) {
+                                                app_busy_submit_mode saved_bsm = h.chrome.settings.mcode.busy_submit_mode;
+                                                h.chrome.settings.mcode.busy_submit_mode = APP_BUSY_SUBMIT_STEER;
+                                                mcode_ui_focus_composer(&h.mcode, h.ui);
+                                                step_frames(&h, 1);
+                                                type_text(&h, "Immediate optimistic steer");
+                                                step_frames(&h, 1);
+                                                press_key(&h, CUI_KEY_ENTER, 0);
+                                                rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                bool has_opt_steer = false;
+                                                if (rth && rth->turn_count == before_turns + 1) {
+                                                    const mcode_turn *ct = &rth->turns[before_turns];
+                                                    if (ct->block_count > 0 &&
+                                                        ct->blocks[ct->block_count - 1].kind == MCODE_BLOCK_STEER &&
+                                                        ct->blocks[ct->block_count - 1].optimistic &&
+                                                        strcmp(mcode_str_cstr(&ct->blocks[ct->block_count - 1].text),
+                                                               "Immediate optimistic steer") == 0) {
+                                                        has_opt_steer = true;
+                                                    }
+                                                }
+                                                CHECK(has_opt_steer);
+                                                h.chrome.settings.mcode.busy_submit_mode = saved_bsm;
+                                            }
+
+                                            (void)remove(mock_rem_hold);
+                                            bool opt_finished = false;
+                                            for (int i = 0; i < 150; ++i) {
+                                                step_frames(&h, 1);
+                                                rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                if (rth && rth->turn_count == before_turns + 1 &&
+                                                    !rth->remote_running && !rth->turns[before_turns].optimistic) {
+                                                    opt_finished = true;
+                                                    break;
+                                                }
+                                                usleep(20000);
+                                            }
+                                            CHECK(opt_finished);
+
+                                            /* New remote draft via keyboard Enter exits hero screen on the very next frame */
+                                            mcode_project *rge_p = mcode_store_find_project(
+                                                &h.mcode.store, rth ? rth->project_id : "");
+                                            if (rge_p) {
+                                                mcode_thread *ndraft = mcode_ui_quick_new_thread(&h.mcode, h.ui, rge_p);
+                                                CHECK(ndraft != NULL && ndraft->is_draft);
+                                                if (ndraft) {
+                                                    ndraft->agent = APP_AGENT_CLAUDE;
+                                                    ndraft->model[0] = '\0';
+                                                    char ndraft_id[MCODE_ID_MAX];
+                                                    snprintf(ndraft_id, sizeof ndraft_id, "%s", ndraft->id);
+                                                    step_frames(&h, 2);
+                                                    mcode_ui_focus_composer(&h.mcode, h.ui);
+                                                    step_frames(&h, 1);
+                                                    type_text(&h, "Instant draft remote message");
+                                                    step_frames(&h, 1);
+                                                    press_key(&h, CUI_KEY_ENTER, 0);
+
+                                                    mcode_thread *dcur = mcode_store_find_thread(&h.mcode.store, ndraft_id);
+                                                    CHECK(dcur != NULL && dcur->turn_count == 1 &&
+                                                          dcur->turns[0].optimistic && dcur->remote_running);
+                                                    step_frames(&h, 1);
+                                                    cui_push_id(h.ui, "thread-transcript");
+                                                    cui_push_id(h.ui, ndraft_id);
+                                                    cui_rect dtr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-transcript"));
+                                                    cui_pop_id(h.ui);
+                                                    cui_pop_id(h.ui);
+                                                    CHECK(dtr_r.w > 120.0f && dtr_r.h > 80.0f);
+
+                                                    bool draft_done = false;
+                                                    for (int i = 0; i < 150; ++i) {
+                                                        step_frames(&h, 1);
+                                                        const mcode_thread *sel = mcode_store_selected_thread(&h.mcode.store);
+                                                        if (sel && !sel->is_draft && sel->turn_count == 1 &&
+                                                            !sel->turns[0].optimistic && !sel->remote_running) {
+                                                            draft_done = true;
+                                                            break;
+                                                        }
+                                                        usleep(20000);
+                                                    }
+                                                    CHECK(draft_done);
+                                                    int rem_drafts_left = 0;
+                                                    for (int di = 0; di < h.mcode.store.thread_count; ++di) {
+                                                        const mcode_thread *dt = &h.mcode.store.threads[di];
+                                                        if (mcode_thread_is_remote(dt) && dt->is_draft) ++rem_drafts_left;
+                                                    }
+                                                    CHECK(rem_drafts_left == 0);
+                                                }
+                                            }
                                         }
                                     }
                                 }

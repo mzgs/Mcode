@@ -117,6 +117,7 @@ typedef struct {
 
     double started_mono;
     float duration_sec;
+    bool optimistic;
 } mcode_block;
 
 enum {
@@ -140,6 +141,7 @@ typedef struct {
     bool running;
     bool failed;
     bool steered;
+    bool optimistic;
     int vote;
     int64_t input_tokens;
     int64_t output_tokens;
@@ -360,6 +362,10 @@ typedef struct {
     bool remote_running;
     bool remote_hydrated;
     bool remote_hydrating;
+    char remote_pending_turn_req[32];
+    int remote_pending_base_turns;
+    char remote_pending_steer_req[32];
+    int remote_pending_steer_base_blocks;
     struct mcode_agent_run *active_run;
     struct mcode_title_run *title_run;
     char title_auto_fallback[MCODE_NAME_MAX];

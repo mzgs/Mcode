@@ -282,11 +282,21 @@ bool mcode_remote_delete_thread(mcode_remote_client *rc, const char *worker_id,
 bool mcode_remote_start_turn(mcode_remote_client *rc, const mcode_thread *thread,
                              const char *prompt,
                              const char *const *images, int image_count,
+                             char *req_id_out, size_t req_id_cap,
                              char *err_out, size_t err_cap);
 bool mcode_remote_steer_turn(mcode_remote_client *rc, const mcode_thread *thread,
                              const char *prompt,
                              const char *const *images, int image_count,
+                             char *req_id_out, size_t req_id_cap,
                              char *err_out, size_t err_cap);
+void mcode_remote_begin_optimistic_turn(mcode_thread *thread,
+                                        const char *prompt,
+                                        const char *const *images, int image_count,
+                                        const char *req_id);
+void mcode_remote_begin_optimistic_steer(mcode_thread *thread,
+                                         const char *prompt,
+                                         const char *const *images, int image_count,
+                                         const char *req_id);
 bool mcode_remote_stop_turn(mcode_remote_client *rc, const mcode_thread *thread);
 bool mcode_remote_approve(mcode_remote_client *rc, const mcode_thread *thread,
                           mcode_approval_decision decision);
