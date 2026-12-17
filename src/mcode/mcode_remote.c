@@ -299,11 +299,19 @@ static void *remote_net_thread_fn(void *arg) {
         }
 
         mcode_mutex_lock(&rc->mu);
-        rc->conn_active = true;
-        rc->probe_requested = false;
-        rc->status = MCODE_REMOTE_CONNECTED;
-        rc->last_error[0] = '\0';
+        bool abort_now = rc->stop || rc->reconnect_gen != seen_gen ||
+                         !rc->enabled || !rc->relay_url[0] || !rc->auth_key[0];
+        if (!abort_now) {
+            rc->conn_active = true;
+            rc->probe_requested = false;
+            rc->status = MCODE_REMOTE_CONNECTED;
+            rc->last_error[0] = '\0';
+        }
         mcode_mutex_unlock(&rc->mu);
+        if (abort_now) {
+            mcode_conn_destroy(&rc->conn);
+            continue;
+        }
 
         double last_rx_mono = mcode_now_mono();
         int64_t last_wall = mcode_now_epoch();
@@ -312,7 +320,8 @@ static void *remote_net_thread_fn(void *arg) {
         bool got_any_frame = false;
         for (;;) {
             mcode_mutex_lock(&rc->mu);
-            bool abort_loop = rc->stop || rc->reconnect_gen != seen_gen || !rc->enabled;
+            bool abort_loop = rc->stop || rc->reconnect_gen != seen_gen ||
+                              !rc->enabled || !rc->relay_url[0] || !rc->auth_key[0];
             bool probe_now = rc->probe_requested;
             rc->probe_requested = false;
             int idle_lim_ms = rc->keepalive_idle_ms > 0 ? rc->keepalive_idle_ms : 10000;
@@ -374,7 +383,7 @@ static void *remote_net_thread_fn(void *arg) {
         mcode_mutex_lock(&rc->mu);
         rc->conn_active = false;
         mcode_conn_destroy(&rc->conn);
-        bool keep_reconnecting = rc->enabled && !rc->stop;
+        bool keep_reconnecting = rc->enabled && rc->relay_url[0] && rc->auth_key[0] && !rc->stop;
         if (keep_reconnecting) {
             rc->status = MCODE_REMOTE_CONNECTING;
         } else {
@@ -448,6 +457,10 @@ void mcode_remote_configure(mcode_remote_client *rc, bool enabled,
         snprintf(rc->relay_url, sizeof rc->relay_url, "%s", u);
         snprintf(rc->auth_key, sizeof rc->auth_key, "%s", k);
         rc->reconnect_gen++;
+        if (!enabled || !u[0] || !k[0]) {
+            rc->status = MCODE_REMOTE_OFF;
+            rc->last_error[0] = '\0';
+        }
         if (rc->conn_active) mcode_conn_abort(&rc->conn);
     }
     mcode_mutex_unlock(&rc->mu);
@@ -946,12 +959,62 @@ static void align_worker_projects_order(mcode_store *store, const char *worker_i
     }
 }
 
+static bool clear_remote_session(mcode_remote_client *rc, mcode_store *store,
+                                 bool clear_restore) {
+    bool changed = false;
+    rc->pending_select_req[0] = '\0';
+    rc->pending_draft_id[0] = '\0';
+    free(rc->pending_prompt);
+    rc->pending_prompt = NULL;
+    mcode_image_list_clear(&rc->pending_images);
+    if (rc->clone.active) {
+        rc->clone.active = false;
+        rc->clone.done = true;
+        rc->clone.ok = false;
+        snprintf(rc->clone.error, sizeof rc->clone.error,
+                 "Connection to remote relay lost during clone.");
+        changed = true;
+    }
+    if (rc->auth_prompt.active) {
+        rc->auth_prompt.active = false;
+        changed = true;
+    }
+    if (clear_restore) {
+        rc->restore_thread_id[0] = '\0';
+        rc->restore_fallback_id[0] = '\0';
+        rc->restore_fallback_set = false;
+    }
+    if (remove_worker_mirrors(clear_restore ? NULL : rc, store, NULL) || rc->worker_count > 0) {
+        rc->worker_count = 0;
+        memset(rc->worker_state_req_mono, 0, sizeof rc->worker_state_req_mono);
+        memset(rc->worker_state_req_attempts, 0, sizeof rc->worker_state_req_attempts);
+        changed = true;
+    }
+    return changed;
+}
+
 bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                        char *err_out, size_t err_cap,
                        char *select_thread_out, size_t select_thread_cap) {
     if (err_out && err_cap) err_out[0] = '\0';
     if (select_thread_out && select_thread_cap) select_thread_out[0] = '\0';
     if (!rc || !store) return false;
+
+    mcode_mutex_lock(&rc->mu);
+    bool active_cfg = rc->enabled && rc->relay_url[0] && rc->auth_key[0];
+    mcode_mutex_unlock(&rc->mu);
+
+    if (!active_cfg) {
+        /* Drop stale inbox frames and clear mirrored state immediately instead of waiting on poll(). */
+        rem_msg *stale = inbox_pop_all(rc);
+        while (stale) {
+            rem_msg *next = stale->next;
+            free(stale->json);
+            free(stale);
+            stale = next;
+        }
+        return clear_remote_session(rc, store, true);
+    }
 
     if (rc->restore_thread_id[0] && rc->restore_fallback_set &&
         strcmp(store->selected_thread_id, rc->restore_fallback_id) != 0) {
@@ -975,29 +1038,7 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
         const char *req_id = jstr_or(root, "req_id", "");
 
         if (strcmp(type, "_disconnected") == 0) {
-            rc->pending_select_req[0] = '\0';
-            rc->pending_draft_id[0] = '\0';
-            free(rc->pending_prompt);
-            rc->pending_prompt = NULL;
-            mcode_image_list_clear(&rc->pending_images);
-            if (rc->clone.active) {
-                rc->clone.active = false;
-                rc->clone.done = true;
-                rc->clone.ok = false;
-                snprintf(rc->clone.error, sizeof rc->clone.error,
-                         "Connection to remote relay lost during clone.");
-                changed = true;
-            }
-            if (rc->auth_prompt.active) {
-                rc->auth_prompt.active = false;
-                changed = true;
-            }
-            if (remove_worker_mirrors(rc, store, NULL) || rc->worker_count > 0) {
-                rc->worker_count = 0;
-                memset(rc->worker_state_req_mono, 0, sizeof rc->worker_state_req_mono);
-                memset(rc->worker_state_req_attempts, 0, sizeof rc->worker_state_req_attempts);
-                changed = true;
-            }
+            if (clear_remote_session(rc, store, false)) changed = true;
         } else if (strcmp(type, "workers") == 0) {
             yyjson_val *arr = yyjson_obj_get(root, "workers");
             bool seen[MCODE_MAX_REMOTE_WORKERS] = {0};

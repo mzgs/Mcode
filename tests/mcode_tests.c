@@ -5527,6 +5527,14 @@ static void test_remote_relay_serve_and_client(void) {
     }
 #endif
 
+    /* Disabling remote must drop workers and mirrored state immediately on the next poll */
+    mcode_remote_configure(rc, false, "", "");
+    CHECK(mcode_remote_get_status(rc, NULL, 0) == MCODE_REMOTE_OFF);
+    CHECK(mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0));
+    CHECK(mcode_remote_worker_count(rc) == 0);
+    CHECK(cl_store.project_count == 0);
+    CHECK(cl_store.thread_count == 0);
+
     mcode_remote_destroy(rc);
     mcode_store_free(&cl_store);
     mcode_serve_stop(srv);

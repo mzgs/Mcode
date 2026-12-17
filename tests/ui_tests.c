@@ -11742,6 +11742,16 @@ int main(int argc, char **argv) {
             h.chrome.settings.mcode.remote_enabled = false;
             mcode_remote_configure(h.mcode.remote, false, "", "");
             step_frames(&h, 2);
+            CHECK(mcode_remote_get_status(h.mcode.remote, NULL, 0) == MCODE_REMOTE_OFF);
+            CHECK(mcode_remote_worker_count(h.mcode.remote) == 0);
+            bool any_remote_left = false;
+            for (int pi = 0; pi < h.mcode.store.project_count; ++pi) {
+                if (mcode_project_is_remote(&h.mcode.store.projects[pi])) any_remote_left = true;
+            }
+            for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
+                if (mcode_thread_is_remote(&h.mcode.store.threads[ti])) any_remote_left = true;
+            }
+            CHECK(!any_remote_left);
             mcode_serve_stop(srv);
             if (relay) mcode_relay_stop(relay);
         }
