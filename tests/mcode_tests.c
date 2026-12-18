@@ -1228,6 +1228,24 @@ static void test_git_workflows(void) {
         CHECK(mcode_git_unstage_file(repo, u_name, err, sizeof err));
         CHECK(mcode_git_discard_file(repo, u_name, true, err, sizeof err));
     }
+
+    /* Read-only status queries must use --no-optional-locks so they never collide with .git/index.lock */
+    {
+        char lock_path[MCODE_PATH_MAX];
+        snprintf(lock_path, sizeof lock_path, "%s/.git/index.lock", repo);
+        FILE *lf = fopen(lock_path, "wb");
+        CHECK(lf != NULL);
+        if (lf) fclose(lf);
+
+        mcode_diff_file *df = NULL;
+        int dcnt = 0;
+        CHECK(mcode_git_list_changes(repo, &df, &dcnt, NULL, NULL));
+        free(df);
+
+        mcode_git_sync_status st;
+        CHECK(mcode_git_get_sync_status(repo, &st) && st.valid);
+        CHECK(remove(lock_path) == 0);
+    }
 }
 
 typedef struct {

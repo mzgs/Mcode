@@ -866,7 +866,8 @@ bool mcode_git_list_changes(const char *workdir,
     if (!workdir || !workdir[0]) return false;
 
     const char *argv_status[] = {
-        "git", "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", NULL
+        "git", "--no-optional-locks", "-c", "core.quotepath=false",
+        "status", "--porcelain=v1", "-uall", NULL
     };
     int rc = -1;
     char *status_out = NULL;
@@ -1451,7 +1452,8 @@ bool mcode_git_discard_all(const char *workdir, char *err, size_t err_cap) {
     if (!workdir || !workdir[0]) return false;
 
     const char *argv_status[] = {
-        "git", "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", NULL
+        "git", "--no-optional-locks", "-c", "core.quotepath=false",
+        "status", "--porcelain=v1", "-uall", NULL
     };
     int rc = -1;
     char *status_out = NULL;
@@ -1532,7 +1534,8 @@ bool mcode_git_get_sync_status(const char *workdir, mcode_git_sync_status *out) 
     if (!workdir || !workdir[0]) return false;
 
     const char *argv[] = {
-        "git", "status", "--porcelain=v2", "--branch", "--untracked-files=no", NULL
+        "git", "--no-optional-locks", "status", "--porcelain=v2",
+        "--branch", "--untracked-files=no", NULL
     };
     int rc = -1;
     char *text = NULL;
@@ -2876,7 +2879,7 @@ bool mcode_git_collect_commit_context(const char *workdir, bool staged_only,
         free(out);
         out = NULL;
     } else {
-        const char *argv_st[] = { "git", "status", "--short", NULL };
+        const char *argv_st[] = { "git", "--no-optional-locks", "status", "--short", NULL };
         if (mcode_proc_run_capture(argv_st, workdir, false, &rc, &out, NULL) &&
             rc == 0 && out && out[0]) {
             trim_trailing(out);
