@@ -29,10 +29,13 @@ $McodeDir   = Join-Path $env:USERPROFILE ".mcode"
 $KeyFile    = Join-Path $McodeDir "worker.key"
 
 function Stop-ExistingWorker {
-    $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    if ($existingTask) {
-        try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
+    foreach ($tn in @($TaskName, "McodeWorkerRestart")) {
+        $existingTask = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+        if ($existingTask) {
+            try { Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue } catch {}
+        }
     }
+    Unregister-ScheduledTask -TaskName "McodeWorkerRestart" -Confirm:$false -ErrorAction SilentlyContinue
     try {
         $procs = Get-CimInstance Win32_Process -Filter "Name='mcode.exe'" -ErrorAction SilentlyContinue
         foreach ($p in $procs) {

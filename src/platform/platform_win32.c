@@ -7,6 +7,7 @@
 #include "fs_watch_filter.h"
 #include "net_safety.h"
 #include "platform.h"
+#include "win32_relaunch_script.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1353,6 +1354,127 @@ bool app_updater_install_release(const char *repo, const char *tag,
     return ok;
 }
 
+static void win32_cleanup_pattern_w(const wchar_t *dir, const wchar_t *pattern) {
+    wchar_t search[MAX_PATH] = { 0 };
+    int sn = swprintf(search, MAX_PATH, L"%ls\\%ls", dir, pattern);
+    if (sn <= 0 || sn >= MAX_PATH) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileW(search, &fd);
+    if (fh == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        wchar_t full[MAX_PATH] = { 0 };
+        int fn = swprintf(full, MAX_PATH, L"%ls\\%ls", dir, fd.cFileName);
+        if (fn > 0 && fn < MAX_PATH) {
+            (void)DeleteFileW(full);
+        }
+    } while (FindNextFileW(fh, &fd));
+    FindClose(fh);
+}
+
+/* Windows allows renaming a running .exe within the same directory, so swap the
+ * new binary into place before exiting to avoid losing the update if a helper
+ * process is terminated during shutdown. */
+static bool win32_swap_running_exe(const wchar_t *new_exe, const wchar_t *cur_exe,
+                                   const wchar_t *cur_dir, DWORD pid,
+                                   wchar_t *backup_out, size_t backup_cap) {
+    if (backup_out && backup_cap > 0) backup_out[0] = L'\0';
+    if (!new_exe || !new_exe[0] || !cur_exe || !cur_exe[0] || !cur_dir || !cur_dir[0]) {
+        return false;
+    }
+
+    const wchar_t *exe_name = wcsrchr(cur_exe, L'\\');
+    if (exe_name && exe_name[1]) {
+        wchar_t pat_old[MAX_PATH] = { 0 }, pat_new[MAX_PATH] = { 0 };
+        int po = swprintf(pat_old, MAX_PATH, L"%ls.old.*", exe_name + 1);
+        int pn = swprintf(pat_new, MAX_PATH, L"%ls.new.*", exe_name + 1);
+        if (po > 0 && po < MAX_PATH) win32_cleanup_pattern_w(cur_dir, pat_old);
+        if (pn > 0 && pn < MAX_PATH) win32_cleanup_pattern_w(cur_dir, pat_new);
+    }
+
+    wchar_t staged[MAX_PATH] = { 0 }, backup[MAX_PATH] = { 0 };
+    int n1 = swprintf(staged, MAX_PATH, L"%ls.new.%lu", cur_exe, (unsigned long)pid);
+    int n2 = swprintf(backup, MAX_PATH, L"%ls.old.%lu", cur_exe, (unsigned long)pid);
+    if (n1 <= 0 || n1 >= MAX_PATH || n2 <= 0 || n2 >= MAX_PATH) {
+        return false;
+    }
+
+    (void)DeleteFileW(staged);
+    (void)DeleteFileW(backup);
+    if (!CopyFileW(new_exe, staged, FALSE)) {
+        return false;
+    }
+    if (!MoveFileExW(cur_exe, backup, MOVEFILE_REPLACE_EXISTING)) {
+        (void)DeleteFileW(staged);
+        return false;
+    }
+    if (!MoveFileExW(staged, cur_exe, MOVEFILE_REPLACE_EXISTING)) {
+        (void)MoveFileExW(backup, cur_exe, MOVEFILE_REPLACE_EXISTING);
+        (void)DeleteFileW(staged);
+        return false;
+    }
+    if (backup_out && backup_cap > 0) {
+        wcsncpy(backup_out, backup, backup_cap - 1);
+        backup_out[backup_cap - 1] = L'\0';
+    }
+    return true;
+}
+
+static bool win32_deadline_abort(void *user) {
+    ULONGLONG deadline = *(const ULONGLONG *)user;
+    return GetTickCount64() >= deadline;
+}
+
+static bool win32_write_relaunch_ps1(const wchar_t *ps1_w, DWORD pid, const char *dat_b64,
+                                     int wait_task_iters, bool unregister_helper_task) {
+    char script[4096];
+    if (!app_win32_build_relaunch_ps1((unsigned long)pid, dat_b64, wait_task_iters,
+                                      unregister_helper_task, script, sizeof script)) {
+        return false;
+    }
+    FILE *pf = _wfopen(ps1_w, L"wb");
+    if (!pf) return false;
+    size_t len = strlen(script);
+    bool ok = (fwrite(script, 1, len, pf) == len);
+    if (fclose(pf) != 0) ok = false;
+    return ok;
+}
+
+static bool win32_spawn_relaunch_ps(const wchar_t *ps_exe, const char *ps1_b64, DWORD flags) {
+    char cmd_u8[4096];
+    if (!app_win32_build_relaunch_run_cmd(ps1_b64, cmd_u8, sizeof cmd_u8)) return false;
+    wchar_t wcmd[4096];
+    if (MultiByteToWideChar(CP_UTF8, 0, cmd_u8, -1, wcmd, 4096) <= 0) return false;
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof si);
+    ZeroMemory(&pi, sizeof pi);
+    si.cb = sizeof si;
+    if (!CreateProcessW(ps_exe, wcmd, NULL, NULL, FALSE, flags, NULL, NULL, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+static bool win32_start_relaunch_task(const wchar_t *ps_exe, const char *ps1_b64) {
+    char ps_u8[1024] = "", ps_b64[1600] = "";
+    if (WideCharToMultiByte(CP_UTF8, 0, ps_exe, -1, ps_u8, (int)sizeof ps_u8, NULL, NULL) <= 0 ||
+        !win32_b64_encode(ps_u8, ps_b64, sizeof ps_b64)) {
+        return false;
+    }
+    char cmd_u8[4096];
+    if (!app_win32_build_relaunch_task_cmd(ps_b64, ps1_b64, cmd_u8, sizeof cmd_u8)) {
+        return false;
+    }
+    wchar_t wcmd[4096];
+    if (MultiByteToWideChar(CP_UTF8, 0, cmd_u8, -1, wcmd, 4096) <= 0) return false;
+    ULONGLONG deadline = GetTickCount64() + 15000ULL;
+    return win32_run_hidden(ps_exe, wcmd, win32_deadline_abort, &deadline);
+}
+
 bool app_updater_win32_relaunch_argv(const char *relaunch_path, const char *quoted_args) {
     if (!relaunch_path || !relaunch_path[0]) return false;
 
@@ -1386,21 +1508,35 @@ bool app_updater_win32_relaunch_argv(const char *relaunch_path, const char *quot
         return false;
     }
 
-    wchar_t dat_w[MAX_PATH] = { 0 };
+    DWORD pid = GetCurrentProcessId();
+    wchar_t backup_exe[MAX_PATH] = { 0 };
+    bool swapped = win32_swap_running_exe(new_exe, cur_exe, cur_dir, pid, backup_exe, MAX_PATH);
+
+    wchar_t dat_w[MAX_PATH] = { 0 }, ps1_w[MAX_PATH] = { 0 };
     int dn = swprintf(dat_w, MAX_PATH, L"%ls\\relaunch.dat", work_dir);
-    if (dn <= 0 || dn >= MAX_PATH) return false;
+    int pn = swprintf(ps1_w, MAX_PATH, L"%ls\\relaunch.ps1", work_dir);
+    if (dn <= 0 || dn >= MAX_PATH || pn <= 0 || pn >= MAX_PATH) return false;
 
     char new_u8[1024] = "", cur_u8[1024] = "", work_u8[1024] = "", dat_u8[1024] = "";
+    char ps1_u8[1024] = "", backup_u8[1024] = "";
     char new_b64[1600] = "", cur_b64[1600] = "", work_b64[1600] = "", dat_b64[1600] = "";
-    if (WideCharToMultiByte(CP_UTF8, 0, new_exe, -1, new_u8, (int)sizeof new_u8, NULL, NULL) <= 0 ||
+    char ps1_b64[1600] = "", backup_b64[1600] = "";
+    if ((!swapped &&
+         (WideCharToMultiByte(CP_UTF8, 0, new_exe, -1, new_u8, (int)sizeof new_u8, NULL, NULL) <= 0 ||
+          !win32_b64_encode(new_u8, new_b64, sizeof new_b64))) ||
         WideCharToMultiByte(CP_UTF8, 0, cur_exe, -1, cur_u8, (int)sizeof cur_u8, NULL, NULL) <= 0 ||
         WideCharToMultiByte(CP_UTF8, 0, work_dir, -1, work_u8, (int)sizeof work_u8, NULL, NULL) <= 0 ||
         WideCharToMultiByte(CP_UTF8, 0, dat_w, -1, dat_u8, (int)sizeof dat_u8, NULL, NULL) <= 0 ||
-        !win32_b64_encode(new_u8, new_b64, sizeof new_b64) ||
+        WideCharToMultiByte(CP_UTF8, 0, ps1_w, -1, ps1_u8, (int)sizeof ps1_u8, NULL, NULL) <= 0 ||
         !win32_b64_encode(cur_u8, cur_b64, sizeof cur_b64) ||
         !win32_b64_encode(work_u8, work_b64, sizeof work_b64) ||
-        !win32_b64_encode(dat_u8, dat_b64, sizeof dat_b64)) {
+        !win32_b64_encode(dat_u8, dat_b64, sizeof dat_b64) ||
+        !win32_b64_encode(ps1_u8, ps1_b64, sizeof ps1_b64)) {
         return false;
+    }
+    if (swapped && backup_exe[0] &&
+        WideCharToMultiByte(CP_UTF8, 0, backup_exe, -1, backup_u8, (int)sizeof backup_u8, NULL, NULL) > 0) {
+        (void)win32_b64_encode(backup_u8, backup_b64, sizeof backup_b64);
     }
 
     const char *args_str = quoted_args ? quoted_args : "";
@@ -1413,61 +1549,36 @@ bool app_updater_win32_relaunch_argv(const char *relaunch_path, const char *quot
     FILE *df = b64_ok ? _wfopen(dat_w, L"wb") : NULL;
     bool wrote = false;
     if (df) {
-        wrote = fprintf(df, "%s\n%s\n%s\n%s\n", new_b64, cur_b64, work_b64, args_b64) > 0;
+        wrote = fprintf(df, "%s\n%s\n%s\n%s\n%s\n",
+                        new_b64, cur_b64, work_b64, args_b64, backup_b64) > 0;
         if (fclose(df) != 0) wrote = false;
     }
     free(args_b64);
     if (!wrote) return false;
 
-    DWORD pid = GetCurrentProcessId();
-    char cmd_u8[4096];
-    int cn = snprintf(
-        cmd_u8, sizeof cmd_u8,
-        "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command \""
-        "$ErrorActionPreference='SilentlyContinue';"
-        "try{Wait-Process -Id %lu -Timeout 60}catch{};"
-        "$f=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'));"
-        "$l=[IO.File]::ReadAllLines($f);"
-        "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l[0]));"
-        "$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l[1]));"
-        "$w=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l[2]));"
-        "$a='';if($l.Length -ge 4 -and $l[3]){$a=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l[3]))};"
-        "for($i=0;$i -lt 20;$i++){try{Move-Item -LiteralPath $s -Destination $d -Force -ErrorAction Stop;break}catch{Start-Sleep -Milliseconds 500}};"
-        "$ok=$false;"
-        "try{"
-        "$t=Get-ScheduledTask -TaskName 'McodeWorker' -ErrorAction Stop;"
-        "$act=$t.Actions|Select-Object -First 1;"
-        "if($act -and ($act.Execute -ieq $d) -and ($act.Arguments.Replace([char]34,'').Trim() -eq $a.Replace([char]34,'').Trim())){"
-        "for($j=0;$j -lt 20;$j++){if((Get-ScheduledTask -TaskName 'McodeWorker').State -ne 'Running'){break};Start-Sleep -Milliseconds 250};"
-        "Start-ScheduledTask -TaskName 'McodeWorker' -ErrorAction Stop;"
-        "Start-Sleep -Milliseconds 300;"
-        "if((Get-ScheduledTask -TaskName 'McodeWorker').State -eq 'Running'){$ok=$true}"
-        "}"
-        "}catch{};"
-        "if(-not $ok){"
-        "$p=New-Object System.Diagnostics.ProcessStartInfo;"
-        "$p.FileName=$d;$p.Arguments=$a;$p.UseShellExecute=$false;$p.CreateNoWindow=$true;"
-        "[System.Diagnostics.Process]::Start($p)|Out-Null"
-        "};"
-        "Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue\"",
-        (unsigned long)pid, dat_b64);
-    if (cn <= 0 || (size_t)cn >= sizeof cmd_u8) return false;
-
-    wchar_t wcmd[4096];
-    if (MultiByteToWideChar(CP_UTF8, 0, cmd_u8, -1, wcmd, 4096) <= 0) return false;
-
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof si);
-    ZeroMemory(&pi, sizeof pi);
-    si.cb = sizeof si;
-    if (!CreateProcessW(ps_exe, wcmd, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
-        return false;
+    BOOL in_job = TRUE;
+    if (!IsProcessInJob(GetCurrentProcess(), NULL, &in_job)) {
+        in_job = TRUE;
     }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
+
+    const DWORD base_flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    if (!in_job) {
+        if (!win32_write_relaunch_ps1(ps1_w, pid, dat_b64, 40, false)) return false;
+        return win32_spawn_relaunch_ps(ps_exe, ps1_b64, base_flags);
+    }
+
+    /* Inside a Job Object (e.g. McodeWorker Scheduled Task), escape the job first so
+     * Task Scheduler does not kill the helper or keep McodeWorker in 'Running' state. */
+    if (win32_write_relaunch_ps1(ps1_w, pid, dat_b64, 40, false) &&
+        win32_spawn_relaunch_ps(ps_exe, ps1_b64, base_flags | CREATE_BREAKAWAY_FROM_JOB)) {
+        return true;
+    }
+    if (win32_write_relaunch_ps1(ps1_w, pid, dat_b64, 40, true) &&
+        win32_start_relaunch_task(ps_exe, ps1_b64)) {
+        return true;
+    }
+    if (!win32_write_relaunch_ps1(ps1_w, pid, dat_b64, 8, false)) return false;
+    return win32_spawn_relaunch_ps(ps_exe, ps1_b64, base_flags);
 }
 
 struct app_fs_watch {

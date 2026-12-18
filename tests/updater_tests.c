@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "updater.h"
+#include "win32_relaunch_script.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,6 +71,55 @@ int main(void) {
         char tiny[8] = "";
         CHECK(!app_updater_quote_win32_args(4, plain, tiny, sizeof tiny));
         CHECK(tiny[0] == '\0');
+    }
+
+    /* Win32 headless worker relaunch script & Scheduled Task job-escape commands */
+    {
+        char script[4096] = "";
+        const char *dat_b64 = "QzpcVGVtcFxyZWxhdW5jaC5kYXQ=";
+        const char *ps1_b64 = "QzpcVGVtcFxyZWxhdW5jaC5wczE=";
+        const char *ps_b64 = "QzpcV2luZG93c1xTeXN0ZW0zMlxXaW5kb3dzUG93ZXJTaGVsbFx2MS4wXHBvd2Vyc2hlbGwuZXhl";
+
+        CHECK(app_win32_build_relaunch_ps1(4242UL, dat_b64, 40, true, script, sizeof script));
+        CHECK(strstr(script, "$old = 4242") != NULL);
+        CHECK(strstr(script, "FromBase64String('QzpcVGVtcFxyZWxhdW5jaC5kYXQ=')") != NULL);
+        CHECK(strstr(script, "$j -lt 40") != NULL);
+        CHECK(strstr(script, "$st -eq 'Ready'") != NULL);
+        CHECK(strstr(script, "if ($ready)") != NULL);
+        CHECK(strstr(script, "$before -notcontains $_") != NULL);
+        CHECK(strstr(script, "System.Diagnostics.ProcessStartInfo") != NULL);
+        CHECK(strstr(script, "Unregister-ScheduledTask -TaskName 'McodeWorkerRestart'") != NULL);
+
+        CHECK(app_win32_build_relaunch_ps1(99UL, dat_b64, 8, false, script, sizeof script));
+        CHECK(strstr(script, "$j -lt 8") != NULL);
+        CHECK(strstr(script, "McodeWorkerRestart") == NULL);
+
+        CHECK(!app_win32_build_relaunch_ps1(0UL, dat_b64, 40, false, script, sizeof script));
+        CHECK(!app_win32_build_relaunch_ps1(42UL, "bad'quote", 40, false, script, sizeof script));
+        CHECK(!app_win32_build_relaunch_ps1(42UL, dat_b64, 0, false, script, sizeof script));
+        char tiny_ps[32] = "dirty";
+        CHECK(!app_win32_build_relaunch_ps1(42UL, dat_b64, 40, false, tiny_ps, sizeof tiny_ps));
+        CHECK(tiny_ps[0] == '\0');
+
+        char run_cmd[4096] = "";
+        CHECK(app_win32_build_relaunch_run_cmd(ps1_b64, run_cmd, sizeof run_cmd));
+        CHECK(strstr(run_cmd, ps1_b64) != NULL);
+        int run_quotes = 0;
+        for (const char *p = run_cmd; *p; ++p) if (*p == '"') run_quotes++;
+        CHECK(run_quotes == 2);
+        CHECK(!app_win32_build_relaunch_run_cmd("bad\"arg", run_cmd, sizeof run_cmd));
+
+        char task_cmd[4096] = "";
+        CHECK(app_win32_build_relaunch_task_cmd(ps_b64, ps1_b64, task_cmd, sizeof task_cmd));
+        CHECK(strstr(task_cmd, "Register-ScheduledTask -TaskName 'McodeWorkerRestart'") != NULL);
+        CHECK(strstr(task_cmd, "Start-ScheduledTask -TaskName 'McodeWorkerRestart'") != NULL);
+        CHECK(strstr(task_cmd, ps_b64) != NULL);
+        CHECK(strstr(task_cmd, ps1_b64) != NULL);
+        /* Ensure no nested double quotes inside -Command "..." */
+        int task_quotes = 0;
+        for (const char *p = task_cmd; *p; ++p) if (*p == '"') task_quotes++;
+        CHECK(task_quotes == 2);
+        CHECK(!app_win32_build_relaunch_task_cmd(ps_b64, "bad$var", task_cmd, sizeof task_cmd));
     }
 
 #ifndef _WIN32
