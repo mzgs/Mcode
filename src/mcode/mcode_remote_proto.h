@@ -47,7 +47,10 @@ void mcode_remote_apply_project(mcode_project *dst, yyjson_val *obj,
 void mcode_remote_apply_thread_header(mcode_thread *dst, yyjson_val *obj,
                                       const char *worker_id, const char *worker_name);
 
-/* Apply full thread snapshot JSON (turns, blocks, plan, approval, question) into `dst`. */
+/* Apply full thread snapshot JSON (turns, blocks, plan, approval, question, queue/steer) into `dst`. */
+void mcode_remote_apply_thread_full_ex(mcode_thread *dst, yyjson_val *obj,
+                                       const char *worker_id, const char *worker_name,
+                                       bool apply_queue);
 void mcode_remote_apply_thread_full(mcode_thread *dst, yyjson_val *obj,
                                     const char *worker_id, const char *worker_name);
 

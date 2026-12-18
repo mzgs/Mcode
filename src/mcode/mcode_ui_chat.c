@@ -3841,44 +3841,22 @@ static void draw_message_queue_dock(mcode_app *app, cui_ctx *ui, mcode_thread *t
     }
 
     if (act_cancel_steer) {
-        mcode_ui_cancel_pending_steer(app, thread);
+        mcode_ui_cancel_pending_steer(app, ui, thread);
     }
     if (act_send_next) {
         mcode_ui_send_next_queued(app, ui, thread);
     } else if (act_clear) {
-        mcode_thread_queue_clear(thread);
-        thread->queue_paused = false;
-        mcode_ui_mark_dirty(app);
+        mcode_ui_clear_queue(app, ui, thread);
     } else if (act_steer >= 0 && act_steer < thread->queued_count) {
         mcode_ui_steer_queued_item(app, ui, thread, act_steer);
     } else if (act_up > 0 && act_up < thread->queued_count) {
-        mcode_thread_queue_move(thread, act_up, act_up - 1);
-        mcode_ui_mark_dirty(app);
+        mcode_ui_move_queued_item(app, ui, thread, act_up, act_up - 1);
     } else if (act_edit >= 0 && act_edit < thread->queued_count) {
-        char *pulled = strdup(mcode_str_cstr(&thread->queued_msgs[act_edit].text));
-        mcode_image_list pulled_imgs;
-        mcode_image_list_init(&pulled_imgs);
-        mcode_image_list_copy(&pulled_imgs, &thread->queued_msgs[act_edit].images);
-        if (pulled) {
-            if (!mcode_ui_str_is_blank(thread->composer_draft) || thread->composer_images.count > 0) {
-                /* Swap current draft and images into this queue slot so nothing is lost. */
-                mcode_str_set(&thread->queued_msgs[act_edit].text, thread->composer_draft);
-                mcode_image_list_copy(&thread->queued_msgs[act_edit].images, &thread->composer_images);
-            } else {
-                mcode_thread_queue_remove(thread, act_edit);
-                if (thread->queued_count == 0) thread->queue_paused = false;
-            }
-            snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", pulled);
-            mcode_image_list_copy(&thread->composer_images, &pulled_imgs);
-            free(pulled);
-            mcode_ui_mark_dirty(app);
+        if (mcode_ui_edit_queued_item(app, ui, thread, act_edit)) {
             cui_set_focus(ui, composer_fid);
         }
-        mcode_image_list_free(&pulled_imgs);
     } else if (act_remove >= 0 && act_remove < thread->queued_count) {
-        mcode_thread_queue_remove(thread, act_remove);
-        if (thread->queued_count == 0) thread->queue_paused = false;
-        mcode_ui_mark_dirty(app);
+        mcode_ui_remove_queued_item(app, ui, thread, act_remove);
     }
 }
 
@@ -4931,16 +4909,11 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         } else if (!autocomplete_handled && draft_blank && !has_images && thread->queued_count > 0 &&
                    cui_key_pressed(ui, CUI_KEY_UP) && mods == 0) {
             cui_key_consume(ui, CUI_KEY_UP);
-            int last = thread->queued_count - 1;
-            snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s",
-                     mcode_str_cstr(&thread->queued_msgs[last].text));
-            mcode_image_list_copy(&thread->composer_images, &thread->queued_msgs[last].images);
-            mcode_thread_queue_remove(thread, last);
-            if (thread->queued_count == 0) thread->queue_paused = false;
-            app->composer_cursor_to_end = true;
-            mcode_ui_mark_dirty(app);
-            draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
-            has_images = (thread->composer_images.count > 0);
+            if (mcode_ui_edit_queued_item(app, ui, thread, thread->queued_count - 1)) {
+                app->composer_cursor_to_end = true;
+                draft_blank = mcode_ui_str_is_blank(thread->composer_draft);
+                has_images = (thread->composer_images.count > 0);
+            }
         }
     }
 

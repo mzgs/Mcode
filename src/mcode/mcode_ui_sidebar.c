@@ -231,9 +231,10 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
                      .color = CUI_COLOR_TEXT_SECONDARY, .tabular = true);
         }
 
-        if (run->queued_count > 0) {
+        int qcnt = mcode_thread_queued_count(run);
+        if (qcnt > 0) {
             char qbuf[16];
-            snprintf(qbuf, sizeof qbuf, "+%d", run->queued_count);
+            snprintf(qbuf, sizeof qbuf, "+%d", qcnt);
             cui_badge(ui, qbuf, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
         }
 
@@ -305,16 +306,14 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
                 mcode_ui_stop_thread(app, ui, run);
             }
         }
-        if (run->queued_count > 0) {
+        if (mcode_thread_queued_count(run) > 0) {
             if (!mcode_thread_is_running(run)) {
                 if (cui_menu_item(ui, "Send Next Queued", .icon = CUI_ICON_PLAY)) {
                     mcode_ui_send_next_queued(app, ui, run);
                 }
             }
             if (cui_menu_item(ui, "Clear Queued Messages", .icon = CUI_ICON_TRASH_2)) {
-                mcode_thread_queue_clear(run);
-                run->queue_paused = false;
-                mcode_ui_mark_dirty(app);
+                mcode_ui_clear_queue(app, ui, run);
             }
         }
         cui_menu_separator(ui);

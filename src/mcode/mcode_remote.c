@@ -646,37 +646,40 @@ static bool turn_matches_optimistic_snap(const mcode_turn *opt, yyjson_val *turn
     return false;
 }
 
-static bool snap_has_steer_since(yyjson_val *turns_arr, int base_blocks) {
-    if (!yyjson_is_arr(turns_arr) || yyjson_arr_size(turns_arr) == 0) return false;
+static int snap_steer_count_since(yyjson_val *turns_arr, int base_blocks) {
+    if (!yyjson_is_arr(turns_arr) || yyjson_arr_size(turns_arr) == 0) return 0;
     yyjson_val *last = yyjson_arr_get(turns_arr, yyjson_arr_size(turns_arr) - 1);
-    if (!yyjson_is_obj(last)) return false;
+    if (!yyjson_is_obj(last)) return 0;
     yyjson_val *blocks = yyjson_obj_get(last, "blocks");
-    if (!yyjson_is_arr(blocks)) return false;
+    if (!yyjson_is_arr(blocks)) return 0;
     size_t n = yyjson_arr_size(blocks);
     int start = base_blocks > 0 ? base_blocks : 0;
+    int count = 0;
     for (size_t i = (size_t)start; i < n; ++i) {
         yyjson_val *bv = yyjson_arr_get(blocks, i);
         if (!yyjson_is_obj(bv)) continue;
         yyjson_val *kv = yyjson_obj_get(bv, "kind");
         if (yyjson_is_int(kv) && yyjson_get_int(kv) == (int)MCODE_BLOCK_STEER) {
-            return true;
+            ++count;
         }
     }
-    return false;
+    return count;
 }
 
-static void rollback_optimistic_turn(mcode_thread *t) {
+static void rollback_optimistic_turn(mcode_thread *t, bool restore_composer) {
     if (!t) return;
     t->remote_pending_turn_req[0] = '\0';
     t->remote_pending_base_turns = 0;
     if (t->turn_count > 0 && t->turns[t->turn_count - 1].optimistic) {
         mcode_turn *opt = &t->turns[t->turn_count - 1];
-        if (!t->composer_draft[0] && opt->prompt.len > 0) {
-            snprintf(t->composer_draft, sizeof t->composer_draft, "%s",
-                     mcode_str_cstr(&opt->prompt));
-        }
-        if (t->composer_images.count == 0 && opt->prompt_images.count > 0) {
-            mcode_image_list_copy(&t->composer_images, &opt->prompt_images);
+        if (restore_composer) {
+            if (!t->composer_draft[0] && opt->prompt.len > 0) {
+                snprintf(t->composer_draft, sizeof t->composer_draft, "%s",
+                         mcode_str_cstr(&opt->prompt));
+            }
+            if (t->composer_images.count == 0 && opt->prompt_images.count > 0) {
+                mcode_image_list_copy(&t->composer_images, &opt->prompt_images);
+            }
         }
         mcode_turn_free(opt);
         t->turn_count--;
@@ -686,7 +689,7 @@ static void rollback_optimistic_turn(mcode_thread *t) {
     t->status_text[0] = '\0';
 }
 
-static void rollback_optimistic_steer(mcode_thread *t) {
+static void rollback_optimistic_steer(mcode_thread *t, bool restore_composer) {
     if (!t) return;
     t->remote_pending_steer_req[0] = '\0';
     t->remote_pending_steer_base_blocks = 0;
@@ -694,12 +697,14 @@ static void rollback_optimistic_steer(mcode_thread *t) {
     mcode_turn *cur = &t->turns[t->turn_count - 1];
     if (cur->block_count > 0 && cur->blocks[cur->block_count - 1].optimistic) {
         mcode_block *opt = &cur->blocks[cur->block_count - 1];
-        if (!t->composer_draft[0] && opt->text.len > 0) {
-            snprintf(t->composer_draft, sizeof t->composer_draft, "%s",
-                     mcode_str_cstr(&opt->text));
-        }
-        if (t->composer_images.count == 0 && opt->images.count > 0) {
-            mcode_image_list_copy(&t->composer_images, &opt->images);
+        if (restore_composer) {
+            if (!t->composer_draft[0] && opt->text.len > 0) {
+                snprintf(t->composer_draft, sizeof t->composer_draft, "%s",
+                         mcode_str_cstr(&opt->text));
+            }
+            if (t->composer_images.count == 0 && opt->images.count > 0) {
+                mcode_image_list_copy(&t->composer_images, &opt->images);
+            }
         }
         block_free_fields(opt);
         cur->block_count--;
@@ -708,7 +713,8 @@ static void rollback_optimistic_steer(mcode_thread *t) {
 
 static mcode_thread *upsert_remote_thread(mcode_store *store, yyjson_val *tobj,
                                           const char *worker_id, const char *worker_name,
-                                          bool full_snapshot, const char *req_id) {
+                                          bool full_snapshot, const char *req_id,
+                                          bool worker_supports_queue) {
     yyjson_val *idv = yyjson_obj_get(tobj, "id");
     if (!yyjson_is_str(idv)) return NULL;
     char local_id[MCODE_ID_MAX];
@@ -745,6 +751,16 @@ static mcode_thread *upsert_remote_thread(mcode_store *store, yyjson_val *tobj,
         yyjson_val *turns_arr = yyjson_obj_get(tobj, "turns");
         int snap_turns = yyjson_is_arr(turns_arr) ? (int)yyjson_arr_size(turns_arr) : 0;
 
+        bool apply_queue = worker_supports_queue;
+        int saved_remote_qcount = existing->remote_queued_count;
+        if (existing->remote_pending_queue_req[0]) {
+            if (req_id && req_id[0] && strcmp(req_id, existing->remote_pending_queue_req) == 0) {
+                existing->remote_pending_queue_req[0] = '\0';
+            } else {
+                apply_queue = false;
+            }
+        }
+
         if (existing->remote_pending_turn_req[0]) {
             bool has_opt = (existing->turn_count > 0 &&
                             existing->turns[existing->turn_count - 1].optimistic);
@@ -762,41 +778,51 @@ static mcode_thread *upsert_remote_thread(mcode_store *store, yyjson_val *tobj,
                 saved_opt_turn = existing->turns[--existing->turn_count];
                 has_saved_opt_turn = true;
             }
-        } else if (existing->remote_pending_steer_req[0] && existing->turn_count > 0) {
+        }
+        if (!has_saved_opt_turn && existing->remote_pending_steer_req[0] && existing->turn_count > 0) {
             yyjson_val *rv = yyjson_obj_get(tobj, "running");
             bool snap_running = yyjson_is_bool(rv) && yyjson_get_bool(rv);
+            yyjson_val *spv = yyjson_obj_get(tobj, "steer_pending");
+            bool snap_steer_pending = yyjson_is_bool(spv) && yyjson_get_bool(spv);
+            mcode_turn *ct = &existing->turns[existing->turn_count - 1];
+            int n_opt = 0;
+            while (n_opt < ct->block_count &&
+                   ct->blocks[ct->block_count - 1 - n_opt].optimistic) {
+                ++n_opt;
+            }
+            int snap_steers = (snap_turns == existing->turn_count)
+                ? snap_steer_count_since(turns_arr, existing->remote_pending_steer_base_blocks) : 0;
             bool confirms_steer = (req_id && req_id[0] &&
                                    strcmp(req_id, existing->remote_pending_steer_req) == 0) ||
                                   !snap_running ||
+                                  snap_steer_pending ||
                                   snap_turns > existing->turn_count ||
                                   (snap_turns == existing->turn_count &&
-                                   snap_has_steer_since(turns_arr, existing->remote_pending_steer_base_blocks));
+                                   snap_steers >= (n_opt > 0 ? n_opt : 1));
             if (confirms_steer) {
                 existing->remote_pending_steer_req[0] = '\0';
                 existing->remote_pending_steer_base_blocks = 0;
             } else {
-                mcode_turn *ct = &existing->turns[existing->turn_count - 1];
-                int n_opt = 0;
-                while (n_opt < ct->block_count &&
-                       ct->blocks[ct->block_count - 1 - n_opt].optimistic) {
-                    ++n_opt;
-                }
-                if (n_opt > 0) {
-                    saved_opt_steers = (mcode_block *)malloc((size_t)n_opt * sizeof *saved_opt_steers);
+                int remain = n_opt - snap_steers;
+                if (remain > 0) {
+                    saved_opt_steers = (mcode_block *)malloc((size_t)remain * sizeof *saved_opt_steers);
                     if (saved_opt_steers) {
-                        int first = ct->block_count - n_opt;
-                        for (int si = 0; si < n_opt; ++si) {
+                        int first = ct->block_count - remain;
+                        for (int si = 0; si < remain; ++si) {
                             saved_opt_steers[si] = ct->blocks[first + si];
                         }
                         ct->block_count = first;
-                        saved_opt_steer_count = n_opt;
+                        saved_opt_steer_count = remain;
                         snprintf(saved_status, sizeof saved_status, "%s", existing->status_text);
                     }
                 }
             }
         }
 
-        mcode_remote_apply_thread_full(existing, tobj, worker_id, worker_name);
+        mcode_remote_apply_thread_full_ex(existing, tobj, worker_id, worker_name, apply_queue);
+        if (!apply_queue) {
+            existing->remote_queued_count = saved_remote_qcount;
+        }
 
         if (has_saved_opt_turn) {
             if (existing->turn_count >= existing->turn_cap) {
@@ -874,13 +900,18 @@ static mcode_thread *upsert_remote_thread(mcode_store *store, yyjson_val *tobj,
         }
     } else {
         bool keep_pending_turn = (existing->remote_pending_turn_req[0] != '\0');
+        bool keep_pending_queue = (existing->remote_pending_queue_req[0] != '\0');
         char saved_status[sizeof existing->status_text] = "";
         bool saved_turns_loaded = existing->turns_loaded;
         int saved_stored_turns = existing->stored_turn_count;
+        int saved_remote_qcount = existing->remote_queued_count;
         if (keep_pending_turn) {
             snprintf(saved_status, sizeof saved_status, "%s", existing->status_text);
         }
         mcode_remote_apply_thread_header(existing, tobj, worker_id, worker_name);
+        if (keep_pending_queue || !worker_supports_queue) {
+            existing->remote_queued_count = saved_remote_qcount;
+        }
         if (keep_pending_turn) {
             existing->remote_running = true;
             if (saved_status[0]) {
@@ -1140,6 +1171,8 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     w->supports_project_config_rpc = yyjson_is_bool(pcrpc) && yyjson_get_bool(pcrpc);
                     yyjson_val *aurpc = yyjson_obj_get(wo, "app_update_rpc");
                     w->supports_app_update_rpc = yyjson_is_bool(aurpc) && yyjson_get_bool(aurpc);
+                    yyjson_val *qrpc = yyjson_obj_get(wo, "queue_rpc");
+                    w->supports_queue_rpc = yyjson_is_bool(qrpc) && yyjson_get_bool(qrpc);
                     yyjson_val *csu = yyjson_obj_get(wo, "can_self_update");
                     w->can_self_update = yyjson_is_bool(csu) && yyjson_get_bool(csu);
                     w->app_update_state = parse_app_update_state(jstr_or(wo, "app_update_state", ""));
@@ -1252,25 +1285,36 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                         int64_t prev_updated_at = 0;
                         int prev_turns = 0;
                         bool prev_running = false;
+                        int prev_queued = 0;
+                        bool prev_steer_pending = false;
                         if (rtid[0]) {
                             char lid[MCODE_ID_MAX];
                             mcode_remote_make_local_id(w->id, rtid, lid, sizeof lid);
                             mcode_thread *ex = mcode_store_find_thread(store, lid);
                             if (ex && ex->remote_hydrated &&
                                 !ex->remote_pending_turn_req[0] &&
-                                !ex->remote_pending_steer_req[0]) {
+                                !ex->remote_pending_steer_req[0] &&
+                                !ex->remote_pending_queue_req[0]) {
                                 had_hydrated = true;
                                 prev_updated_at = ex->updated_at;
                                 prev_turns = ex->stored_turn_count;
                                 prev_running = ex->remote_running;
+                                prev_queued = ex->remote_queued_count;
+                                prev_steer_pending = ex->steer_pending;
                             }
                         }
-                        mcode_thread *mt = upsert_remote_thread(store, tv, w->id, w->name, false, NULL);
+                        mcode_thread *mt = upsert_remote_thread(store, tv, w->id, w->name, false, NULL,
+                                                                w->supports_queue_rpc);
                         if (!mt) continue;
+                        yyjson_val *spv = yyjson_obj_get(tv, "steer_pending");
+                        bool steer_pending_changed = yyjson_is_bool(spv) &&
+                                                     (yyjson_get_bool(spv) != prev_steer_pending);
                         bool header_changed = had_hydrated &&
                             (mt->updated_at != prev_updated_at ||
                              mt->stored_turn_count != prev_turns ||
-                             mt->remote_running != prev_running);
+                             mt->remote_running != prev_running ||
+                             mt->remote_queued_count != prev_queued ||
+                             steer_pending_changed);
                         if (rc->restore_thread_id[0] && strcmp(mt->id, rc->restore_thread_id) == 0) {
                             if (select_thread_out && select_thread_cap && !select_thread_out[0] &&
                                 (!rc->restore_fallback_set ||
@@ -1330,7 +1374,8 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     mcode_thread *prev = mcode_store_find_thread(store, lid);
                     if (prev) was_running = prev->remote_running;
                 }
-                mcode_thread *mt = upsert_remote_thread(store, tobj, from, wname, true, req_id);
+                mcode_thread *mt = upsert_remote_thread(store, tobj, from, wname, true, req_id,
+                                                        w ? w->supports_queue_rpc : true);
                 if (mt && was_running && !mt->remote_running) {
                     const mcode_project *mp = mcode_store_find_project(store, mt->project_id);
                     if (mp && mp->remote_project_id[0]) {
@@ -1346,6 +1391,14 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 }
                 if (mt && req_id[0] && strcmp(req_id, rc->pending_select_req) == 0) {
                     double draft_started_mono = 0.0;
+                    bool draft_has_steer = false;
+                    mcode_str draft_steer_text;
+                    mcode_image_list draft_steer_imgs;
+                    mcode_str_init(&draft_steer_text);
+                    mcode_image_list_init(&draft_steer_imgs);
+                    bool draft_queue_paused = false;
+                    int draft_q_count = 0;
+                    mcode_queued_msg *draft_q = NULL;
                     if (rc->pending_draft_id[0]) {
                         mcode_thread *dt = mcode_store_find_thread(store, rc->pending_draft_id);
                         if (dt && dt->is_draft) {
@@ -1359,6 +1412,24 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                             if (dt->turn_count > 0 && dt->turns[0].optimistic &&
                                 dt->turns[0].started_mono > 0.0) {
                                 draft_started_mono = dt->turns[0].started_mono;
+                            }
+                            if (dt->steer_pending &&
+                                (dt->pending_steer.len > 0 || dt->pending_steer_images.count > 0)) {
+                                draft_has_steer = true;
+                                mcode_str_set(&draft_steer_text, mcode_str_cstr(&dt->pending_steer));
+                                mcode_image_list_copy(&draft_steer_imgs, &dt->pending_steer_images);
+                                dt->steer_pending = false;
+                                mcode_str_clear(&dt->pending_steer);
+                                mcode_image_list_clear(&dt->pending_steer_images);
+                            }
+                            if (dt->queued_count > 0) {
+                                draft_q = dt->queued_msgs;
+                                draft_q_count = dt->queued_count;
+                                draft_queue_paused = dt->queue_paused;
+                                dt->queued_msgs = NULL;
+                                dt->queued_count = 0;
+                                dt->queued_cap = 0;
+                                dt->queue_paused = false;
                             }
                         }
                     }
@@ -1385,6 +1456,53 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                             }
                         }
                     }
+                    if (draft_has_steer) {
+                        char sreq[32] = "";
+                        if (mcode_remote_steer_turn(rc, mt, mcode_str_cstr(&draft_steer_text),
+                                                    (const char *const *)draft_steer_imgs.items,
+                                                    draft_steer_imgs.count,
+                                                    sreq, sizeof sreq, NULL, 0)) {
+                            if (mt->remote_running) {
+                                mcode_remote_begin_optimistic_steer(
+                                    mt, mcode_str_cstr(&draft_steer_text),
+                                    (const char *const *)draft_steer_imgs.items,
+                                    draft_steer_imgs.count, sreq);
+                            } else {
+                                mcode_remote_begin_optimistic_turn(
+                                    mt, mcode_str_cstr(&draft_steer_text),
+                                    (const char *const *)draft_steer_imgs.items,
+                                    draft_steer_imgs.count, sreq);
+                            }
+                        }
+                    }
+                    if (draft_q_count > 0 && draft_q) {
+                        bool wk_queue = mcode_remote_worker_supports_queue(rc, mt->remote_worker_id);
+                        for (int qi = 0; qi < draft_q_count; ++qi) {
+                            const char *qtxt = mcode_str_cstr(&draft_q[qi].text);
+                            const char *const *qimgs = (const char *const *)draft_q[qi].images.items;
+                            int qimg_n = draft_q[qi].images.count;
+                            mcode_queued_msg *qm = mcode_thread_queue_push_ex(mt, qtxt, qimgs, qimg_n);
+                            if (qm) {
+                                if (draft_q[qi].id[0]) snprintf(qm->id, sizeof qm->id, "%s", draft_q[qi].id);
+                                if (draft_q[qi].created_at > 0) qm->created_at = draft_q[qi].created_at;
+                                if (wk_queue) {
+                                    char qreq[32] = "";
+                                    if (mcode_remote_queue_push(rc, mt, qm->id, qtxt, qimgs, qimg_n,
+                                                                qreq, sizeof qreq, NULL, 0)) {
+                                        snprintf(mt->remote_pending_queue_req,
+                                                 sizeof mt->remote_pending_queue_req, "%s", qreq);
+                                    }
+                                }
+                            }
+                            mcode_str_free(&draft_q[qi].text);
+                            mcode_image_list_free(&draft_q[qi].images);
+                        }
+                        free(draft_q);
+                        mt->queue_paused = draft_queue_paused && !mt->remote_running;
+                        mt->remote_queued_count = mt->queued_count;
+                    }
+                    mcode_str_free(&draft_steer_text);
+                    mcode_image_list_free(&draft_steer_imgs);
                     bool should_select = !rc->pending_draft_id[0] ||
                                          strcmp(store->selected_thread_id, rc->pending_draft_id) == 0;
                     if (should_select) {
@@ -2032,14 +2150,23 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 for (int ti = 0; ti < store->thread_count; ++ti) {
                     mcode_thread *t = &store->threads[ti];
                     if (!mcode_thread_is_remote(t)) continue;
+                    bool queue_err = (t->remote_pending_queue_req[0] &&
+                                      strcmp(t->remote_pending_queue_req, req_id) == 0);
                     if (t->remote_pending_turn_req[0] &&
                         strcmp(t->remote_pending_turn_req, req_id) == 0) {
-                        rollback_optimistic_turn(t);
+                        rollback_optimistic_turn(t, !queue_err);
                         store->revision++;
                     }
                     if (t->remote_pending_steer_req[0] &&
                         strcmp(t->remote_pending_steer_req, req_id) == 0) {
-                        rollback_optimistic_steer(t);
+                        rollback_optimistic_steer(t, !queue_err);
+                        store->revision++;
+                    }
+                    if (queue_err) {
+                        t->remote_pending_queue_req[0] = '\0';
+                        if (t->remote_worker_id[0] && t->remote_thread_id[0]) {
+                            (void)mcode_remote_fetch_thread(rc, t->remote_worker_id, t->remote_thread_id);
+                        }
                         store->revision++;
                     }
                 }
@@ -2048,7 +2175,19 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 if (rc->pending_draft_id[0]) {
                     mcode_thread *dt = mcode_store_find_thread(store, rc->pending_draft_id);
                     if (dt && dt->is_draft) {
-                        rollback_optimistic_turn(dt);
+                        rollback_optimistic_turn(dt, true);
+                        if (dt->steer_pending) {
+                            if (dt->pending_steer.len > 0 || dt->pending_steer_images.count > 0) {
+                                mcode_thread_queue_push_front_ex(
+                                    dt, mcode_str_cstr(&dt->pending_steer),
+                                    (const char *const *)dt->pending_steer_images.items,
+                                    dt->pending_steer_images.count);
+                            }
+                            dt->steer_pending = false;
+                            mcode_str_clear(&dt->pending_steer);
+                            mcode_image_list_clear(&dt->pending_steer_images);
+                        }
+                        if (dt->queued_count > 0) dt->queue_paused = true;
                         if (rc->pending_prompt && rc->pending_prompt[0] && !dt->composer_draft[0]) {
                             snprintf(dt->composer_draft, sizeof dt->composer_draft, "%s",
                                      rc->pending_prompt);
@@ -2679,6 +2818,7 @@ void mcode_remote_begin_optimistic_turn(mcode_thread *thread,
     thread->remote_running = true;
     thread->has_unread = false;
     thread->stop_requested = false;
+    thread->queue_paused = false;
     thread->run_started_mono = now;
     thread->updated_at = epoch;
     memset(&thread->pending_approval, 0, sizeof thread->pending_approval);
@@ -2725,7 +2865,98 @@ void mcode_remote_begin_optimistic_steer(mcode_thread *thread,
         }
     }
     snprintf(thread->status_text, sizeof thread->status_text, "Steering...");
+    thread->queue_paused = false;
+    thread->stop_requested = false;
     thread->scroll_to_bottom_frames = 3;
+}
+
+bool mcode_remote_worker_supports_queue(const mcode_remote_client *rc, const char *worker_id) {
+    const mcode_remote_worker *w = mcode_remote_find_worker(rc, worker_id);
+    return w && w->state_synced && w->supports_queue_rpc;
+}
+
+static bool remote_send_queue_rpc(mcode_remote_client *rc, const mcode_thread *thread,
+                                  const char *action, const char *msg_id,
+                                  int delta, bool requeue, bool has_payload,
+                                  const char *prompt, const char *const *images, int image_count,
+                                  bool include_turn_opts,
+                                  char *req_id_out, size_t req_id_cap,
+                                  char *err_out, size_t err_cap) {
+    if (req_id_out && req_id_cap) req_id_out[0] = '\0';
+    if (err_out && err_cap) err_out[0] = '\0';
+    if (!rc || !thread || !mcode_thread_is_remote(thread) || !thread->remote_thread_id[0] ||
+        !action || !action[0]) return false;
+    bool blank_prompt = remote_str_is_blank(prompt);
+    bool has_imgs = (images && image_count > 0);
+    if (has_payload && blank_prompt && !has_imgs) return false;
+    if (!prompt) prompt = "";
+
+    char req[32];
+    snprintf(req, sizeof req, "tq-%llu", (unsigned long long)++rc->req_seq);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "thread.queue");
+    yyjson_mut_obj_add_strcpy(doc, root, "to", thread->remote_worker_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "req_id", req);
+    yyjson_mut_obj_add_strcpy(doc, root, "thread_id", thread->remote_thread_id);
+    yyjson_mut_obj_add_strcpy(doc, root, "action", action);
+    if (msg_id && msg_id[0]) yyjson_mut_obj_add_strcpy(doc, root, "msg_id", msg_id);
+    if (delta != 0) yyjson_mut_obj_add_int(doc, root, "delta", delta);
+    if (strcmp(action, "cancel_steer") == 0) yyjson_mut_obj_add_bool(doc, root, "requeue", requeue);
+    if (include_turn_opts) {
+        yyjson_mut_obj_add_int(doc, root, "agent", (int)thread->agent);
+        yyjson_mut_obj_add_strcpy(doc, root, "model", thread->model);
+        yyjson_mut_obj_add_strcpy(doc, root, "reasoning_effort", thread->reasoning_effort);
+        yyjson_mut_obj_add_int(doc, root, "perm_mode", (int)thread->perm_mode);
+    }
+    if (has_payload) {
+        yyjson_mut_obj_add_strcpy(doc, root, "prompt", prompt);
+        if (!remote_attach_prompt_images(rc, thread->remote_worker_id, blank_prompt,
+                                         images, image_count, doc, root, err_out, err_cap)) {
+            yyjson_mut_doc_free(doc);
+            return false;
+        }
+    }
+    bool ok = send_doc(rc, doc);
+    yyjson_mut_doc_free(doc);
+    if (ok) {
+        if (req_id_out && req_id_cap) snprintf(req_id_out, req_id_cap, "%s", req);
+    } else if (err_out && err_cap && !err_out[0]) {
+        snprintf(err_out, err_cap, "Remote relay is not connected.");
+    }
+    return ok;
+}
+
+bool mcode_remote_queue_push(mcode_remote_client *rc, const mcode_thread *thread,
+                             const char *msg_id, const char *prompt,
+                             const char *const *images, int image_count,
+                             char *req_id_out, size_t req_id_cap,
+                             char *err_out, size_t err_cap) {
+    return remote_send_queue_rpc(rc, thread, "push", msg_id, 0, false, true,
+                                 prompt, images, image_count, true,
+                                 req_id_out, req_id_cap, err_out, err_cap);
+}
+
+bool mcode_remote_queue_replace(mcode_remote_client *rc, const mcode_thread *thread,
+                                const char *msg_id, const char *prompt,
+                                const char *const *images, int image_count,
+                                char *req_id_out, size_t req_id_cap,
+                                char *err_out, size_t err_cap) {
+    return remote_send_queue_rpc(rc, thread, "replace", msg_id, 0, false, true,
+                                 prompt, images, image_count, false,
+                                 req_id_out, req_id_cap, err_out, err_cap);
+}
+
+bool mcode_remote_queue_action(mcode_remote_client *rc, const mcode_thread *thread,
+                               const char *action, const char *msg_id,
+                               int delta, bool requeue,
+                               char *req_id_out, size_t req_id_cap,
+                               char *err_out, size_t err_cap) {
+    bool need_opts = action && (strcmp(action, "send_next") == 0 || strcmp(action, "steer") == 0);
+    return remote_send_queue_rpc(rc, thread, action, msg_id, delta, requeue, false,
+                                 NULL, NULL, 0, need_opts,
+                                 req_id_out, req_id_cap, err_out, err_cap);
 }
 
 bool mcode_remote_stop_turn(mcode_remote_client *rc, const mcode_thread *thread) {

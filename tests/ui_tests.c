@@ -11640,6 +11640,364 @@ int main(int argc, char **argv) {
                                                     CHECK(rem_drafts_left == 0);
                                                 }
                                             }
+
+                                            /* Remote thread Queue & Steer full interactive UI workflow:
+                                             * Enter queues while busy, Move up, Up-arrow recall, Edit swap,
+                                             * Cmd/Ctrl+Enter steers, worker auto-drains on completion,
+                                             * "Steer now" dock button, and legacy worker client-side fallback. */
+                                            rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                            if (rth) {
+                                                mcode_ui_select_thread(&h.mcode, rge_tid);
+                                                step_frames(&h, 3);
+                                                rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                int base_qt = rth ? rth->turn_count : 0;
+                                                app_busy_submit_mode saved_qbsm = h.chrome.settings.mcode.busy_submit_mode;
+                                                h.chrome.settings.mcode.busy_submit_mode = APP_BUSY_SUBMIT_QUEUE;
+
+                                                FILE *qhf = fopen(mock_rem_hold, "wb");
+                                                if (qhf) { fputs("hold", qhf); fclose(qhf); }
+
+                                                mcode_ui_focus_composer(&h.mcode, h.ui);
+                                                step_frames(&h, 1);
+                                                type_text(&h, "Remote base turn for queue");
+                                                step_frames(&h, 1);
+                                                press_key(&h, CUI_KEY_ENTER, 0);
+
+                                                bool qbase_running = false;
+                                                for (int i = 0; i < 120; ++i) {
+                                                    step_frames(&h, 1);
+                                                    rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                    if (rth && rth->turn_count == base_qt + 1 &&
+                                                        !rth->turns[base_qt].optimistic && rth->remote_running) {
+                                                        qbase_running = true;
+                                                        break;
+                                                    }
+                                                    usleep(15000);
+                                                }
+                                                CHECK(qbase_running);
+
+                                                if (qbase_running) {
+                                                    /* Enter while busy queues two follow-ups */
+                                                    mcode_ui_focus_composer(&h.mcode, h.ui);
+                                                    step_frames(&h, 1);
+                                                    type_text(&h, "Remote queued A");
+                                                    step_frames(&h, 1);
+                                                    press_key(&h, CUI_KEY_ENTER, 0);
+                                                    step_frames(&h, 2);
+
+                                                    rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                    CHECK(rth != NULL && rth->queued_count == 1 && rth->composer_draft[0] == '\0');
+                                                    if (rth && rth->queued_count == 1) {
+                                                        CHECK_STR(mcode_str_cstr(&rth->queued_msgs[0].text), "Remote queued A");
+                                                    }
+
+                                                    type_text(&h, "Remote queued B");
+                                                    step_frames(&h, 1);
+                                                    press_key(&h, CUI_KEY_ENTER, 0);
+
+                                                    bool q2_synced = false;
+                                                    for (int i = 0; i < 120; ++i) {
+                                                        step_frames(&h, 1);
+                                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                        if (rth && rth->queued_count == 2 && !rth->remote_pending_queue_req[0]) {
+                                                            q2_synced = true;
+                                                            break;
+                                                        }
+                                                        usleep(15000);
+                                                    }
+                                                    CHECK(q2_synced);
+                                                    cui_rect qdock_r = cui_get_rect(h.ui, cui_make_id(h.ui, "msg-queue-dock"));
+                                                    CHECK(qdock_r.w > 120.0f && qdock_r.h > 40.0f);
+
+                                                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                                    step_frames(&h, 3);
+                                                    save_screenshot(&h, "146_remote_queue_dock_dark.png");
+                                                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                                                    step_frames(&h, 3);
+                                                    save_screenshot(&h, "147_remote_queue_dock_light.png");
+                                                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                                    step_frames(&h, 2);
+
+                                                    /* Click Move Up on row 1 ("Remote queued B") -> order [B, A] */
+                                                    rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                    if (rth && rth->queued_count == 2) {
+                                                        cui_push_id(h.ui, rth->queued_msgs[1].id);
+                                                        cui_rect qr1 = cui_get_rect(h.ui, cui_make_id(h.ui, "qrow"));
+                                                        cui_pop_id(h.ui);
+                                                        CHECK(qr1.w > 100.0f && qr1.h >= 24.0f);
+                                                        cui_rect up_btn = {
+                                                            qr1.x + qr1.w - 8.0f - 24.0f - 2.0f - 24.0f - 2.0f - 24.0f - 2.0f - 24.0f,
+                                                            qr1.y, 24.0f, qr1.h
+                                                        };
+                                                        click_rect_center(&h, up_btn);
+                                                        bool moved_ok = false;
+                                                        for (int i = 0; i < 120; ++i) {
+                                                            step_frames(&h, 1);
+                                                            rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                            if (rth && rth->queued_count == 2 &&
+                                                                !rth->remote_pending_queue_req[0] &&
+                                                                strcmp(mcode_str_cstr(&rth->queued_msgs[0].text), "Remote queued B") == 0) {
+                                                                moved_ok = true;
+                                                                break;
+                                                            }
+                                                            usleep(15000);
+                                                        }
+                                                        CHECK(moved_ok);
+                                                    }
+
+                                                    /* Up-arrow in empty composer recalls last queued item ("Remote queued A") */
+                                                    mcode_ui_focus_composer(&h.mcode, h.ui);
+                                                    step_frames(&h, 1);
+                                                    press_key(&h, CUI_KEY_UP, 0);
+                                                    bool recalled_ok = false;
+                                                    for (int i = 0; i < 120; ++i) {
+                                                        step_frames(&h, 1);
+                                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                        if (rth && rth->queued_count == 1 &&
+                                                            !rth->remote_pending_queue_req[0] &&
+                                                            strcmp(rth->composer_draft, "Remote queued A") == 0) {
+                                                            recalled_ok = true;
+                                                            break;
+                                                        }
+                                                        usleep(15000);
+                                                    }
+                                                    CHECK(recalled_ok);
+
+                                                    /* Click Edit on row 0 ("Remote queued B") -> swaps "Remote queued A" into queue */
+                                                    rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                    if (rth && rth->queued_count == 1) {
+                                                        cui_push_id(h.ui, rth->queued_msgs[0].id);
+                                                        cui_rect qr0 = cui_get_rect(h.ui, cui_make_id(h.ui, "qrow"));
+                                                        cui_pop_id(h.ui);
+                                                        cui_rect edit_btn = {
+                                                            qr0.x + qr0.w - 8.0f - 24.0f - 2.0f - 24.0f,
+                                                            qr0.y, 24.0f, qr0.h
+                                                        };
+                                                        click_rect_center(&h, edit_btn);
+                                                        bool swapped_ok = false;
+                                                        for (int i = 0; i < 120; ++i) {
+                                                            step_frames(&h, 1);
+                                                            rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                            if (rth && rth->queued_count == 1 &&
+                                                                !rth->remote_pending_queue_req[0] &&
+                                                                strcmp(mcode_str_cstr(&rth->queued_msgs[0].text), "Remote queued A") == 0 &&
+                                                                strcmp(rth->composer_draft, "Remote queued B") == 0) {
+                                                                swapped_ok = true;
+                                                                break;
+                                                            }
+                                                            usleep(15000);
+                                                        }
+                                                        CHECK(swapped_ok);
+                                                    }
+
+                                                    /* Cmd/Ctrl+Enter while APP_BUSY_SUBMIT_QUEUE steers with "Remote queued B" */
+                                                    mcode_ui_focus_composer(&h.mcode, h.ui);
+                                                    step_frames(&h, 1);
+                                                    press_key(&h, CUI_KEY_ENTER, CUI_MOD_PRIMARY);
+                                                    bool prim_steered = false;
+                                                    for (int i = 0; i < 120; ++i) {
+                                                        step_frames(&h, 1);
+                                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                        if (rth && rth->turn_count == base_qt + 1 &&
+                                                            !rth->remote_pending_steer_req[0]) {
+                                                            const mcode_turn *ct = &rth->turns[base_qt];
+                                                            for (int bi = 0; bi < ct->block_count; ++bi) {
+                                                                if (ct->blocks[bi].kind == MCODE_BLOCK_STEER &&
+                                                                    !ct->blocks[bi].optimistic &&
+                                                                    strcmp(mcode_str_cstr(&ct->blocks[bi].text),
+                                                                           "Remote queued B") == 0) {
+                                                                    prim_steered = true;
+                                                                    break;
+                                                                }
+                                                            }
+                                                            if (prim_steered) break;
+                                                        }
+                                                        usleep(15000);
+                                                    }
+                                                    CHECK(prim_steered);
+
+                                                    /* Release hold -> Turn finishes and worker auto-drains "Remote queued A" */
+                                                    (void)remove(mock_rem_hold);
+                                                    bool drained_ok = false;
+                                                    for (int i = 0; i < 200; ++i) {
+                                                        step_frames(&h, 1);
+                                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                        if (rth && rth->turn_count == base_qt + 2 &&
+                                                            !rth->remote_running && rth->queued_count == 0) {
+                                                            drained_ok = true;
+                                                            break;
+                                                        }
+                                                        usleep(20000);
+                                                    }
+                                                    CHECK(drained_ok);
+                                                    if (drained_ok) {
+                                                        CHECK_STR(mcode_str_cstr(&rth->turns[base_qt + 1].prompt),
+                                                                  "Remote queued A");
+                                                    }
+                                                }
+
+                                                /* Click "Steer now" on a queued item while remote turn is busy */
+                                                rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                int base_st = rth ? rth->turn_count : 0;
+                                                qhf = fopen(mock_rem_hold, "wb");
+                                                if (qhf) { fputs("hold", qhf); fclose(qhf); }
+                                                mcode_ui_focus_composer(&h.mcode, h.ui);
+                                                step_frames(&h, 1);
+                                                type_text(&h, "Remote base for dock steer");
+                                                step_frames(&h, 1);
+                                                press_key(&h, CUI_KEY_ENTER, 0);
+                                                bool sbase_run = false;
+                                                for (int i = 0; i < 120; ++i) {
+                                                    step_frames(&h, 1);
+                                                    rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                    if (rth && rth->turn_count == base_st + 1 &&
+                                                        !rth->turns[base_st].optimistic && rth->remote_running) {
+                                                        sbase_run = true;
+                                                        break;
+                                                    }
+                                                    usleep(15000);
+                                                }
+                                                CHECK(sbase_run);
+                                                if (sbase_run) {
+                                                    mcode_ui_focus_composer(&h.mcode, h.ui);
+                                                    step_frames(&h, 1);
+                                                    type_text(&h, "Steer from remote dock");
+                                                    step_frames(&h, 1);
+                                                    press_key(&h, CUI_KEY_ENTER, 0);
+                                                    bool dq_ready = false;
+                                                    for (int i = 0; i < 120; ++i) {
+                                                        step_frames(&h, 1);
+                                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                        if (rth && rth->queued_count == 1 && !rth->remote_pending_queue_req[0]) {
+                                                            dq_ready = true;
+                                                            break;
+                                                        }
+                                                        usleep(15000);
+                                                    }
+                                                    CHECK(dq_ready);
+                                                    if (dq_ready) {
+                                                        cui_push_id(h.ui, rth->queued_msgs[0].id);
+                                                        cui_rect qr0 = cui_get_rect(h.ui, cui_make_id(h.ui, "qrow"));
+                                                        cui_pop_id(h.ui);
+                                                        cui_rect steer_btn = {
+                                                            qr0.x + qr0.w - 8.0f - 24.0f - 2.0f - 24.0f - 2.0f - 24.0f,
+                                                            qr0.y, 24.0f, qr0.h
+                                                        };
+                                                        click_rect_center(&h, steer_btn);
+                                                        bool dock_steered = false;
+                                                        for (int i = 0; i < 120; ++i) {
+                                                            step_frames(&h, 1);
+                                                            rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                            if (rth && rth->queued_count == 0 &&
+                                                                rth->turn_count == base_st + 1 &&
+                                                                !rth->remote_pending_steer_req[0] &&
+                                                                !rth->remote_pending_queue_req[0]) {
+                                                                const mcode_turn *ct = &rth->turns[base_st];
+                                                                for (int bi = 0; bi < ct->block_count; ++bi) {
+                                                                    if (ct->blocks[bi].kind == MCODE_BLOCK_STEER &&
+                                                                        !ct->blocks[bi].optimistic &&
+                                                                        strcmp(mcode_str_cstr(&ct->blocks[bi].text),
+                                                                               "Steer from remote dock") == 0) {
+                                                                        dock_steered = true;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                                if (dock_steered) break;
+                                                            }
+                                                            usleep(15000);
+                                                        }
+                                                        CHECK(dock_steered);
+                                                    }
+                                                }
+                                                (void)remove(mock_rem_hold);
+                                                for (int i = 0; i < 150; ++i) {
+                                                    step_frames(&h, 1);
+                                                    rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                    if (rth && !rth->remote_running) break;
+                                                    usleep(20000);
+                                                }
+
+                                                /* Legacy worker fallback (supports_queue_rpc == false): client queues
+                                                 * locally (no thread.queue RPC) and can steer/send via turn.steer/turn.start. */
+                                                mcode_remote_worker *w_leg = (mcode_remote_worker *)mcode_remote_find_worker(
+                                                    h.mcode.remote, "win-pc");
+                                                rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                if (w_leg && rth) {
+                                                    int base_lt = rth->turn_count;
+                                                    qhf = fopen(mock_rem_hold, "wb");
+                                                    if (qhf) { fputs("hold", qhf); fclose(qhf); }
+                                                    mcode_ui_focus_composer(&h.mcode, h.ui);
+                                                    step_frames(&h, 1);
+                                                    type_text(&h, "Legacy worker base turn");
+                                                    step_frames(&h, 1);
+                                                    press_key(&h, CUI_KEY_ENTER, 0);
+                                                    bool lbase_run = false;
+                                                    for (int i = 0; i < 120; ++i) {
+                                                        step_frames(&h, 1);
+                                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                        if (rth && rth->turn_count == base_lt + 1 &&
+                                                            !rth->turns[base_lt].optimistic && rth->remote_running) {
+                                                            lbase_run = true;
+                                                            break;
+                                                        }
+                                                        usleep(15000);
+                                                    }
+                                                    CHECK(lbase_run);
+                                                    if (lbase_run) {
+                                                        w_leg->supports_queue_rpc = false;
+                                                        mcode_ui_focus_composer(&h.mcode, h.ui);
+                                                        step_frames(&h, 1);
+                                                        type_text(&h, "Legacy queued follow-up");
+                                                        step_frames(&h, 1);
+                                                        press_key(&h, CUI_KEY_ENTER, 0);
+                                                        step_frames(&h, 4);
+                                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                        CHECK(rth != NULL && rth->queued_count == 1 &&
+                                                              rth->remote_pending_queue_req[0] == '\0');
+                                                        /* Stop while legacy queue exists pauses it locally */
+                                                        mcode_ui_stop_thread(&h.mcode, h.ui, rth);
+                                                        CHECK(rth->queue_paused);
+                                                    }
+                                                    (void)remove(mock_rem_hold);
+                                                    bool leg_stopped = false;
+                                                    for (int i = 0; i < 150; ++i) {
+                                                        w_leg->supports_queue_rpc = false;
+                                                        step_frames(&h, 1);
+                                                        rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                        if (rth && !rth->remote_running) {
+                                                            leg_stopped = true;
+                                                            break;
+                                                        }
+                                                        usleep(20000);
+                                                    }
+                                                    CHECK(leg_stopped);
+                                                    rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                    if (leg_stopped && rth && rth->queued_count == 1) {
+                                                        /* Send next on legacy worker dispatches turn.start */
+                                                        w_leg->supports_queue_rpc = false;
+                                                        mcode_ui_send_next_queued(&h.mcode, h.ui, rth);
+                                                        bool leg_sent = false;
+                                                        for (int i = 0; i < 200; ++i) {
+                                                            w_leg->supports_queue_rpc = false;
+                                                            step_frames(&h, 1);
+                                                            rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
+                                                            if (rth && rth->turn_count == base_lt + 2 &&
+                                                                !rth->remote_running && rth->queued_count == 0) {
+                                                                leg_sent = true;
+                                                                break;
+                                                            }
+                                                            usleep(20000);
+                                                        }
+                                                        CHECK(leg_sent);
+                                                        if (leg_sent) {
+                                                            CHECK_STR(mcode_str_cstr(&rth->turns[base_lt + 1].prompt),
+                                                                      "Legacy queued follow-up");
+                                                        }
+                                                    }
+                                                    w_leg->supports_queue_rpc = true;
+                                                }
+                                                h.chrome.settings.mcode.busy_submit_mode = saved_qbsm;
+                                            }
                                         }
                                     }
                                 }

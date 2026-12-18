@@ -367,6 +367,8 @@ typedef struct {
     int remote_pending_base_turns;
     char remote_pending_steer_req[32];
     int remote_pending_steer_base_blocks;
+    char remote_pending_queue_req[32];
+    int remote_queued_count;
     struct mcode_agent_run *active_run;
     struct mcode_title_run *title_run;
     char title_auto_fallback[MCODE_NAME_MAX];
@@ -440,6 +442,14 @@ static inline bool mcode_thread_is_comparison_child(const mcode_thread *t) {
 static inline int mcode_thread_turn_count(const mcode_thread *t) {
     if (!t) return 0;
     return t->turns_loaded ? t->turn_count : t->stored_turn_count;
+}
+
+static inline int mcode_thread_queued_count(const mcode_thread *t) {
+    if (!t) return 0;
+    if (mcode_thread_is_remote(t) && !t->remote_hydrated && t->queued_count == 0) {
+        return t->remote_queued_count;
+    }
+    return t->queued_count;
 }
 
 static inline bool mcode_thread_last_failed(const mcode_thread *t) {

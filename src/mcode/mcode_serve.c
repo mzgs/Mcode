@@ -732,6 +732,7 @@ static void serve_send_state(mcode_serve *s, const char *to, const char *req_id)
     yyjson_mut_obj_add_bool(doc, wk, "project_config_rpc", true);
     yyjson_mut_obj_add_str(doc, wk, "app_version", APP_VERSION);
     yyjson_mut_obj_add_bool(doc, wk, "app_update_rpc", true);
+    yyjson_mut_obj_add_bool(doc, wk, "queue_rpc", true);
     yyjson_mut_obj_add_bool(doc, wk, "can_self_update", s->app_updater != NULL);
     {
         char upd_target[64] = "";
@@ -1164,6 +1165,109 @@ static bool serve_start_turn(mcode_serve *s, mcode_thread *t, const char *prompt
     s->store_dirty = true;
     serve_save_store(s, true);
     return true;
+}
+
+static void serve_apply_turn_opts(mcode_thread *t, yyjson_val *root) {
+    if (!t || !root) return;
+    yyjson_val *av = yyjson_obj_get(root, "agent");
+    if (yyjson_is_int(av) && yyjson_get_int(av) >= 0 && yyjson_get_int(av) < APP_AGENT_COUNT) {
+        t->agent = (app_agent_kind)yyjson_get_int(av);
+    }
+    yyjson_val *mv = yyjson_obj_get(root, "model");
+    if (yyjson_is_str(mv)) snprintf(t->model, sizeof t->model, "%s", yyjson_get_str(mv));
+    yyjson_val *ev = yyjson_obj_get(root, "reasoning_effort");
+    if (yyjson_is_str(ev)) snprintf(t->reasoning_effort, sizeof t->reasoning_effort, "%s", yyjson_get_str(ev));
+    yyjson_val *pmv = yyjson_obj_get(root, "perm_mode");
+    if (yyjson_is_int(pmv) && yyjson_get_int(pmv) >= 0 && yyjson_get_int(pmv) < APP_PERM_COUNT) {
+        t->perm_mode = (mcode_permission_mode)yyjson_get_int(pmv);
+        t->auto_approve = (t->perm_mode == MCODE_PERM_FULL_ACCESS);
+    }
+}
+
+static bool serve_qmsg_id_valid(const mcode_thread *t, const char *id) {
+    if (!id || !id[0]) return false;
+    size_t len = strlen(id);
+    if (len >= MCODE_ID_MAX) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)id[i];
+        if (!isalnum(c) && c != '-' && c != '_') return false;
+    }
+    if (t) {
+        for (int i = 0; i < t->queued_count; ++i) {
+            if (strcmp(t->queued_msgs[i].id, id) == 0) return false;
+        }
+    }
+    return true;
+}
+
+static int serve_find_queued_msg(const mcode_thread *t, const char *msg_id) {
+    if (!t || !msg_id || !msg_id[0]) return -1;
+    for (int i = 0; i < t->queued_count; ++i) {
+        if (strcmp(t->queued_msgs[i].id, msg_id) == 0) return i;
+    }
+    return -1;
+}
+
+static void serve_steer_active_thread(mcode_serve *s, mcode_thread *t,
+                                      const char *from, const char *req_id,
+                                      const char *prompt, const mcode_image_list *imgs) {
+    if (!s || !t || !t->active_run) return;
+    if (!prompt) prompt = "";
+    const char *const *img_ptrs = (imgs && imgs->count > 0) ? (const char *const *)imgs->items : NULL;
+    int img_count = imgs ? imgs->count : 0;
+    if (t->pending_question.active && t->pending_question.is_async) {
+        memset(&t->pending_question, 0, sizeof t->pending_question);
+    }
+    mcode_steer_result res = mcode_agent_steer(t->active_run, t, &s->commands,
+                                               prompt, img_ptrs, img_count);
+    if (res == MCODE_STEER_INJECTED) {
+        if (t->turn_count > 0) {
+            mcode_turn *ct = &t->turns[t->turn_count - 1];
+            mcode_turn_finish_reasoning(ct);
+            mcode_block *b = mcode_turn_add_block(ct, MCODE_BLOCK_STEER);
+            if (b) {
+                mcode_str_set(&b->text, prompt);
+                if (img_count > 0) mcode_image_list_append_from(&b->images, img_ptrs, img_count);
+            }
+        }
+        snprintf(t->status_text, sizeof t->status_text, "Steering...");
+        t->queue_paused = false;
+        t->stop_requested = false;
+        t->updated_at = mcode_now_epoch();
+        t->turns_dirty = true;
+        s->store_dirty = true;
+        serve_send_thread_snapshot(s, t, "*", req_id);
+        serve_send_state(s, "*", NULL);
+    } else if (res == MCODE_STEER_INTERRUPTING) {
+        if (!serve_str_is_blank(prompt)) {
+            if (t->steer_pending && t->pending_steer.len > 0) {
+                mcode_str_append_cstr(&t->pending_steer, "\n\n");
+                mcode_str_append_cstr(&t->pending_steer, prompt);
+            } else {
+                mcode_str_set(&t->pending_steer, prompt);
+            }
+        }
+        if (img_count > 0) {
+            if (!t->steer_pending) mcode_image_list_clear(&t->pending_steer_images);
+            mcode_image_list_append_from(&t->pending_steer_images, img_ptrs, img_count);
+        }
+        t->steer_pending = true;
+        snprintf(t->status_text, sizeof t->status_text, "Steering — redirecting...");
+        t->queue_paused = false;
+        t->stop_requested = false;
+        t->updated_at = mcode_now_epoch();
+        serve_send_thread_snapshot(s, t, "*", req_id);
+        serve_send_state(s, "*", NULL);
+    } else {
+        mcode_thread_queue_push_front_ex(t, prompt, img_ptrs, img_count);
+        t->queue_paused = false;
+        t->updated_at = mcode_now_epoch();
+        s->store_dirty = true;
+        serve_save_store(s, true);
+        serve_send_thread_snapshot(s, t, "*", req_id);
+        serve_send_state(s, "*", NULL);
+        serve_send_notice(s, from, "warning", "Could not steer active run; queued message next.");
+    }
 }
 
 static const char *jstr_or(yyjson_val *o, const char *k, const char *def) {
@@ -2544,19 +2648,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
         if (!t) {
             serve_send_error(s, from, req_id, "Thread not found on remote host.");
         } else {
-            yyjson_val *av = yyjson_obj_get(root, "agent");
-            if (yyjson_is_int(av) && yyjson_get_int(av) >= 0 && yyjson_get_int(av) < APP_AGENT_COUNT) {
-                t->agent = (app_agent_kind)yyjson_get_int(av);
-            }
-            yyjson_val *mv = yyjson_obj_get(root, "model");
-            if (yyjson_is_str(mv)) snprintf(t->model, sizeof t->model, "%s", yyjson_get_str(mv));
-            yyjson_val *ev = yyjson_obj_get(root, "reasoning_effort");
-            if (yyjson_is_str(ev)) snprintf(t->reasoning_effort, sizeof t->reasoning_effort, "%s", yyjson_get_str(ev));
-            yyjson_val *pmv = yyjson_obj_get(root, "perm_mode");
-            if (yyjson_is_int(pmv) && yyjson_get_int(pmv) >= 0 && yyjson_get_int(pmv) < APP_PERM_COUNT) {
-                t->perm_mode = (mcode_permission_mode)yyjson_get_int(pmv);
-                t->auto_approve = (t->perm_mode == MCODE_PERM_FULL_ACCESS);
-            }
+            serve_apply_turn_opts(t, root);
             char err[256] = "";
             mcode_image_list imgs;
             mcode_image_list_init(&imgs);
@@ -2575,7 +2667,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
     } else if (strcmp(type, "turn.steer") == 0) {
         const char *tid = jstr_or(root, "thread_id", "");
         const char *prompt = jstr_or(root, "prompt", "");
-        mcode_thread *t = mcode_store_find_thread(&s->store, tid);
+        mcode_thread *t = mcode_store_find_or_load_thread(&s->store, tid);
         if (!t) {
             serve_send_error(s, from, req_id, "Thread not found.");
         } else {
@@ -2585,6 +2677,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             if (!serve_resolve_rpc_images(s, from, t->workdir, root, &imgs, err, sizeof err)) {
                 serve_send_error(s, from, req_id, err[0] ? err : "Attached image could not be loaded.");
             } else if (!t->active_run) {
+                serve_apply_turn_opts(t, root);
                 if (!serve_start_turn(s, t, prompt, (const char *const *)imgs.items, imgs.count,
                                       false, err, sizeof err)) {
                     serve_send_error(s, from, req_id, err[0] ? err : "Could not start agent turn.");
@@ -2595,44 +2688,214 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             } else if (serve_str_is_blank(prompt) && imgs.count == 0) {
                 serve_send_error(s, from, req_id, "Prompt is empty.");
             } else {
-                mcode_steer_result res = mcode_agent_steer(t->active_run, t, &s->commands, prompt,
-                                                           (const char *const *)imgs.items, imgs.count);
-                if (res == MCODE_STEER_INJECTED) {
-                    if (t->turn_count > 0) {
-                        mcode_turn *ct = &t->turns[t->turn_count - 1];
-                        mcode_turn_finish_reasoning(ct);
-                        mcode_block *b = mcode_turn_add_block(ct, MCODE_BLOCK_STEER);
-                        if (b) {
-                            mcode_str_set(&b->text, prompt);
-                            if (imgs.count > 0) mcode_image_list_copy(&b->images, &imgs);
-                        }
-                    }
-                    snprintf(t->status_text, sizeof t->status_text, "Steering...");
-                    t->turns_dirty = true;
-                    s->store_dirty = true;
-                    serve_send_thread_snapshot(s, t, "*", req_id);
-                } else if (res == MCODE_STEER_INTERRUPTING) {
-                    if (!serve_str_is_blank(prompt)) {
-                        if (t->steer_pending && t->pending_steer.len > 0) {
-                            mcode_str_append_cstr(&t->pending_steer, "\n\n");
-                            mcode_str_append_cstr(&t->pending_steer, prompt);
-                        } else {
-                            mcode_str_set(&t->pending_steer, prompt);
-                        }
-                    }
-                    if (imgs.count > 0) {
-                        if (!t->steer_pending) mcode_image_list_clear(&t->pending_steer_images);
-                        mcode_image_list_append_from(&t->pending_steer_images,
-                                                     (const char *const *)imgs.items, imgs.count);
-                    }
-                    t->steer_pending = true;
-                    snprintf(t->status_text, sizeof t->status_text, "Steering — redirecting...");
-                    serve_send_thread_snapshot(s, t, "*", req_id);
+                serve_steer_active_thread(s, t, from, req_id, prompt, &imgs);
+            }
+            mcode_image_list_free(&imgs);
+        }
+    } else if (strcmp(type, "thread.queue") == 0) {
+        const char *tid = jstr_or(root, "thread_id", "");
+        const char *action = jstr_or(root, "action", "");
+        const char *msg_id = jstr_or(root, "msg_id", "");
+        mcode_thread *t = mcode_store_find_or_load_thread(&s->store, tid);
+        if (!t) {
+            serve_send_error(s, from, req_id, "Thread not found on remote host.");
+        } else if (strcmp(action, "push") == 0) {
+            const char *prompt = jstr_or(root, "prompt", "");
+            char err[256] = "";
+            mcode_image_list imgs;
+            mcode_image_list_init(&imgs);
+            if (!serve_resolve_rpc_images(s, from, t->workdir, root, &imgs, err, sizeof err)) {
+                serve_send_error(s, from, req_id, err[0] ? err : "Attached image could not be loaded.");
+            } else if (serve_str_is_blank(prompt) && imgs.count == 0) {
+                serve_send_error(s, from, req_id, "Prompt is empty.");
+            } else if (!t->active_run && !t->queue_paused && t->queued_count == 0) {
+                serve_apply_turn_opts(t, root);
+                if (!serve_start_turn(s, t, prompt, (const char *const *)imgs.items, imgs.count,
+                                      false, err, sizeof err)) {
+                    serve_send_error(s, from, req_id, err[0] ? err : "Could not start agent turn.");
                 } else {
-                    serve_send_error(s, from, req_id, "Could not steer active turn.");
+                    serve_send_thread_snapshot(s, t, "*", req_id);
+                    serve_send_state(s, "*", NULL);
+                }
+            } else {
+                mcode_queued_msg *qm = mcode_thread_queue_push_ex(
+                    t, prompt, (const char *const *)imgs.items, imgs.count);
+                if (!qm) {
+                    serve_send_error(s, from, req_id, "Could not queue message.");
+                } else {
+                    if (serve_qmsg_id_valid(NULL, msg_id)) {
+                        bool dup = false;
+                        for (int qi = 0; qi < t->queued_count - 1; ++qi) {
+                            if (strcmp(t->queued_msgs[qi].id, msg_id) == 0) { dup = true; break; }
+                        }
+                        if (!dup) snprintf(qm->id, sizeof qm->id, "%s", msg_id);
+                    }
+                    if (t->active_run) t->queue_paused = false;
+                    t->updated_at = mcode_now_epoch();
+                    s->store_dirty = true;
+                    serve_save_store(s, true);
+                    serve_send_thread_snapshot(s, t, "*", req_id);
+                    serve_send_state(s, "*", NULL);
                 }
             }
             mcode_image_list_free(&imgs);
+        } else if (strcmp(action, "send_next") == 0) {
+            if (t->active_run || t->queued_count <= 0) {
+                serve_send_thread_snapshot(s, t, "*", req_id);
+            } else {
+                mcode_str next;
+                mcode_image_list next_imgs;
+                mcode_str_init(&next);
+                mcode_image_list_init(&next_imgs);
+                char err[256] = "";
+                bool started = false;
+                if (mcode_thread_queue_pop_front_ex(t, &next, &next_imgs) &&
+                    (!serve_str_is_blank(mcode_str_cstr(&next)) || next_imgs.count > 0)) {
+                    serve_apply_turn_opts(t, root);
+                    started = serve_start_turn(s, t, mcode_str_cstr(&next),
+                                               (const char *const *)next_imgs.items, next_imgs.count,
+                                               false, err, sizeof err);
+                    if (!started) {
+                        mcode_thread_queue_push_front_ex(t, mcode_str_cstr(&next),
+                                                         (const char *const *)next_imgs.items,
+                                                         next_imgs.count);
+                        t->queue_paused = true;
+                        s->store_dirty = true;
+                        serve_save_store(s, true);
+                    }
+                }
+                mcode_str_free(&next);
+                mcode_image_list_free(&next_imgs);
+                if (started) {
+                    serve_send_thread_snapshot(s, t, "*", req_id);
+                    serve_send_state(s, "*", NULL);
+                } else {
+                    serve_send_thread_snapshot(s, t, "*", NULL);
+                    serve_send_state(s, "*", NULL);
+                    serve_send_error(s, from, req_id, err[0] ? err : "Could not start queued turn.");
+                }
+            }
+        } else if (strcmp(action, "steer") == 0) {
+            int idx = serve_find_queued_msg(t, msg_id);
+            if (idx < 0) {
+                serve_send_thread_snapshot(s, t, "*", req_id);
+            } else {
+                char *copy = strdup(mcode_str_cstr(&t->queued_msgs[idx].text));
+                mcode_image_list imgs;
+                mcode_image_list_init(&imgs);
+                mcode_image_list_copy(&imgs, &t->queued_msgs[idx].images);
+                if (!copy) {
+                    mcode_image_list_free(&imgs);
+                    serve_send_error(s, from, req_id, "Out of memory.");
+                } else {
+                    mcode_thread_queue_remove(t, idx);
+                    s->store_dirty = true;
+                    if (t->active_run) {
+                        serve_save_store(s, true);
+                        serve_steer_active_thread(s, t, from, req_id, copy, &imgs);
+                    } else {
+                        char err[256] = "";
+                        serve_apply_turn_opts(t, root);
+                        if (!serve_start_turn(s, t, copy,
+                                              (const char *const *)imgs.items, imgs.count,
+                                              false, err, sizeof err)) {
+                            mcode_thread_queue_push_front_ex(t, copy,
+                                                             (const char *const *)imgs.items,
+                                                             imgs.count);
+                            t->queue_paused = true;
+                            s->store_dirty = true;
+                            serve_save_store(s, true);
+                            serve_send_thread_snapshot(s, t, "*", NULL);
+                            serve_send_state(s, "*", NULL);
+                            serve_send_error(s, from, req_id, err[0] ? err : "Could not start agent turn.");
+                        } else {
+                            serve_send_thread_snapshot(s, t, "*", req_id);
+                            serve_send_state(s, "*", NULL);
+                        }
+                    }
+                    mcode_image_list_free(&imgs);
+                    free(copy);
+                }
+            }
+        } else if (strcmp(action, "remove") == 0) {
+            int idx = serve_find_queued_msg(t, msg_id);
+            if (idx >= 0) {
+                mcode_thread_queue_remove(t, idx);
+                if (t->queued_count == 0) t->queue_paused = false;
+                t->updated_at = mcode_now_epoch();
+                s->store_dirty = true;
+                serve_save_store(s, true);
+            }
+            serve_send_thread_snapshot(s, t, "*", req_id);
+            serve_send_state(s, "*", NULL);
+        } else if (strcmp(action, "move") == 0) {
+            int idx = serve_find_queued_msg(t, msg_id);
+            int delta = (int)ji64_or(root, "delta", 0);
+            int to_idx = idx + delta;
+            if (idx >= 0 && delta != 0 && to_idx >= 0 && to_idx < t->queued_count) {
+                mcode_thread_queue_move(t, idx, to_idx);
+                t->updated_at = mcode_now_epoch();
+                s->store_dirty = true;
+                serve_save_store(s, true);
+            }
+            serve_send_thread_snapshot(s, t, "*", req_id);
+            serve_send_state(s, "*", NULL);
+        } else if (strcmp(action, "replace") == 0) {
+            const char *prompt = jstr_or(root, "prompt", "");
+            char err[256] = "";
+            mcode_image_list imgs;
+            mcode_image_list_init(&imgs);
+            if (!serve_resolve_rpc_images(s, from, t->workdir, root, &imgs, err, sizeof err)) {
+                serve_send_error(s, from, req_id, err[0] ? err : "Attached image could not be loaded.");
+            } else if (serve_str_is_blank(prompt) && imgs.count == 0) {
+                serve_send_error(s, from, req_id, "Prompt is empty.");
+            } else {
+                int idx = serve_find_queued_msg(t, msg_id);
+                if (idx >= 0) {
+                    mcode_str_set(&t->queued_msgs[idx].text, prompt);
+                    mcode_image_list_copy(&t->queued_msgs[idx].images, &imgs);
+                } else {
+                    mcode_queued_msg *qm = mcode_thread_queue_push_ex(
+                        t, prompt, (const char *const *)imgs.items, imgs.count);
+                    if (qm && serve_qmsg_id_valid(t, msg_id)) {
+                        snprintf(qm->id, sizeof qm->id, "%s", msg_id);
+                    }
+                }
+                t->updated_at = mcode_now_epoch();
+                s->store_dirty = true;
+                serve_save_store(s, true);
+                serve_send_thread_snapshot(s, t, "*", req_id);
+                serve_send_state(s, "*", NULL);
+            }
+            mcode_image_list_free(&imgs);
+        } else if (strcmp(action, "clear") == 0) {
+            mcode_thread_queue_clear(t);
+            t->queue_paused = false;
+            t->updated_at = mcode_now_epoch();
+            s->store_dirty = true;
+            serve_save_store(s, true);
+            serve_send_thread_snapshot(s, t, "*", req_id);
+            serve_send_state(s, "*", NULL);
+        } else if (strcmp(action, "cancel_steer") == 0) {
+            bool requeue = jbool_or(root, "requeue", false);
+            if (t->steer_pending) {
+                if (requeue && (t->pending_steer.len > 0 || t->pending_steer_images.count > 0)) {
+                    mcode_thread_queue_push_front_ex(
+                        t, mcode_str_cstr(&t->pending_steer),
+                        (const char *const *)t->pending_steer_images.items,
+                        t->pending_steer_images.count);
+                    s->store_dirty = true;
+                }
+                t->steer_pending = false;
+                mcode_str_clear(&t->pending_steer);
+                mcode_image_list_clear(&t->pending_steer_images);
+                t->updated_at = mcode_now_epoch();
+                if (s->store_dirty) serve_save_store(s, true);
+            }
+            serve_send_thread_snapshot(s, t, "*", req_id);
+            serve_send_state(s, "*", NULL);
+        } else {
+            serve_send_error(s, from, req_id, "Unknown queue action.");
         }
     } else if (strcmp(type, "img.upload") == 0) {
         serve_handle_image_upload(s, from, root);
@@ -2641,12 +2904,27 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
         mcode_thread *t = mcode_store_find_thread(&s->store, tid);
         if (t && t->active_run) {
             t->stop_requested = true;
-            t->steer_pending = false;
-            mcode_str_clear(&t->pending_steer);
-            mcode_image_list_clear(&t->pending_steer_images);
+            if (t->steer_pending) {
+                if (t->pending_steer.len > 0 || t->pending_steer_images.count > 0) {
+                    mcode_thread_queue_push_front_ex(
+                        t, mcode_str_cstr(&t->pending_steer),
+                        (const char *const *)t->pending_steer_images.items,
+                        t->pending_steer_images.count);
+                    s->store_dirty = true;
+                }
+                t->steer_pending = false;
+                mcode_str_clear(&t->pending_steer);
+                mcode_image_list_clear(&t->pending_steer_images);
+            }
+            if (t->queued_count > 0) {
+                t->queue_paused = true;
+                s->store_dirty = true;
+            }
+            if (s->store_dirty) serve_save_store(s, true);
             mcode_agent_stop(t->active_run);
             snprintf(t->status_text, sizeof t->status_text, "Stopping...");
             serve_send_thread_snapshot(s, t, "*", req_id);
+            serve_send_state(s, "*", NULL);
         }
     } else if (strcmp(type, "turn.approve") == 0) {
         const char *tid = jstr_or(root, "thread_id", "");
@@ -2666,6 +2944,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             ? yyjson_get_bool(yyjson_obj_get(root, "submit")) : false;
         mcode_thread *t = mcode_store_find_thread(&s->store, tid);
         if (t && t->pending_question.active) {
+            bool snapshot_sent = false;
             mcode_remote_apply_question_answers(&t->pending_question,
                                                 yyjson_obj_get(root, "answers"));
             if (submit && t->pending_question.is_async) {
@@ -2674,8 +2953,8 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
                 bool has_ans = mcode_question_format_answers(&t->pending_question, &ans);
                 memset(&t->pending_question, 0, sizeof t->pending_question);
                 if (has_ans && t->active_run) {
-                    (void)mcode_agent_steer(t->active_run, t, &s->commands,
-                                            mcode_str_cstr(&ans), NULL, 0);
+                    serve_steer_active_thread(s, t, from, req_id, mcode_str_cstr(&ans), NULL);
+                    snapshot_sent = true;
                 } else if (has_ans) {
                     char err[128] = "";
                     (void)serve_start_turn(s, t, mcode_str_cstr(&ans), NULL, 0, false, err, sizeof err);
@@ -2686,8 +2965,10 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
             } else {
                 memset(&t->pending_question, 0, sizeof t->pending_question);
             }
-            serve_send_thread_snapshot(s, t, "*", req_id);
-            serve_send_state(s, "*", NULL);
+            if (!snapshot_sent) {
+                serve_send_thread_snapshot(s, t, "*", req_id);
+                serve_send_state(s, "*", NULL);
+            }
         }
     } else if (strcmp(type, "ws.status") == 0) {
         char wd[MCODE_PATH_MAX] = "", pid[MCODE_ID_MAX] = "", tid[MCODE_ID_MAX] = "";
@@ -3893,22 +4174,30 @@ static void *serve_work_thread_fn(void *arg) {
 
             bool had_approval = t->pending_approval.active;
             bool had_question = t->pending_question.active;
+            bool had_steer_pending = t->steer_pending;
+            size_t had_steer_len = t->pending_steer.len;
+            int had_steer_imgs = t->pending_steer_images.count;
             bool finished = false;
             bool changed = mcode_agent_poll(t->active_run, t, &s->usage, &s->commands, &finished);
             bool urgent = finished ||
                           (had_approval != t->pending_approval.active) ||
-                          (had_question != t->pending_question.active);
+                          (had_question != t->pending_question.active) ||
+                          (had_steer_pending != t->steer_pending) ||
+                          (had_steer_len != t->pending_steer.len) ||
+                          (had_steer_imgs != t->pending_steer_images.count);
 
             if (finished) {
                 mcode_agent_destroy(t->active_run);
                 t->active_run = NULL;
                 bool was_stopped = t->stop_requested;
                 t->stop_requested = false;
+                bool last_failed = (t->turn_count > 0 && t->turns[t->turn_count - 1].failed);
                 t->turns_dirty = true;
                 s->store_dirty = true;
 
                 if (!was_stopped && t->steer_pending &&
-                    (t->pending_steer.len > 0 || t->pending_steer_images.count > 0)) {
+                    (!serve_str_is_blank(mcode_str_cstr(&t->pending_steer)) ||
+                     t->pending_steer_images.count > 0)) {
                     char *sp = strdup(mcode_str_cstr(&t->pending_steer));
                     mcode_image_list simgs;
                     mcode_image_list_init(&simgs);
@@ -3918,12 +4207,38 @@ static void *serve_work_thread_fn(void *arg) {
                     mcode_image_list_clear(&t->pending_steer_images);
                     if (sp) {
                         char err[128] = "";
-                        (void)serve_start_turn(s, t, sp,
-                                               (const char *const *)simgs.items, simgs.count,
-                                               true, err, sizeof err);
+                        if (!serve_start_turn(s, t, sp,
+                                              (const char *const *)simgs.items, simgs.count,
+                                              true, err, sizeof err)) {
+                            mcode_thread_queue_push_front_ex(t, sp,
+                                                             (const char *const *)simgs.items,
+                                                             simgs.count);
+                            t->queue_paused = true;
+                        }
                         free(sp);
                     }
                     mcode_image_list_free(&simgs);
+                } else if (!was_stopped && !last_failed && !t->queue_paused && t->queued_count > 0) {
+                    mcode_str next_msg;
+                    mcode_image_list next_imgs;
+                    mcode_str_init(&next_msg);
+                    mcode_image_list_init(&next_imgs);
+                    if (mcode_thread_queue_pop_front_ex(t, &next_msg, &next_imgs) &&
+                        (!serve_str_is_blank(mcode_str_cstr(&next_msg)) || next_imgs.count > 0)) {
+                        char err[128] = "";
+                        if (!serve_start_turn(s, t, mcode_str_cstr(&next_msg),
+                                              (const char *const *)next_imgs.items,
+                                              next_imgs.count, false, err, sizeof err)) {
+                            mcode_thread_queue_push_front_ex(t, mcode_str_cstr(&next_msg),
+                                                             (const char *const *)next_imgs.items,
+                                                             next_imgs.count);
+                            t->queue_paused = true;
+                        }
+                    }
+                    mcode_str_free(&next_msg);
+                    mcode_image_list_free(&next_imgs);
+                } else if ((was_stopped || last_failed) && t->queued_count > 0) {
+                    t->queue_paused = true;
                 }
                 serve_save_store(s, true);
             } else if (changed) {

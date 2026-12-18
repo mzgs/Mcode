@@ -53,6 +53,7 @@ typedef struct {
     bool supports_prompt_image_rpc;
     bool supports_project_config_rpc;
     bool supports_app_update_rpc;
+    bool supports_queue_rpc;
     bool can_self_update;
     mcode_remote_app_update_state app_update_state;
     char app_update_target[64];
@@ -304,6 +305,22 @@ bool mcode_remote_stop_turn(mcode_remote_client *rc, const mcode_thread *thread)
 bool mcode_remote_approve(mcode_remote_client *rc, const mcode_thread *thread,
                           mcode_approval_decision decision);
 bool mcode_remote_question(mcode_remote_client *rc, const mcode_thread *thread, bool submit);
+bool mcode_remote_worker_supports_queue(const mcode_remote_client *rc, const char *worker_id);
+bool mcode_remote_queue_push(mcode_remote_client *rc, const mcode_thread *thread,
+                             const char *msg_id, const char *prompt,
+                             const char *const *images, int image_count,
+                             char *req_id_out, size_t req_id_cap,
+                             char *err_out, size_t err_cap);
+bool mcode_remote_queue_replace(mcode_remote_client *rc, const mcode_thread *thread,
+                                const char *msg_id, const char *prompt,
+                                const char *const *images, int image_count,
+                                char *req_id_out, size_t req_id_cap,
+                                char *err_out, size_t err_cap);
+bool mcode_remote_queue_action(mcode_remote_client *rc, const mcode_thread *thread,
+                               const char *action, const char *msg_id,
+                               int delta, bool requeue,
+                               char *req_id_out, size_t req_id_cap,
+                               char *err_out, size_t err_cap);
 
 /* Remote CLI installation, updates & authentication */
 bool mcode_remote_install_cli(mcode_remote_client *rc, const char *worker_id, app_agent_kind agent);

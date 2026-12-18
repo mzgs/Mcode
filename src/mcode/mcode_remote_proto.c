@@ -137,6 +137,9 @@ yyjson_mut_val *mcode_remote_json_thread_header(yyjson_mut_doc *doc, const mcode
     yyjson_mut_obj_add_bool(doc, o, "running", running);
     yyjson_mut_obj_add_bool(doc, o, "needs_approval", needs_approval);
     yyjson_mut_obj_add_bool(doc, o, "needs_question", needs_question);
+    yyjson_mut_obj_add_int(doc, o, "queued_count", t->queued_count);
+    yyjson_mut_obj_add_bool(doc, o, "queue_paused", t->queue_paused);
+    yyjson_mut_obj_add_bool(doc, o, "steer_pending", t->steer_pending);
     yyjson_mut_obj_add_strcpy(doc, o, "status_text", t->status_text);
     return o;
 }
@@ -268,6 +271,39 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
         yyjson_mut_obj_add_val(doc, o, "pending_question", qo);
     }
 
+    yyjson_mut_val *qarr = yyjson_mut_arr(doc);
+    for (int qi = 0; qi < t->queued_count; ++qi) {
+        const mcode_queued_msg *qm = &t->queued_msgs[qi];
+        yyjson_mut_val *qobj = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, qobj, "id", qm->id);
+        yyjson_mut_obj_add_strcpy(doc, qobj, "text", mcode_str_cstr(&qm->text));
+        yyjson_mut_obj_add_sint(doc, qobj, "created_at", qm->created_at);
+        if (qm->images.count > 0) {
+            yyjson_mut_val *qimgs = yyjson_mut_arr(doc);
+            for (int ii = 0; ii < qm->images.count; ++ii) {
+                if (qm->images.items[ii][0]) {
+                    yyjson_mut_arr_add_strcpy(doc, qimgs, qm->images.items[ii]);
+                }
+            }
+            yyjson_mut_obj_add_val(doc, qobj, "images", qimgs);
+        }
+        yyjson_mut_arr_append(qarr, qobj);
+    }
+    yyjson_mut_obj_add_val(doc, o, "queued_msgs", qarr);
+
+    if (t->steer_pending) {
+        yyjson_mut_obj_add_strcpy(doc, o, "pending_steer", mcode_str_cstr(&t->pending_steer));
+        if (t->pending_steer_images.count > 0) {
+            yyjson_mut_val *psimgs = yyjson_mut_arr(doc);
+            for (int ii = 0; ii < t->pending_steer_images.count; ++ii) {
+                if (t->pending_steer_images.items[ii][0]) {
+                    yyjson_mut_arr_add_strcpy(doc, psimgs, t->pending_steer_images.items[ii]);
+                }
+            }
+            yyjson_mut_obj_add_val(doc, o, "pending_steer_images", psimgs);
+        }
+    }
+
     return o;
 }
 
@@ -369,13 +405,18 @@ void mcode_remote_apply_thread_header(mcode_thread *dst, yyjson_val *obj,
     dst->stored_turn_count = (int)ji64(obj, "turn_count", 0);
     dst->last_turn_failed = jbool(obj, "last_turn_failed", false);
     dst->remote_running = jbool(obj, "running", false);
+    if (yyjson_obj_get(obj, "queued_count")) {
+        int qc = (int)ji64(obj, "queued_count", 0);
+        dst->remote_queued_count = qc > 0 ? qc : 0;
+    }
     snprintf(dst->status_text, sizeof dst->status_text, "%s", jstr(obj, "status_text", ""));
     dst->is_draft = false;
     dst->in_db = false;
 }
 
-void mcode_remote_apply_thread_full(mcode_thread *dst, yyjson_val *obj,
-                                    const char *worker_id, const char *worker_name) {
+void mcode_remote_apply_thread_full_ex(mcode_thread *dst, yyjson_val *obj,
+                                       const char *worker_id, const char *worker_name,
+                                       bool apply_queue) {
     if (!dst || !yyjson_is_obj(obj)) return;
     mcode_remote_apply_thread_header(dst, obj, worker_id, worker_name);
 
@@ -541,10 +582,71 @@ void mcode_remote_apply_thread_full(mcode_thread *dst, yyjson_val *obj,
         }
     }
 
+    if (apply_queue) {
+        yyjson_val *qarr = yyjson_obj_get(obj, "queued_msgs");
+        if (yyjson_is_arr(qarr)) {
+            mcode_thread_queue_clear(dst);
+            size_t qi = 0, qmax = 0;
+            yyjson_val *qv = NULL;
+            yyjson_arr_foreach(qarr, qi, qmax, qv) {
+                if (!yyjson_is_obj(qv)) continue;
+                const char *qid = jstr(qv, "id", "");
+                const char *qtxt = jstr(qv, "text", "");
+                int64_t qts = ji64(qv, "created_at", 0);
+                mcode_image_list qimgs;
+                mcode_image_list_init(&qimgs);
+                yyjson_val *iarr = yyjson_obj_get(qv, "images");
+                if (yyjson_is_arr(iarr)) {
+                    size_t ii = 0, imax = 0;
+                    yyjson_val *iv = NULL;
+                    yyjson_arr_foreach(iarr, ii, imax, iv) {
+                        if (yyjson_is_str(iv)) {
+                            (void)mcode_image_list_add(&qimgs, yyjson_get_str(iv));
+                        }
+                    }
+                }
+                mcode_queued_msg *qm = mcode_thread_queue_push_ex(
+                    dst, qtxt, (const char *const *)qimgs.items, qimgs.count);
+                if (qm) {
+                    if (qid[0]) snprintf(qm->id, sizeof qm->id, "%s", qid);
+                    if (qts > 0) qm->created_at = qts;
+                }
+                mcode_image_list_free(&qimgs);
+            }
+            dst->queue_paused = jbool(obj, "queue_paused", false);
+            dst->remote_queued_count = dst->queued_count;
+        }
+
+        yyjson_val *spv = yyjson_obj_get(obj, "steer_pending");
+        if (yyjson_is_bool(spv)) {
+            dst->steer_pending = yyjson_get_bool(spv);
+            mcode_str_clear(&dst->pending_steer);
+            mcode_image_list_clear(&dst->pending_steer_images);
+            if (dst->steer_pending) {
+                mcode_str_set(&dst->pending_steer, jstr(obj, "pending_steer", ""));
+                yyjson_val *psimgs = yyjson_obj_get(obj, "pending_steer_images");
+                if (yyjson_is_arr(psimgs)) {
+                    size_t ii = 0, imax = 0;
+                    yyjson_val *iv = NULL;
+                    yyjson_arr_foreach(psimgs, ii, imax, iv) {
+                        if (yyjson_is_str(iv)) {
+                            (void)mcode_image_list_add(&dst->pending_steer_images, yyjson_get_str(iv));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     dst->turns_loaded = true;
     dst->stored_turn_count = dst->turn_count;
     dst->remote_hydrated = true;
     dst->remote_hydrating = false;
+}
+
+void mcode_remote_apply_thread_full(mcode_thread *dst, yyjson_val *obj,
+                                    const char *worker_id, const char *worker_name) {
+    mcode_remote_apply_thread_full_ex(dst, obj, worker_id, worker_name, true);
 }
 
 void mcode_remote_apply_question_answers(mcode_pending_question *pq, yyjson_val *answers_arr) {

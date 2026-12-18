@@ -6831,6 +6831,394 @@ static void test_remote_prompt_images(void) {
 #endif
 }
 
+static void test_remote_queue_and_steer(void) {
+    /* 1. Protocol round-trip for queued_msgs, queue_paused, steer_pending & apply_queue=false preservation */
+    {
+        mcode_thread src;
+        memset(&src, 0, sizeof src);
+        snprintf(src.id, sizeof src.id, "thr_qproto");
+        snprintf(src.project_id, sizeof src.project_id, "prj_qproto");
+        snprintf(src.title, sizeof src.title, "Queue proto test");
+        src.agent = APP_AGENT_CLAUDE;
+        src.queue_paused = true;
+        src.steer_pending = true;
+        mcode_str_init(&src.pending_steer);
+        mcode_image_list_init(&src.pending_steer_images);
+        mcode_str_set(&src.pending_steer, "Redirect now");
+        CHECK(mcode_image_list_add(&src.pending_steer_images, "/r/steer.png"));
+        const char *qimgs[] = { "/r/q1.png" };
+        mcode_queued_msg *qm1 = mcode_thread_queue_push_ex(&src, "First queued", qimgs, 1);
+        mcode_queued_msg *qm2 = mcode_thread_queue_push_ex(&src, "Second queued", NULL, 0);
+        CHECK(qm1 != NULL && qm2 != NULL);
+        if (qm1) snprintf(qm1->id, sizeof qm1->id, "qmsg_one");
+        if (qm2) snprintf(qm2->id, sizeof qm2->id, "qmsg_two");
+
+        yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+        yyjson_mut_val *mroot = mcode_remote_json_thread_full(mdoc, &src);
+        yyjson_mut_doc_set_root(mdoc, mroot);
+        char *json = yyjson_mut_write(mdoc, 0, NULL);
+        yyjson_mut_doc_free(mdoc);
+        CHECK(json != NULL);
+
+        if (json) {
+            yyjson_doc *pdoc = yyjson_read(json, strlen(json), 0);
+            CHECK(pdoc != NULL);
+            if (pdoc) {
+                yyjson_val *root = yyjson_doc_get_root(pdoc);
+                mcode_thread dst;
+                memset(&dst, 0, sizeof dst);
+                mcode_str_init(&dst.pending_steer);
+                mcode_image_list_init(&dst.pending_steer_images);
+                mcode_queued_msg *opt = mcode_thread_queue_push_ex(&dst, "Optimistic local", NULL, 0);
+                CHECK(opt != NULL);
+
+                /* Header-only preserves hydrated queue and records remote_queued_count */
+                mcode_remote_apply_thread_header(&dst, root, "wk1", "WinBox");
+                CHECK(dst.remote_queued_count == 2);
+                CHECK(dst.queued_count == 1);
+
+                /* apply_queue=false preserves optimistic local queue & steer_pending */
+                mcode_remote_apply_thread_full_ex(&dst, root, "wk1", "WinBox", false);
+                CHECK(dst.queued_count == 1);
+                CHECK_STR(mcode_str_cstr(&dst.queued_msgs[0].text), "Optimistic local");
+                CHECK(!dst.steer_pending);
+
+                /* apply_queue=true applies worker authoritative queue & pending steer */
+                mcode_remote_apply_thread_full_ex(&dst, root, "wk1", "WinBox", true);
+                CHECK(dst.queued_count == 2);
+                CHECK(dst.remote_queued_count == 2);
+                CHECK(dst.queue_paused == true);
+                if (dst.queued_count == 2) {
+                    CHECK_STR(dst.queued_msgs[0].id, "qmsg_one");
+                    CHECK_STR(mcode_str_cstr(&dst.queued_msgs[0].text), "First queued");
+                    CHECK(dst.queued_msgs[0].images.count == 1);
+                    CHECK_STR(dst.queued_msgs[0].images.items[0], "/r/q1.png");
+                    CHECK_STR(dst.queued_msgs[1].id, "qmsg_two");
+                    CHECK_STR(mcode_str_cstr(&dst.queued_msgs[1].text), "Second queued");
+                }
+                CHECK(dst.steer_pending == true);
+                CHECK_STR(mcode_str_cstr(&dst.pending_steer), "Redirect now");
+                CHECK(dst.pending_steer_images.count == 1);
+                CHECK_STR(dst.pending_steer_images.items[0], "/r/steer.png");
+
+                /* Legacy worker snapshot (no queued_msgs / steer_pending keys) leaves local queue intact */
+                const char *ljson = "{\"id\":\"thr_qproto\",\"project_id\":\"prj_qproto\",\"title\":\"Legacy\",\"turns\":[]}";
+                yyjson_doc *ldoc = yyjson_read(ljson, strlen(ljson), 0);
+                CHECK(ldoc != NULL);
+                if (ldoc) {
+                    mcode_remote_apply_thread_full(&dst, yyjson_doc_get_root(ldoc), "wk1", "WinBox");
+                    CHECK(dst.queued_count == 2);
+                    CHECK(dst.steer_pending == true);
+                    yyjson_doc_free(ldoc);
+                }
+                mcode_thread_free(&dst);
+                yyjson_doc_free(pdoc);
+            }
+            free(json);
+        }
+        mcode_thread_free(&src);
+    }
+
+#ifndef _WIN32
+    /* 2. End-to-end Relay + Worker + Client test for remote queue RPCs, auto-drain, live steer,
+     *    interrupting pending steer sync, cancel_steer, stop-pauses-queue, and send_next. */
+    char tmp[MCODE_PATH_MAX];
+    make_temp_dir(tmp, sizeof tmp, "remote_qsteer");
+    char proj[MCODE_PATH_MAX], wk_db[MCODE_PATH_MAX], wk_cfg[MCODE_PATH_MAX];
+    char mock_cli[MCODE_PATH_MAX], hold_flag[MCODE_PATH_MAX], appr_flag[MCODE_PATH_MAX];
+    snprintf(proj, sizeof proj, "%s/proj", tmp);
+    snprintf(wk_db, sizeof wk_db, "%s/worker.db", tmp);
+    snprintf(wk_cfg, sizeof wk_cfg, "%s/worker-settings.json", tmp);
+    snprintf(mock_cli, sizeof mock_cli, "%s/mock_claude_qs.sh", tmp);
+    snprintf(hold_flag, sizeof hold_flag, "%s/hold.flag", tmp);
+    snprintf(appr_flag, sizeof appr_flag, "%s/appr.flag", tmp);
+    CHECK(mcode_mkdir_p(proj));
+
+    FILE *fp = fopen(mock_cli, "wb");
+    CHECK(fp != NULL);
+    if (fp) {
+        fprintf(fp,
+                "#!/bin/sh\n"
+                "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-qs-1\"}'\n"
+                "IFS= read -r line1\n"
+                "if [ -f '%s' ]; then\n"
+                "  echo '{\"type\":\"control_request\",\"request_id\":\"req-qs-1\","
+                "\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\","
+                "\"input\":{\"command\":\"echo hi\"}}}'\n"
+                "  while [ -f '%s' ]; do sleep 0.02; done\n"
+                "  echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "while [ -f '%s' ]; do sleep 0.02; done\n"
+                "echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}]}}'\n"
+                "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'\n",
+                appr_flag, appr_flag, hold_flag);
+        fclose(fp);
+        chmod(mock_cli, 0755);
+    }
+
+    char key[80], err[256] = "";
+    CHECK(mcode_relay_gen_key(key, sizeof key));
+    int port = 0;
+    mcode_relay *relay = mcode_relay_start("127.0.0.1", 0, key, false, &port, err, sizeof err);
+    CHECK(relay != NULL && port > 0);
+    if (!relay) return;
+
+    {
+        app_settings ws;
+        memset(&ws, 0, sizeof ws);
+        ws.mcode.default_agent = APP_AGENT_CLAUDE;
+        snprintf(ws.mcode.claude_bin, sizeof ws.mcode.claude_bin, "%s", mock_cli);
+        snprintf(ws.mcode.codex_bin, sizeof ws.mcode.codex_bin, "mcode-nonexistent-codex");
+        snprintf(ws.mcode.agy_bin, sizeof ws.mcode.agy_bin, "mcode-nonexistent-agy");
+        CHECK(app_settings_save(&ws, wk_cfg));
+    }
+
+    mcode_serve_opts sopts;
+    memset(&sopts, 0, sizeof sopts);
+    snprintf(sopts.relay_addr, sizeof sopts.relay_addr, "127.0.0.1:%d", port);
+    snprintf(sopts.auth_key, sizeof sopts.auth_key, "%s", key);
+    snprintf(sopts.worker_id, sizeof sopts.worker_id, "qs-w");
+    snprintf(sopts.worker_name, sizeof sopts.worker_name, "QSW");
+    snprintf(sopts.db_path, sizeof sopts.db_path, "%s", wk_db);
+    snprintf(sopts.settings_path, sizeof sopts.settings_path, "%s", wk_cfg);
+    sopts.skip_update_check = true;
+    mcode_serve *srv = mcode_serve_start(&sopts, err, sizeof err);
+    CHECK(srv != NULL);
+    if (!srv) { mcode_relay_stop(relay); return; }
+
+    mcode_store st;
+    mcode_store_init(&st);
+    mcode_remote_client *rc = mcode_remote_create();
+    mcode_remote_configure(rc, true, sopts.relay_addr, key);
+
+    bool ready = false;
+    for (int i = 0; i < 150 && !ready; ++i) {
+        (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+        if (mcode_remote_worker_supports_queue(rc, "qs-w")) ready = true;
+        else remote_test_sleep_ms(20);
+    }
+    CHECK(ready);
+
+    CHECK(mcode_remote_add_project(rc, "qs-w", proj, "QSProj"));
+    for (int i = 0; i < 150 && st.project_count == 0; ++i) {
+        (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+        remote_test_sleep_ms(20);
+    }
+    CHECK(st.project_count == 1);
+
+    if (st.project_count == 1) {
+        mcode_project *rp = &st.projects[0];
+        FILE *hf = fopen(hold_flag, "wb");
+        if (hf) { fputs("hold", hf); fclose(hf); }
+
+        mcode_thread *draft = mcode_store_add_thread(&st, rp, "New thread",
+                                                     APP_AGENT_CLAUDE, "", true,
+                                                     rp->path, rp->default_branch);
+        CHECK(draft != NULL);
+        char tid[MCODE_ID_MAX] = "";
+        if (draft) {
+            draft->is_draft = true;
+            snprintf(draft->remote_worker_id, sizeof draft->remote_worker_id, "%s", rp->remote_worker_id);
+            snprintf(draft->remote_worker_name, sizeof draft->remote_worker_name, "%s", rp->remote_worker_name);
+            draft->remote_thread_id[0] = '\0';
+            draft->remote_hydrated = true;
+
+            char perr[256] = "";
+            CHECK(mcode_remote_create_thread_and_start(rc, rp, draft, "Turn 1 held", NULL, 0,
+                                                       perr, sizeof perr));
+            for (int i = 0; i < 150 && !tid[0]; ++i) {
+                char sbuf[MCODE_ID_MAX] = "";
+                (void)mcode_remote_poll(rc, &st, NULL, 0, sbuf, sizeof sbuf);
+                if (sbuf[0]) {
+                    snprintf(tid, sizeof tid, "%s", sbuf);
+                    snprintf(st.selected_thread_id, sizeof st.selected_thread_id, "%s", tid);
+                } else {
+                    remote_test_sleep_ms(20);
+                }
+            }
+        }
+        mcode_thread *thr = tid[0] ? mcode_store_find_thread(&st, tid) : NULL;
+        CHECK(thr != NULL && thr->remote_running && thr->turn_count == 1);
+
+        if (thr) {
+            /* Push 3 queued follow-ups while Turn 1 is held */
+            char req[32] = "", perr[256] = "";
+            CHECK(mcode_remote_queue_push(rc, thr, "qmsg_1", "Q1", NULL, 0, req, sizeof req, perr, sizeof perr));
+            CHECK(mcode_remote_queue_push(rc, thr, "qmsg_2", "Q2", NULL, 0, req, sizeof req, perr, sizeof perr));
+            CHECK(mcode_remote_queue_push(rc, thr, "qmsg_3", "Q3", NULL, 0, req, sizeof req, perr, sizeof perr));
+            bool got3 = false;
+            for (int i = 0; i < 150; ++i) {
+                (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                thr = mcode_store_find_thread(&st, tid);
+                if (thr && thr->queued_count == 3) { got3 = true; break; }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(got3);
+            if (got3) {
+                CHECK_STR(thr->queued_msgs[0].id, "qmsg_1");
+                CHECK_STR(mcode_str_cstr(&thr->queued_msgs[0].text), "Q1");
+                CHECK_STR(thr->queued_msgs[2].id, "qmsg_3");
+            }
+
+            /* Move Q3 up by -1 -> [Q1, Q3, Q2] */
+            CHECK(mcode_remote_queue_action(rc, thr, "move", "qmsg_3", -1, false,
+                                            req, sizeof req, perr, sizeof perr));
+            /* Replace Q2 -> Q2-edited */
+            CHECK(mcode_remote_queue_replace(rc, thr, "qmsg_2", "Q2-edited", NULL, 0,
+                                             req, sizeof req, perr, sizeof perr));
+            /* Remove Q3 -> [Q1, Q2-edited] */
+            CHECK(mcode_remote_queue_action(rc, thr, "remove", "qmsg_3", 0, false,
+                                            req, sizeof req, perr, sizeof perr));
+            bool mutated = false;
+            for (int i = 0; i < 150; ++i) {
+                (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                thr = mcode_store_find_thread(&st, tid);
+                if (thr && thr->queued_count == 2 &&
+                    strcmp(mcode_str_cstr(&thr->queued_msgs[0].text), "Q1") == 0 &&
+                    strcmp(mcode_str_cstr(&thr->queued_msgs[1].text), "Q2-edited") == 0) {
+                    mutated = true;
+                    break;
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(mutated);
+
+            /* Steer queued item Q2-edited into active Turn 1 */
+            CHECK(mcode_remote_queue_action(rc, thr, "steer", "qmsg_2", 0, false,
+                                            req, sizeof req, perr, sizeof perr));
+            bool steered_q2 = false;
+            for (int i = 0; i < 150; ++i) {
+                (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                thr = mcode_store_find_thread(&st, tid);
+                if (thr && thr->queued_count == 1 && thr->turn_count == 1) {
+                    const mcode_turn *t1 = &thr->turns[0];
+                    for (int bi = 0; bi < t1->block_count; ++bi) {
+                        if (t1->blocks[bi].kind == MCODE_BLOCK_STEER &&
+                            strcmp(mcode_str_cstr(&t1->blocks[bi].text), "Q2-edited") == 0) {
+                            steered_q2 = true;
+                            break;
+                        }
+                    }
+                    if (steered_q2) break;
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(steered_q2);
+
+            /* Release hold_flag -> Turn 1 finishes AND worker auto-drains Q1 as Turn 2! */
+            (void)remove(hold_flag);
+            bool auto_drained = false;
+            for (int i = 0; i < 250; ++i) {
+                (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                thr = mcode_store_find_thread(&st, tid);
+                if (thr && thr->turn_count == 2 && !thr->remote_running && thr->queued_count == 0) {
+                    auto_drained = true;
+                    break;
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(auto_drained);
+            if (auto_drained) {
+                CHECK_STR(mcode_str_cstr(&thr->turns[1].prompt), "Q1");
+            }
+
+            /* 3. Interrupting steer (approval active -> steer_pending synced) + cancel_steer(requeue)
+             *    + stop pauses queue + send_next resumes */
+            FILE *af = fopen(appr_flag, "wb");
+            if (af) { fputs("appr", af); fclose(af); }
+            CHECK(mcode_remote_start_turn(rc, thr, "Turn 3 approval", NULL, 0,
+                                          req, sizeof req, perr, sizeof perr));
+            bool has_appr = false;
+            for (int i = 0; i < 200; ++i) {
+                (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                thr = mcode_store_find_thread(&st, tid);
+                if (thr && thr->turn_count == 3 && thr->remote_running && thr->pending_approval.active) {
+                    has_appr = true;
+                    break;
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(has_appr);
+            if (has_appr) {
+                CHECK(mcode_remote_steer_turn(rc, thr, "Redirect after approval", NULL, 0,
+                                              req, sizeof req, perr, sizeof perr));
+                bool saw_pending_steer = false;
+                for (int i = 0; i < 150; ++i) {
+                    (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                    thr = mcode_store_find_thread(&st, tid);
+                    if (thr && thr->steer_pending &&
+                        strcmp(mcode_str_cstr(&thr->pending_steer), "Redirect after approval") == 0) {
+                        saw_pending_steer = true;
+                        break;
+                    }
+                    remote_test_sleep_ms(20);
+                }
+                CHECK(saw_pending_steer);
+
+                /* Cancel pending steer with requeue=true -> moves to front of queue */
+                CHECK(mcode_remote_queue_action(rc, thr, "cancel_steer", NULL, 0, true,
+                                                req, sizeof req, perr, sizeof perr));
+                bool requeued = false;
+                for (int i = 0; i < 150; ++i) {
+                    (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                    thr = mcode_store_find_thread(&st, tid);
+                    if (thr && !thr->steer_pending && thr->queued_count == 1 &&
+                        strcmp(mcode_str_cstr(&thr->queued_msgs[0].text), "Redirect after approval") == 0) {
+                        requeued = true;
+                        break;
+                    }
+                    remote_test_sleep_ms(20);
+                }
+                CHECK(requeued);
+
+                /* Stop active turn -> queue is paused, does NOT auto-drain */
+                CHECK(mcode_remote_stop_turn(rc, thr));
+                (void)remove(appr_flag);
+                bool stopped_paused = false;
+                for (int i = 0; i < 200; ++i) {
+                    (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                    thr = mcode_store_find_thread(&st, tid);
+                    if (thr && !thr->remote_running && thr->queue_paused && thr->queued_count == 1) {
+                        stopped_paused = true;
+                        break;
+                    }
+                    remote_test_sleep_ms(20);
+                }
+                CHECK(stopped_paused);
+                CHECK(thr && thr->turn_count == 3);
+
+                /* Send next queued -> starts Turn 4 and completes */
+                CHECK(mcode_remote_queue_action(rc, thr, "send_next", NULL, 0, false,
+                                                req, sizeof req, perr, sizeof perr));
+                bool sent_next = false;
+                for (int i = 0; i < 200; ++i) {
+                    (void)mcode_remote_poll(rc, &st, NULL, 0, NULL, 0);
+                    thr = mcode_store_find_thread(&st, tid);
+                    if (thr && thr->turn_count == 4 && !thr->remote_running &&
+                        thr->queued_count == 0 && !thr->queue_paused) {
+                        sent_next = true;
+                        break;
+                    }
+                    remote_test_sleep_ms(20);
+                }
+                CHECK(sent_next);
+                if (sent_next) {
+                    CHECK_STR(mcode_str_cstr(&thr->turns[3].prompt), "Redirect after approval");
+                }
+            }
+            (void)remove(appr_flag);
+            (void)remove(hold_flag);
+        }
+    }
+
+    mcode_remote_destroy(rc);
+    mcode_store_free(&st);
+    mcode_serve_stop(srv);
+    mcode_relay_stop(relay);
+#endif
+}
+
 typedef struct {
     mcode_sock listen_fd;
     int port;
@@ -7281,6 +7669,7 @@ int main(void) {
     test_remote_terminal();
     test_remote_images();
     test_remote_prompt_images();
+    test_remote_queue_and_steer();
     test_remote_network_drop_and_auto_reconnect();
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();

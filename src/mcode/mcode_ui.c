@@ -3,6 +3,7 @@
 #endif
 
 #include "mcode_ui_internal.h"
+#include "mcode_remote_proto.h"
 #include "mcode_git.h"
 #include "mcode_provider_icons.h"
 #include "app_log.h"
@@ -3324,42 +3325,110 @@ static void poll_provider_test(mcode_app *app, cui_ctx *ui) {
     cui_request_redraw(ui);
 }
 
+static bool thread_uses_remote_queue_rpc(const mcode_app *app, const mcode_thread *thread) {
+    return app && app->remote && thread && mcode_thread_is_remote(thread) &&
+           !thread->is_draft && thread->remote_thread_id[0] &&
+           mcode_remote_worker_supports_queue(app->remote, thread->remote_worker_id);
+}
+
+static void restore_composer_if_empty(mcode_thread *thread, const char *prompt,
+                                      const char *const *images, int image_count) {
+    if (!thread) return;
+    if (!thread->composer_draft[0] && thread->composer_images.count == 0) {
+        if (prompt && prompt[0]) {
+            snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", prompt);
+        }
+        if (images && image_count > 0) {
+            mcode_image_list_append_from(&thread->composer_images, images, image_count);
+        }
+    }
+}
+
 void mcode_ui_queue_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                const char *prompt, const char *const *images, int image_count) {
     bool blank_text = mcode_ui_str_is_blank(prompt);
     bool has_imgs = (images && image_count > 0);
     if (!app || !thread || (blank_text && !has_imgs)) return;
-    if (!thread->active_run && !thread->queue_paused && thread->queued_count == 0) {
-        mcode_ui_send_prompt_ex(app, ui, thread, prompt, images, image_count);
+    if (!prompt) prompt = "";
+    bool running = mcode_thread_is_running(thread);
+    if (!running && !thread->queue_paused && mcode_thread_queued_count(thread) == 0) {
+        if (!mcode_ui_send_prompt_ex(app, ui, thread, prompt, images, image_count)) {
+            restore_composer_if_empty(thread, prompt, images, image_count);
+        }
         return;
     }
-    if (mcode_thread_queue_push_ex(thread, prompt ? prompt : "", images, image_count)) {
-        if (thread->active_run) {
-            thread->queue_paused = false;
+    if (thread_uses_remote_queue_rpc(app, thread)) {
+        char msg_id[MCODE_ID_MAX];
+        mcode_gen_id(msg_id, sizeof msg_id, "qmsg");
+        char req_id[32] = "";
+        char rem_err[256] = "";
+        if (!mcode_remote_queue_push(app->remote, thread, msg_id, prompt,
+                                     images, image_count,
+                                     req_id, sizeof req_id, rem_err, sizeof rem_err)) {
+            if (ui) app_chrome_notify(app->chrome, ui,
+                                      rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                      CUI_TONE_DANGER);
+            restore_composer_if_empty(thread, prompt, images, image_count);
+            return;
         }
+        mcode_queued_msg *qm = mcode_thread_queue_push_ex(thread, prompt, images, image_count);
+        if (qm) snprintf(qm->id, sizeof qm->id, "%s", msg_id);
+        if (running) thread->queue_paused = false;
+        thread->remote_queued_count = thread->queued_count;
+        snprintf(thread->remote_pending_queue_req, sizeof thread->remote_pending_queue_req,
+                 "%s", req_id);
         thread->updated_at = mcode_now_epoch();
-        mcode_ui_mark_dirty(app);
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+    if (mcode_thread_queue_push_ex(thread, prompt, images, image_count)) {
+        if (running) thread->queue_paused = false;
+        thread->updated_at = mcode_now_epoch();
+        if (mcode_thread_is_remote(thread)) {
+            thread->remote_queued_count = thread->queued_count;
+        } else {
+            mcode_ui_mark_dirty(app);
+        }
+        if (ui) cui_request_redraw(ui);
     }
 }
 
-void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
-                               const char *prompt, const char *const *images, int image_count) {
+static bool steer_message_internal(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                                   const char *prompt, const char *const *images, int image_count,
+                                   bool restore_composer_on_err) {
     bool blank_text = mcode_ui_str_is_blank(prompt);
     bool has_imgs = (images && image_count > 0);
-    if (!app || !thread || (blank_text && !has_imgs)) return;
+    if (!app || !thread || (blank_text && !has_imgs)) return false;
     if (!prompt) prompt = "";
     if (!mcode_thread_is_running(thread)) {
-        mcode_ui_send_prompt_ex(app, ui, thread, prompt, images, image_count);
-        return;
+        bool ok = mcode_ui_send_prompt_ex(app, ui, thread, prompt, images, image_count);
+        if (!ok && restore_composer_on_err) {
+            restore_composer_if_empty(thread, prompt, images, image_count);
+        }
+        return ok;
     }
     if (mcode_thread_is_remote(thread)) {
         if (thread->is_draft || !thread->remote_thread_id[0]) {
-            if (ui) app_chrome_notify(app->chrome, ui, "Waiting for remote thread to start...", CUI_TONE_INFO);
-            if (!thread->composer_draft[0] && thread->composer_images.count == 0) {
-                snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", prompt);
-                if (has_imgs) mcode_image_list_append_from(&thread->composer_images, images, image_count);
+            if (!blank_text) {
+                if (thread->steer_pending && thread->pending_steer.len > 0) {
+                    mcode_str_append_cstr(&thread->pending_steer, "\n\n");
+                    mcode_str_append_cstr(&thread->pending_steer, prompt);
+                } else {
+                    mcode_str_set(&thread->pending_steer, prompt);
+                }
             }
-            return;
+            if (has_imgs) {
+                if (!thread->steer_pending) mcode_image_list_clear(&thread->pending_steer_images);
+                mcode_image_list_append_from(&thread->pending_steer_images, images, image_count);
+            }
+            thread->steer_pending = true;
+            thread->queue_paused = false;
+            snprintf(thread->status_text, sizeof thread->status_text, "Steering...");
+            if (ui) cui_request_redraw(ui);
+            return true;
+        }
+        if (thread->pending_question.active && thread->pending_question.is_async) {
+            memset(&thread->pending_question, 0, sizeof thread->pending_question);
         }
         char rem_err[256] = "";
         char req_id[32] = "";
@@ -3369,15 +3438,14 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
             if (ui) app_chrome_notify(app->chrome, ui,
                                       rem_err[0] ? rem_err : "Remote relay is not connected.",
                                       CUI_TONE_DANGER);
-            if (!thread->composer_draft[0] && thread->composer_images.count == 0) {
-                snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", prompt);
-                if (has_imgs) mcode_image_list_append_from(&thread->composer_images, images, image_count);
+            if (restore_composer_on_err) {
+                restore_composer_if_empty(thread, prompt, images, image_count);
             }
-            return;
+            return false;
         }
         mcode_remote_begin_optimistic_steer(thread, prompt, images, image_count, req_id);
         if (ui) cui_request_redraw(ui);
-        return;
+        return true;
     }
     if (thread->pending_question.active && thread->pending_question.is_async) {
         memset(&thread->pending_question, 0, sizeof thread->pending_question);
@@ -3432,31 +3500,121 @@ void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
                               CUI_TONE_WARNING);
         }
     }
+    return true;
+}
+
+bool mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                               const char *prompt, const char *const *images, int image_count) {
+    return steer_message_internal(app, ui, thread, prompt, images, image_count, true);
 }
 
 void mcode_ui_steer_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int index) {
     if (!app || !thread || index < 0 || index >= thread->queued_count) return;
+    char msg_id[MCODE_ID_MAX];
+    snprintf(msg_id, sizeof msg_id, "%s", thread->queued_msgs[index].id);
     char *copy = strdup(mcode_str_cstr(&thread->queued_msgs[index].text));
     if (!copy) return;
     mcode_image_list imgs;
     mcode_image_list_init(&imgs);
     mcode_image_list_copy(&imgs, &thread->queued_msgs[index].images);
+
+    if (thread_uses_remote_queue_rpc(app, thread)) {
+        char req_id[32] = "";
+        char rem_err[256] = "";
+        if (!mcode_remote_queue_action(app->remote, thread, "steer", msg_id, 0, false,
+                                       req_id, sizeof req_id, rem_err, sizeof rem_err)) {
+            if (ui) app_chrome_notify(app->chrome, ui,
+                                      rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                      CUI_TONE_DANGER);
+            mcode_image_list_free(&imgs);
+            free(copy);
+            return;
+        }
+        mcode_thread_queue_remove(thread, index);
+        thread->remote_queued_count = thread->queued_count;
+        snprintf(thread->remote_pending_queue_req, sizeof thread->remote_pending_queue_req,
+                 "%s", req_id);
+        if (mcode_thread_is_running(thread)) {
+            mcode_remote_begin_optimistic_steer(thread, copy,
+                                                (const char *const *)imgs.items, imgs.count, req_id);
+        } else {
+            mcode_remote_begin_optimistic_turn(thread, copy,
+                                               (const char *const *)imgs.items, imgs.count, req_id);
+        }
+        if (ui) cui_request_redraw(ui);
+        mcode_image_list_free(&imgs);
+        free(copy);
+        return;
+    }
+
     mcode_thread_queue_remove(thread, index);
-    mcode_ui_mark_dirty(app);
-    if (thread->active_run) {
-        mcode_ui_steer_message_ex(app, ui, thread, copy,
-                                  (const char *const *)imgs.items, imgs.count);
-    } else if (!mcode_ui_send_prompt_ex(app, ui, thread, copy,
-                                        (const char *const *)imgs.items, imgs.count)) {
-        mcode_thread_queue_push_front_ex(thread, copy, (const char *const *)imgs.items, imgs.count);
+    if (mcode_thread_is_remote(thread)) {
+        thread->remote_queued_count = thread->queued_count;
+    } else {
         mcode_ui_mark_dirty(app);
     }
+    bool ok = false;
+    if (mcode_thread_is_running(thread)) {
+        ok = steer_message_internal(app, ui, thread, copy,
+                                    (const char *const *)imgs.items, imgs.count, false);
+    } else {
+        ok = mcode_ui_send_prompt_ex(app, ui, thread, copy,
+                                     (const char *const *)imgs.items, imgs.count);
+    }
+    if (!ok) {
+        mcode_queued_msg *restored = mcode_thread_queue_push_front_ex(
+            thread, copy, (const char *const *)imgs.items, imgs.count);
+        if (restored && msg_id[0]) snprintf(restored->id, sizeof restored->id, "%s", msg_id);
+        if (mcode_thread_is_remote(thread)) thread->remote_queued_count = thread->queued_count;
+        else mcode_ui_mark_dirty(app);
+    }
+    if (ui) cui_request_redraw(ui);
     mcode_image_list_free(&imgs);
     free(copy);
 }
 
 void mcode_ui_send_next_queued(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
-    if (!app || !thread || thread->active_run || thread->queued_count <= 0) return;
+    if (!app || !thread || mcode_thread_is_running(thread) ||
+        mcode_thread_queued_count(thread) <= 0) return;
+
+    if (thread_uses_remote_queue_rpc(app, thread)) {
+        char req_id[32] = "";
+        char rem_err[256] = "";
+        if (!mcode_remote_queue_action(app->remote, thread, "send_next", NULL, 0, false,
+                                       req_id, sizeof req_id, rem_err, sizeof rem_err)) {
+            if (ui) app_chrome_notify(app->chrome, ui,
+                                      rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                      CUI_TONE_DANGER);
+            return;
+        }
+        snprintf(thread->remote_pending_queue_req, sizeof thread->remote_pending_queue_req,
+                 "%s", req_id);
+        if (thread->queued_count > 0) {
+            mcode_str next;
+            mcode_image_list next_imgs;
+            mcode_str_init(&next);
+            mcode_image_list_init(&next_imgs);
+            if (mcode_thread_queue_pop_front_ex(thread, &next, &next_imgs)) {
+                thread->remote_queued_count = thread->queued_count;
+                mcode_remote_begin_optimistic_turn(thread, mcode_str_cstr(&next),
+                                                   (const char *const *)next_imgs.items,
+                                                   next_imgs.count, req_id);
+            }
+            mcode_str_free(&next);
+            mcode_image_list_free(&next_imgs);
+        } else {
+            if (thread->remote_queued_count > 0) thread->remote_queued_count--;
+            thread->remote_running = true;
+            thread->queue_paused = false;
+            snprintf(thread->remote_pending_turn_req, sizeof thread->remote_pending_turn_req,
+                     "%s", req_id);
+            thread->remote_pending_base_turns = mcode_thread_turn_count(thread);
+        }
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+
+    if (thread->queued_count <= 0) return;
     mcode_str next;
     mcode_image_list next_imgs;
     mcode_str_init(&next);
@@ -3473,13 +3631,153 @@ void mcode_ui_send_next_queued(mcode_app *app, cui_ctx *ui, mcode_thread *thread
     }
     mcode_str_free(&next);
     mcode_image_list_free(&next_imgs);
-    mcode_ui_mark_dirty(app);
+    if (mcode_thread_is_remote(thread)) {
+        thread->remote_queued_count = thread->queued_count;
+        if (ui) cui_request_redraw(ui);
+    } else {
+        mcode_ui_mark_dirty(app);
+    }
 }
 
-void mcode_ui_cancel_pending_steer(mcode_app *app, mcode_thread *thread) {
+void mcode_ui_clear_queue(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
+    if (!app || !thread || mcode_thread_queued_count(thread) <= 0) return;
+    if (thread_uses_remote_queue_rpc(app, thread)) {
+        char req_id[32] = "";
+        char rem_err[256] = "";
+        if (!mcode_remote_queue_action(app->remote, thread, "clear", NULL, 0, false,
+                                       req_id, sizeof req_id, rem_err, sizeof rem_err)) {
+            if (ui) app_chrome_notify(app->chrome, ui,
+                                      rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                      CUI_TONE_DANGER);
+            return;
+        }
+        snprintf(thread->remote_pending_queue_req, sizeof thread->remote_pending_queue_req,
+                 "%s", req_id);
+    }
+    mcode_thread_queue_clear(thread);
+    thread->queue_paused = false;
+    thread->remote_queued_count = 0;
+    if (!mcode_thread_is_remote(thread)) mcode_ui_mark_dirty(app);
+    if (ui) cui_request_redraw(ui);
+}
+
+void mcode_ui_remove_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int index) {
+    if (!app || !thread || index < 0 || index >= thread->queued_count) return;
+    if (thread_uses_remote_queue_rpc(app, thread)) {
+        char req_id[32] = "";
+        char rem_err[256] = "";
+        if (!mcode_remote_queue_action(app->remote, thread, "remove",
+                                       thread->queued_msgs[index].id, 0, false,
+                                       req_id, sizeof req_id, rem_err, sizeof rem_err)) {
+            if (ui) app_chrome_notify(app->chrome, ui,
+                                      rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                      CUI_TONE_DANGER);
+            return;
+        }
+        snprintf(thread->remote_pending_queue_req, sizeof thread->remote_pending_queue_req,
+                 "%s", req_id);
+    }
+    mcode_thread_queue_remove(thread, index);
+    if (thread->queued_count == 0) thread->queue_paused = false;
+    if (mcode_thread_is_remote(thread)) thread->remote_queued_count = thread->queued_count;
+    else mcode_ui_mark_dirty(app);
+    if (ui) cui_request_redraw(ui);
+}
+
+void mcode_ui_move_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                               int from_idx, int to_idx) {
+    if (!app || !thread || from_idx < 0 || from_idx >= thread->queued_count ||
+        to_idx < 0 || to_idx >= thread->queued_count || from_idx == to_idx) return;
+    if (thread_uses_remote_queue_rpc(app, thread)) {
+        char req_id[32] = "";
+        char rem_err[256] = "";
+        if (!mcode_remote_queue_action(app->remote, thread, "move",
+                                       thread->queued_msgs[from_idx].id, to_idx - from_idx, false,
+                                       req_id, sizeof req_id, rem_err, sizeof rem_err)) {
+            if (ui) app_chrome_notify(app->chrome, ui,
+                                      rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                      CUI_TONE_DANGER);
+            return;
+        }
+        snprintf(thread->remote_pending_queue_req, sizeof thread->remote_pending_queue_req,
+                 "%s", req_id);
+    }
+    mcode_thread_queue_move(thread, from_idx, to_idx);
+    if (!mcode_thread_is_remote(thread)) mcode_ui_mark_dirty(app);
+    if (ui) cui_request_redraw(ui);
+}
+
+bool mcode_ui_edit_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int index) {
+    if (!app || !thread || index < 0 || index >= thread->queued_count) return false;
+    char msg_id[MCODE_ID_MAX];
+    snprintf(msg_id, sizeof msg_id, "%s", thread->queued_msgs[index].id);
+    char *pulled = strdup(mcode_str_cstr(&thread->queued_msgs[index].text));
+    if (!pulled) return false;
+    mcode_image_list pulled_imgs;
+    mcode_image_list_init(&pulled_imgs);
+    mcode_image_list_copy(&pulled_imgs, &thread->queued_msgs[index].images);
+
+    bool has_draft = !mcode_ui_str_is_blank(thread->composer_draft) ||
+                     thread->composer_images.count > 0;
+    if (thread_uses_remote_queue_rpc(app, thread)) {
+        char req_id[32] = "";
+        char rem_err[256] = "";
+        bool ok = has_draft
+            ? mcode_remote_queue_replace(app->remote, thread, msg_id,
+                                         thread->composer_draft,
+                                         (const char *const *)thread->composer_images.items,
+                                         thread->composer_images.count,
+                                         req_id, sizeof req_id, rem_err, sizeof rem_err)
+            : mcode_remote_queue_action(app->remote, thread, "remove", msg_id, 0, false,
+                                        req_id, sizeof req_id, rem_err, sizeof rem_err);
+        if (!ok) {
+            if (ui) app_chrome_notify(app->chrome, ui,
+                                      rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                      CUI_TONE_DANGER);
+            mcode_image_list_free(&pulled_imgs);
+            free(pulled);
+            return false;
+        }
+        snprintf(thread->remote_pending_queue_req, sizeof thread->remote_pending_queue_req,
+                 "%s", req_id);
+    }
+
+    if (has_draft) {
+        /* Swap current draft and images into this queue slot so nothing is lost. */
+        mcode_str_set(&thread->queued_msgs[index].text, thread->composer_draft);
+        mcode_image_list_copy(&thread->queued_msgs[index].images, &thread->composer_images);
+    } else {
+        mcode_thread_queue_remove(thread, index);
+        if (thread->queued_count == 0) thread->queue_paused = false;
+    }
+    snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", pulled);
+    mcode_image_list_copy(&thread->composer_images, &pulled_imgs);
+    free(pulled);
+    mcode_image_list_free(&pulled_imgs);
+    if (mcode_thread_is_remote(thread)) thread->remote_queued_count = thread->queued_count;
+    else mcode_ui_mark_dirty(app);
+    if (ui) cui_request_redraw(ui);
+    return true;
+}
+
+void mcode_ui_cancel_pending_steer(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     if (!app || !thread || !thread->steer_pending) return;
+    bool requeue = (thread->composer_draft[0] != '\0' || thread->composer_images.count > 0);
+    if (thread_uses_remote_queue_rpc(app, thread)) {
+        char req_id[32] = "";
+        char rem_err[256] = "";
+        if (!mcode_remote_queue_action(app->remote, thread, "cancel_steer", NULL, 0, requeue,
+                                       req_id, sizeof req_id, rem_err, sizeof rem_err)) {
+            if (ui) app_chrome_notify(app->chrome, ui,
+                                      rem_err[0] ? rem_err : "Remote relay is not connected.",
+                                      CUI_TONE_DANGER);
+            return;
+        }
+        snprintf(thread->remote_pending_queue_req, sizeof thread->remote_pending_queue_req,
+                 "%s", req_id);
+    }
     if (thread->pending_steer.len > 0 || thread->pending_steer_images.count > 0) {
-        if (!thread->composer_draft[0] && thread->composer_images.count == 0) {
+        if (!requeue) {
             snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s",
                      mcode_str_cstr(&thread->pending_steer));
             mcode_image_list_copy(&thread->composer_images, &thread->pending_steer_images);
@@ -3492,14 +3790,34 @@ void mcode_ui_cancel_pending_steer(mcode_app *app, mcode_thread *thread) {
     thread->steer_pending = false;
     mcode_str_clear(&thread->pending_steer);
     mcode_image_list_clear(&thread->pending_steer_images);
-    mcode_ui_mark_dirty(app);
+    if (mcode_thread_is_remote(thread)) thread->remote_queued_count = thread->queued_count;
+    else mcode_ui_mark_dirty(app);
+    if (ui) cui_request_redraw(ui);
 }
 
 void mcode_ui_stop_thread(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     if (!thread || !mcode_thread_is_running(thread)) return;
     if (mcode_thread_is_remote(thread)) {
-        if (thread->is_draft || !thread->remote_thread_id[0]) return;
+        if (thread->is_draft || !thread->remote_thread_id[0]) {
+            if (thread->queued_count > 0) thread->queue_paused = true;
+            return;
+        }
         thread->stop_requested = true;
+        if (thread->steer_pending) {
+            if (thread->pending_steer.len > 0 || thread->pending_steer_images.count > 0) {
+                mcode_thread_queue_push_front_ex(
+                    thread, mcode_str_cstr(&thread->pending_steer),
+                    (const char *const *)thread->pending_steer_images.items,
+                    thread->pending_steer_images.count);
+            }
+            thread->steer_pending = false;
+            mcode_str_clear(&thread->pending_steer);
+            mcode_image_list_clear(&thread->pending_steer_images);
+        }
+        if (thread->queued_count > 0) {
+            thread->queue_paused = true;
+            thread->remote_queued_count = thread->queued_count;
+        }
         (void)mcode_remote_stop_turn(app->remote, thread);
         snprintf(thread->status_text, sizeof thread->status_text, "Stopping...");
         if (ui) app_chrome_notify(app->chrome, ui, "Stopping remote agent turn...", CUI_TONE_INFO);
@@ -6679,6 +6997,24 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
         }
     } else if (ev->kind == MCODE_REM_WS_TURN_FINISHED) {
         mcode_ui_worker_image_retry_failed(app, ev->ws.worker_id);
+        if (ev->ws.worker_id[0] && ev->ws.thread_id[0]) {
+            char lid[MCODE_ID_MAX];
+            mcode_remote_make_local_id(ev->ws.worker_id, ev->ws.thread_id, lid, sizeof lid);
+            mcode_thread *rt = mcode_store_find_thread(&app->store, lid);
+            if (rt) {
+                bool was_stopped = rt->stop_requested;
+                rt->stop_requested = false;
+                /* Older workers without queue_rpc rely on the client to auto-drain queued follow-ups. */
+                if (!mcode_remote_worker_supports_queue(app->remote, ev->ws.worker_id)) {
+                    bool last_failed = mcode_thread_last_failed(rt);
+                    if (!was_stopped && !last_failed && !rt->queue_paused && rt->queued_count > 0) {
+                        mcode_ui_send_next_queued(app, ui, rt);
+                    } else if ((was_stopped || last_failed) && rt->queued_count > 0) {
+                        rt->queue_paused = true;
+                    }
+                }
+            }
+        }
         if (mcode_remote_ws_eq(&ev->ws, &app->git_remote) ||
             (mcode_remote_ws_is_set(&app->git_remote) &&
              strcmp(ev->ws.worker_id, app->git_remote.worker_id) == 0 &&
@@ -7704,7 +8040,7 @@ static void on_palette_send_next_queued(cui_ctx *ui, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
     mcode_thread *t = mcode_store_selected_thread(&app->store);
-    if (t && !t->active_run && t->queued_count > 0) {
+    if (t && !mcode_thread_is_running(t) && mcode_thread_queued_count(t) > 0) {
         mcode_ui_send_next_queued(app, ui, t);
     }
 }
@@ -7713,10 +8049,8 @@ static void on_palette_clear_queue(cui_ctx *ui, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
     mcode_thread *t = mcode_store_selected_thread(&app->store);
-    if (t && t->queued_count > 0) {
-        mcode_thread_queue_clear(t);
-        t->queue_paused = false;
-        mcode_ui_mark_dirty(app);
+    if (t && mcode_thread_queued_count(t) > 0) {
+        mcode_ui_clear_queue(app, ui, t);
         if (ui) app_chrome_notify(app->chrome, ui, "Cleared queued messages.", CUI_TONE_INFO);
     }
 }
@@ -7931,8 +8265,8 @@ void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
             .user = app,
         });
     }
-    if (sel_thr && sel_thr->queued_count > 0) {
-        if (!sel_thr->active_run) {
+    if (sel_thr && mcode_thread_queued_count(sel_thr) > 0) {
+        if (!mcode_thread_is_running(sel_thr)) {
             app_palette_add(builder, &(app_palette_command){
                 .title = "Send Next Queued Message",
                 .icon = CUI_ICON_PLAY,

@@ -172,11 +172,16 @@ bool mcode_ui_send_prompt_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                              const char *prompt, const char *const *images, int image_count);
 void mcode_ui_queue_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                const char *prompt, const char *const *images, int image_count);
-void mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+bool mcode_ui_steer_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                const char *prompt, const char *const *images, int image_count);
 void mcode_ui_steer_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int index);
 void mcode_ui_send_next_queued(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
-void mcode_ui_cancel_pending_steer(mcode_app *app, mcode_thread *thread);
+void mcode_ui_clear_queue(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
+void mcode_ui_remove_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int index);
+void mcode_ui_move_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                               int from_idx, int to_idx);
+bool mcode_ui_edit_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread, int index);
+void mcode_ui_cancel_pending_steer(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_stop_thread(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id);
 
