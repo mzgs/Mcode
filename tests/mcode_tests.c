@@ -6145,22 +6145,67 @@ static void test_remote_terminal(void) {
             CHECK(got_code == 7);
         }
 
-        /* Explicit term.close + worker-shutdown cleanup on an active PTY */
+        /* Explicit term.close + manual-vs-auto update busy state + disconnect PTY reaping */
         CHECK(mcode_remote_term_open(rc, &ws, 80, 24, req, sizeof req));
         CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_TERM_OPENED, req, &ev));
         CHECK(ev.ok && ev.term_id[0] != '\0');
         char tid2[32];
         snprintf(tid2, sizeof tid2, "%s", ev.term_id);
         mcode_remote_ws_event_free(&ev);
-        if (tid2[0]) CHECK(mcode_remote_term_close(rc, "term-box", tid2));
+        if (tid2[0]) {
+            const char *auto_busy = NULL;
+            for (int i = 0; i < 80; ++i) {
+                auto_busy = mcode_serve_update_busy_reason(srv, false);
+                if (auto_busy) break;
+                remote_test_sleep_ms(20);
+            }
+            CHECK(auto_busy != NULL && strcmp(auto_busy, "open remote terminal") == 0);
+            /* Manual "Update All Clients" must not stay stuck in Update queued on an open shell. */
+            CHECK(mcode_serve_update_busy_reason(srv, true) == NULL);
 
+            CHECK(mcode_remote_term_close(rc, "term-box", tid2));
+            bool cleared = false;
+            for (int i = 0; i < 100; ++i) {
+                if (mcode_serve_update_busy_reason(srv, false) == NULL) {
+                    cleared = true;
+                    break;
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(cleared);
+        }
+
+        /* Abrupt client disconnect without term.close: relay notifies worker to reap idle PTY */
         CHECK(mcode_remote_term_open(rc, &ws, 80, 24, req, sizeof req));
         CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_TERM_OPENED, req, &ev));
         CHECK(ev.ok && ev.term_id[0] != '\0');
         mcode_remote_ws_event_free(&ev);
+        {
+            const char *auto_busy = NULL;
+            for (int i = 0; i < 80; ++i) {
+                auto_busy = mcode_serve_update_busy_reason(srv, false);
+                if (auto_busy) break;
+                remote_test_sleep_ms(20);
+            }
+            CHECK(auto_busy != NULL && strcmp(auto_busy, "open remote terminal") == 0);
+            CHECK(mcode_serve_update_busy_reason(srv, true) == NULL);
+        }
+        mcode_remote_destroy(rc);
+        rc = NULL;
+        {
+            bool reaped = false;
+            for (int i = 0; i < 150; ++i) {
+                if (mcode_serve_update_busy_reason(srv, false) == NULL) {
+                    reaped = true;
+                    break;
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(reaped);
+        }
     }
 
-    mcode_remote_destroy(rc);
+    if (rc) mcode_remote_destroy(rc);
     mcode_store_free(&cl_store);
     mcode_serve_stop(srv);
     mcode_relay_stop(relay);

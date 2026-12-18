@@ -119,6 +119,40 @@ static void broadcast_workers_list(mcode_relay *r) {
     }
 }
 
+static void broadcast_client_offline(mcode_relay *r, const char *client_id) {
+    if (!r || !client_id || !client_id[0]) return;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "type", "error");
+    yyjson_mut_obj_add_str(doc, root, "code", "offline");
+    yyjson_mut_obj_add_str(doc, root, "to", client_id);
+    yyjson_mut_obj_add_str(doc, root, "message", "Client disconnected.");
+    size_t len = 0;
+    char *json = yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!json) return;
+
+    relay_peer *targets[RELAY_MAX_PEERS];
+    int n = 0;
+    mcode_mutex_lock(&r->mu);
+    if (!r->stop) {
+        for (int i = 0; i < r->peer_count; ++i) {
+            if (r->peers[i]->role == PEER_ROLE_WORKER) {
+                r->peers[i]->refcount++;
+                targets[n++] = r->peers[i];
+            }
+        }
+    }
+    mcode_mutex_unlock(&r->mu);
+
+    for (int i = 0; i < n; ++i) {
+        (void)mcode_conn_send(&targets[i]->conn, json, len);
+        peer_release(targets[i]);
+    }
+    free(json);
+}
+
 static void send_error_reply(relay_peer *sender, const char *to, const char *req_id,
                              const char *code, const char *message) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -399,6 +433,7 @@ static void *peer_thread_fn(void *arg) {
     /* Unregister */
     bool was_worker = false;
     bool was_registered = false;
+    bool id_still_connected = false;
     mcode_mutex_lock(&r->mu);
     for (int i = 0; i < r->peer_count; ++i) {
         if (r->peers[i] == p) {
@@ -410,6 +445,14 @@ static void *peer_thread_fn(void *arg) {
             break;
         }
     }
+    if (was_registered && !was_worker && p->id[0]) {
+        for (int i = 0; i < r->peer_count; ++i) {
+            if (strcmp(r->peers[i]->id, p->id) == 0) {
+                id_still_connected = true;
+                break;
+            }
+        }
+    }
     mcode_mutex_unlock(&r->mu);
 
     if (r->verbose) {
@@ -418,6 +461,8 @@ static void *peer_thread_fn(void *arg) {
     }
     if (was_worker) {
         broadcast_workers_list(r);
+    } else if (was_registered && !id_still_connected) {
+        broadcast_client_offline(r, p->id);
     }
     if (was_registered) peer_release(p);
     peer_release(p);

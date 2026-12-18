@@ -4216,6 +4216,14 @@ void mcode_app_shutdown(mcode_app *app) {
     if (app->remote) {
         app->remote_config_dirty = false;
         mcode_ui_flush_dirty_remote_projects(app, NULL);
+        /* Close remote PTYs while the relay connection is still alive so workers do not leak idle shells. */
+        for (int i = 0; i < app->term_count; ++i) {
+            mcode_term_tab *tab = &app->terms[i];
+            if (tab->is_remote && tab->remote_term_id[0]) {
+                (void)mcode_remote_term_close(app->remote, tab->remote.worker_id, tab->remote_term_id);
+                tab->remote_term_id[0] = '\0';
+            }
+        }
         mcode_remote_destroy(app->remote);
         app->remote = NULL;
     }

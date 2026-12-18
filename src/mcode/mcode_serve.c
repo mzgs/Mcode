@@ -196,6 +196,8 @@ struct mcode_serve {
     char app_update_last_error[192];
     bool update_relaunch_pending;
     char update_relaunch_path[4096];
+    const char *busy_reason_auto;
+    const char *busy_reason_manual;
 
     mcode_thread_handle net_thread;
     mcode_thread_handle work_thread;
@@ -558,6 +560,7 @@ static void serve_stop_login_proc(mcode_serve *s) {
     mcode_proc_kill(s->login_proc);
     mcode_proc_destroy(s->login_proc);
     s->login_proc = NULL;
+    s->login_requester[0] = '\0';
     mcode_mutex_lock(&s->mu);
     s->login_url[0] = '\0';
     s->login_code[0] = '\0';
@@ -667,13 +670,13 @@ static const char *serve_app_update_state_str(mcode_serve *s, char *target_out, 
     if (s->app_update_install_in_flight || snap.state == APP_UPDATE_UPDATING) {
         return "updating";
     }
-    if (snap.state == APP_UPDATE_READY_TO_RELAUNCH ||
-        (snap.state == APP_UPDATE_AVAILABLE && snap.has_update)) {
-        return "queued";
-    }
     if (s->app_update_last_error[0]) {
         if (err_out && err_cap) snprintf(err_out, err_cap, "%s", s->app_update_last_error);
         return "error";
+    }
+    if (snap.state == APP_UPDATE_READY_TO_RELAUNCH ||
+        (snap.state == APP_UPDATE_AVAILABLE && snap.has_update)) {
+        return "queued";
     }
     if (snap.state == APP_UPDATE_UP_TO_DATE && s->app_update_last_up_to_date) {
         return "up_to_date";
@@ -869,26 +872,35 @@ static void serve_write_update_stamp(const char *path, int64_t epoch) {
 #endif
 }
 
-static bool serve_is_busy(mcode_serve *s) {
-    if (!s) return false;
+static const char *serve_busy_reason(mcode_serve *s, bool include_terms) {
+    if (!s) return NULL;
     for (int i = 0; i < s->store.thread_count; ++i) {
-        if (s->store.threads[i].active_run) return true;
+        if (s->store.threads[i].active_run) return "active agent thread";
     }
-    for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
-        if (s->terms[i].active) return true;
+    if (include_terms) {
+        for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
+            if (s->terms[i].active) return "open remote terminal";
+        }
     }
-    if (s->login_proc || s->clone_proc || s->git_op) return true;
-    if (mcode_cli_updates_is_busy(&s->cli_updates)) return true;
+    if (s->login_proc) return "active remote sign-in";
+    if (s->clone_proc) return "active git clone";
+    if (s->git_op) return "active git operation";
+    mcode_cli_updates_snapshot upd;
+    mcode_cli_updates_snapshot_get(&s->cli_updates, &upd);
+    if (upd.installing_count > 0 || upd.updating_count > 0) return "active CLI update";
     mcode_mutex_lock(&s->mu);
-    bool busy = s->pr_running || (s->inbox_head != NULL);
+    bool pr_busy = s->pr_running;
     mcode_mutex_unlock(&s->mu);
-    return busy;
+    if (pr_busy) return "active pull request";
+    return NULL;
 }
 
 static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
     if (!s || !s->app_updater) return false;
 
-    bool active_phase = s->app_update_check_in_flight || s->app_update_install_in_flight;
+    bool active_phase = s->app_update_check_in_flight ||
+                        s->app_update_install_in_flight ||
+                        s->app_update_waiting_idle_logged;
     double interval = active_phase ? 0.25 : 5.0;
     if (s->last_app_update_poll_mono > 0.0 && (now_mono - s->last_app_update_poll_mono) < interval) {
         return false;
@@ -905,6 +917,7 @@ static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
         if (snap.state == APP_UPDATE_UP_TO_DATE) {
             bool had_err = (s->app_update_last_error[0] != '\0');
             s->app_update_last_error[0] = '\0';
+            s->app_update_waiting_idle_logged = false;
             s->app_update_backoff_sec = 0;
             s->next_app_update_retry_mono = 0.0;
             if (now_epoch > 0) {
@@ -965,6 +978,7 @@ static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
         } else {
             const char *emsg = snap.error[0] ? snap.error : "unknown error";
             s->app_update_manual = false;
+            s->app_update_waiting_idle_logged = false;
             snprintf(s->app_update_last_error, sizeof s->app_update_last_error, "%s", emsg);
             fprintf(stderr, "[mcode-serve] Auto-update install failed: %s\n", emsg);
             fflush(stderr);
@@ -982,11 +996,13 @@ static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
             return false;
         }
         const char *ver = snap.latest_tag[0] ? snap.latest_tag : snap.latest_version;
-        if (serve_is_busy(s)) {
+        /* Explicit manual updates do not block on open interactive shells, which do not exit on their own. */
+        const char *busy = serve_busy_reason(s, !s->app_update_manual);
+        if (busy) {
             bool broadcast = false;
             if (!s->app_update_waiting_idle_logged) {
-                fprintf(stderr, "[mcode-serve] Deferring Mcode update %s until active sessions finish.\n",
-                        ver);
+                fprintf(stderr, "[mcode-serve] Deferring Mcode update %s (%s).\n",
+                        ver, busy);
                 fflush(stderr);
                 s->app_update_waiting_idle_logged = true;
                 broadcast = true;
@@ -996,8 +1012,8 @@ static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
                 broadcast = true;
                 char msg[192];
                 snprintf(msg, sizeof msg,
-                         "%s: Mcode %s available; will install when active sessions finish.",
-                         s->worker_name, ver[0] ? ver : "update");
+                         "%s: Mcode %s available; waiting for %s to finish.",
+                         s->worker_name, ver[0] ? ver : "update", busy);
                 serve_send_notice(s, s->app_update_requester, "info", msg);
             }
             if (broadcast) serve_send_state(s, "*", NULL);
@@ -1012,9 +1028,11 @@ static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
         fflush(stderr);
         if (app_updater_start_install(s->app_updater)) {
             s->app_update_install_in_flight = true;
+            s->app_update_waiting_idle_logged = false;
             s->app_update_last_error[0] = '\0';
             serve_send_state(s, "*", NULL);
         } else {
+            s->app_update_waiting_idle_logged = false;
             s->next_app_update_retry_mono = now_mono + 300.0;
             snprintf(s->app_update_last_error, sizeof s->app_update_last_error,
                      "Could not start Mcode update download.");
@@ -1033,12 +1051,20 @@ static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
     }
 
     if (snap.state == APP_UPDATE_READY_TO_RELAUNCH) {
+        mcode_mutex_lock(&s->mu);
+        bool has_inbox = (s->inbox_head != NULL);
+        mcode_mutex_unlock(&s->mu);
+        if (has_inbox) {
+            s->last_app_update_poll_mono = 0.0;
+            return false;
+        }
         const char *ver = snap.latest_tag[0] ? snap.latest_tag : snap.latest_version;
-        if (serve_is_busy(s)) {
+        const char *busy = serve_busy_reason(s, !s->app_update_manual);
+        if (busy) {
             bool broadcast = false;
             if (!s->app_update_waiting_idle_logged) {
-                fprintf(stderr, "[mcode-serve] Update %s staged; waiting for active sessions to finish before restart.\n",
-                        ver);
+                fprintf(stderr, "[mcode-serve] Update %s staged; waiting for %s before restart.\n",
+                        ver, busy);
                 fflush(stderr);
                 s->app_update_waiting_idle_logged = true;
                 broadcast = true;
@@ -1048,8 +1074,8 @@ static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
                 broadcast = true;
                 char msg[192];
                 snprintf(msg, sizeof msg,
-                         "%s: Mcode %s staged; restarting when active sessions finish.",
-                         s->worker_name, ver[0] ? ver : "update");
+                         "%s: Mcode %s staged; restarting after %s finishes.",
+                         s->worker_name, ver[0] ? ver : "update", busy);
                 serve_send_notice(s, s->app_update_requester, "info", msg);
             }
             if (broadcast) serve_send_state(s, "*", NULL);
@@ -3965,10 +3991,15 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
         serve_term_slot *slot = serve_term_find(s, tid, from);
         if (slot) serve_term_destroy_slot(slot);
     } else if (strcmp(type, "error") == 0) {
-        /* Relay notifies sender when a target peer is offline; reap orphaned PTYs for that client. */
+        /* Relay notifies sender when a target peer is offline; reap orphaned PTYs and login procs. */
         if (strcmp(jstr_or(root, "code", ""), "offline") == 0) {
             const char *dead_peer = jstr_or(root, "to", "");
-            if (dead_peer[0]) serve_term_close_for_owner(s, dead_peer);
+            if (dead_peer[0]) {
+                serve_term_close_for_owner(s, dead_peer);
+                if (s->login_proc && strcmp(s->login_requester, dead_peer) == 0) {
+                    serve_stop_login_proc(s);
+                }
+            }
         }
     }
 
@@ -4498,7 +4529,11 @@ static void *serve_work_thread_fn(void *arg) {
         }
 
         serve_save_store(s, false);
+        const char *busy_auto = serve_busy_reason(s, true);
+        const char *busy_manual = serve_busy_reason(s, false);
         mcode_mutex_lock(&s->mu);
+        s->busy_reason_auto = busy_auto;
+        s->busy_reason_manual = busy_manual;
         if (!s->stop && !s->work_wake && !s->inbox_head) {
             mcode_cond_timedwait_ms(&s->work_cv, &s->mu, 25);
         }
@@ -4745,6 +4780,15 @@ bool mcode_serve_is_connected(const mcode_serve *srv) {
     bool c = s->connected;
     mcode_mutex_unlock(&s->mu);
     return c;
+}
+
+const char *mcode_serve_update_busy_reason(const mcode_serve *srv, bool manual) {
+    if (!srv) return NULL;
+    mcode_serve *s = (mcode_serve *)srv;
+    mcode_mutex_lock(&s->mu);
+    const char *reason = manual ? s->busy_reason_manual : s->busy_reason_auto;
+    mcode_mutex_unlock(&s->mu);
+    return reason;
 }
 
 void mcode_serve_stop(mcode_serve *s) {
