@@ -196,8 +196,8 @@ struct mcode_serve {
     char app_update_last_error[192];
     bool update_relaunch_pending;
     char update_relaunch_path[4096];
-    const char *busy_reason_auto;
-    const char *busy_reason_manual;
+    const char *busy_reason;
+    int active_term_count;
 
     mcode_thread_handle net_thread;
     mcode_thread_handle work_thread;
@@ -872,15 +872,11 @@ static void serve_write_update_stamp(const char *path, int64_t epoch) {
 #endif
 }
 
-static const char *serve_busy_reason(mcode_serve *s, bool include_terms) {
+/* Remote terminals never block self-updates; open PTYs are closed on worker restart. */
+static const char *serve_busy_reason(mcode_serve *s) {
     if (!s) return NULL;
     for (int i = 0; i < s->store.thread_count; ++i) {
         if (s->store.threads[i].active_run) return "active agent thread";
-    }
-    if (include_terms) {
-        for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
-            if (s->terms[i].active) return "open remote terminal";
-        }
     }
     if (s->login_proc) return "active remote sign-in";
     if (s->clone_proc) return "active git clone";
@@ -996,8 +992,7 @@ static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
             return false;
         }
         const char *ver = snap.latest_tag[0] ? snap.latest_tag : snap.latest_version;
-        /* Explicit manual updates do not block on open interactive shells, which do not exit on their own. */
-        const char *busy = serve_busy_reason(s, !s->app_update_manual);
+        const char *busy = serve_busy_reason(s);
         if (busy) {
             bool broadcast = false;
             if (!s->app_update_waiting_idle_logged) {
@@ -1059,7 +1054,7 @@ static bool serve_poll_app_updater(mcode_serve *s, double now_mono) {
             return false;
         }
         const char *ver = snap.latest_tag[0] ? snap.latest_tag : snap.latest_version;
-        const char *busy = serve_busy_reason(s, !s->app_update_manual);
+        const char *busy = serve_busy_reason(s);
         if (busy) {
             bool broadcast = false;
             if (!s->app_update_waiting_idle_logged) {
@@ -4529,11 +4524,14 @@ static void *serve_work_thread_fn(void *arg) {
         }
 
         serve_save_store(s, false);
-        const char *busy_auto = serve_busy_reason(s, true);
-        const char *busy_manual = serve_busy_reason(s, false);
+        const char *busy = serve_busy_reason(s);
+        int terms_open = 0;
+        for (int i = 0; i < MCODE_SERVE_MAX_TERMS; ++i) {
+            if (s->terms[i].active) terms_open++;
+        }
         mcode_mutex_lock(&s->mu);
-        s->busy_reason_auto = busy_auto;
-        s->busy_reason_manual = busy_manual;
+        s->busy_reason = busy;
+        s->active_term_count = terms_open;
         if (!s->stop && !s->work_wake && !s->inbox_head) {
             mcode_cond_timedwait_ms(&s->work_cv, &s->mu, 25);
         }
@@ -4782,13 +4780,22 @@ bool mcode_serve_is_connected(const mcode_serve *srv) {
     return c;
 }
 
-const char *mcode_serve_update_busy_reason(const mcode_serve *srv, bool manual) {
+const char *mcode_serve_update_busy_reason(const mcode_serve *srv) {
     if (!srv) return NULL;
     mcode_serve *s = (mcode_serve *)srv;
     mcode_mutex_lock(&s->mu);
-    const char *reason = manual ? s->busy_reason_manual : s->busy_reason_auto;
+    const char *reason = s->busy_reason;
     mcode_mutex_unlock(&s->mu);
     return reason;
+}
+
+int mcode_serve_active_term_count(const mcode_serve *srv) {
+    if (!srv) return 0;
+    mcode_serve *s = (mcode_serve *)srv;
+    mcode_mutex_lock(&s->mu);
+    int n = s->active_term_count;
+    mcode_mutex_unlock(&s->mu);
+    return n;
 }
 
 void mcode_serve_stop(mcode_serve *s) {

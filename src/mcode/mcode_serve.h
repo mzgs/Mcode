@@ -39,8 +39,11 @@ mcode_serve *mcode_serve_start(const mcode_serve_opts *opts, char *err, size_t e
 /* True when currently authenticated and connected to the relay server. */
 bool mcode_serve_is_connected(const mcode_serve *srv);
 
-/* Human-readable reason an auto or manual app update would currently wait, or NULL if idle. */
-const char *mcode_serve_update_busy_reason(const mcode_serve *srv, bool manual);
+/* Human-readable reason an app update would currently wait, or NULL if idle. */
+const char *mcode_serve_update_busy_reason(const mcode_serve *srv);
+
+/* Number of currently active remote terminal PTY slots on the worker. */
+int mcode_serve_active_term_count(const mcode_serve *srv);
 
 /* Stop all active runs, save state, disconnect from relay, and free resources. */
 void mcode_serve_stop(mcode_serve *srv);
