@@ -12149,7 +12149,7 @@ int main(int argc, char **argv) {
                 for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
                     const mcode_thread *tt = &h.mcode.store.threads[ti];
                     if (mcode_thread_is_remote(tt) && !tt->is_draft &&
-                        tt->remote_thread_id[0] &&
+                        tt->remote_thread_id[0] && tt->stored_turn_count > 0 &&
                         strcmp(tt->title, "Inspect Remote Changes") == 0) {
                         snprintf(test_rem_tid, sizeof test_rem_tid, "%s", tt->id);
                         snprintf(test_rem_pid, sizeof test_rem_pid, "%s", tt->project_id);
@@ -12160,7 +12160,7 @@ int main(int argc, char **argv) {
                     for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
                         const mcode_thread *tt = &h.mcode.store.threads[ti];
                         if (mcode_thread_is_remote(tt) && !tt->is_draft &&
-                            tt->remote_thread_id[0] && mcode_thread_turn_count(tt) > 0) {
+                            tt->remote_thread_id[0] && tt->stored_turn_count > 0) {
                             snprintf(test_rem_tid, sizeof test_rem_tid, "%s", tt->id);
                             snprintf(test_rem_pid, sizeof test_rem_pid, "%s", tt->project_id);
                             break;
@@ -12340,9 +12340,10 @@ int main(int argc, char **argv) {
                                      sizeof h.mcode.store.selected_thread_id, "%s", test_rem_tid);
                             rt_back->remote_hydrating = true;
                             rt_back->remote_hydrate_req_mono = mcode_now_mono() + 60.0; /* hold loading for screenshot */
-                            cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
                             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
-                            step_frames(&h, 2);
+                            step_frames(&h, 1);
+                            cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                            step_frames(&h, 4);
                             cui_rect r_load = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-thread-loading"));
                             CHECK(r_load.w > 100.0f && r_load.h > 80.0f);
                             save_screenshot(&h, "142_remote_thread_loading_dark.png");
@@ -12793,7 +12794,7 @@ int main(int argc, char **argv) {
         static const char *const qo_files[] = {
             "ads.md",
             "app/build.gradle.kts",
-            "app/src/main/java/descargar/musica/mp3/gratis/music/downloader/free/download/allnew/ExtremelyLongAndroidActivityPresenterFactoryImplementationHelperContractProviderDelegateImpl.kt",
+            "app/src/ExtremelyLongAndroidActivityPresenterFactoryImplementationHelperContractProviderDelegateImpl.kt",
             "app/src/main/java/descargar/musica/mp3/gratis/music/downloader/free/download/allnew/MainActivity.kt",
             "app/src/main/java/descargar/musica/mp3/gratis/music/downloader/free/download/allnew/MusicDownloadService.kt",
             "app/src/main/java/descargar/musica/mp3/gratis/music/downloader/free/download/allnew/PlaylistDetailActivity.kt",
@@ -12891,11 +12892,13 @@ int main(int argc, char **argv) {
             CHECK_STR(h.mcode.tabs[h.mcode.active_tab].rel_path,
                       "app/src/main/java/descargar/musica/mp3/gratis/music/downloader/free/download/allnew/PlaylistDetailActivity.kt");
         }
-        /* Clicking outside on the scrim closes Quick Open */
+        /* Clicking outside on the scrim closes Quick Open (use scrim rect so Linux/Windows menu bar isn't hit) */
         mcode_ui_open_quick_open(&h.mcode, h.ui);
         step_frames(&h, 3);
         CHECK(h.mcode.quick_open_open);
-        click_rect_center(&h, (cui_rect){ 12.0f, 12.0f, 1.0f, 1.0f });
+        cui_rect scrim_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qo-scrim"));
+        CHECK(scrim_r.w > 200.0f && scrim_r.h > 200.0f);
+        click_rect_center(&h, (cui_rect){ scrim_r.x + 12.0f, scrim_r.y + 12.0f, 1.0f, 1.0f });
         step_frames(&h, 3);
         CHECK(!h.mcode.quick_open_open);
 
@@ -12928,7 +12931,8 @@ int main(int argc, char **argv) {
         for (int i = h.mcode.store.thread_count - 1; i >= 0; --i) {
             const mcode_thread *t = &h.mcode.store.threads[i];
             if (!t->is_draft && !mcode_thread_is_comparison_child(t) &&
-                t->state != MCODE_THREAD_SETTLED) {
+                t->state != MCODE_THREAD_SETTLED &&
+                mcode_store_find_project(&h.mcode.store, t->project_id) != NULL) {
                 snprintf(active_tid, sizeof active_tid, "%s", t->id);
                 snprintf(active_pid, sizeof active_pid, "%s", t->project_id);
                 break;

@@ -75,6 +75,55 @@ comparing. Keep byte-exact checks strict and control fixture line endings with
 `.gitattributes`. Use `seed.txt text eol=crlf` in a test fixture to exercise CRLF
 checkouts on any runner.
 
+### Cross-platform & `ui_tests.c` rules (prevent CI regressions)
+
+Local macOS runs miss Linux/Windows-only behavior. Follow these rules whenever
+adding or editing UI code or `tests/ui_tests.c`:
+
+- **Never click hardcoded window coordinates (especially `y < 40`)**: On Linux
+  and Windows (`#ifndef __APPLE__`), `app_chrome_begin_frame()` renders an
+  in-window menu bar (`File | Edit | View | Help`) at `y = 0..32`. Hardcoded
+  clicks like `(12, 12)` open the `File` dropdown over the sidebar and break
+  subsequent scroll/hit-test checks. Always derive click targets from
+  `cui_get_rect()` of the actual widget or scrim (e.g. `qo-scrim`).
+- **Keep every `ui_tests.c` section isolated**: `ui_tests.c` runs all scenarios
+  in one shared `mcode_app` session. Clean up everything a test creates or
+  mutates: remove **both** temporary threads and temporary projects (removing a
+  project alone leaves orphaned threads), close modals/popovers/menus/context
+  menus, clear `thread_search` and queued notices, and restore theme/layout
+  settings. When selecting an existing thread/project, verify its project still
+  exists (`mcode_store_find_project() != NULL`).
+- **Never let cross-platform tests depend on `#ifndef _WIN32` side effects**:
+  If a POSIX-only block creates server turns, files, or state, later shared
+  tests must not assume that state exists on Windows—either make the block
+  self-contained, provide a `.cmd` Windows equivalent, or query the exact
+  precondition (e.g. `tt->stored_turn_count > 0`) instead of a hardcoded title.
+- **Respect Windows limits & MSVC rules**:
+  - Keep fixture paths short: CI temp dirs on Windows are ~70 chars and atomic
+    saves add `.<pid>.<seq>.tmp` (~20 chars), so keep relative test paths well
+    under ~150 chars to stay below Windows `MAX_PATH` (260).
+  - Normalize `/` vs `\` in path comparisons and keep large structs/buffers
+    (`> 32 KB`) off the stack (Windows default stack is 1 MB; use `static` or
+    heap).
+  - Never place `#ifdef`/`#else` inside macro arguments (MSVC `error C2121`).
+- **Handle CUI rect caching & scroll clamping accurately**:
+  - `cui_get_rect(ui, id)` returns the cached `states[]` rect (retained for up
+    to 300 frames even after a widget stops rendering), so `r.w == 0` does not
+    prove a widget disappeared—assert layout shifts of visible neighbors or
+    non-effect of clicks instead.
+  - `cui_scroll_to(ui, id, y)` clamps against the *previous* frame's
+    `content_h`. After expanding/unfiltering content that grows a scroll view,
+    step 1 frame first, call `cui_scroll_to()`, then step ~4 frames so the
+    scroll tween settles before reading widget rects.
+- **Poll async work; make terminal tests wrap-safe & patient on Windows**:
+  - Never rely on a fixed small `step_frames(N)` for subprocesses, git ops,
+    or relay/worker RPCs—poll in a bounded loop with short sleeps.
+  - Use `git --no-optional-locks` for read-only status/diff commands so
+    background refreshes do not race with commits on `.git/index.lock`.
+  - On Windows ConPTY/PowerShell, startup and Ctrl+C cancellation are slow and
+    narrow panes wrap long lines: use short unique wrap-safe markers and wait
+    for readiness/cancellation to settle before sending the next command.
+
 ### Mandatory verification for new features & UI changes
 
 Never treat a feature as complete based on compilation or backend unit tests alone:
