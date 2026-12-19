@@ -840,7 +840,7 @@ static void draw_new_thread_dialog(mcode_app *app, cui_ctx *ui) {
                            .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                            .icon = CUI_ICON_PLUS, .disabled = dis)) {
                 mcode_project *p = &app->store.projects[app->new_thread_project_idx];
-                p->collapsed = false;
+                mcode_ui_set_project_collapsed(app, p, false);
                 app_agent_kind ag = (app_agent_kind)app->new_thread_agent;
                 mcode_ui_save_default_model(app, ag, app->new_thread_model, NULL);
                 mcode_ui_save_default_perm_mode(app, app->new_thread_perm_mode);

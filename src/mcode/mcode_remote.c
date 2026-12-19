@@ -635,6 +635,7 @@ static bool remove_worker_mirrors(mcode_remote_client *rc, mcode_store *store,
         const mcode_project *p = &store->projects[i];
         if (!mcode_project_is_remote(p)) continue;
         if (!worker_id || strcmp(p->remote_worker_id, worker_id) == 0) {
+            (void)mcode_store_set_remote_project_collapsed(store, p->id, p->collapsed);
             if (mcode_store_remove_project(store, p->id)) removed = true;
         }
     }
@@ -678,6 +679,7 @@ static mcode_project *upsert_remote_project(mcode_store *store, yyjson_val *pobj
     mcode_project *p = &store->projects[store->project_count++];
     memset(p, 0, sizeof *p);
     mcode_remote_apply_project(p, pobj, worker_id, worker_name);
+    p->collapsed = mcode_store_is_remote_project_collapsed(store, p->id);
     store->revision++;
     return p;
 }
@@ -1195,7 +1197,10 @@ bool mcode_remote_dismiss_worker(mcode_remote_client *rc, mcode_store *store,
         rc->auth_prompt.active = false;
     }
     rollback_pending_draft_create(rc, store, worker_id);
-    if (store) (void)remove_worker_mirrors(NULL, store, worker_id);
+    if (store) {
+        (void)mcode_store_set_remote_worker_collapsed(store, worker_id, rc->workers[idx].collapsed);
+        (void)remove_worker_mirrors(NULL, store, worker_id);
+    }
     if (idx + 1 < rc->worker_count) {
         size_t tail = (size_t)(rc->worker_count - idx - 1);
         memmove(&rc->workers[idx], &rc->workers[idx + 1], tail * sizeof rc->workers[0]);
@@ -1232,6 +1237,14 @@ static bool clear_remote_session(mcode_remote_client *rc, mcode_store *store,
         rc->restore_thread_id[0] = '\0';
         rc->restore_fallback_id[0] = '\0';
         rc->restore_fallback_set = false;
+    }
+    if (store) {
+        for (int i = 0; i < rc->worker_count; ++i) {
+            if (rc->workers[i].id[0]) {
+                (void)mcode_store_set_remote_worker_collapsed(
+                    store, rc->workers[i].id, rc->workers[i].collapsed);
+            }
+        }
     }
     if (remove_worker_mirrors(clear_restore ? NULL : rc, store, NULL) || rc->worker_count > 0) {
         rc->worker_count = 0;
@@ -1312,6 +1325,7 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                         w = &rc->workers[nidx];
                         memset(w, 0, sizeof *w);
                         for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) w->cli_auth[ci] = -1;
+                        w->collapsed = mcode_store_is_remote_worker_collapsed(store, wid);
                         rc->worker_state_req_mono[nidx] = 0.0;
                         rc->worker_state_req_attempts[nidx] = 0;
                     }
@@ -1347,6 +1361,7 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                 memset(w, 0, sizeof *w);
                 for (int ci = 0; ci < APP_AGENT_COUNT; ++ci) w->cli_auth[ci] = -1;
                 snprintf(w->id, sizeof w->id, "%s", from);
+                w->collapsed = mcode_store_is_remote_worker_collapsed(store, from);
                 w->online = true;
                 rc->worker_state_req_mono[nidx] = 0.0;
                 rc->worker_state_req_attempts[nidx] = 0;
@@ -1471,7 +1486,34 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                                 break;
                             }
                         }
-                        if (!found) mcode_store_remove_project(store, p->id);
+                        if (!found) {
+                            (void)mcode_store_set_remote_project_collapsed(store, p->id, false);
+                            mcode_store_remove_project(store, p->id);
+                        }
+                    }
+                    /* Prune persisted collapse entries for projects deleted from this worker */
+                    {
+                        char wprefix[MCODE_ID_MAX + 8];
+                        snprintf(wprefix, sizeof wprefix, "rem:%s:", w->id);
+                        size_t wplen = strlen(wprefix);
+                        for (int ci = store->collapsed_remote_project_count - 1; ci >= 0; --ci) {
+                            char cid[MCODE_ID_MAX];
+                            snprintf(cid, sizeof cid, "%s", store->collapsed_remote_projects[ci]);
+                            if (strncmp(cid, wprefix, wplen) != 0) continue;
+                            bool found = false;
+                            yyjson_arr_foreach(projs, i, max, pv) {
+                                char lid[MCODE_ID_MAX];
+                                mcode_remote_make_local_id(w->id, jstr_or(pv, "id", ""),
+                                                           lid, sizeof lid);
+                                if (strcmp(lid, cid) == 0) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                (void)mcode_store_set_remote_project_collapsed(store, cid, false);
+                            }
+                        }
                     }
                     /* Follow worker order whenever the worker's list/order changed, without
                      * letting an unchanged snapshot undo an optimistic local promotion. */

@@ -5058,23 +5058,57 @@ static void test_remote_relay_serve_and_client(void) {
             mcode_store_free(&verify_wk);
         }
 
-        /* Simulate a full Mcode client restart with a brand-new remote client & empty store */
+        /* Simulate a full Mcode client restart with a brand-new remote client & persisted DB */
         {
+            char cl_db[MCODE_PATH_MAX];
+            snprintf(cl_db, sizeof cl_db, "%s/client_collapse.db", tmp);
+            char live_rem_pid[MCODE_ID_MAX];
+            snprintf(live_rem_pid, sizeof live_rem_pid, "%s", cl_store.projects[0].id);
+
+            CHECK(mcode_store_set_remote_worker_collapsed(&cl_store, "win-pc", true));
+            CHECK(!mcode_store_set_remote_worker_collapsed(&cl_store, "win-pc", true)); /* idempotent */
+            CHECK(mcode_store_set_remote_worker_collapsed(&cl_store, "offline-pc", true));
+            CHECK(mcode_store_set_remote_project_collapsed(&cl_store, "rem:win-pc:stale_deleted", true));
+            CHECK(mcode_store_set_remote_project_collapsed(&cl_store, "rem:offline-pc:proj_off", true));
+            cl_store.projects[0].collapsed = true;
+            CHECK(mcode_store_save(&cl_store, cl_db));
+
+            /* An offline load+save session must preserve all remote collapse entries intact */
+            {
+                mcode_store off_store;
+                mcode_store_init(&off_store);
+                CHECK(mcode_store_load(&off_store, cl_db));
+                CHECK(mcode_store_is_remote_worker_collapsed(&off_store, "win-pc"));
+                CHECK(mcode_store_is_remote_worker_collapsed(&off_store, "offline-pc"));
+                CHECK(mcode_store_is_remote_project_collapsed(&off_store, live_rem_pid));
+                CHECK(mcode_store_is_remote_project_collapsed(&off_store, "rem:win-pc:stale_deleted"));
+                CHECK(mcode_store_is_remote_project_collapsed(&off_store, "rem:offline-pc:proj_off"));
+                CHECK(mcode_store_save(&off_store, cl_db));
+                mcode_store_free(&off_store);
+            }
+
+            /* Fresh client restart loads DB and restores worker + project collapse state on sync */
             mcode_store fresh_store;
             mcode_store_init(&fresh_store);
+            CHECK(mcode_store_load(&fresh_store, cl_db));
             mcode_remote_client *rc2 = mcode_remote_create();
             mcode_remote_configure(rc2, true, sopts.relay_addr, key);
             bool fresh_synced = false;
             for (int i = 0; i < 160; ++i) {
                 (void)mcode_remote_poll(rc2, &fresh_store, NULL, 0, NULL, 0);
-                if (fresh_store.project_count == 1 && fresh_store.projects[0].action_count == 2) {
+                const mcode_remote_worker *ww2 = mcode_remote_find_worker(rc2, "win-pc");
+                if (ww2 && ww2->state_synced && fresh_store.project_count == 1 &&
+                    fresh_store.projects[0].action_count == 2) {
                     fresh_synced = true;
                     break;
                 }
                 remote_test_sleep_ms(25);
             }
             CHECK(fresh_synced);
+            const mcode_remote_worker *ww2 = mcode_remote_find_worker(rc2, "win-pc");
+            CHECK(ww2 != NULL && ww2->collapsed);
             if (fresh_store.project_count == 1) {
+                CHECK(fresh_store.projects[0].collapsed);
                 CHECK_STR(fresh_store.projects[0].actions[0].name, "Build");
                 CHECK_STR(fresh_store.projects[0].actions[0].command, "cmake --build build");
                 CHECK_STR(fresh_store.projects[0].actions[1].name, "Lint");
@@ -5083,8 +5117,48 @@ static void test_remote_relay_serve_and_client(void) {
                 CHECK_STR(fresh_store.projects[0].env_vars, "APP_ENV=remote");
                 CHECK_STR(fresh_store.projects[0].mcp_config_path, "/srv/mcp.json");
             }
+            /* Stale deleted project for win-pc pruned, while offline-pc entries stayed untouched */
+            CHECK(!mcode_store_is_remote_project_collapsed(&fresh_store, "rem:win-pc:stale_deleted"));
+            CHECK(mcode_store_is_remote_worker_collapsed(&fresh_store, "offline-pc"));
+            CHECK(mcode_store_is_remote_project_collapsed(&fresh_store, "rem:offline-pc:proj_off"));
+
+            /* Expanding both and persisting must restore as expanded on the next restart */
+            CHECK(mcode_remote_set_worker_collapsed(rc2, "win-pc", false));
+            CHECK(mcode_store_set_remote_worker_collapsed(&fresh_store, "win-pc", false));
+            if (fresh_store.project_count == 1) fresh_store.projects[0].collapsed = false;
+            CHECK(mcode_store_save(&fresh_store, cl_db));
             mcode_remote_destroy(rc2);
             mcode_store_free(&fresh_store);
+
+            mcode_store exp_store;
+            mcode_store_init(&exp_store);
+            CHECK(mcode_store_load(&exp_store, cl_db));
+            mcode_remote_client *rc3 = mcode_remote_create();
+            mcode_remote_configure(rc3, true, sopts.relay_addr, key);
+            bool exp_synced = false;
+            for (int i = 0; i < 160; ++i) {
+                (void)mcode_remote_poll(rc3, &exp_store, NULL, 0, NULL, 0);
+                const mcode_remote_worker *ww3 = mcode_remote_find_worker(rc3, "win-pc");
+                if (ww3 && ww3->state_synced && exp_store.project_count == 1) {
+                    exp_synced = true;
+                    break;
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(exp_synced);
+            const mcode_remote_worker *ww3 = mcode_remote_find_worker(rc3, "win-pc");
+            CHECK(ww3 != NULL && !ww3->collapsed);
+            CHECK(exp_store.project_count == 1 && !exp_store.projects[0].collapsed);
+            mcode_remote_destroy(rc3);
+            mcode_store_free(&exp_store);
+
+            /* Clean up cl_store collapse flags for subsequent checks */
+            cl_store.projects[0].collapsed = false;
+            (void)mcode_store_set_remote_worker_collapsed(&cl_store, "win-pc", false);
+            (void)mcode_store_set_remote_worker_collapsed(&cl_store, "offline-pc", false);
+            (void)mcode_store_set_remote_project_collapsed(&cl_store, live_rem_pid, false);
+            (void)mcode_store_set_remote_project_collapsed(&cl_store, "rem:win-pc:stale_deleted", false);
+            (void)mcode_store_set_remote_project_collapsed(&cl_store, "rem:offline-pc:proj_off", false);
         }
 
         /* Clearing all quick actions must persist as 0 actions (not revert to defaults) */

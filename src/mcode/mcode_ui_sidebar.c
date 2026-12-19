@@ -543,7 +543,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                 if (cui_menu_item(ui, "New Thread", .icon = CUI_ICON_PLUS)) {
                     mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                     if (cur) {
-                        cur->collapsed = false;
+                        mcode_ui_set_project_collapsed(app, cur, false);
                         mcode_ui_quick_new_thread(app, ui, cur);
                     }
                 }
@@ -616,8 +616,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
             if (caret_clicked && !removed && !searching) {
                 mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                 if (cur) {
-                    cur->collapsed = !cur->collapsed;
-                    if (!mcode_project_is_remote(cur)) mcode_ui_mark_dirty(app);
+                    mcode_ui_set_project_collapsed(app, cur, !cur->collapsed);
                     cui_request_redraw(ui);
                 }
             }
@@ -631,7 +630,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                     mcode_ui_quick_new_thread(app, ui, cur);
                     cur = mcode_store_find_project(&app->store, proj_id);
                     if (cur) {
-                        cur->collapsed = next_collapsed;
+                        mcode_ui_set_project_collapsed(app, cur, next_collapsed);
                         if (!mcode_project_is_remote(cur)) mcode_ui_mark_dirty(app);
                     }
                 }
@@ -667,7 +666,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                 if (add_clicked) {
                     mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                     if (cur) {
-                        cur->collapsed = false;
+                        mcode_ui_set_project_collapsed(app, cur, false);
                         mcode_ui_quick_new_thread(app, ui, cur);
                     }
                 }
@@ -1139,8 +1138,8 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
 
                                     if (whdr_clicked && !dismissed && !searching) {
                                         w_collapsed = !w_collapsed;
-                                        (void)mcode_remote_set_worker_collapsed(
-                                            app->remote, wid_copy, w_collapsed);
+                                        mcode_ui_set_remote_worker_collapsed(
+                                            app, wid_copy, w_collapsed);
                                         w_expanded = !w_collapsed;
                                         cui_request_redraw(ui);
                                     }

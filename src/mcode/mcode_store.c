@@ -52,17 +52,32 @@ static bool id_list_contains(char (*arr)[MCODE_ID_MAX], int count, const char *i
     return false;
 }
 
-static void id_list_add(char (**arr)[MCODE_ID_MAX], int *count, int *cap, const char *id) {
-    if (!arr || !count || !cap || !id || !id[0]) return;
-    if (id_list_contains(*arr, *count, id)) return;
+static bool id_list_add(char (**arr)[MCODE_ID_MAX], int *count, int *cap, const char *id) {
+    if (!arr || !count || !cap || !id || !id[0]) return false;
+    if (id_list_contains(*arr, *count, id)) return false;
     if (*count >= *cap) {
         int nc = *cap ? *cap * 2 : 16;
         char (*grown)[MCODE_ID_MAX] = realloc(*arr, (size_t)nc * sizeof *grown);
-        if (!grown) return;
+        if (!grown) return false;
         *arr = grown;
         *cap = nc;
     }
     snprintf((*arr)[(*count)++], MCODE_ID_MAX, "%s", id);
+    return true;
+}
+
+static bool id_list_remove(char (*arr)[MCODE_ID_MAX], int *count, const char *id) {
+    if (!arr || !count || *count <= 0 || !id || !id[0]) return false;
+    for (int i = 0; i < *count; ++i) {
+        if (strcmp(arr[i], id) == 0) {
+            if (i + 1 < *count) {
+                memmove(&arr[i], &arr[i + 1], (size_t)(*count - i - 1) * sizeof arr[0]);
+            }
+            (*count)--;
+            return true;
+        }
+    }
+    return false;
 }
 
 void mcode_store_init(mcode_store *store) {
@@ -97,7 +112,46 @@ void mcode_store_free(mcode_store *store) {
     free(store->projects);
     free(store->deleted_thread_ids);
     free(store->deleted_project_ids);
+    free(store->collapsed_remote_workers);
+    free(store->collapsed_remote_projects);
     memset(store, 0, sizeof *store);
+}
+
+bool mcode_store_is_remote_worker_collapsed(const mcode_store *store, const char *worker_id) {
+    if (!store || !worker_id || !worker_id[0]) return false;
+    return id_list_contains(store->collapsed_remote_workers,
+                            store->collapsed_remote_worker_count, worker_id);
+}
+
+bool mcode_store_set_remote_worker_collapsed(mcode_store *store, const char *worker_id,
+                                             bool collapsed) {
+    if (!store || !worker_id || !worker_id[0]) return false;
+    if (collapsed) {
+        return id_list_add(&store->collapsed_remote_workers,
+                           &store->collapsed_remote_worker_count,
+                           &store->collapsed_remote_worker_cap, worker_id);
+    }
+    return id_list_remove(store->collapsed_remote_workers,
+                          &store->collapsed_remote_worker_count, worker_id);
+}
+
+bool mcode_store_is_remote_project_collapsed(const mcode_store *store,
+                                             const char *local_project_id) {
+    if (!store || !local_project_id || !local_project_id[0]) return false;
+    return id_list_contains(store->collapsed_remote_projects,
+                            store->collapsed_remote_project_count, local_project_id);
+}
+
+bool mcode_store_set_remote_project_collapsed(mcode_store *store, const char *local_project_id,
+                                              bool collapsed) {
+    if (!store || !local_project_id || !local_project_id[0]) return false;
+    if (collapsed) {
+        return id_list_add(&store->collapsed_remote_projects,
+                           &store->collapsed_remote_project_count,
+                           &store->collapsed_remote_project_cap, local_project_id);
+    }
+    return id_list_remove(store->collapsed_remote_projects,
+                          &store->collapsed_remote_project_count, local_project_id);
 }
 
 mcode_project *mcode_store_find_project(mcode_store *store, const char *id) {
@@ -909,7 +963,12 @@ static const char *MCODE_STORE_SCHEMA_SQL =
     ");"
     "CREATE TRIGGER IF NOT EXISTS trg_threads_ad AFTER DELETE ON threads BEGIN"
     "  DELETE FROM thread_fts WHERE thread_id = old.id;"
-    "END;";
+    "END;"
+    "CREATE TABLE IF NOT EXISTS remote_collapsed ("
+    "  kind TEXT NOT NULL,"
+    "  id TEXT NOT NULL,"
+    "  PRIMARY KEY (kind, id)"
+    ");";
 
 static void append_text_blocks_from_json(mcode_str *body, const char *blocks_json) {
     yyjson_doc *bdoc = NULL;
@@ -1862,6 +1921,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
 
     sqlite3_stmt *st_app = NULL;
     sqlite3_stmt *st_proj = NULL;
+    sqlite3_stmt *st_rem_col = NULL;
     sqlite3_stmt *st_max = NULL;
     sqlite3_stmt *st_proj_thr = NULL;
     sqlite3_stmt *st_settled = NULL;
@@ -1956,6 +2016,32 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
     if (rc != SQLITE_DONE) {
         app_log_error("SQLite read projects failed: %s", sqlite3_errmsg(db));
         goto cleanup;
+    }
+
+    if (table_exists(db, "remote_collapsed")) {
+        if (sqlite3_prepare_v2(db, "SELECT kind, id FROM remote_collapsed;",
+                               -1, &st_rem_col, NULL) != SQLITE_OK) {
+            app_log_error("SQLite prepare remote_collapsed failed: %s", sqlite3_errmsg(db));
+            goto cleanup;
+        }
+        while ((rc = sqlite3_step(st_rem_col)) == SQLITE_ROW) {
+            const char *kind = col_text_or(st_rem_col, 0, "");
+            const char *rid = col_text_or(st_rem_col, 1, "");
+            if (!rid[0]) continue;
+            if (strcmp(kind, "worker") == 0) {
+                (void)id_list_add(&tmp.collapsed_remote_workers,
+                                  &tmp.collapsed_remote_worker_count,
+                                  &tmp.collapsed_remote_worker_cap, rid);
+            } else if (strcmp(kind, "project") == 0) {
+                (void)id_list_add(&tmp.collapsed_remote_projects,
+                                  &tmp.collapsed_remote_project_count,
+                                  &tmp.collapsed_remote_project_cap, rid);
+            }
+        }
+        if (rc != SQLITE_DONE) {
+            app_log_error("SQLite read remote_collapsed failed: %s", sqlite3_errmsg(db));
+            goto cleanup;
+        }
     }
 
     if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(position), -1) + 1 FROM threads;",
@@ -2102,6 +2188,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
 cleanup:
     sqlite3_finalize(st_app);
     sqlite3_finalize(st_proj);
+    sqlite3_finalize(st_rem_col);
     sqlite3_finalize(st_max);
     sqlite3_finalize(st_proj_thr);
     sqlite3_finalize(st_settled);
@@ -2200,6 +2287,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
     sqlite3_stmt *st_app = NULL;
     sqlite3_stmt *st_del_proj = NULL;
     sqlite3_stmt *st_proj = NULL;
+    sqlite3_stmt *st_rem_col = NULL;
     sqlite3_stmt *st_del_proj_thr = NULL;
     sqlite3_stmt *st_del_thr = NULL;
     sqlite3_stmt *st_exists = NULL;
@@ -2334,6 +2422,43 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         if (sqlite3_step(st_proj) != SQLITE_DONE) {
             app_log_error("SQLite save project %s failed: %s", p->id, sqlite3_errmsg(db));
             goto cleanup;
+        }
+    }
+
+    for (int i = 0; i < store->project_count; ++i) {
+        const mcode_project *p = &store->projects[i];
+        if (mcode_project_is_remote(p)) {
+            (void)mcode_store_set_remote_project_collapsed(store, p->id, p->collapsed);
+        }
+    }
+    if (!exec_sql(db, "DELETE FROM remote_collapsed;")) goto cleanup;
+    if (store->collapsed_remote_worker_count > 0 || store->collapsed_remote_project_count > 0) {
+        if (sqlite3_prepare_v2(
+                db,
+                "INSERT OR IGNORE INTO remote_collapsed (kind, id) VALUES (?1, ?2);",
+                -1, &st_rem_col, NULL) != SQLITE_OK) {
+            app_log_error("SQLite prepare save remote_collapsed failed: %s", sqlite3_errmsg(db));
+            goto cleanup;
+        }
+        for (int i = 0; i < store->collapsed_remote_worker_count; ++i) {
+            sqlite3_reset(st_rem_col);
+            sqlite3_clear_bindings(st_rem_col);
+            sqlite3_bind_text(st_rem_col, 1, "worker", -1, SQLITE_STATIC);
+            sqlite3_bind_text(st_rem_col, 2, store->collapsed_remote_workers[i], -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(st_rem_col) != SQLITE_DONE) {
+                app_log_error("SQLite save remote worker collapse failed: %s", sqlite3_errmsg(db));
+                goto cleanup;
+            }
+        }
+        for (int i = 0; i < store->collapsed_remote_project_count; ++i) {
+            sqlite3_reset(st_rem_col);
+            sqlite3_clear_bindings(st_rem_col);
+            sqlite3_bind_text(st_rem_col, 1, "project", -1, SQLITE_STATIC);
+            sqlite3_bind_text(st_rem_col, 2, store->collapsed_remote_projects[i], -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(st_rem_col) != SQLITE_DONE) {
+                app_log_error("SQLite save remote project collapse failed: %s", sqlite3_errmsg(db));
+                goto cleanup;
+            }
         }
     }
 
@@ -2541,6 +2666,7 @@ cleanup:
     sqlite3_finalize(st_app);
     sqlite3_finalize(st_del_proj);
     sqlite3_finalize(st_proj);
+    sqlite3_finalize(st_rem_col);
     sqlite3_finalize(st_del_proj_thr);
     sqlite3_finalize(st_del_thr);
     sqlite3_finalize(st_exists);

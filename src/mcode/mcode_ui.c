@@ -41,6 +41,28 @@ void mcode_ui_mark_dirty(mcode_app *app) {
     app->store.revision++;
 }
 
+void mcode_ui_set_project_collapsed(mcode_app *app, mcode_project *proj, bool collapsed) {
+    if (!app || !proj) return;
+    bool changed = (proj->collapsed != collapsed);
+    proj->collapsed = collapsed;
+    if (mcode_project_is_remote(proj) &&
+        mcode_store_set_remote_project_collapsed(&app->store, proj->id, collapsed)) {
+        changed = true;
+    }
+    if (changed) mcode_ui_mark_dirty(app);
+}
+
+void mcode_ui_set_remote_worker_collapsed(mcode_app *app, const char *worker_id, bool collapsed) {
+    if (!app || !worker_id || !worker_id[0]) return;
+    bool changed = mcode_store_set_remote_worker_collapsed(&app->store, worker_id, collapsed);
+    if (app->remote) {
+        const mcode_remote_worker *w = mcode_remote_find_worker(app->remote, worker_id);
+        if (w && w->collapsed != collapsed) changed = true;
+        (void)mcode_remote_set_worker_collapsed(app->remote, worker_id, collapsed);
+    }
+    if (changed) mcode_ui_mark_dirty(app);
+}
+
 static void format_remote_offline_msg(const mcode_remote_client *rc, const char *worker_id,
                                       char *out, size_t cap) {
     if (!out || cap == 0) return;
@@ -1925,7 +1947,7 @@ void mcode_ui_finish_unsaved_action(mcode_app *app, cui_ctx *ui, bool save_first
             mcode_ui_quick_new_thread(app, ui, p);
             if (preserve_collapsed) {
                 p = mcode_store_find_project(&app->store, target_id);
-                if (p) p->collapsed = was_collapsed;
+                if (p) mcode_ui_set_project_collapsed(app, p, was_collapsed);
             }
         }
     }
@@ -2914,9 +2936,9 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
             snprintf(t->worktree_base, sizeof t->worktree_base, "%s", proj->path);
             mcode_ui_mark_dirty(app);
         }
-        proj->collapsed = false;
+        mcode_ui_set_project_collapsed(app, proj, false);
         if (mcode_project_is_remote(proj)) {
-            (void)mcode_remote_set_worker_collapsed(app->remote, proj->remote_worker_id, false);
+            mcode_ui_set_remote_worker_collapsed(app, proj->remote_worker_id, false);
         }
         snprintf(app->store.selected_project_id, sizeof app->store.selected_project_id,
                  "%s", proj->id);
@@ -2937,9 +2959,9 @@ mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_proje
     if (!app || !proj) return NULL;
     mcode_thread *sel = mcode_store_selected_thread(&app->store);
     if (sel && sel->is_draft && strcmp(sel->project_id, proj->id) == 0) {
-        proj->collapsed = false;
+        mcode_ui_set_project_collapsed(app, proj, false);
         if (mcode_project_is_remote(proj)) {
-            (void)mcode_remote_set_worker_collapsed(app->remote, proj->remote_worker_id, false);
+            mcode_ui_set_remote_worker_collapsed(app, proj->remote_worker_id, false);
         }
         snprintf(app->store.selected_project_id, sizeof app->store.selected_project_id,
                  "%s", proj->id);
@@ -3050,8 +3072,8 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                           CUI_TONE_DANGER);
                 return false;
             }
-            proj->collapsed = false;
-            (void)mcode_remote_set_worker_collapsed(app->remote, proj->remote_worker_id, false);
+            mcode_ui_set_project_collapsed(app, proj, false);
+            mcode_ui_set_remote_worker_collapsed(app, proj->remote_worker_id, false);
         } else if (!mcode_remote_start_turn(app->remote, thread, prompt,
                                             images, image_count,
                                             req_id, sizeof req_id, rem_err, sizeof rem_err)) {
@@ -4269,6 +4291,14 @@ void mcode_app_shutdown(mcode_app *app) {
     if (app->remote) {
         app->remote_config_dirty = false;
         mcode_ui_flush_dirty_remote_projects(app, NULL);
+        /* Capture live worker collapse state before tearing down the remote client. */
+        int wcount = mcode_remote_worker_count(app->remote);
+        for (int i = 0; i < wcount; ++i) {
+            const mcode_remote_worker *w = mcode_remote_worker_at(app->remote, i);
+            if (w && w->id[0]) {
+                (void)mcode_store_set_remote_worker_collapsed(&app->store, w->id, w->collapsed);
+            }
+        }
         /* Close remote PTYs while the relay connection is still alive so workers do not leak idle shells. */
         for (int i = 0; i < app->term_count; ++i) {
             mcode_term_tab *tab = &app->terms[i];
@@ -8222,15 +8252,12 @@ static void on_palette_provider_test(cui_ctx *ui, void *user) {
 static void on_palette_collapse_all_projects(cui_ctx *ui, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
-    bool changed_local = false;
     for (int i = 0; i < app->store.project_count; ++i) {
         mcode_project *p = &app->store.projects[i];
         if (!p->collapsed) {
-            p->collapsed = true;
-            if (!mcode_project_is_remote(p)) changed_local = true;
+            mcode_ui_set_project_collapsed(app, p, true);
         }
     }
-    if (changed_local) mcode_ui_mark_dirty(app);
     if (ui) cui_request_redraw(ui);
 }
 

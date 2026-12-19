@@ -10572,6 +10572,166 @@ int main(int argc, char **argv) {
                                             mcode_ui_select_thread(&h.mcode, saved_tid_ec);
                                         }
                                         step_frames(&h, 2);
+
+                                        /* 7. Remote PC & remote project collapse/expand state persists across restart */
+                                        {
+                                            bool orig_caret = h.chrome.settings.mcode.project_collapse_caret_only;
+                                            h.chrome.settings.mcode.project_collapse_caret_only = false;
+                                            mcode_project *tp_p = mcode_store_find_project(&h.mcode.store, top_local_pid);
+                                            mcode_project *rp_p = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                                            CHECK(tp_p && !tp_p->collapsed && rp_p && !rp_p->collapsed);
+
+                                            /* Collapse top_local_pid by clicking its header */
+                                            step_frames(&h, 1);
+                                            cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                            step_frames(&h, 4);
+                                            cui_push_id(h.ui, "win-pc");
+                                            cui_push_id(h.ui, top_local_pid);
+                                            cui_rect r_tp_hdr = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                                            cui_pop_id(h.ui);
+                                            cui_pop_id(h.ui);
+                                            CHECK(r_tp_hdr.w > 40.0f && r_tp_hdr.h >= 20.0f);
+                                            h.mcode.state_dirty = false;
+                                            click_rect_center(&h, r_tp_hdr);
+                                            step_frames(&h, 2);
+                                            tp_p = mcode_store_find_project(&h.mcode.store, top_local_pid);
+                                            CHECK(tp_p && tp_p->collapsed);
+                                            CHECK(h.mcode.state_dirty);
+                                            CHECK(mcode_store_is_remote_project_collapsed(
+                                                &h.mcode.store, top_local_pid));
+
+                                            /* Caret-only toggle on rem_local_pid also marks dirty & updates store */
+                                            h.chrome.settings.mcode.project_collapse_caret_only = true;
+                                            step_frames(&h, 1);
+                                            cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                            step_frames(&h, 4);
+                                            cui_push_id(h.ui, "win-pc");
+                                            cui_push_id(h.ui, rem_local_pid);
+                                            cui_rect r_rp_caret = cui_get_rect(h.ui, cui_make_id(h.ui, "pcaret"));
+                                            cui_pop_id(h.ui);
+                                            cui_pop_id(h.ui);
+                                            CHECK(r_rp_caret.w >= 16.0f && r_rp_caret.h >= 16.0f);
+                                            h.mcode.state_dirty = false;
+                                            click_rect_center(&h, r_rp_caret);
+                                            step_frames(&h, 2);
+                                            rp_p = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                                            CHECK(rp_p && rp_p->collapsed);
+                                            CHECK(h.mcode.state_dirty);
+                                            CHECK(mcode_store_is_remote_project_collapsed(
+                                                &h.mcode.store, rem_local_pid));
+                                            /* Expand rem_local_pid back via caret */
+                                            step_frames(&h, 1);
+                                            cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                            step_frames(&h, 4);
+                                            cui_push_id(h.ui, "win-pc");
+                                            cui_push_id(h.ui, rem_local_pid);
+                                            r_rp_caret = cui_get_rect(h.ui, cui_make_id(h.ui, "pcaret"));
+                                            cui_pop_id(h.ui);
+                                            cui_pop_id(h.ui);
+                                            h.mcode.state_dirty = false;
+                                            click_rect_center(&h, r_rp_caret);
+                                            step_frames(&h, 2);
+                                            rp_p = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                                            CHECK(rp_p && !rp_p->collapsed);
+                                            CHECK(h.mcode.state_dirty);
+                                            CHECK(!mcode_store_is_remote_project_collapsed(
+                                                &h.mcode.store, rem_local_pid));
+                                            h.chrome.settings.mcode.project_collapse_caret_only = orig_caret;
+                                            step_frames(&h, 2);
+
+                                            /* Collapse remote machine win-pc via header click */
+                                            cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                            step_frames(&h, 4);
+                                            cui_push_id(h.ui, "win-pc");
+                                            cui_rect r_wh_p = cui_get_rect(h.ui, cui_make_id(h.ui, "whdr"));
+                                            cui_pop_id(h.ui);
+                                            CHECK(r_wh_p.w > 40.0f && r_wh_p.h >= 20.0f);
+                                            h.mcode.state_dirty = false;
+                                            click_rect_center(&h, r_wh_p);
+                                            step_frames(&h, 2);
+                                            w_ec = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                                            CHECK(w_ec && w_ec->collapsed);
+                                            CHECK(h.mcode.state_dirty);
+                                            CHECK(mcode_store_is_remote_worker_collapsed(
+                                                &h.mcode.store, "win-pc"));
+
+                                            /* Save DB and simulate a cold restart connecting to the live worker */
+                                            CHECK(mcode_store_save(&h.mcode.store, h.mcode.state_path));
+                                            h.mcode.state_dirty = false;
+
+                                            mcode_store reloaded_rem;
+                                            mcode_store_init(&reloaded_rem);
+                                            CHECK(mcode_store_load(&reloaded_rem, h.mcode.state_path));
+                                            mcode_remote_client *rc_re = mcode_remote_create();
+                                            CHECK(rc_re != NULL);
+                                            mcode_remote_configure(rc_re, true, sopts.relay_addr, rkey);
+                                            bool re_synced = false;
+                                            for (int ri = 0; ri < 160; ++ri) {
+                                                (void)mcode_remote_poll(rc_re, &reloaded_rem,
+                                                                        NULL, 0, NULL, 0);
+                                                const mcode_remote_worker *ww_re =
+                                                    mcode_remote_find_worker(rc_re, "win-pc");
+                                                if (ww_re && ww_re->state_synced &&
+                                                    mcode_store_find_project(&reloaded_rem, top_local_pid) &&
+                                                    mcode_store_find_project(&reloaded_rem, rem_local_pid)) {
+                                                    re_synced = true;
+                                                    break;
+                                                }
+#ifdef _WIN32
+                                                Sleep(25);
+#else
+                                                usleep(25000);
+#endif
+                                            }
+                                            CHECK(re_synced);
+                                            const mcode_remote_worker *ww_re =
+                                                mcode_remote_find_worker(rc_re, "win-pc");
+                                            const mcode_project *tp_re =
+                                                mcode_store_find_project(&reloaded_rem, top_local_pid);
+                                            const mcode_project *rp_re =
+                                                mcode_store_find_project(&reloaded_rem, rem_local_pid);
+                                            CHECK(ww_re && ww_re->collapsed);
+                                            CHECK(tp_re && tp_re->collapsed);
+                                            CHECK(rp_re && !rp_re->collapsed);
+                                            mcode_remote_destroy(rc_re);
+                                            mcode_store_free(&reloaded_rem);
+
+                                            /* Expand win-pc and top_local_pid back via UI and clean up */
+                                            cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                            step_frames(&h, 4);
+                                            cui_push_id(h.ui, "win-pc");
+                                            r_wh_p = cui_get_rect(h.ui, cui_make_id(h.ui, "whdr"));
+                                            cui_pop_id(h.ui);
+                                            h.mcode.state_dirty = false;
+                                            click_rect_center(&h, r_wh_p);
+                                            step_frames(&h, 1);
+                                            cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                            step_frames(&h, 4);
+                                            w_ec = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                                            CHECK(w_ec && !w_ec->collapsed);
+                                            CHECK(h.mcode.state_dirty);
+                                            CHECK(!mcode_store_is_remote_worker_collapsed(
+                                                &h.mcode.store, "win-pc"));
+
+                                            cui_push_id(h.ui, "win-pc");
+                                            cui_push_id(h.ui, top_local_pid);
+                                            r_tp_hdr = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                                            cui_pop_id(h.ui);
+                                            cui_pop_id(h.ui);
+                                            h.mcode.state_dirty = false;
+                                            click_rect_center(&h, r_tp_hdr);
+                                            step_frames(&h, 2);
+                                            tp_p = mcode_store_find_project(&h.mcode.store, top_local_pid);
+                                            CHECK(tp_p && !tp_p->collapsed);
+                                            CHECK(h.mcode.state_dirty);
+                                            CHECK(!mcode_store_is_remote_project_collapsed(
+                                                &h.mcode.store, top_local_pid));
+
+                                            if (saved_tid_ec[0]) {
+                                                mcode_ui_select_thread(&h.mcode, saved_tid_ec);
+                                            }
+                                            step_frames(&h, 2);
+                                        }
                                     }
                                 }
                             }

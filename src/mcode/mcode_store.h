@@ -76,10 +76,25 @@ typedef struct {
     char (*deleted_project_ids)[MCODE_ID_MAX];
     int deleted_project_count;
     int deleted_project_cap;
+
+    /* Persisted sidebar collapse state for remote workers and remote projects */
+    char (*collapsed_remote_workers)[MCODE_ID_MAX];
+    int collapsed_remote_worker_count;
+    int collapsed_remote_worker_cap;
+
+    char (*collapsed_remote_projects)[MCODE_ID_MAX];
+    int collapsed_remote_project_count;
+    int collapsed_remote_project_cap;
 } mcode_store;
 
 void mcode_store_init(mcode_store *store);
 void mcode_store_free(mcode_store *store);
+
+/* Persisted collapse state for remote machines (worker_id) and remote projects (rem:<wid>:<pid>). */
+bool mcode_store_is_remote_worker_collapsed(const mcode_store *store, const char *worker_id);
+bool mcode_store_set_remote_worker_collapsed(mcode_store *store, const char *worker_id, bool collapsed);
+bool mcode_store_is_remote_project_collapsed(const mcode_store *store, const char *local_project_id);
+bool mcode_store_set_remote_project_collapsed(mcode_store *store, const char *local_project_id, bool collapsed);
 
 /* Project & thread lookup / mutations */
 mcode_project *mcode_store_find_project(mcode_store *store, const char *id);
