@@ -1080,33 +1080,20 @@ bool mcode_agy_cred_encode(const uint8_t *raw, size_t raw_len, char *out, size_t
 }
 
 #ifndef _WIN32
-typedef struct {
-    bool done;
-    int exit_code;
-} agy_proc_wait;
-
-static void agy_proc_on_exit(int exit_code, bool killed, void *user) {
-    agy_proc_wait *w = (agy_proc_wait *)user;
-    if (!w) return;
-    w->exit_code = killed ? -1 : exit_code;
-    w->done = true;
-}
-
-static bool agy_run_with_stdin(const char *const *argv, const void *data, size_t len) {
-    agy_proc_wait w = { false, -1 };
-    mcode_proc_desc pd;
-    memset(&pd, 0, sizeof pd);
-    pd.argv = argv;
-    pd.merge_stderr = true;
-    pd.open_stdin = true;
-    pd.on_exit = agy_proc_on_exit;
-    pd.user = &w;
-    mcode_proc *p = mcode_proc_spawn(&pd);
-    if (!p) return false;
-    bool ok = (len == 0) || mcode_proc_write(p, (const char *)data, len);
-    mcode_proc_close_stdin(p);
-    mcode_proc_destroy_timeout(p, 5000);
-    return ok && w.done && w.exit_code == 0;
+static void agy_extract_err_line(const char *src, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!src || !src[0] || strstr(src, "go-keyring-") || strchr(src, '{')) return;
+    const char *s = src;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    if (strncmp(s, "security: ", 10) == 0) s += 10;
+    size_t n = 0;
+    while (s[n] && s[n] != '\r' && s[n] != '\n' && n + 1 < cap) {
+        out[n] = s[n];
+        ++n;
+    }
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t' || out[n - 1] == '.')) --n;
+    out[n] = '\0';
 }
 #endif
 
@@ -1229,22 +1216,68 @@ bool mcode_agy_keyring_write(const char *encoded, char *err, size_t err_cap) {
     int n = snprintf(cmd, sizeof cmd,
                      "add-generic-password -U -s gemini -a antigravity -w \"%s\"\n",
                      canonical);
+    int ec = -1;
+    bool timed_out = false;
+    char *out = NULL;
+    size_t olen = 0;
     if (n > 0 && (size_t)n < sizeof cmd) {
-        ok = agy_run_with_stdin(argv, cmd, (size_t)n);
+        ok = mcode_proc_run_capture_stdin(argv, NULL, cmd, (size_t)n,
+                                          true, 10000, &ec, &timed_out, &out, &olen) &&
+             ec == 0;
     }
     agy_zero(cmd, sizeof cmd);
     if (!ok && err && err_cap) {
-        snprintf(err, err_cap, "Failed to import Antigravity credential into macOS Keychain.");
+        if (timed_out) {
+            snprintf(err, err_cap,
+                     "Timed out importing Antigravity credential into macOS Keychain (unlock login Keychain on the Mac and retry).");
+        } else if (out && (strstr(out, "User interaction is not allowed") || strstr(out, "-25308"))) {
+            snprintf(err, err_cap,
+                     "Failed to import Antigravity credential: macOS Keychain is locked (unlock login Keychain on the Mac first).");
+        } else if (out && (strstr(out, "User canceled") || strstr(out, "-128"))) {
+            snprintf(err, err_cap,
+                     "Failed to import Antigravity credential: macOS Keychain access was canceled.");
+        } else {
+            char detail[112] = "";
+            if (out) agy_extract_err_line(out, detail, sizeof detail);
+            if (detail[0]) {
+                snprintf(err, err_cap,
+                         "Failed to import Antigravity credential into macOS Keychain (%s).",
+                         detail);
+            } else {
+                snprintf(err, err_cap, "Failed to import Antigravity credential into macOS Keychain.");
+            }
+        }
     }
+    if (out) { agy_zero(out, olen); free(out); }
 #else
     const char *argv[] = {
         "secret-tool", "store", "--label=Password for 'antigravity' on 'gemini'",
         "service", "gemini", "username", "antigravity", NULL
     };
-    ok = agy_run_with_stdin(argv, raw, raw_len);
+    int ec = -1;
+    bool timed_out = false;
+    char *out = NULL;
+    size_t olen = 0;
+    ok = mcode_proc_run_capture_stdin(argv, NULL, raw, raw_len,
+                                      true, 10000, &ec, &timed_out, &out, &olen) &&
+         ec == 0;
     if (!ok && err && err_cap) {
-        snprintf(err, err_cap, "Failed to store Antigravity credential via secret-tool (install libsecret-tools).");
+        if (timed_out) {
+            snprintf(err, err_cap,
+                     "Timed out storing Antigravity credential via secret-tool (unlock keyring and retry).");
+        } else {
+            char detail[112] = "";
+            if (out) agy_extract_err_line(out, detail, sizeof detail);
+            if (detail[0]) {
+                snprintf(err, err_cap,
+                         "Failed to store Antigravity credential via secret-tool (%s).", detail);
+            } else {
+                snprintf(err, err_cap,
+                         "Failed to store Antigravity credential via secret-tool (install libsecret-tools).");
+            }
+        }
     }
+    if (out) { agy_zero(out, olen); free(out); }
 #endif
 
     agy_zero(raw, sizeof raw);

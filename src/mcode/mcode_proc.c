@@ -1663,10 +1663,14 @@ static void capture_exit(int exit_code, bool killed, void *user) {
 }
 
 static bool proc_run_capture_internal(const char *const *argv, const char *cwd,
-                                      const char *const *env, bool merge_stderr,
-                                      size_t max_bytes,
-                                      int *out_exit, char **out_buf, size_t *out_len) {
+                                      const char *const *env,
+                                      const void *stdin_data, size_t stdin_len,
+                                      bool merge_stderr, size_t max_bytes,
+                                      int timeout_ms,
+                                      int *out_exit, bool *out_timed_out,
+                                      char **out_buf, size_t *out_len) {
     if (out_exit) *out_exit = -1;
+    if (out_timed_out) *out_timed_out = false;
     if (out_buf) *out_buf = NULL;
     if (out_len) *out_len = 0;
 
@@ -1679,11 +1683,13 @@ static bool proc_run_capture_internal(const char *const *argv, const char *cwd,
     ctx.done = false;
     ctx.exit_code = -1;
 
+    bool use_stdin = (stdin_data != NULL);
     mcode_proc *proc = mcode_proc_spawn(&(mcode_proc_desc){
         .argv = argv,
         .cwd = cwd,
         .env = env,
         .merge_stderr = merge_stderr,
+        .open_stdin = use_stdin,
         .on_bytes = capture_bytes,
         .on_exit = capture_exit,
         .user = &ctx,
@@ -1695,9 +1701,32 @@ static bool proc_run_capture_internal(const char *const *argv, const char *cwd,
         return false;
     }
 
+    bool write_ok = true;
+    if (use_stdin) {
+        if (stdin_len > 0) {
+            write_ok = mcode_proc_write(proc, (const char *)stdin_data, stdin_len);
+        }
+        mcode_proc_close_stdin(proc);
+    }
+
+    bool timed_out = false;
     mcode_mutex_lock(&ctx.mu);
-    while (!ctx.done) {
-        (void)mcode_cond_timedwait_ms(&ctx.cond, &ctx.mu, -1);
+    if (timeout_ms > 0) {
+        double deadline = mcode_now_mono() + (double)timeout_ms * 1e-3;
+        while (!ctx.done) {
+            double rem_s = deadline - mcode_now_mono();
+            if (rem_s <= 0.0) {
+                timed_out = true;
+                break;
+            }
+            int wait_ms = (int)(rem_s * 1000.0);
+            if (wait_ms < 1) wait_ms = 1;
+            (void)mcode_cond_timedwait_ms(&ctx.cond, &ctx.mu, wait_ms);
+        }
+    } else {
+        while (!ctx.done) {
+            (void)mcode_cond_timedwait_ms(&ctx.cond, &ctx.mu, -1);
+        }
     }
     mcode_mutex_unlock(&ctx.mu);
 
@@ -1705,7 +1734,8 @@ static bool proc_run_capture_internal(const char *const *argv, const char *cwd,
     mcode_cond_destroy(&ctx.cond);
     mcode_mutex_destroy(&ctx.mu);
 
-    if (out_exit) *out_exit = ctx.exit_code;
+    if (out_timed_out) *out_timed_out = timed_out;
+    if (out_exit) *out_exit = timed_out ? -1 : ctx.exit_code;
     if (out_buf) {
         *out_buf = ctx.buf.data ? ctx.buf.data : strdup("");
         ctx.buf.data = NULL;
@@ -1713,28 +1743,37 @@ static bool proc_run_capture_internal(const char *const *argv, const char *cwd,
         mcode_str_free(&ctx.buf);
     }
     if (out_len) *out_len = ctx.buf.len;
-    return true;
+    return write_ok && !timed_out;
 }
 
 bool mcode_proc_run_capture_env(const char *const *argv, const char *cwd,
                                 const char *const *env, bool merge_stderr,
                                 int *out_exit, char **out_buf, size_t *out_len) {
-    return proc_run_capture_internal(argv, cwd, env, merge_stderr, 0,
-                                     out_exit, out_buf, out_len);
+    return proc_run_capture_internal(argv, cwd, env, NULL, 0, merge_stderr, 0, 0,
+                                     out_exit, NULL, out_buf, out_len);
 }
 
 bool mcode_proc_run_capture(const char *const *argv, const char *cwd,
                             bool merge_stderr, int *out_exit,
                             char **out_buf, size_t *out_len) {
-    return proc_run_capture_internal(argv, cwd, NULL, merge_stderr, 0,
-                                     out_exit, out_buf, out_len);
+    return proc_run_capture_internal(argv, cwd, NULL, NULL, 0, merge_stderr, 0, 0,
+                                     out_exit, NULL, out_buf, out_len);
 }
 
 bool mcode_proc_run_capture_limit(const char *const *argv, const char *cwd,
                                   bool merge_stderr, size_t max_bytes,
                                   int *out_exit, char **out_buf, size_t *out_len) {
-    return proc_run_capture_internal(argv, cwd, NULL, merge_stderr, max_bytes,
-                                     out_exit, out_buf, out_len);
+    return proc_run_capture_internal(argv, cwd, NULL, NULL, 0, merge_stderr, max_bytes, 0,
+                                     out_exit, NULL, out_buf, out_len);
+}
+
+bool mcode_proc_run_capture_stdin(const char *const *argv, const char *cwd,
+                                  const void *stdin_data, size_t stdin_len,
+                                  bool merge_stderr, int timeout_ms,
+                                  int *out_exit, bool *out_timed_out,
+                                  char **out_buf, size_t *out_len) {
+    return proc_run_capture_internal(argv, cwd, NULL, stdin_data, stdin_len, merge_stderr, 0,
+                                     timeout_ms, out_exit, out_timed_out, out_buf, out_len);
 }
 
 bool mcode_default_terminal_shell(char *out, size_t cap) {

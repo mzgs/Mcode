@@ -57,6 +57,15 @@ bool mcode_proc_run_capture(const char *const *argv, const char *cwd,
 bool mcode_proc_run_capture_limit(const char *const *argv, const char *cwd,
                                   bool merge_stderr, size_t max_bytes,
                                   int *out_exit, char **out_buf, size_t *out_len);
+/* Run a command synchronously with optional stdin bytes and timeout_ms (<= 0 = wait indefinitely).
+ * Returns true if the process ran to completion before timeout (check *out_exit for exit status);
+ * returns false on spawn/write failure or timeout (*out_timed_out = true).
+ * Caller frees *out_buf (if non-NULL). */
+bool mcode_proc_run_capture_stdin(const char *const *argv, const char *cwd,
+                                  const void *stdin_data, size_t stdin_len,
+                                  bool merge_stderr, int timeout_ms,
+                                  int *out_exit, bool *out_timed_out,
+                                  char **out_buf, size_t *out_len);
 
 /* Resolve an executable name or path (checks explicit path, PATH, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin).
  * Returns true if executable was found and writes its resolved path to out. */

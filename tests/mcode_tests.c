@@ -1307,6 +1307,58 @@ static void test_proc_kill_and_capture(void) {
         CHECK_STR(out, "01234");
         free(out);
     }
+
+    /* 4. mcode_proc_run_capture_stdin waits for natural exit (does not prematurely SIGTERM) */
+    const char *stdin_argv[] = { "sh", "-c", "sleep 0.05; cat", NULL };
+    const char stdin_payload[] = "hello-stdin-42\n";
+    bool timed_out = true;
+    out = NULL;
+    out_len = 0;
+    CHECK(mcode_proc_run_capture_stdin(stdin_argv, NULL, stdin_payload, sizeof(stdin_payload) - 1,
+                                       true, 5000, &rc, &timed_out, &out, &out_len));
+    CHECK(!timed_out && rc == 0 && out != NULL);
+    if (out) {
+        CHECK_STR(out, "hello-stdin-42\n");
+        free(out);
+    }
+
+    /* 5. mcode_proc_run_capture_stdin captures non-zero stderr without timing out */
+    const char *fail_argv[] = { "sh", "-c", "cat >/dev/null; printf 'bad-input\\n' >&2; exit 7", NULL };
+    timed_out = true;
+    out = NULL;
+    out_len = 0;
+    CHECK(mcode_proc_run_capture_stdin(fail_argv, NULL, "abc", 3,
+                                       true, 5000, &rc, &timed_out, &out, &out_len));
+    CHECK(!timed_out && rc == 7 && out != NULL);
+    if (out) {
+        CHECK(strstr(out, "bad-input") != NULL);
+        free(out);
+    }
+
+    /* 6. mcode_proc_run_capture_stdin enforces timeout and kills stalled child */
+    const char *hang_argv[] = { "sleep", "10", NULL };
+    timed_out = false;
+    out = NULL;
+    CHECK(!mcode_proc_run_capture_stdin(hang_argv, NULL, "", 0,
+                                        true, 120, &rc, &timed_out, &out, NULL));
+    CHECK(timed_out && rc == -1);
+    free(out);
+
+#ifdef __APPLE__
+    /* 7. Interactive /usr/bin/security -i runs to EOF and exits 0 (read-only command, no keychain access) */
+    const char *sec_argv[] = { "/usr/bin/security", "-i", NULL };
+    const char sec_cmd[] = "help\n";
+    timed_out = true;
+    out = NULL;
+    out_len = 0;
+    CHECK(mcode_proc_run_capture_stdin(sec_argv, NULL, sec_cmd, sizeof(sec_cmd) - 1,
+                                       true, 5000, &rc, &timed_out, &out, &out_len));
+    CHECK(!timed_out && rc == 0 && out != NULL);
+    if (out) {
+        CHECK(strstr(out, "add-generic-password") != NULL);
+        free(out);
+    }
+#endif
 #endif
 }
 
