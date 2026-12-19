@@ -60,12 +60,14 @@ static const char *path_basename(const char *path) {
     return slash ? slash + 1 : path;
 }
 
-static void split_path_dir_base(const char *path, char *dir_out, size_t dir_cap,
-                                const char **base_out) {
+void mcode_ui_split_path_dir_base(const char *path, char *dir_out, size_t dir_cap,
+                                  const char **base_out) {
     if (dir_out && dir_cap) dir_out[0] = '\0';
     if (base_out) *base_out = path ? path : "";
     if (!path) return;
     const char *slash = strrchr(path, '/');
+    const char *bslash = strrchr(path, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
     if (slash) {
         if (base_out) *base_out = slash + 1;
         if (dir_out && dir_cap > 0) {
@@ -108,7 +110,7 @@ static bool ext_eq(const char *ext, const char *want) {
 }
 
 /* Crisp VS Code-inspired file type icon using pure CUI primitives. */
-static void draw_file_type_icon(cui_ctx *ui, const char *filename, bool muted) {
+void mcode_ui_draw_file_type_icon(cui_ctx *ui, const char *filename, bool muted) {
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     const char *base = path_basename(filename);
     const char *ext = strrchr(base, '.');
@@ -1267,7 +1269,7 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
 
         char dir_part[384];
         const char *base_name = "";
-        split_path_dir_base(f->path, dir_part, sizeof dir_part, &base_name);
+        mcode_ui_split_path_dir_base(f->path, dir_part, sizeof dir_part, &base_name);
 
         cui_push_id(ui, want_staged ? "stg" : "chg");
         cui_push_id_int(ui, i);
@@ -1321,7 +1323,7 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
                 .bg = row_bg,
             });
 
-            draw_file_type_icon(ui, base_name, false);
+            mcode_ui_draw_file_type_icon(ui, base_name, false);
 
             cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER, .clip = true) {
                 cui_box(ui, .id = "fname") {
@@ -1877,7 +1879,7 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
             }
         } else {
             cui_box(ui, .width = CUI_PX(12), .height = CUI_PX(14)) {}
-            draw_file_type_icon(ui, node.name, node.git_ignored);
+            mcode_ui_draw_file_type_icon(ui, node.name, node.git_ignored);
         }
 
         cui_color name_col;
@@ -3612,7 +3614,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                             if (tab->kind == MCODE_TAB_COMMIT) {
                                 cui_icon(ui, CUI_ICON_HISTORY, 12.0f, CUI_COLOR_TEXT_SECONDARY);
                             } else {
-                                draw_file_type_icon(ui, tab->title, false);
+                                mcode_ui_draw_file_type_icon(ui, tab->title, false);
                             }
                             cui_text(ui, tab->title,
                                      .font = is_act ? CUI_FONT_MEDIUM : CUI_FONT_BODY,

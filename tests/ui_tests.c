@@ -1302,7 +1302,8 @@ int main(int argc, char **argv) {
     press_key(&h, CUI_KEY_P, CUI_MOD_PRIMARY);
     CHECK(h.mcode.quick_open_open && h.mcode.cached_project_file_count >= 80);
     {
-        cui_id qo_dlg_id = cui_make_id(h.ui, "Quick Open File") ^ 0xD1A106u;
+        cui_id qo_dlg_id = cui_make_id(h.ui, "Quick Open File");
+        cui_rect panel_r = cui_get_rect(h.ui, qo_dlg_id);
         cui_push_id_int(h.ui, (int)qo_dlg_id);
         cui_rect list_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qo-list"));
         cui_rect r0 = {0}, r1 = {0};
@@ -1310,6 +1311,8 @@ int main(int argc, char **argv) {
         get_indexed_id(h.ui, 1, "qo-row", &r1);
         cui_pop_id(h.ui);
         CHECK(list_r.w > 200.0f && r0.w > 100.0f && r0.h > 16.0f && fabsf(r0.h - r1.h) < 0.5f);
+        /* Verify compact outer dialog padding (~8px, well below cui_dialog's 24px default) */
+        CHECK(panel_r.w > 400.0f && list_r.x - panel_r.x >= 6.0f && list_r.x - panel_r.x <= 10.0f);
 
         /* Measure row 0 text glyph bounds while selected vs after moving selection to row 1 */
         float bounds[2][4] = { { 1e9f, -1e9f, 1e9f, -1e9f }, { 1e9f, -1e9f, 1e9f, -1e9f } };
@@ -12501,6 +12504,140 @@ int main(int argc, char **argv) {
         h.mcode.store.changes_expanded = saved_changes_exp;
         if (dp_id[0]) {
             CHECK(mcode_store_remove_project(&h.mcode.store, dp_id));
+            step_frames(&h, 2);
+        }
+    }
+
+    /* Interactive test: Quick Open shows full filename first, then truncated dir path */
+    {
+        char qo_dir[MCODE_PATH_MAX];
+        make_temp_dir(qo_dir, sizeof qo_dir, "qo-full-names");
+        const char *const git_init[] = { "git", "init", "-b", "main", NULL };
+        const char *const git_email[] = { "git", "config", "user.email", "test@mcode.dev", NULL };
+        const char *const git_name[] = { "git", "config", "user.name", "Mcode Test", NULL };
+        const char *const git_add[] = { "git", "add", "-A", NULL };
+        const char *const git_commit[] = { "git", "commit", "-m", "initial", NULL };
+        CHECK(run_git(qo_dir, git_init));
+        CHECK(run_git(qo_dir, git_email));
+        CHECK(run_git(qo_dir, git_name));
+
+        static const char *const qo_files[] = {
+            "ads.md",
+            "app/build.gradle.kts",
+            "app/src/main/java/descargar/musica/mp3/gratis/music/downloader/free/download/allnew/ExtremelyLongAndroidActivityPresenterFactoryImplementationHelperContractProviderDelegateImpl.kt",
+            "app/src/main/java/descargar/musica/mp3/gratis/music/downloader/free/download/allnew/MainActivity.kt",
+            "app/src/main/java/descargar/musica/mp3/gratis/music/downloader/free/download/allnew/MusicDownloadService.kt",
+            "app/src/main/java/descargar/musica/mp3/gratis/music/downloader/free/download/allnew/PlaylistDetailActivity.kt",
+            "build.gradle.kts",
+            "gradle/wrapper/gradle-wrapper.properties",
+        };
+        for (int fi = 0; fi < (int)(sizeof qo_files / sizeof qo_files[0]); ++fi) {
+            CHECK(mcode_file_write(qo_dir, qo_files[fi], "// sample\n", 10, NULL, 0));
+        }
+        CHECK(run_git(qo_dir, git_add));
+        CHECK(run_git(qo_dir, git_commit));
+
+        mcode_project *qp = mcode_store_add_project(&h.mcode.store, qo_dir, "qo-full-names");
+        CHECK(qp != NULL);
+        char qp_id[MCODE_ID_MAX] = "";
+        if (qp) snprintf(qp_id, sizeof qp_id, "%s", qp->id);
+        mcode_thread *qt = qp ? mcode_store_add_thread(&h.mcode.store, qp,
+                                                       "Quick Open layout check",
+                                                       APP_AGENT_CLAUDE, "", false,
+                                                       qo_dir, "") : NULL;
+        CHECK(qt != NULL);
+        char qt_id[MCODE_ID_MAX] = "";
+        if (qt) {
+            snprintf(qt_id, sizeof qt_id, "%s", qt->id);
+            qt->is_draft = false;
+            mcode_ui_select_thread(&h.mcode, qt->id);
+        }
+        int saved_tab_count = h.mcode.tab_count;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 4);
+
+        mcode_ui_open_quick_open(&h.mcode, h.ui);
+        step_frames(&h, 4);
+        CHECK(h.mcode.quick_open_open && h.mcode.cached_project_file_count == 8);
+
+        float fscale = (cui_theme_get(h.ui)->font_scale > 0.0f)
+            ? cui_theme_get(h.ui)->font_scale : 1.0f;
+        cui_id qo_dlg_id = cui_make_id(h.ui, "Quick Open File");
+        cui_rect panel_r = cui_get_rect(h.ui, qo_dlg_id);
+        cui_push_id_int(h.ui, (int)qo_dlg_id);
+        cui_rect list_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qo-list"));
+        CHECK(panel_r.w > 400.0f && list_r.x - panel_r.x <= 10.0f &&
+              (panel_r.x + panel_r.w) - (list_r.x + list_r.w) <= 10.0f);
+        int checked_root = 0, checked_deep = 0, checked_overlong = 0;
+        for (int i = 0; i < h.mcode.cached_project_file_count; ++i) {
+            const char *rel = h.mcode.cached_project_files[i];
+            const char *slash = strrchr(rel, '/');
+            const char *base = slash ? slash + 1 : rel;
+            cui_push_id_int(h.ui, i);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qo-row"));
+            cui_rect name_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qo-name"));
+            cui_rect dir_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qo-dir"));
+            cui_pop_id(h.ui);
+
+            float full_w = ceilf(cui_measure_text(h.ui, CUI_FONT_BODY, 13.0f * fscale,
+                                                  base, -1).width * 4.0f) / 4.0f;
+            CHECK(row_r.w > 400.0f && name_r.w > 20.0f);
+            CHECK(name_r.x + name_r.w <= row_r.x + row_r.w - 7.5f);
+            if (!slash) {
+                /* Root file: full filename, no directory path */
+                CHECK(name_r.w >= full_w - 0.5f);
+                CHECK(dir_r.w == 0.0f);
+                ++checked_root;
+            } else if (full_w > row_r.w - 39.0f) {
+                /* Filename wider than row: dir path hidden so filename gets full width */
+                CHECK(dir_r.w == 0.0f);
+                CHECK(name_r.w >= row_r.w - 42.0f);
+                ++checked_overlong;
+            } else {
+                /* Nested file: full filename never shrunk, dir path sits to its right inside row */
+                CHECK(name_r.w >= full_w - 0.5f);
+                CHECK(dir_r.w > 20.0f);
+                CHECK(dir_r.x >= name_r.x + name_r.w + 6.0f);
+                CHECK(dir_r.x + dir_r.w <= row_r.x + row_r.w - 7.5f);
+                ++checked_deep;
+            }
+        }
+        cui_pop_id(h.ui);
+        CHECK(checked_root == 2 && checked_deep == 5 && checked_overlong == 1);
+
+        save_screenshot(&h, "143_quick_open_full_filenames_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        save_screenshot(&h, "144_quick_open_full_filenames_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Filtering & pressing Enter opens the full nested file path */
+        type_text(&h, "PlaylistDetail");
+        step_frames(&h, 2);
+        press_key(&h, CUI_KEY_ENTER, 0);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.quick_open_open);
+        CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+        if (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count) {
+            CHECK_STR(h.mcode.tabs[h.mcode.active_tab].rel_path,
+                      "app/src/main/java/descargar/musica/mp3/gratis/music/downloader/free/download/allnew/PlaylistDetailActivity.kt");
+        }
+        /* Clicking outside on the scrim closes Quick Open */
+        mcode_ui_open_quick_open(&h.mcode, h.ui);
+        step_frames(&h, 3);
+        CHECK(h.mcode.quick_open_open);
+        click_rect_center(&h, (cui_rect){ 12.0f, 12.0f, 1.0f, 1.0f });
+        step_frames(&h, 3);
+        CHECK(!h.mcode.quick_open_open);
+
+        while (h.mcode.tab_count > saved_tab_count) {
+            mcode_ui_close_inspector_tab(&h.mcode, h.mcode.tab_count - 1);
+        }
+        if (qt_id[0]) {
+            CHECK(mcode_store_remove_thread(&h.mcode.store, qt_id));
+        }
+        if (qp_id[0]) {
+            CHECK(mcode_store_remove_project(&h.mcode.store, qp_id));
             step_frames(&h, 2);
         }
     }

@@ -2105,12 +2105,54 @@ static int cmp_qo_match(const void *a, const void *b) {
     return (mb->score != ma->score) ? (mb->score - ma->score) : (ma->idx - mb->idx);
 }
 
-static void draw_quick_open_dialog(mcode_app *app, cui_ctx *ui) {
-    cui_dialog(ui, "Quick Open File", &app->quick_open_open, .width = 560) {
-        dlg_handle_escape(ui, &app->quick_open_open);
+void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
+    const float qo_dlg_width = 620.0f;
+    const float qo_pad = 8.0f;
+    const float qo_gap = 6.0f;
+    cui_vec2 vp = cui_viewport_size(ui);
+    float top_y = fmaxf(18.0f, vp.y * 0.12f) - 6.0f;
+    float panel_w = (vp.x > 32.0f && vp.x - 32.0f < qo_dlg_width) ? (vp.x - 32.0f) : qo_dlg_width;
+
+    if (app->quick_open_open) {
+        cui_box(ui, .id = "qo-scrim-box", .width = CUI_FILL, .height = CUI_FILL,
+                .bg = cui_alpha(cui_color_of(ui, CUI_COLOR_SCRIM), 0.7f)) {
+            cui_canvas_result scr = cui_canvas(ui, "qo-scrim", CUI_FILL, CUI_FILL, NULL, NULL, 0);
+            if (scr.clicked) app->quick_open_open = false;
+        }
+    }
+
+    /* Always emit a 0-height top-center anchor so first-frame popover placement never jumps. */
+    cui_box(ui, .pad_top = top_y, .width = CUI_FILL) {
+        (void)cui_canvas(ui, "qo-anchor", CUI_FILL, CUI_PX(0), NULL, NULL, 0);
+    }
+
+    if (app->quick_open_open && !app->quick_open_pop_synced) {
+        cui_popover_open(ui, "Quick Open File");
+        app->quick_open_pop_synced = true;
+    } else if (!app->quick_open_open && app->quick_open_pop_synced) {
+        cui_popover_close(ui, "Quick Open File");
+        app->quick_open_pop_synced = false;
+    }
+
+    bool close_after = false;
+    bool pop_vis = cui_popover_begin(ui, "Quick Open File", &(cui_popover_opts){
+        .placement = CUI_PLACE_BOTTOM,
+        .width = panel_w,
+        .pad = qo_pad,
+        .gap = qo_gap,
+    });
+    if (pop_vis) {
+        bool active = app->quick_open_open && !cui_is_disabled(ui);
         int fl = cui_search(ui, "qo-search", app->quick_open_query, sizeof app->quick_open_query,
-                            .placeholder = "Type file name or path...", .width = CUI_FILL);
-        dlg_focus_last(ui, &app->quick_open_want_focus);
+                            .placeholder = "Quick open file...",
+                            .size = CUI_SIZE_SM, .width = CUI_FILL);
+        cui_id search_id = cui_last_id(ui);
+        if (active) {
+            dlg_focus_last(ui, &app->quick_open_want_focus);
+            if (cui_is_focused(ui, search_id)) {
+                cui_claim_text_input(ui, search_id, true, (cui_rect){0});
+            }
+        }
         if (fl & CUI_CHANGED) app->quick_open_selected = 0;
 
         qo_match matches[64];
@@ -2132,27 +2174,44 @@ static void draw_quick_open_dialog(mcode_app *app, cui_ctx *ui) {
         if (app->quick_open_selected >= mcount) app->quick_open_selected = mcount > 0 ? mcount - 1 : 0;
         if (app->quick_open_selected < 0) app->quick_open_selected = 0;
 
-        if (mcount > 0 && cui_key_pressed(ui, CUI_KEY_DOWN)) {
-            app->quick_open_selected = (app->quick_open_selected + 1) % mcount;
-            cui_key_consume(ui, CUI_KEY_DOWN);
-        } else if (mcount > 0 && cui_key_pressed(ui, CUI_KEY_UP)) {
-            app->quick_open_selected = (app->quick_open_selected + mcount - 1) % mcount;
-            cui_key_consume(ui, CUI_KEY_UP);
-        }
-
         int open_idx = -1;
-        if (mcount > 0 && ((fl & CUI_SUBMITTED) || cui_key_pressed(ui, CUI_KEY_ENTER))) {
-            cui_key_consume(ui, CUI_KEY_ENTER);
-            open_idx = matches[app->quick_open_selected].idx;
+        if (active && mcount > 0) {
+            if (cui_key_pressed(ui, CUI_KEY_DOWN)) {
+                app->quick_open_selected = (app->quick_open_selected + 1) % mcount;
+                cui_key_consume(ui, CUI_KEY_DOWN);
+            } else if (cui_key_pressed(ui, CUI_KEY_UP)) {
+                app->quick_open_selected = (app->quick_open_selected + mcount - 1) % mcount;
+                cui_key_consume(ui, CUI_KEY_UP);
+            }
+            if ((fl & CUI_SUBMITTED) || cui_key_pressed(ui, CUI_KEY_ENTER)) {
+                cui_key_consume(ui, CUI_KEY_ENTER);
+                open_idx = matches[app->quick_open_selected].idx;
+            }
         }
 
         bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+        float font_scale = (cui_theme_get(ui)->font_scale > 0.0f)
+            ? cui_theme_get(ui)->font_scale : 1.0f;
         cui_color sel_tint = app_theme_has_accent(ui)
             ? cui_color_of(ui, CUI_COLOR_ACCENT) : cui_color_of(ui, CUI_COLOR_FOREGROUND);
         cui_color sel_bg = cui_alpha(sel_tint, dark ? 0.20f : 0.12f);
         cui_color sel_bdr = cui_alpha(sel_tint, dark ? 0.42f : 0.26f);
 
-        cui_scroll(ui, .id = "qo-list", .width = CUI_FILL, .height = CUI_PX(320), .gap = 2) {
+        cui_rect list_r = cui_get_rect(ui, cui_make_id(ui, "qo-list"));
+        float list_w = list_r.w;
+        if (list_w <= 0.0f) {
+            list_w = panel_w > qo_pad * 2.0f ? panel_w - qo_pad * 2.0f : 0.0f;
+        }
+        /* pad_x (8*2) + file icon (16) + row gap (7) = 39 */
+        float avail_w = list_w > 39.0f ? list_w - 39.0f : 0.0f;
+
+        float row_h = ceilf(fmaxf(16.0f, 13.0f * font_scale * 1.3f) + 8.0f);
+        float max_list_h = fminf(340.0f, fmaxf(120.0f, vp.y - top_y - 84.0f));
+        float list_h = (mcount > 0)
+            ? fminf(max_list_h, (float)mcount * row_h + (float)(mcount - 1) * 1.0f + 2.0f)
+            : ceilf(12.0f * font_scale * 1.45f) + 6.0f;
+
+        cui_scroll(ui, .id = "qo-list", .width = CUI_FILL, .height = CUI_PX(list_h), .gap = 1) {
             if (mcount == 0) {
                 if (app->cached_project_files_loading) {
                     cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
@@ -2165,21 +2224,54 @@ static void draw_quick_open_dialog(mcode_app *app, cui_ctx *ui) {
             }
             for (int i = 0; i < mcount; ++i) {
                 const char *rel = app->cached_project_files[matches[i].idx];
+                char dir_part[512];
+                const char *base_name = "";
+                mcode_ui_split_path_dir_base(rel, dir_part, sizeof dir_part, &base_name);
                 bool sel = (i == app->quick_open_selected);
+
+                float name_w = ceilf(cui_measure_text(ui, CUI_FONT_BODY, 13.0f * font_scale,
+                                                      base_name, -1).width * 4.0f) / 4.0f;
+                bool show_dir = (dir_part[0] != '\0');
+                bool truncated = (avail_w > 0.0f && name_w > avail_w + 0.5f);
+                if (show_dir && avail_w > 0.0f) {
+                    float dir_pref = ceilf(cui_measure_text(ui, CUI_FONT_BODY, 11.5f * font_scale,
+                                                            dir_part, -1).width * 4.0f) / 4.0f;
+                    /* Hide dir_part when less than CUI's nowrap minimum remains so it never shrinks base_name. */
+                    float dir_min = fminf(dir_pref, ceilf(11.5f * font_scale * 2.5f * 4.0f) / 4.0f);
+                    float rem_w = avail_w - name_w - 7.0f;
+                    show_dir = (rem_w >= dir_min + 0.5f);
+                    if (!show_dir || dir_pref > rem_w + 0.5f) truncated = true;
+                }
+
                 cui_push_id_int(ui, i);
                 bool clk = cui_card_begin(ui, &(cui_card_opts){
                     .id = "qo-row", .dir = CUI_ROW, .width = CUI_FILL,
-                    .pad_x = 10, .pad_y = 6, .gap = 8, .align = CUI_ALIGN_CENTER,
-                    .hoverable = true, .radius = 6.0f,
+                    .pad_x = 8, .pad_y = 4, .gap = 7, .align = CUI_ALIGN_CENTER,
+                    .hoverable = true, .radius = 5.0f,
                     .border = sel ? 1.0f : -1.0f, .border_color = sel_bdr,
                     .bg = sel ? sel_bg : CUI_RGBA(0x00000001u),
                 });
-                cui_icon(ui, CUI_ICON_FILE_TEXT, 13, sel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY);
-                cui_text(ui, rel, .font = CUI_FONT_MONO, .size = 12.5f,
-                         .color = sel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
-                         .width = CUI_FILL, .nowrap = true);
+                mcode_ui_draw_file_type_icon(ui, base_name, false);
+                cui_box(ui, .id = "qo-name") {
+                    cui_text(ui, base_name, .font = CUI_FONT_BODY, .size = 13.0f,
+                             .line_height = 1.3f,
+                             .color = sel ? CUI_COLOR_FOREGROUND
+                                          : cui_mix(cui_color_of(ui, CUI_COLOR_FOREGROUND),
+                                                    cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY),
+                                                    0.15f),
+                             .nowrap = true);
+                }
+                if (show_dir) {
+                    cui_box(ui, .id = "qo-dir", .width = CUI_FILL) {
+                        cui_text(ui, dir_part, .font = CUI_FONT_BODY, .size = 11.5f,
+                                 .line_height = 1.3f,
+                                 .color = sel ? CUI_COLOR_TEXT_SECONDARY : CUI_COLOR_TEXT_MUTED,
+                                 .width = CUI_FILL, .nowrap = true);
+                    }
+                }
                 cui_card_end(ui);
-                if (clk) open_idx = matches[i].idx;
+                if (truncated) cui_tooltip(ui, rel);
+                if (clk && active) open_idx = matches[i].idx;
                 cui_pop_id(ui);
             }
         }
@@ -2188,8 +2280,18 @@ static void draw_quick_open_dialog(mcode_app *app, cui_ctx *ui) {
             mcode_ui_open_file_at_line_ex(app, ui, app->cached_project_files_root,
                                           &app->cached_project_files_remote,
                                           app->cached_project_files[open_idx], 0);
-            app->quick_open_open = false;
+            close_after = true;
         }
+        cui_popover_end(ui);
+    }
+
+    if (close_after) {
+        app->quick_open_open = false;
+        cui_popover_close(ui, "Quick Open File");
+        app->quick_open_pop_synced = false;
+    } else if (app->quick_open_open && !cui_popover_is_open(ui, "Quick Open File")) {
+        app->quick_open_open = false;
+        app->quick_open_pop_synced = false;
     }
 }
 
@@ -2463,6 +2565,5 @@ void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui) {
     draw_image_lightbox_dialog(app, ui);
     draw_git_tools_dialog(app, ui);
     draw_fs_modal_dialog(app, ui);
-    draw_quick_open_dialog(app, ui);
     draw_project_search_dialog(app, ui);
 }

@@ -7283,6 +7283,15 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         cui_key_consume(ui, CUI_KEY_ESCAPE);
     }
 
+    if (app->quick_open_open) {
+        cui_rect qo_r = cui_get_rect(ui, cui_make_id(ui, "Quick Open File"));
+        cui_vec2 mp = cui_mouse_pos(ui);
+        bool in_qo = (qo_r.w > 0.0f && qo_r.h > 0.0f &&
+                      mp.x >= qo_r.x && mp.x <= qo_r.x + qo_r.w &&
+                      mp.y >= qo_r.y && mp.y <= qo_r.y + qo_r.h);
+        if (!in_qo) cui_scroll_consume(ui);
+    }
+
     cui_box(ui, .id = "mcode-root-stack", .dir = CUI_STACK, .width = CUI_FILL, .height = CUI_FILL) {
         cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 0) {
             cui_box(ui, .width = CUI_FILL, .height = CUI_FILL) {
@@ -7311,6 +7320,7 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         }
 
         mcode_ui_draw_file_context_menu(app, ui);
+        mcode_ui_draw_quick_open(app, ui);
     }
 
     if (app->file_drag.row && !cui_mouse_down(ui, CUI_MOUSE_LEFT)) {

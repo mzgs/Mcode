@@ -198,6 +198,9 @@ void mcode_ui_format_file_size(int64_t bytes, char *out, size_t cap);
 bool mcode_ui_contains_icase(const char *hay, const char *needle);
 bool mcode_ui_str_is_blank(const char *s);
 bool mcode_ui_score_path_match(const char *path, const char *query, int *out_score);
+void mcode_ui_split_path_dir_base(const char *path, char *dir_out, size_t dir_cap,
+                                  const char **base_out);
+void mcode_ui_draw_file_type_icon(cui_ctx *ui, const char *filename, bool muted);
 void mcode_ui_draw_project_badge(cui_ctx *ui, const char *name, float size);
 void mcode_ui_draw_provider_icon(mcode_app *app, cui_ctx *ui, app_agent_kind agent,
                                  float size, cui_color tint);
@@ -299,6 +302,7 @@ bool mcode_ui_draw_text_gen_picker(mcode_app *app, cui_ctx *ui, app_settings *se
 void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user);
 void mcode_ui_open_remote_project_modal(mcode_app *app, const char *worker_id);
 void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui);
+void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui);
 
 #endif

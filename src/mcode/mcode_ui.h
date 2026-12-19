@@ -435,6 +435,7 @@ typedef struct {
     char cached_project_files_req[32];
 
     bool quick_open_open;
+    bool quick_open_pop_synced;
     bool quick_open_want_focus;
     char quick_open_query[160];
     int quick_open_selected;
