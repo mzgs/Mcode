@@ -2081,28 +2081,38 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     bool is_remote = mcode_remote_ws_is_set(&rem);
     const mcode_remote_worker *rem_worker = (is_remote && app->remote)
         ? mcode_remote_find_worker(app->remote, rem.worker_id) : NULL;
+    mcode_worker_link_state rem_link = is_remote
+        ? mcode_remote_worker_link(app->remote, rem_worker) : MCODE_WORKER_LINK_ONLINE;
     bool rem_offline = is_remote && (!rem_worker || !rem_worker->online);
     bool rem_connecting = is_remote && rem_worker && rem_worker->online && !rem_worker->state_synced;
     bool rem_legacy = is_remote && rem_worker && rem_worker->online && rem_worker->state_synced &&
                       !rem_worker->supports_workspace_rpc;
+    bool has_cached_remote = is_remote && !rem_legacy &&
+                             mcode_remote_ws_eq(&app->git_remote, &rem) &&
+                             strcmp(app->git_workdir, workdir) == 0 &&
+                             (app->git_file_count > 0 || app->file_tree.count > 0);
 
     cui_color bg = right_sidebar_bg(ui);
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
-        if (rem_offline || rem_connecting || rem_legacy) {
+        if (rem_legacy || ((rem_offline || rem_connecting) && !has_cached_remote)) {
             const char *wname = (act_thread && act_thread->remote_worker_name[0]) ? act_thread->remote_worker_name
                               : (proj && proj->remote_worker_name[0]) ? proj->remote_worker_name
                               : (rem_worker && rem_worker->name[0]) ? rem_worker->name
                                                                     : "remote machine";
-            const char *msg = rem_offline
-                ? "Remote machine is offline. Reconnect the worker to browse Git & files."
+            bool show_spinner = rem_connecting ||
+                                (rem_offline && rem_link != MCODE_WORKER_LINK_OFFLINE);
+            const char *msg = rem_legacy
+                ? "Update Mcode on this remote machine to enable Remote Git & file explorer."
                 : rem_connecting
                     ? "Connecting to remote host..."
-                    : "Update Mcode on this remote machine to enable Remote Git & file explorer.";
+                    : (rem_link != MCODE_WORKER_LINK_OFFLINE)
+                        ? "Reconnecting to remote host..."
+                        : "Remote machine is offline. Reconnect the worker to browse Git & files.";
             cui_column(ui, .id = "remote-ws-placeholder", .width = CUI_FILL, .height = CUI_FILL,
                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
                        .pad = 24, .gap = 8) {
-                if (rem_connecting) {
+                if (show_spinner) {
                     cui_spinner(ui, 20.0f);
                 } else {
                     cui_icon(ui, CUI_ICON_MONITOR, 22, CUI_COLOR_TEXT_MUTED);
@@ -2123,14 +2133,38 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             }
         } else {
             /* Keep both Git changes and file tree synced with the active project */
-            bool ws_mismatch = (strcmp(app->git_workdir, workdir) != 0) ||
+            bool ws_mismatch = !rem_offline && !rem_connecting && (
+                               (strcmp(app->git_workdir, workdir) != 0) ||
                                (is_remote != mcode_remote_ws_is_set(&app->git_remote)) ||
                                (is_remote && !mcode_remote_ws_eq(&app->git_remote, &rem)) ||
                                (!is_remote && (app->file_tree.is_remote ||
                                                strcmp(app->file_tree.root_path, workdir) != 0)) ||
-                               (is_remote && !app->git_remote_loaded && !app->git_remote_loading);
+                               (is_remote && !app->git_remote_loaded && !app->git_remote_loading));
             if (ws_mismatch) {
                 mcode_ui_refresh_workspace_git(app);
+            }
+
+            if (has_cached_remote &&
+                (rem_link == MCODE_WORKER_LINK_RECONNECTING || rem_link == MCODE_WORKER_LINK_OFFLINE)) {
+                bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+                cui_color bbg = cui_mix(bg, cui_color_of(ui, CUI_COLOR_WARNING),
+                                        dark ? 0.14f : 0.10f);
+                cui_row(ui, .id = "remote-ws-offline-banner", .width = CUI_FILL,
+                        .pad_x = 10, .pad_y = 5, .gap = 6,
+                        .bg = bbg, .align = CUI_ALIGN_CENTER) {
+                    if (rem_link == MCODE_WORKER_LINK_RECONNECTING) {
+                        cui_spinner(ui, 11.0f);
+                    } else {
+                        cui_icon(ui, CUI_ICON_TRIANGLE_ALERT, 12.0f, CUI_COLOR_WARNING);
+                    }
+                    cui_text(ui,
+                             rem_link == MCODE_WORKER_LINK_RECONNECTING
+                                 ? "Reconnecting — showing last synced files"
+                                 : "Offline — showing last synced files",
+                             .size = 11.5f, .color = CUI_COLOR_TEXT_SECONDARY,
+                             .width = CUI_FILL, .nowrap = true);
+                }
+                cui_separator(ui);
             }
 
             update_file_drag(app, ui, workdir);

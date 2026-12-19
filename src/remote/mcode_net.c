@@ -588,7 +588,7 @@ bool mcode_conn_send(mcode_conn *c, const void *data, size_t len) {
         make_nonce(c->tx_seq++, nonce);
         mcode_aead_encrypt(c->tx_key, nonce, frame, 4, data, len,
                            frame + 4, frame + 4 + len);
-        ok = write_all(c->fd, frame, 4 + len + MCODE_TAG_BYTES, 10000);
+        ok = write_all(c->fd, frame, 4 + len + MCODE_TAG_BYTES, 15000);
         if (!ok) {
             c->open = false;
             mcode_net_shutdown(c->fd);
@@ -605,7 +605,7 @@ int mcode_conn_recv(mcode_conn *c, int timeout_ms, char **out_buf, size_t *out_l
     if (!c || !c->open || c->fd == MCODE_SOCK_INVALID) return -1;
 
     uint8_t hdr[4];
-    int r = read_exact(c->fd, hdr, 4, timeout_ms, 10000, true);
+    int r = read_exact(c->fd, hdr, 4, timeout_ms, 15000, true);
     if (r <= 0) return r;
 
     uint32_t plen = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16) |
@@ -615,7 +615,7 @@ int mcode_conn_recv(mcode_conn *c, int timeout_ms, char **out_buf, size_t *out_l
     uint8_t *buf = (uint8_t *)malloc((size_t)plen + MCODE_TAG_BYTES + 1);
     if (!buf) return -1;
 
-    if (read_exact(c->fd, buf, (size_t)plen + MCODE_TAG_BYTES, 10000, 10000, false) != 1) {
+    if (read_exact(c->fd, buf, (size_t)plen + MCODE_TAG_BYTES, 15000, 15000, false) != 1) {
         free(buf);
         return -1;
     }

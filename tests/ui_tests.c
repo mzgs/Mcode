@@ -10021,15 +10021,19 @@ int main(int argc, char **argv) {
                     usleep(20000);
 #endif
                 }
+                {
+                    mcode_project *rp_mut = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                    if (rp_mut) snprintf(rp_mut->name, sizeof rp_mut->name, "Stale Before Resync");
+                }
                 mcode_remote_reconnect(h.mcode.remote);
-                bool saw_disconnect = false;
                 bool rename_persisted = false;
                 for (int i = 0; i < 200; ++i) {
                     step_frames(&h, 1);
+                    const mcode_remote_worker *ww = mcode_remote_find_worker(h.mcode.remote, "win-pc");
                     mcode_project *rp_check = mcode_store_find_project(&h.mcode.store, rem_local_pid);
-                    if (!rp_check) {
-                        saw_disconnect = true;
-                    } else if (saw_disconnect && strcmp(rp_check->name, "WinApp Renamed") == 0) {
+                    CHECK(rp_check != NULL);
+                    if (ww && ww->online && ww->state_synced &&
+                        rp_check && strcmp(rp_check->name, "WinApp Renamed") == 0) {
                         rename_persisted = true;
                         break;
                     }
@@ -10039,7 +10043,6 @@ int main(int argc, char **argv) {
                     usleep(20000);
 #endif
                 }
-                CHECK(saw_disconnect);
                 CHECK(rename_persisted);
 
                 /* Add & remove quick actions and edit overrides on remote project via Project Quick Actions
@@ -10162,19 +10165,26 @@ int main(int argc, char **argv) {
 #endif
                     }
 
-                    /* Force full reconnect (drops remote mirrors & reloads from worker SQLite DB) */
+                    /* Force full reconnect (preserves mirrors while resyncing from worker SQLite DB) */
+                    {
+                        mcode_project *rp_mut = mcode_store_find_project(&h.mcode.store, rem_local_pid);
+                        if (rp_mut) {
+                            rp_mut->action_count = 0;
+                            rp_mut->custom_instructions[0] = '\0';
+                        }
+                    }
                     mcode_remote_reconnect(h.mcode.remote);
-                    bool qa_saw_disconnect = false;
                     bool qa_persisted = false;
                     for (int i = 0; i < 200; ++i) {
                         step_frames(&h, 1);
+                        const mcode_remote_worker *ww = mcode_remote_find_worker(h.mcode.remote, "win-pc");
                         mcode_project *rp_check = mcode_store_find_project(&h.mcode.store, rem_local_pid);
-                        if (!rp_check) {
-                            qa_saw_disconnect = true;
-                        } else if (qa_saw_disconnect && rp_check->action_count == initial_actions + 1 &&
-                                   strcmp(rp_check->actions[rp_check->action_count - 1].name, "Lint") == 0 &&
-                                   strcmp(rp_check->actions[rp_check->action_count - 1].command, "npm run lint") == 0 &&
-                                   strcmp(rp_check->custom_instructions, "Remote rules") == 0) {
+                        CHECK(rp_check != NULL);
+                        if (ww && ww->online && ww->state_synced &&
+                            rp_check && rp_check->action_count == initial_actions + 1 &&
+                            strcmp(rp_check->actions[rp_check->action_count - 1].name, "Lint") == 0 &&
+                            strcmp(rp_check->actions[rp_check->action_count - 1].command, "npm run lint") == 0 &&
+                            strcmp(rp_check->custom_instructions, "Remote rules") == 0) {
                             qa_persisted = true;
                             break;
                         }
@@ -10184,7 +10194,6 @@ int main(int argc, char **argv) {
                         usleep(20000);
 #endif
                     }
-                    CHECK(qa_saw_disconnect);
                     CHECK(qa_persisted);
                 }
 
@@ -12019,7 +12028,7 @@ int main(int argc, char **argv) {
                     const mcode_thread *tt = &h.mcode.store.threads[ti];
                     if (mcode_thread_is_remote(tt) && !tt->is_draft &&
                         tt->remote_thread_id[0] &&
-                        strcmp(tt->title, "Start remote thread at top") == 0) {
+                        strcmp(tt->title, "Inspect Remote Changes") == 0) {
                         snprintf(test_rem_tid, sizeof test_rem_tid, "%s", tt->id);
                         snprintf(test_rem_pid, sizeof test_rem_pid, "%s", tt->project_id);
                         break;
@@ -12038,18 +12047,39 @@ int main(int argc, char **argv) {
                 }
                 CHECK(test_rem_tid[0] != '\0');
                 if (test_rem_tid[0]) {
-                    /* Ensure sidebar is visible and a local thread is selected before outage */
+                    /* Select the remote thread, load its diff/file panel, and type an unsent draft
+                     * before simulating an outage: everything must stay visible and preserved. */
                     h.mcode.store.show_sidebar = true;
+                    h.mcode.store.show_diff_panel = true;
                     h.mcode.thread_search[0] = '\0';
                     h.chrome.settings_open = false;
                     h.chrome.palette_open = false;
-                    for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
-                        if (!mcode_thread_is_remote(&h.mcode.store.threads[ti]) &&
-                            !h.mcode.store.threads[ti].is_draft) {
-                            mcode_ui_select_thread(&h.mcode, h.mcode.store.threads[ti].id);
+                    mcode_ui_select_thread(&h.mcode, test_rem_tid);
+                    for (int i = 0; i < 120; ++i) {
+                        step_frames(&h, 1);
+                        mcode_thread *rt_pre = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
+                        if (rt_pre && rt_pre->remote_hydrated && rt_pre->turn_count > 0 &&
+                            h.mcode.git_remote_loaded) {
                             break;
                         }
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
                     }
+                    mcode_thread *rt_pre = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
+                    CHECK(rt_pre != NULL && rt_pre->remote_hydrated && rt_pre->turn_count > 0);
+                    if (rt_pre) {
+                        snprintf(rt_pre->composer_draft, sizeof rt_pre->composer_draft,
+                                 "Draft kept while Mac drops");
+                    }
+                    mcode_project *rp_pre = mcode_store_find_project(&h.mcode.store, test_rem_pid);
+                    if (rp_pre) {
+                        rp_pre->collapsed = false;
+                        rp_pre->show_all_threads = true;
+                    }
+                    cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
                     step_frames(&h, 2);
 
                     /* Simulate full network/relay outage while app stays idle (no manual Reconnect click) */
@@ -12058,11 +12088,19 @@ int main(int argc, char **argv) {
                     bool saw_err_wakeup = false;
                     for (int i = 0; i < 160; ++i) {
                         step_frames(&h, 1);
+                        const mcode_remote_worker *ww = mcode_remote_find_worker(h.mcode.remote, "win-pc");
                         if (mcode_remote_get_status(h.mcode.remote, NULL, 0) == MCODE_REMOTE_ERROR &&
-                            mcode_store_find_project(&h.mcode.store, test_rem_pid) == NULL) {
+                            ww && !ww->online) {
                             /* UI must keep scheduling wakeups in MCODE_REMOTE_ERROR so it never sleeps forever */
                             float wake = cui_next_wakeup(h.ui);
                             CHECK(wake >= 0.0f && wake <= 0.5f);
+                            /* Worker, project, thread, selection, transcript, and composer draft must stay intact */
+                            CHECK(mcode_remote_worker_count(h.mcode.remote) == 1);
+                            CHECK(mcode_store_find_project(&h.mcode.store, test_rem_pid) != NULL);
+                            mcode_thread *rt_off = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
+                            CHECK(rt_off != NULL && rt_off->turn_count > 0 && rt_off->remote_stale);
+                            CHECK_STR(h.mcode.store.selected_thread_id, test_rem_tid);
+                            if (rt_off) CHECK_STR(rt_off->composer_draft, "Draft kept while Mac drops");
                             saw_err_wakeup = true;
                             break;
                         }
@@ -12074,7 +12112,59 @@ int main(int argc, char **argv) {
                     }
                     CHECK(saw_err_wakeup);
 
-                    /* Bring relay back live on the same port; remote projects & threads must auto-reappear */
+                    /* Screenshot Reconnecting & Offline UI states across dark/light themes */
+                    CHECK(h.mcode.file_tree.count > 0 || h.mcode.git_file_count > 0);
+                    mcode_remote_set_offline_grace_ms(h.mcode.remote, -1, 60000);
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+                    cui_rect r_banner_reconn = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-chat-offline-banner"));
+                    cui_rect r_ws_reconn = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-ws-offline-banner"));
+                    CHECK(r_banner_reconn.w > 100.0f && r_banner_reconn.h >= 20.0f);
+                    CHECK(r_ws_reconn.w > 100.0f && r_ws_reconn.h >= 20.0f);
+                    save_screenshot(&h, "146_remote_reconnecting_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 2);
+                    save_screenshot(&h, "147_remote_reconnecting_light.png");
+
+                    mcode_remote_set_offline_grace_ms(h.mcode.remote, -1, -1);
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+                    cui_rect r_banner_off = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-chat-offline-banner"));
+                    cui_rect r_ws_off = cui_get_rect(h.ui, cui_make_id(h.ui, "remote-ws-offline-banner"));
+                    CHECK(r_banner_off.w > 100.0f && r_banner_off.h >= 20.0f);
+                    CHECK(r_ws_off.w > 100.0f && r_ws_off.h >= 20.0f);
+                    save_screenshot(&h, "148_remote_offline_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 2);
+                    save_screenshot(&h, "149_remote_offline_light.png");
+
+                    /* Also verify offline worker card + Remove button in Settings -> Remote */
+                    h.chrome.settings_section = SETTINGS_SECTION_REMOTE;
+                    h.chrome.settings_open = true;
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+                    save_screenshot(&h, "150_remote_settings_offline_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 2);
+                    save_screenshot(&h, "151_remote_settings_offline_light.png");
+                    h.chrome.settings_open = false;
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+
+                    /* Trying to send while offline must fail cleanly and keep composer_draft intact */
+                    {
+                        mcode_thread *rt_off = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
+                        CHECK(rt_off != NULL);
+                        if (rt_off) {
+                            CHECK(!mcode_ui_send_prompt_ex(&h.mcode, h.ui, rt_off,
+                                                           "Draft kept while Mac drops", NULL, 0));
+                            CHECK(strstr(h.chrome.last_notify_message, "offline") != NULL);
+                            CHECK_STR(rt_off->composer_draft, "Draft kept while Mac drops");
+                        }
+                    }
+                    mcode_remote_set_offline_grace_ms(h.mcode.remote, 0, 0);
+
+                    /* Bring relay back live on the same port; worker must auto-reconnect and clear stale */
                     int restarted_port = 0;
                     relay = mcode_relay_start("127.0.0.1", rport, rkey, false,
                                               &restarted_port, rerr, sizeof rerr);
@@ -12082,9 +12172,12 @@ int main(int argc, char **argv) {
                     bool rem_reappeared = false;
                     for (int i = 0; i < 320; ++i) {
                         step_frames(&h, 1);
+                        const mcode_remote_worker *ww = mcode_remote_find_worker(h.mcode.remote, "win-pc");
                         mcode_project *rp_back = mcode_store_find_project(&h.mcode.store, test_rem_pid);
                         mcode_thread *rt_back = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
-                        if (rp_back && rt_back && !rt_back->remote_hydrated) {
+                        if (ww && ww->online && ww->state_synced &&
+                            rp_back && rt_back && rt_back->remote_hydrated && !rt_back->remote_stale) {
+                            CHECK_STR(rt_back->composer_draft, "Draft kept while Mac drops");
                             rem_reappeared = true;
                             break;
                         }
@@ -12096,8 +12189,8 @@ int main(int argc, char **argv) {
                     }
                     CHECK(rem_reappeared);
 
-                    /* Verify loading placeholder renders cleanly before hydration completes,
-                     * then clicking the remote thread row in the sidebar opens and hydrates it. */
+                    /* Verify unhydrated loading placeholder renders cleanly, then clicking the remote
+                     * thread row in the sidebar hydrates it. */
                     if (rem_reappeared) {
                         mcode_project *rp_back = mcode_store_find_project(&h.mcode.store, test_rem_pid);
                         if (rp_back) {
@@ -12105,8 +12198,16 @@ int main(int argc, char **argv) {
                             rp_back->show_all_threads = true;
                         }
                         mcode_thread *rt_back = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
-                        CHECK(rt_back != NULL && rt_back->stored_turn_count > 0 && !rt_back->remote_hydrated);
+                        CHECK(rt_back != NULL && rt_back->stored_turn_count > 0);
                         if (rt_back) {
+                            rt_back->composer_draft[0] = '\0';
+                            for (int k = 0; k < rt_back->turn_count; ++k) mcode_turn_free(&rt_back->turns[k]);
+                            free(rt_back->turns);
+                            rt_back->turns = NULL;
+                            rt_back->turn_count = 0;
+                            rt_back->turn_cap = 0;
+                            rt_back->turns_loaded = false;
+                            rt_back->remote_hydrated = false;
                             /* Preview & screenshot the unhydrated loading state across dark/light themes */
                             snprintf(h.mcode.store.selected_thread_id,
                                      sizeof h.mcode.store.selected_thread_id, "%s", test_rem_tid);
@@ -12161,6 +12262,47 @@ int main(int argc, char **argv) {
                             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
                         }
                     }
+
+                    /* Stop worker while relay stays live -> worker stays in sidebar as Offline ->
+                     * click "Remove" in Settings -> Remote to dismiss it cleanly. */
+                    mcode_serve_stop(srv);
+                    srv = NULL;
+                    mcode_remote_set_offline_grace_ms(h.mcode.remote, -1, -1);
+                    bool saw_worker_offline = false;
+                    for (int i = 0; i < 160; ++i) {
+                        step_frames(&h, 1);
+                        const mcode_remote_worker *ww = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                        if (ww && !ww->online) {
+                            saw_worker_offline = true;
+                            break;
+                        }
+#ifdef _WIN32
+                        Sleep(20);
+#else
+                        usleep(20000);
+#endif
+                    }
+                    CHECK(saw_worker_offline);
+                    CHECK(mcode_store_find_project(&h.mcode.store, test_rem_pid) != NULL);
+                    h.chrome.settings_section = SETTINGS_SECTION_REMOTE;
+                    h.chrome.settings_open = true;
+                    cui_scroll_to(h.ui, "settings-page", 0.0f);
+                    step_frames(&h, 3);
+                    cui_id set_dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+                    cui_push_id_int(h.ui, (int)set_dlg_id);
+                    cui_push_id(h.ui, "win-pc");
+                    cui_rect r_rem_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "Remove"));
+                    cui_pop_id(h.ui);
+                    cui_pop_id(h.ui);
+                    CHECK(r_rem_btn.w > 20.0f && r_rem_btn.h >= 20.0f);
+                    if (r_rem_btn.w > 20.0f && r_rem_btn.h >= 20.0f) {
+                        click_rect_center(&h, r_rem_btn);
+                    }
+                    step_frames(&h, 2);
+                    CHECK(mcode_remote_worker_count(h.mcode.remote) == 0);
+                    CHECK(mcode_store_find_project(&h.mcode.store, test_rem_pid) == NULL);
+                    h.chrome.settings_open = false;
+                    mcode_remote_set_offline_grace_ms(h.mcode.remote, 0, 0);
                 }
             }
 
@@ -12178,7 +12320,7 @@ int main(int argc, char **argv) {
                 if (mcode_thread_is_remote(&h.mcode.store.threads[ti])) any_remote_left = true;
             }
             CHECK(!any_remote_left);
-            mcode_serve_stop(srv);
+            if (srv) mcode_serve_stop(srv);
             if (relay) mcode_relay_stop(relay);
         }
     }

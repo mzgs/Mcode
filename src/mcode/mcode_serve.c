@@ -158,6 +158,10 @@ struct mcode_serve {
     bool store_dirty;
     double last_save_mono;
     double last_stream_push_mono;
+    size_t last_send_bytes;
+    double last_send_dur;
+    size_t last_stream_bytes;
+    double last_stream_send_dur;
 
     mcode_mutex mu;
     mcode_cond work_cv;
@@ -237,15 +241,26 @@ static serve_msg *inbox_pop_all(mcode_serve *s) {
 }
 
 static bool serve_send_doc(mcode_serve *s, yyjson_mut_doc *doc) {
+    mcode_mutex_lock(&s->mu);
+    bool active = s->connected && s->conn_active;
+    mcode_mutex_unlock(&s->mu);
+    if (!active) return false;
+
     size_t len = 0;
     char *wire = yyjson_mut_write(doc, 0, &len);
     if (!wire) return false;
+    double t0 = mcode_now_mono();
     bool ok = false;
     mcode_mutex_lock(&s->mu);
     if (s->connected && s->conn_active) {
         ok = mcode_conn_send(&s->conn, wire, len);
     }
     mcode_mutex_unlock(&s->mu);
+    double dur = mcode_now_mono() - t0;
+    if (ok) {
+        s->last_send_bytes = len;
+        s->last_send_dur = dur;
+    }
     free(wire);
     return ok;
 }
@@ -767,6 +782,19 @@ static void serve_send_state(mcode_serve *s, const char *to, const char *req_id)
     yyjson_mut_doc_free(doc);
 }
 
+static double serve_stream_push_interval(size_t bytes, double send_dur) {
+    double iv = 0.10;
+    if (bytes > 256 * 1024) iv = 0.50;
+    else if (bytes > 64 * 1024) iv = 0.30;
+    else if (bytes > 16 * 1024) iv = 0.18;
+    if (send_dur > 0.05) {
+        double bp = send_dur * 4.0;
+        if (bp > 1.5) bp = 1.5;
+        if (bp > iv) iv = bp;
+    }
+    return iv;
+}
+
 static void serve_send_thread_snapshot(mcode_serve *s, const mcode_thread *t,
                                        const char *to, const char *req_id) {
     if (!t) return;
@@ -777,7 +805,10 @@ static void serve_send_thread_snapshot(mcode_serve *s, const mcode_thread *t,
     yyjson_mut_obj_add_strcpy(doc, root, "to", (to && to[0]) ? to : "*");
     if (req_id && req_id[0]) yyjson_mut_obj_add_strcpy(doc, root, "req_id", req_id);
     yyjson_mut_obj_add_val(doc, root, "thread", mcode_remote_json_thread_full(doc, t));
-    (void)serve_send_doc(s, doc);
+    if (serve_send_doc(s, doc)) {
+        s->last_stream_bytes = s->last_send_bytes;
+        s->last_stream_send_dur = s->last_send_dur;
+    }
     yyjson_mut_doc_free(doc);
 }
 
@@ -4020,8 +4051,8 @@ static bool serve_backoff_sleep(mcode_serve *s, int *backoff_ms) {
 static void *serve_net_thread_fn(void *arg) {
     mcode_serve *s = (mcode_serve *)arg;
     int backoff_ms = 1000;
-    int idle_lim_ms = s->opts.keepalive_idle_ms > 0 ? s->opts.keepalive_idle_ms : 10000;
-    int pong_lim_ms = s->opts.keepalive_timeout_ms > 0 ? s->opts.keepalive_timeout_ms : 6000;
+    int idle_lim_ms = s->opts.keepalive_idle_ms > 0 ? s->opts.keepalive_idle_ms : 15000;
+    int pong_lim_ms = s->opts.keepalive_timeout_ms > 0 ? s->opts.keepalive_timeout_ms : 12000;
     int poll_ms = 250;
     if (idle_lim_ms >= 40 && poll_ms > idle_lim_ms / 2) poll_ms = idle_lim_ms / 2;
     if (pong_lim_ms >= 40 && poll_ms > pong_lim_ms / 2) poll_ms = pong_lim_ms / 2;
@@ -4176,7 +4207,12 @@ static void *serve_work_thread_fn(void *arg) {
         if (s->was_connected && !is_connected) {
             serve_term_close_all(s);
             serve_uploads_clear_all(s);
+            for (int ti = 0; ti < s->store.thread_count; ++ti) {
+                s->store.threads[ti].remote_stream_dirty = false;
+            }
         } else if (!s->was_connected && is_connected) {
+            s->last_stream_bytes = 0;
+            s->last_stream_send_dur = 0.0;
             /* Push fresh state on connect/reconnect so clients catch up even on in-place worker replacement */
             serve_send_state(s, "*", NULL);
         }
@@ -4272,13 +4308,23 @@ static void *serve_work_thread_fn(void *arg) {
                 s->store_dirty = true;
             }
 
-            if (urgent) {
+            if (changed) {
+                t->remote_stream_dirty = true;
+            }
+            if (!is_connected) {
+                t->remote_stream_dirty = false;
+            } else if (urgent) {
                 serve_send_thread_snapshot(s, t, "*", NULL);
                 serve_send_state(s, "*", NULL);
+                t->remote_stream_dirty = false;
                 s->last_stream_push_mono = now;
-            } else if (changed && (now - s->last_stream_push_mono) >= 0.065) {
-                serve_send_thread_snapshot(s, t, "*", NULL);
-                s->last_stream_push_mono = now;
+            } else if (t->remote_stream_dirty) {
+                double iv = serve_stream_push_interval(s->last_stream_bytes, s->last_stream_send_dur);
+                if ((now - s->last_stream_push_mono) >= iv) {
+                    serve_send_thread_snapshot(s, t, "*", NULL);
+                    t->remote_stream_dirty = false;
+                    s->last_stream_push_mono = now;
+                }
             }
         }
 

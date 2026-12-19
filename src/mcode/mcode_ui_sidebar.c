@@ -137,7 +137,12 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
             is_selected = true;
         }
     }
-    const mcode_thread *running = mcode_thread_is_running(t) ? t : NULL;
+    bool rem_offline = false;
+    if (mcode_thread_is_remote(t) && app->remote) {
+        const mcode_remote_worker *rw = mcode_remote_find_worker(app->remote, t->remote_worker_id);
+        rem_offline = (mcode_remote_worker_link(app->remote, rw) == MCODE_WORKER_LINK_OFFLINE);
+    }
+    const mcode_thread *running = (!rem_offline && mcode_thread_is_running(t)) ? t : NULL;
     bool needs_approval = mcode_thread_needs_approval(t);
     bool needs_question = mcode_thread_needs_question(t);
     bool last_failed = mcode_thread_last_failed(t);
@@ -408,6 +413,12 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
     bool proj_name_matches = !searching ||
                              project_name_match_rank(p->name, app->thread_search) > 0;
 
+    bool proj_rem_offline = false;
+    if (mcode_project_is_remote(p) && app->remote) {
+        const mcode_remote_worker *rw = mcode_remote_find_worker(app->remote, p->remote_worker_id);
+        proj_rem_offline = (mcode_remote_worker_link(app->remote, rw) == MCODE_WORKER_LINK_OFFLINE);
+    }
+
     int matching_open_count = 0;
     int running_count = 0;
     int review_count = 0;
@@ -417,7 +428,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
         if (t->is_draft) continue;
         if (strcmp(t->project_id, proj_id) != 0) continue;
         if (t->state == MCODE_THREAD_SETTLED) continue;
-        if (mcode_thread_is_running(t)) ++running_count;
+        if (!proj_rem_offline && mcode_thread_is_running(t)) ++running_count;
         if (mcode_thread_needs_attention(t)) ++review_count;
         if (strcmp(app->store.selected_thread_id, t->id) == 0) has_selected_thread = true;
         if (!mcode_thread_is_comparison_child(t) &&
@@ -1002,43 +1013,86 @@ void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui) {
                             if (!w) continue;
                             char wid_copy[MCODE_ID_MAX];
                             snprintf(wid_copy, sizeof wid_copy, "%s", w->id);
+                            mcode_worker_link_state wlink = mcode_remote_worker_link(app->remote, w);
+                            bool w_online = w->online;
+                            bool w_synced = w->state_synced;
+                            bool w_reconn = (wlink == MCODE_WORKER_LINK_RECONNECTING);
+                            bool w_offline = (wlink == MCODE_WORKER_LINK_OFFLINE);
+                            cui_color dot_bg = w_reconn ? CUI_COLOR_WARNING
+                                             : w_offline ? cui_alpha(cui_color_of(ui, CUI_COLOR_TEXT_MUTED), 0.55f)
+                                                         : CUI_COLOR_SUCCESS;
+                            bool dismissed = false;
+
                             cui_push_id(ui, wid_copy);
                             cui_row(ui, .width = CUI_FILL, .pad_x = 6, .pad_y = 3, .gap = 6,
                                     .align = CUI_ALIGN_CENTER) {
                                 cui_box(ui, .width = CUI_PX(7), .height = CUI_PX(7), .radius = 3.5f,
-                                        .bg = CUI_COLOR_SUCCESS) {}
-                                cui_icon(ui, CUI_ICON_MONITOR, 12.5f, CUI_COLOR_TEXT_SECONDARY);
+                                        .bg = dot_bg) {}
+                                cui_icon(ui, CUI_ICON_MONITOR, 12.5f,
+                                         w_offline ? CUI_COLOR_TEXT_MUTED : CUI_COLOR_TEXT_SECONDARY);
                                 cui_text(ui, w->name, .font = CUI_FONT_MEDIUM, .size = 12.5f,
-                                         .color = CUI_COLOR_TEXT_SECONDARY,
+                                         .color = w_offline ? CUI_COLOR_TEXT_MUTED : CUI_COLOR_TEXT_SECONDARY,
                                          .width = CUI_FILL, .nowrap = true);
-                                if (w->os[0]) {
-                                    cui_text(ui, w->os, .size = 10.5f,
-                                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
-                                }
-                                if (cui_icon_button(ui, CUI_ICON_PLUS, .size = CUI_SIZE_SM,
-                                                    .variant = CUI_BUTTON_GHOST,
-                                                    .tooltip = "Create or add project on remote machine")) {
-                                    mcode_ui_open_remote_project_modal(app, wid_copy);
+                                if (w_reconn) {
+                                    cui_badge(ui, "Reconnecting", .tone = CUI_TONE_WARNING,
+                                              .size = CUI_SIZE_SM);
+                                } else if (w_offline) {
+                                    cui_badge(ui, "Offline", .tone = CUI_TONE_NEUTRAL,
+                                              .size = CUI_SIZE_SM);
+                                    if (cui_icon_button(ui, CUI_ICON_X, .size = CUI_SIZE_SM,
+                                                        .variant = CUI_BUTTON_GHOST,
+                                                        .tooltip = "Remove offline machine from sidebar")) {
+                                        if (mcode_remote_dismiss_worker(app->remote, &app->store, wid_copy)) {
+                                            dismissed = true;
+                                            cui_request_redraw(ui);
+                                        }
+                                    }
+                                } else {
+                                    if (w->os[0]) {
+                                        cui_text(ui, w->os, .size = 10.5f,
+                                                 .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                                    }
+                                    if (cui_icon_button(ui, CUI_ICON_PLUS, .size = CUI_SIZE_SM,
+                                                        .variant = CUI_BUTTON_GHOST,
+                                                        .disabled = !w_online,
+                                                        .tooltip = "Create or add project on remote machine")) {
+                                        mcode_ui_open_remote_project_modal(app, wid_copy);
+                                    }
                                 }
                             }
-                            int w_projs = draw_project_sections_for(
-                                app, ui, wid_copy, searching, &any_visible);
-                            if (w_projs == 0 && !searching) {
-                                cui_row(ui, .width = CUI_FILL, .pad_left = 20, .pad_y = 2,
-                                        .gap = 6, .align = CUI_ALIGN_CENTER) {
-                                    if (!w->state_synced) {
-                                        cui_spinner(ui, 11.0f);
-                                        cui_text(ui, "Syncing projects...",
-                                                 .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
-                                                 .nowrap = true);
-                                    } else {
-                                        cui_text(ui, "Click + to create or add a project",
-                                                 .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
-                                                 .nowrap = true);
+                            if (!dismissed) {
+                                int w_projs = draw_project_sections_for(
+                                    app, ui, wid_copy, searching, &any_visible);
+                                if (w_projs == 0 && !searching) {
+                                    cui_row(ui, .width = CUI_FILL, .pad_left = 20, .pad_y = 2,
+                                            .gap = 6, .align = CUI_ALIGN_CENTER) {
+                                        if (w_offline) {
+                                            cui_text(ui, "Offline — waiting to reconnect",
+                                                     .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                                     .nowrap = true);
+                                        } else if (w_reconn || !w_online) {
+                                            cui_spinner(ui, 11.0f);
+                                            cui_text(ui, "Reconnecting...",
+                                                     .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                                     .nowrap = true);
+                                        } else if (!w_synced) {
+                                            cui_spinner(ui, 11.0f);
+                                            cui_text(ui, "Syncing projects...",
+                                                     .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                                     .nowrap = true);
+                                        } else {
+                                            cui_text(ui, "Click + to create or add a project",
+                                                     .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                                     .nowrap = true);
+                                        }
                                     }
                                 }
                             }
                             cui_pop_id(ui);
+                            if (dismissed) {
+                                remote_wcount = mcode_remote_worker_count(app->remote);
+                                --wi;
+                            }
                         }
                     }
                 }

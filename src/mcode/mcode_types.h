@@ -362,6 +362,8 @@ typedef struct {
     bool remote_running;
     bool remote_hydrated;
     bool remote_hydrating;
+    bool remote_stale;
+    bool remote_stream_dirty;
     double remote_hydrate_req_mono;
     char remote_pending_turn_req[32];
     int remote_pending_base_turns;

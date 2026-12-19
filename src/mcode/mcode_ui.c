@@ -41,6 +41,24 @@ void mcode_ui_mark_dirty(mcode_app *app) {
     app->store.revision++;
 }
 
+static void format_remote_offline_msg(const mcode_remote_client *rc, const char *worker_id,
+                                      char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    const mcode_remote_worker *w = (rc && worker_id && worker_id[0])
+        ? mcode_remote_find_worker(rc, worker_id) : NULL;
+    if (w && !w->online) {
+        const char *wname = w->name[0] ? w->name : w->id;
+        mcode_worker_link_state lk = mcode_remote_worker_link(rc, w);
+        if (lk == MCODE_WORKER_LINK_OFFLINE) {
+            snprintf(out, cap, "%s is offline — wait for it to reconnect.", wname);
+        } else {
+            snprintf(out, cap, "%s is reconnecting — try again in a moment.", wname);
+        }
+        return;
+    }
+    snprintf(out, cap, "Remote relay is not connected.");
+}
+
 bool mcode_ui_flush_remote_project_config(mcode_app *app, cui_ctx *ui, mcode_project *proj) {
     if (!app || !proj || !mcode_project_is_remote(proj)) return false;
     const mcode_remote_worker *rw = app->remote
@@ -57,7 +75,9 @@ bool mcode_ui_flush_remote_project_config(mcode_app *app, cui_ctx *ui, mcode_pro
     char req_id[32] = "";
     if (!mcode_remote_update_project_config(app->remote, proj, req_id, sizeof req_id)) {
         if (ui) {
-            app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+            char msg[192];
+            format_remote_offline_msg(app->remote, proj->remote_worker_id, msg, sizeof msg);
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_DANGER);
         }
         return false;
     }
@@ -1654,7 +1674,13 @@ static mcode_thread *load_thread_for_selection(mcode_app *app, const char *id) {
 
 static void request_remote_thread_hydration(mcode_app *app, mcode_thread *t, bool allow_quick_retry) {
     if (!app || !app->remote || !t || !mcode_thread_is_remote(t) ||
-        t->is_draft || !t->remote_thread_id[0] || t->remote_hydrated) return;
+        t->is_draft || !t->remote_thread_id[0]) return;
+    if (t->remote_hydrated && !t->remote_stale) return;
+    const mcode_remote_worker *w = mcode_remote_find_worker(app->remote, t->remote_worker_id);
+    if (!w || !w->online) {
+        t->remote_hydrating = false;
+        return;
+    }
     double now = mcode_now_mono();
     double cooldown = allow_quick_retry ? 1.0 : 2.0;
     if (t->remote_hydrating && (now - t->remote_hydrate_req_mono) < cooldown) return;
@@ -2179,7 +2205,9 @@ void mcode_ui_remove_project(mcode_app *app, cui_ctx *ui, const char *project_id
             snprintf(msg, sizeof msg, "Removed remote project %s.", rname);
             if (ui) app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
         } else if (ui) {
-            app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+            char msg[192];
+            format_remote_offline_msg(app->remote, wid, msg, sizeof msg);
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_DANGER);
         }
         return;
     }
@@ -3357,6 +3385,17 @@ void mcode_ui_queue_message_ex(mcode_app *app, cui_ctx *ui, mcode_thread *thread
         }
         return;
     }
+    if (mcode_thread_is_remote(thread) && !thread->is_draft && thread->remote_thread_id[0]) {
+        const mcode_remote_worker *qw = app->remote
+            ? mcode_remote_find_worker(app->remote, thread->remote_worker_id) : NULL;
+        if (qw && !qw->online) {
+            char msg[192];
+            format_remote_offline_msg(app->remote, thread->remote_worker_id, msg, sizeof msg);
+            if (ui) app_chrome_notify(app->chrome, ui, msg, CUI_TONE_DANGER);
+            restore_composer_if_empty(thread, prompt, images, image_count);
+            return;
+        }
+    }
     if (thread_uses_remote_queue_rpc(app, thread)) {
         char msg_id[MCODE_ID_MAX];
         mcode_gen_id(msg_id, sizeof msg_id, "qmsg");
@@ -3802,6 +3841,12 @@ void mcode_ui_stop_thread(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             if (thread->queued_count > 0) thread->queue_paused = true;
             return;
         }
+        if (!mcode_remote_stop_turn(app->remote, thread)) {
+            char msg[192];
+            format_remote_offline_msg(app->remote, thread->remote_worker_id, msg, sizeof msg);
+            if (ui) app_chrome_notify(app->chrome, ui, msg, CUI_TONE_DANGER);
+            return;
+        }
         thread->stop_requested = true;
         if (thread->steer_pending) {
             if (thread->pending_steer.len > 0 || thread->pending_steer_images.count > 0) {
@@ -3818,7 +3863,6 @@ void mcode_ui_stop_thread(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             thread->queue_paused = true;
             thread->remote_queued_count = thread->queued_count;
         }
-        (void)mcode_remote_stop_turn(app->remote, thread);
         snprintf(thread->status_text, sizeof thread->status_text, "Stopping...");
         if (ui) app_chrome_notify(app->chrome, ui, "Stopping remote agent turn...", CUI_TONE_INFO);
         return;
@@ -3877,7 +3921,9 @@ void mcode_ui_delete_thread(mcode_app *app, cui_ctx *ui, const char *thread_id) 
         if (mcode_remote_delete_thread(app->remote, wid, rtid)) {
             if (ui) app_chrome_notify(app->chrome, ui, "Remote thread deleted.", CUI_TONE_INFO);
         } else if (ui) {
-            app_chrome_notify(app->chrome, ui, "Remote relay is not connected.", CUI_TONE_DANGER);
+            char msg[192];
+            format_remote_offline_msg(app->remote, wid, msg, sizeof msg);
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_DANGER);
         }
         return;
     }
@@ -7132,18 +7178,30 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         mcode_ui_sync_remote_terminals(app);
         if (mcode_remote_ws_is_set(&app->git_remote) &&
             !mcode_ui_remote_ws_is_ready(app, &app->git_remote)) {
-            if (app->git_remote_loaded || app->git_remote_loading || app->git_file_count > 0) {
+            const mcode_remote_worker *gw = mcode_remote_find_worker(app->remote, app->git_remote.worker_id);
+            bool keep_cached_ws = gw && (!gw->online || !gw->state_synced || gw->supports_workspace_rpc);
+            if (!keep_cached_ws) {
+                if (app->git_remote_loaded || app->git_remote_loading || app->git_file_count > 0 ||
+                    app->file_tree.count > 0) {
+                    app->git_remote_loaded = false;
+                    app->git_remote_loading = false;
+                    app->last_remote_ws_poll_at = 0.0;
+                    app->git_remote_status_req[0] = '\0';
+                    free(app->git_files);
+                    app->git_files = NULL;
+                    app->git_file_count = 0;
+                    app->git_total_added = 0;
+                    app->git_total_removed = 0;
+                    memset(&app->git_sync, 0, sizeof app->git_sync);
+                    mcode_file_tree_clear(&app->file_tree);
+                    cui_request_redraw(ui);
+                }
+            } else if (app->git_remote_loaded || app->git_remote_loading || app->git_remote_status_req[0]) {
+                /* Keep last-known Git & file tree visible while offline; refresh once worker returns. */
                 app->git_remote_loaded = false;
                 app->git_remote_loading = false;
                 app->last_remote_ws_poll_at = 0.0;
                 app->git_remote_status_req[0] = '\0';
-                free(app->git_files);
-                app->git_files = NULL;
-                app->git_file_count = 0;
-                app->git_total_added = 0;
-                app->git_total_removed = 0;
-                memset(&app->git_sync, 0, sizeof app->git_sync);
-                mcode_file_tree_clear(&app->file_tree);
                 cui_request_redraw(ui);
             }
             if (app->remote_git_op_active &&
@@ -7193,23 +7251,31 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         for (int ti = 0; ti < app->store.thread_count; ++ti) {
             const mcode_thread *rt = &app->store.threads[ti];
             if (mcode_thread_is_remote(rt) && rt->remote_running) {
-                rem_thread_running = true;
-                break;
+                const mcode_remote_worker *rw = mcode_remote_find_worker(app->remote, rt->remote_worker_id);
+                if (rw && mcode_remote_worker_link(app->remote, rw) != MCODE_WORKER_LINK_OFFLINE) {
+                    rem_thread_running = true;
+                    break;
+                }
             }
         }
         bool rem_syncing = false;
+        bool rem_any_offline = false;
         int rw_n = mcode_remote_worker_count(app->remote);
         for (int wi = 0; wi < rw_n; ++wi) {
             const mcode_remote_worker *w = mcode_remote_worker_at(app->remote, wi);
-            if (w && w->online && !w->state_synced) {
+            if (!w) continue;
+            if (w->online && !w->state_synced) {
                 rem_syncing = true;
-                break;
+            } else if (!w->online) {
+                rem_any_offline = true;
             }
         }
         const mcode_thread *rem_sel_t = mcode_store_selected_thread(&app->store);
         if (rem_sel_t && mcode_thread_is_remote(rem_sel_t) && !rem_sel_t->is_draft &&
-            rem_sel_t->remote_thread_id[0] && !rem_sel_t->remote_hydrated) {
-            rem_syncing = true;
+            rem_sel_t->remote_thread_id[0] &&
+            (!rem_sel_t->remote_hydrated || rem_sel_t->remote_stale)) {
+            const mcode_remote_worker *sw = mcode_remote_find_worker(app->remote, rem_sel_t->remote_worker_id);
+            if (sw && sw->online) rem_syncing = true;
         }
         mcode_remote_status rst = mcode_remote_get_status(app->remote, NULL, 0);
         if (rem_term_active) {
@@ -7220,8 +7286,8 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
             cui_request_wakeup(ui, 0.033f);
         } else if (rst == MCODE_REMOTE_CONNECTING || rst == MCODE_REMOTE_CONNECTED) {
             cui_request_wakeup(ui, 0.08f);
-        } else if (rst == MCODE_REMOTE_ERROR) {
-            /* Keep polling while reconnecting so returning networks update the sidebar automatically */
+        } else if (rst == MCODE_REMOTE_ERROR || rem_any_offline) {
+            /* Keep polling while reconnecting so returning networks & grace transitions update automatically */
             cui_request_wakeup(ui, 0.25f);
         }
         if (app->store.show_diff_panel && mcode_remote_ws_is_set(&app->git_remote) &&

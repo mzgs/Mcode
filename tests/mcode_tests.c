@@ -5570,22 +5570,26 @@ static void test_remote_relay_serve_and_client(void) {
         }
     }
 
-    /* Reconnect catch-up: force client disconnect/reconnect and verify projects & order return from worker DB */
+    /* Reconnect catch-up: force client disconnect/reconnect and verify projects stay cached while offline
+     * and resync cleanly from worker DB without vanishing. */
+    if (cl_store.project_count == 2) {
+        snprintf(cl_store.projects[1].name, sizeof cl_store.projects[1].name, "Stale Local Name");
+    }
     mcode_remote_reconnect(rc);
-    bool saw_disc = false;
     bool reconnected = false;
     for (int i = 0; i < 200; ++i) {
         (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
-        if (cl_store.project_count == 0) {
-            saw_disc = true;
-        } else if (saw_disc && mcode_remote_worker_count(rc) == 1 &&
-                   cl_store.project_count == 2 && cl_store.thread_count == 3) {
+        const mcode_remote_worker *ww = mcode_remote_find_worker(rc, "win-pc");
+        CHECK(mcode_remote_worker_count(rc) == 1);
+        CHECK(cl_store.project_count == 2);
+        CHECK(cl_store.thread_count == 3);
+        if (ww && ww->online && ww->state_synced &&
+            strcmp(cl_store.projects[1].name, "Renamed WinRepo") == 0) {
             reconnected = true;
             break;
         }
         remote_test_sleep_ms(25);
     }
-    CHECK(saw_disc);
     CHECK(reconnected);
     if (cl_store.project_count == 2) {
         CHECK_STR(cl_store.projects[0].name, "SecondRemote");
@@ -7646,12 +7650,15 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
     }
 
     /* 1. Client silent half-open TCP blackhole while user opens an unhydrated remote thread:
-     *    Client must detect the dead link via ping/pong timeout, auto-reconnect once network is live,
-     *    restore the remote project & selected thread, and hydrate all 2 turns automatically. */
+     *    Client must detect the dead link via ping/pong timeout, keep the worker & mirrors visible as offline,
+     *    preserve selection, refuse sends cleanly while offline, auto-reconnect once network is live,
+     *    and hydrate all 2 turns automatically. */
     if (cl_store.thread_count == 1) {
         char target_tid[MCODE_ID_MAX];
         snprintf(target_tid, sizeof target_tid, "%s", cl_store.threads[0].id);
         snprintf(cl_store.selected_thread_id, sizeof cl_store.selected_thread_id, "%s", target_tid);
+        snprintf(cl_store.threads[0].composer_draft, sizeof cl_store.threads[0].composer_draft,
+                 "Unsent draft preserved across drop");
 
         test_proxy_set_reject_new(&cproxy, true);
         test_proxy_freeze_existing(&cproxy);
@@ -7670,15 +7677,41 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
             if (sel_out[0]) {
                 snprintf(cl_store.selected_thread_id, sizeof cl_store.selected_thread_id, "%s", sel_out);
             }
-            if (!saw_disconnect && mcode_remote_worker_count(rc) == 0 && cl_store.project_count == 0) {
+            const mcode_remote_worker *w = mcode_remote_find_worker(rc, "drop-box");
+            if (!saw_disconnect && w && !w->online) {
                 saw_disconnect = true;
+                /* Mirrors, selection, and composer draft must stay intact during disconnect */
+                CHECK(mcode_remote_worker_count(rc) == 1);
+                CHECK(cl_store.project_count == 1);
+                CHECK(cl_store.thread_count == 1);
+                CHECK_STR(cl_store.selected_thread_id, target_tid);
+                CHECK_STR(cl_store.threads[0].composer_draft, "Unsent draft preserved across drop");
+
+                /* Verify grace -> reconnecting -> offline transitions & offline send guard */
+                mcode_remote_set_offline_grace_ms(rc, 60000, 120000);
+                CHECK(mcode_remote_worker_link(rc, w) == MCODE_WORKER_LINK_GRACE);
+                mcode_remote_set_offline_grace_ms(rc, -1, 60000);
+                CHECK(mcode_remote_worker_link(rc, w) == MCODE_WORKER_LINK_RECONNECTING);
+                char send_err[160] = "";
+                CHECK(!mcode_remote_start_turn(rc, &cl_store.threads[0], "Too early", NULL, 0,
+                                               NULL, 0, send_err, sizeof send_err));
+                CHECK(strstr(send_err, "reconnecting") != NULL);
+                mcode_remote_set_offline_grace_ms(rc, -1, -1);
+                CHECK(mcode_remote_worker_link(rc, w) == MCODE_WORKER_LINK_OFFLINE);
+                send_err[0] = '\0';
+                CHECK(!mcode_remote_start_turn(rc, &cl_store.threads[0], "Still offline", NULL, 0,
+                                               NULL, 0, send_err, sizeof send_err));
+                CHECK(strstr(send_err, "offline") != NULL);
+                mcode_remote_set_offline_grace_ms(rc, 0, 0);
+
                 /* Bring network back live after client detected the drop */
                 test_proxy_set_reject_new(&cproxy, false);
             }
-            if (saw_disconnect && cl_store.project_count == 1) {
+            if (saw_disconnect && w && w->online && w->state_synced && cl_store.project_count == 1) {
                 mcode_thread *t = mcode_store_find_thread(&cl_store, target_tid);
                 if (t && strcmp(cl_store.selected_thread_id, target_tid) == 0 &&
-                    t->remote_hydrated && t->turn_count == 2) {
+                    t->remote_hydrated && !t->remote_stale && t->turn_count == 2) {
+                    CHECK_STR(t->composer_draft, "Unsent draft preserved across drop");
                     recovered_and_hydrated = true;
                     break;
                 }
@@ -7691,21 +7724,12 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
     }
 
     /* 2. Worker silent half-open TCP blackhole while client stays connected to relay:
-     *    Worker must detect its dead link, reconnect in-place on relay, push fresh state,
-     *    and client's pending thread hydration retry must succeed cleanly. */
+     *    Cached hydrated turns & draft stay visible across the worker drop, then stale refresh catches up. */
     if (cl_store.thread_count == 1) {
         mcode_thread *t = &cl_store.threads[0];
         char target_tid[MCODE_ID_MAX];
         snprintf(target_tid, sizeof target_tid, "%s", t->id);
-        /* Drop cached turns so client must re-fetch thread.get across the worker drop */
-        for (int k = 0; k < t->turn_count; ++k) mcode_turn_free(&t->turns[k]);
-        free(t->turns);
-        t->turns = NULL;
-        t->turn_count = 0;
-        t->turn_cap = 0;
-        t->turns_loaded = false;
-        t->remote_hydrated = false;
-        t->remote_hydrating = false;
+        CHECK(t->remote_hydrated && t->turn_count == 2);
 
         test_proxy_set_reject_new(&wproxy, true);
         test_proxy_freeze_existing(&wproxy);
@@ -7717,13 +7741,17 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
             if (sel_out[0]) {
                 snprintf(cl_store.selected_thread_id, sizeof cl_store.selected_thread_id, "%s", sel_out);
             }
+            mcode_thread *cur = mcode_store_find_thread(&cl_store, target_tid);
+            CHECK(cur != NULL && cur->turn_count == 2);
             if (!saw_worker_drop && !mcode_serve_is_connected(srv)) {
                 saw_worker_drop = true;
                 test_proxy_set_reject_new(&wproxy, false);
             }
-            mcode_thread *cur = mcode_store_find_thread(&cl_store, target_tid);
+            const mcode_remote_worker *w = mcode_remote_find_worker(rc, "drop-box");
             if (saw_worker_drop && mcode_serve_is_connected(srv) &&
-                cur && cur->remote_hydrated && cur->turn_count == 2) {
+                w && w->online && w->state_synced &&
+                cur && cur->remote_hydrated && !cur->remote_stale && cur->turn_count == 2) {
+                CHECK_STR(cur->composer_draft, "Unsent draft preserved across drop");
                 worker_rehydrated = true;
                 break;
             }
@@ -7734,7 +7762,7 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
         CHECK(worker_rehydrated);
     }
 
-    /* 3. Full relay outage (MCODE_REMOTE_ERROR) -> relay returns -> auto-reconnect without manual trigger */
+    /* 3. Full relay outage (MCODE_REMOTE_ERROR) -> mirrors stay intact -> relay returns -> auto-reconnect */
     {
         mcode_relay_stop(relay);
         relay = NULL;
@@ -7742,8 +7770,10 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
         bool saw_error = false;
         for (int i = 0; i < 160; ++i) {
             (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            const mcode_remote_worker *w = mcode_remote_find_worker(rc, "drop-box");
             if (mcode_remote_get_status(rc, NULL, 0) == MCODE_REMOTE_ERROR &&
-                cl_store.project_count == 0) {
+                w && !w->online &&
+                cl_store.project_count == 1 && cl_store.thread_count == 1) {
                 saw_error = true;
                 break;
             }
@@ -7762,7 +7792,8 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
                 snprintf(cl_store.selected_thread_id, sizeof cl_store.selected_thread_id, "%s", sel_out);
             }
             const mcode_remote_worker *w = mcode_remote_find_worker(rc, "drop-box");
-            if (w && w->state_synced && cl_store.project_count == 1 && cl_store.thread_count == 1) {
+            if (w && w->online && w->state_synced &&
+                cl_store.project_count == 1 && cl_store.thread_count == 1) {
                 auto_recovered = true;
                 break;
             }
@@ -7771,9 +7802,32 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
         CHECK(auto_recovered);
     }
 
+    /* 4. Explicit dismissal: online worker cannot be dismissed; offline worker dismisses cleanly */
+    {
+        CHECK(!mcode_remote_dismiss_worker(rc, &cl_store, "drop-box"));
+        mcode_serve_stop(srv);
+        srv = NULL;
+        bool saw_offline = false;
+        for (int i = 0; i < 160; ++i) {
+            (void)mcode_remote_poll(rc, &cl_store, NULL, 0, NULL, 0);
+            const mcode_remote_worker *w = mcode_remote_find_worker(rc, "drop-box");
+            if (w && !w->online) {
+                saw_offline = true;
+                break;
+            }
+            remote_test_sleep_ms(25);
+        }
+        CHECK(saw_offline);
+        CHECK(cl_store.project_count == 1 && cl_store.thread_count == 1);
+        CHECK(mcode_remote_dismiss_worker(rc, &cl_store, "drop-box"));
+        CHECK(mcode_remote_worker_count(rc) == 0);
+        CHECK(cl_store.project_count == 0);
+        CHECK(cl_store.thread_count == 0);
+    }
+
     mcode_remote_destroy(rc);
     mcode_store_free(&cl_store);
-    mcode_serve_stop(srv);
+    if (srv) mcode_serve_stop(srv);
     test_proxy_stop(&cproxy);
     test_proxy_stop(&wproxy);
     if (relay) mcode_relay_stop(relay);

@@ -89,7 +89,7 @@ static const mcode_project *find_remote_project_by_github_slug(const mcode_app *
 }
 
 static void try_create_remote_project(mcode_app *app, const mcode_remote_worker *w) {
-    if (!w) {
+    if (!w || !w->online) {
         snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
                  "Remote machine is offline.");
         return;
@@ -122,7 +122,7 @@ static void try_create_remote_project(mcode_app *app, const mcode_remote_worker 
 }
 
 static void try_add_remote_project(mcode_app *app, cui_ctx *ui, const mcode_remote_worker *w) {
-    if (!w) {
+    if (!w || !w->online) {
         snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
                  "Remote machine is offline.");
         return;
@@ -148,7 +148,7 @@ static void try_add_remote_project(mcode_app *app, cui_ctx *ui, const mcode_remo
 static void try_clone_remote_project(mcode_app *app, const mcode_remote_worker *w,
                                      const char *url, const char *full_name,
                                      const char *parent_dir, const char *folder_name) {
-    if (!w) {
+    if (!w || !w->online) {
         snprintf(app->remote_proj_err, sizeof app->remote_proj_err,
                  "Remote machine is offline.");
         return;
@@ -352,7 +352,7 @@ static void draw_remote_project_github(mcode_app *app, cui_ctx *ui,
                     .pad_x = 10,
                     .pad_y = 7,
                     .gap = 8,
-                    .hoverable = !cloning && w != NULL,
+                    .hoverable = !cloning && w != NULL && w->online,
                     .muted = true,
                     .radius = 7,
                 });
@@ -389,7 +389,7 @@ static void draw_remote_project_github(mcode_app *app, cui_ctx *ui,
                 cui_card_end(ui);
                 cui_pop_id(ui);
 
-                if (clicked && !cloning && w) {
+                if (clicked && !cloning && w && w->online) {
                     if (existing) {
                         app->remote_proj_modal_open = false;
                     } else {
@@ -430,7 +430,7 @@ static void draw_remote_project_github(mcode_app *app, cui_ctx *ui,
 void mcode_ui_open_remote_project_modal(mcode_app *app, const char *worker_id) {
     if (!app || !worker_id || !worker_id[0]) return;
     const mcode_remote_worker *w = mcode_remote_find_worker(app->remote, worker_id);
-    if (!w) return;
+    if (!w || !w->online) return;
     snprintf(app->remote_proj_worker_id, sizeof app->remote_proj_worker_id, "%s", w->id);
     snprintf(app->remote_proj_worker_name, sizeof app->remote_proj_worker_name, "%s", w->name);
     app->remote_proj_mode = REMOTE_PROJ_MODE_CREATE;
@@ -493,6 +493,7 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
         }
 
         const mcode_remote_worker *w = mcode_remote_find_worker(app->remote, app->remote_proj_worker_id);
+        bool w_online = (w && w->online);
         bool is_win = (w && strcmp(w->os, "windows") == 0);
 
         static const char *const mode_labels[4] = {
@@ -550,7 +551,7 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
 
             bool can_create = !mcode_ui_str_is_blank(app->remote_proj_new_name) &&
                               !mcode_ui_str_is_blank(app->remote_proj_parent) &&
-                              w != NULL;
+                              w_online;
             if (((nf | lf) & CUI_SUBMITTED) && can_create) {
                 try_create_remote_project(app, w);
             }
@@ -571,7 +572,7 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
                                .width = CUI_FILL);
             if (fn & CUI_CHANGED) app->remote_proj_err[0] = '\0';
 
-            bool can_add = !mcode_ui_str_is_blank(app->remote_proj_path) && w != NULL;
+            bool can_add = !mcode_ui_str_is_blank(app->remote_proj_path) && w_online;
             if (((fp | fn) & CUI_SUBMITTED) && can_add) {
                 try_add_remote_project(app, ui, w);
             }
@@ -633,7 +634,7 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
                              !mcode_ui_str_is_blank(app->remote_clone_url) &&
                              !mcode_ui_str_is_blank(app->remote_proj_parent) &&
                              !mcode_ui_str_is_blank(app->remote_clone_folder) &&
-                             w != NULL;
+                             w_online;
             if (((uf | ff | lf) & CUI_SUBMITTED) && can_clone) {
                 try_clone_remote_project(app, w, app->remote_clone_url, NULL,
                                          app->remote_proj_parent, app->remote_clone_folder);
@@ -662,14 +663,14 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
             if (app->remote_proj_mode == REMOTE_PROJ_MODE_CREATE) {
                 bool dis = mcode_ui_str_is_blank(app->remote_proj_new_name) ||
                            mcode_ui_str_is_blank(app->remote_proj_parent) ||
-                           w == NULL;
+                           !w_online;
                 if (cui_button(ui, "Create Project",
                                .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                                .icon = CUI_ICON_PLUS, .disabled = dis)) {
                     try_create_remote_project(app, w);
                 }
             } else if (app->remote_proj_mode == REMOTE_PROJ_MODE_OPEN) {
-                bool dis = mcode_ui_str_is_blank(app->remote_proj_path) || w == NULL;
+                bool dis = mcode_ui_str_is_blank(app->remote_proj_path) || !w_online;
                 if (cui_button(ui, "Add Project",
                                .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                                .icon = CUI_ICON_FOLDER_OPEN, .disabled = dis)) {
@@ -679,7 +680,7 @@ void mcode_ui_draw_remote_project_modal(mcode_app *app, cui_ctx *ui) {
                 bool dis = mcode_ui_str_is_blank(app->remote_clone_url) ||
                            mcode_ui_str_is_blank(app->remote_proj_parent) ||
                            mcode_ui_str_is_blank(app->remote_clone_folder) ||
-                           w == NULL;
+                           !w_online;
                 if (cui_button(ui, "Clone Project",
                                .variant = dis ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
                                .icon = CUI_ICON_DOWNLOAD,
@@ -887,14 +888,16 @@ void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
     cui_separator(ui);
     int wcount = mcode_remote_worker_count(app->remote);
     bool any_app_updating = false;
+    bool any_online = false;
     for (int i = 0; i < wcount; ++i) {
         const mcode_remote_worker *w = mcode_remote_worker_at(app->remote, i);
         if (!w) continue;
-        if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_CHECKING ||
-            w->app_update_state == MCODE_REMOTE_APP_UPDATE_UPDATING ||
-            w->app_update_state == MCODE_REMOTE_APP_UPDATE_RESTARTING) {
+        if (w->online) any_online = true;
+        if (w->online &&
+            (w->app_update_state == MCODE_REMOTE_APP_UPDATE_CHECKING ||
+             w->app_update_state == MCODE_REMOTE_APP_UPDATE_UPDATING ||
+             w->app_update_state == MCODE_REMOTE_APP_UPDATE_RESTARTING)) {
             any_app_updating = true;
-            break;
         }
     }
 
@@ -908,7 +911,7 @@ void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
                            .size = CUI_SIZE_SM,
                            .icon = CUI_ICON_DOWNLOAD,
                            .loading = any_app_updating,
-                           .disabled = any_app_updating,
+                           .disabled = any_app_updating || !any_online,
                            .tooltip = "Check for the latest Mcode release and update mcode --serve on all connected remote hosts")) {
                 int unsupported = 0;
                 int already_busy = 0;
@@ -960,15 +963,30 @@ void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
                 char wname_copy[96];
                 snprintf(wid_copy, sizeof wid_copy, "%s", w->id);
                 snprintf(wname_copy, sizeof wname_copy, "%s", w->name);
+                mcode_worker_link_state wlink = mcode_remote_worker_link(app->remote, w);
+                bool w_online = w->online;
+                bool w_reconn = (wlink == MCODE_WORKER_LINK_RECONNECTING);
+                bool w_offline = (wlink == MCODE_WORKER_LINK_OFFLINE);
+                cui_color dot_bg = w_reconn ? CUI_COLOR_WARNING
+                                 : w_offline ? cui_alpha(cui_color_of(ui, CUI_COLOR_TEXT_MUTED), 0.55f)
+                                             : CUI_COLOR_SUCCESS;
+                bool dismissed = false;
 
                 cui_column(ui, .width = CUI_FILL, .bg = CUI_COLOR_SURFACE_MUTED,
                            .radius = 8, .pad_x = 12, .pad_y = 10, .gap = 8) {
                     /* Worker header row */
                     cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER, .wrap = true) {
                         cui_box(ui, .width = CUI_PX(8), .height = CUI_PX(8), .radius = 4.0f,
-                                .bg = CUI_COLOR_SUCCESS) {}
-                        cui_icon(ui, CUI_ICON_MONITOR, 15.0f, CUI_COLOR_TEXT_SECONDARY);
-                        cui_text(ui, w->name, .font = CUI_FONT_MEDIUM, .size = 13.5f);
+                                .bg = dot_bg) {}
+                        cui_icon(ui, CUI_ICON_MONITOR, 15.0f,
+                                 w_offline ? CUI_COLOR_TEXT_MUTED : CUI_COLOR_TEXT_SECONDARY);
+                        cui_text(ui, w->name, .font = CUI_FONT_MEDIUM, .size = 13.5f,
+                                 .color = w_offline ? CUI_COLOR_TEXT_MUTED : CUI_COLOR_FOREGROUND);
+                        if (w_reconn) {
+                            cui_badge(ui, "Reconnecting...", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                        } else if (w_offline) {
+                            cui_badge(ui, "Offline", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                        }
                         if (w->os[0]) {
                             cui_badge(ui, w->os, .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
                         }
@@ -984,9 +1002,9 @@ void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
                                       .tone = outdated ? CUI_TONE_WARNING : CUI_TONE_NEUTRAL,
                                       .size = CUI_SIZE_SM);
                         }
-                        if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_CHECKING) {
+                        if (w_online && w->app_update_state == MCODE_REMOTE_APP_UPDATE_CHECKING) {
                             cui_badge(ui, "Checking Mcode...", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
-                        } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_UPDATING) {
+                        } else if (w_online && w->app_update_state == MCODE_REMOTE_APP_UPDATE_UPDATING) {
                             char ulbl[80];
                             if (w->app_update_target[0]) {
                                 snprintf(ulbl, sizeof ulbl, "Updating to %s...", w->app_update_target);
@@ -994,38 +1012,51 @@ void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
                                 snprintf(ulbl, sizeof ulbl, "Updating Mcode...");
                             }
                             cui_badge(ui, ulbl, .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
-                        } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_QUEUED) {
+                        } else if (w_online && w->app_update_state == MCODE_REMOTE_APP_UPDATE_QUEUED) {
                             cui_badge(ui, "Update queued", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
-                        } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_RESTARTING) {
+                        } else if (w_online && w->app_update_state == MCODE_REMOTE_APP_UPDATE_RESTARTING) {
                             cui_badge(ui, "Restarting...", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
-                        } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_UP_TO_DATE) {
+                        } else if (w_online && w->app_update_state == MCODE_REMOTE_APP_UPDATE_UP_TO_DATE) {
                             cui_badge(ui, "Up to date", .tone = CUI_TONE_SUCCESS, .size = CUI_SIZE_SM);
-                        } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR) {
+                        } else if (w_online && w->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR) {
                             cui_badge(ui, "Update failed", .tone = CUI_TONE_DANGER, .size = CUI_SIZE_SM);
                         }
                         cui_spacer(ui);
-                        if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
-                                            .variant = CUI_BUTTON_GHOST,
-                                            .tooltip = "Check CLI versions, updates & auth status")) {
-                            (void)mcode_remote_check_cli_updates(app->remote, wid_copy);
-                        }
-                        if (cui_button(ui, "Add Project", .variant = CUI_BUTTON_SECONDARY,
-                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_PLUS)) {
-                            mcode_ui_open_remote_project_modal(app, wid_copy);
+                        if (!w_online) {
+                            if (cui_button(ui, "Remove", .variant = CUI_BUTTON_GHOST,
+                                           .size = CUI_SIZE_SM, .icon = CUI_ICON_TRASH_2,
+                                           .tooltip = "Remove this offline machine and its cached threads from the sidebar")) {
+                                if (mcode_remote_dismiss_worker(app->remote, &app->store, wid_copy)) {
+                                    dismissed = true;
+                                    cui_request_redraw(ui);
+                                }
+                            }
+                        } else {
+                            if (cui_icon_button(ui, CUI_ICON_REFRESH_CW, .size = CUI_SIZE_SM,
+                                                .variant = CUI_BUTTON_GHOST,
+                                                .tooltip = "Check CLI versions, updates & auth status")) {
+                                (void)mcode_remote_check_cli_updates(app->remote, wid_copy);
+                            }
+                            if (cui_button(ui, "Add Project", .variant = CUI_BUTTON_SECONDARY,
+                                           .size = CUI_SIZE_SM, .icon = CUI_ICON_PLUS)) {
+                                mcode_ui_open_remote_project_modal(app, wid_copy);
+                            }
                         }
                     }
 
-                    if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR && w->app_update_error[0]) {
+                    if (!dismissed && w_online && w->app_update_state == MCODE_REMOTE_APP_UPDATE_ERROR && w->app_update_error[0]) {
                         cui_text(ui, w->app_update_error, .size = 11.5f,
                                  .color = CUI_COLOR_DANGER, .width = CUI_FILL);
-                    } else if (w->app_update_state == MCODE_REMOTE_APP_UPDATE_QUEUED) {
+                    } else if (!dismissed && w_online && w->app_update_state == MCODE_REMOTE_APP_UPDATE_QUEUED) {
                         cui_text(ui, "Mcode update will install and restart once active sessions finish.",
                                  .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL);
                     }
 
-                    cui_separator(ui);
+                    if (!dismissed) {
+                        cui_separator(ui);
+                        cui_push_disabled(ui, !w_online);
 
-                    /* Per-provider CLI installation, update & auth status rows */
+                        /* Per-provider CLI installation, update & auth status rows */
                     static const app_agent_kind k_order[APP_AGENT_COUNT] = {
                         APP_AGENT_CODEX, APP_AGENT_CLAUDE, APP_AGENT_AGY
                     };
@@ -1190,8 +1221,14 @@ void mcode_ui_draw_remote_settings(cui_ctx *ui, void *user) {
                             }
                         }
                     }
+                        cui_pop_disabled(ui);
+                    }
                 }
                 cui_pop_id(ui);
+                if (dismissed) {
+                    wcount = mcode_remote_worker_count(app->remote);
+                    --i;
+                }
             }
         }
     }

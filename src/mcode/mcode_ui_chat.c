@@ -5125,21 +5125,77 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     }
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .gap = 0) {
+        const mcode_remote_worker *rem_w = (mcode_thread_is_remote(thread) && app->remote)
+            ? mcode_remote_find_worker(app->remote, thread->remote_worker_id) : NULL;
+        mcode_worker_link_state rem_link = mcode_thread_is_remote(thread)
+            ? mcode_remote_worker_link(app->remote, rem_w) : MCODE_WORKER_LINK_ONLINE;
+        bool rem_reconn = (rem_link == MCODE_WORKER_LINK_RECONNECTING);
+        bool rem_offline = (rem_link == MCODE_WORKER_LINK_OFFLINE);
+
         if (mcode_thread_is_remote(thread)) {
+            const char *wname = thread->remote_worker_name[0] ? thread->remote_worker_name
+                              : (rem_w && rem_w->name[0]) ? rem_w->name : "Remote";
+            cui_color dot_bg = rem_reconn ? CUI_COLOR_WARNING
+                             : rem_offline ? cui_alpha(cui_color_of(ui, CUI_COLOR_TEXT_MUTED), 0.55f)
+                                           : CUI_COLOR_SUCCESS;
             cui_row(ui, .width = CUI_FILL, .pad_x = 14, .pad_y = 6, .gap = 8,
                     .bg = CUI_COLOR_SURFACE_MUTED, .align = CUI_ALIGN_CENTER) {
                 cui_box(ui, .width = CUI_PX(7), .height = CUI_PX(7), .radius = 3.5f,
-                        .bg = CUI_COLOR_SUCCESS) {}
+                        .bg = dot_bg) {}
                 cui_icon(ui, CUI_ICON_MONITOR, 13.0f, CUI_COLOR_TEXT_SECONDARY);
-                cui_text(ui, thread->remote_worker_name[0] ? thread->remote_worker_name : "Remote",
-                         .font = CUI_FONT_MEDIUM, .size = 12.0f);
+                cui_text(ui, wname, .font = CUI_FONT_MEDIUM, .size = 12.0f);
                 if (thread->workdir[0]) {
                     cui_text(ui, thread->workdir, .font = CUI_FONT_MONO, .size = 11.5f,
                              .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL, .nowrap = true);
                 } else {
                     cui_spacer(ui);
                 }
-                cui_badge(ui, "Remote", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                if (rem_reconn) {
+                    cui_badge(ui, "Reconnecting...", .tone = CUI_TONE_WARNING, .size = CUI_SIZE_SM);
+                } else if (rem_offline) {
+                    cui_badge(ui, "Offline", .tone = CUI_TONE_NEUTRAL, .size = CUI_SIZE_SM);
+                } else {
+                    cui_badge(ui, "Remote", .tone = CUI_TONE_INFO, .size = CUI_SIZE_SM);
+                }
+            }
+            if (rem_reconn || rem_offline) {
+                bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+                cui_color banner_bg = cui_mix(
+                    cui_color_of(ui, CUI_COLOR_SURFACE_MUTED),
+                    cui_color_of(ui, CUI_COLOR_WARNING),
+                    dark ? 0.14f : 0.10f);
+                char bmsg[240];
+                if (thread->remote_running) {
+                    snprintf(bmsg, sizeof bmsg,
+                             "Connection to %s dropped — agent keeps running remotely and will sync when reconnected.",
+                             wname);
+                } else if (rem_reconn) {
+                    snprintf(bmsg, sizeof bmsg,
+                             "Reconnecting to %s... Your conversation and draft are preserved.",
+                             wname);
+                } else {
+                    snprintf(bmsg, sizeof bmsg,
+                             "%s is offline. Conversation and drafts stay available and will resync automatically when it reconnects.",
+                             wname);
+                }
+                cui_row(ui, .id = "remote-chat-offline-banner", .width = CUI_FILL,
+                        .pad_x = 14, .pad_y = 6, .gap = 8,
+                        .bg = banner_bg, .align = CUI_ALIGN_CENTER) {
+                    if (rem_reconn) {
+                        cui_spinner(ui, 12.0f);
+                    } else {
+                        cui_icon(ui, CUI_ICON_TRIANGLE_ALERT, 13.0f, CUI_COLOR_WARNING);
+                    }
+                    cui_text(ui, bmsg, .size = 12.0f, .color = CUI_COLOR_TEXT_SECONDARY,
+                             .width = CUI_FILL);
+                    if (rem_offline && app->remote &&
+                        mcode_remote_get_status(app->remote, NULL, 0) != MCODE_REMOTE_CONNECTED) {
+                        if (cui_button(ui, "Reconnect", .variant = CUI_BUTTON_GHOST,
+                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_REFRESH_CW)) {
+                            mcode_remote_reconnect(app->remote);
+                        }
+                    }
+                }
             }
             cui_separator(ui);
         }
@@ -5149,15 +5205,29 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             thread->stored_turn_count > 0) {
             app->last_chat_scroll_thread_id[0] = '\0';
             app->chat_find_scroll_pending = false;
+            const char *wname = thread->remote_worker_name[0] ? thread->remote_worker_name
+                              : (rem_w && rem_w->name[0]) ? rem_w->name : "remote host";
             cui_column(ui, .id = "remote-thread-loading", .width = CUI_FILL, .height = CUI_FILL,
                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
                        .pad = 24, .gap = 10) {
-                cui_spinner(ui, 20.0f);
-                char lmsg[160];
-                snprintf(lmsg, sizeof lmsg, "Loading conversation from %s...",
-                         thread->remote_worker_name[0] ? thread->remote_worker_name : "remote host");
-                cui_text(ui, lmsg, .font = CUI_FONT_MEDIUM, .size = 13.5f,
-                         .color = CUI_COLOR_TEXT_SECONDARY);
+                if (rem_offline) {
+                    cui_icon(ui, CUI_ICON_MONITOR, 22.0f, CUI_COLOR_TEXT_MUTED);
+                    char lmsg[160];
+                    snprintf(lmsg, sizeof lmsg, "%s is offline", wname);
+                    cui_text(ui, lmsg, .font = CUI_FONT_MEDIUM, .size = 13.5f,
+                             .color = CUI_COLOR_TEXT_SECONDARY);
+                    cui_text(ui, "This conversation will load automatically when the remote machine reconnects.",
+                             .size = 12.0f, .color = CUI_COLOR_TEXT_MUTED,
+                             .align = CUI_TEXT_CENTER);
+                } else {
+                    cui_spinner(ui, 20.0f);
+                    char lmsg[160];
+                    snprintf(lmsg, sizeof lmsg,
+                             rem_reconn ? "Reconnecting to %s..." : "Loading conversation from %s...",
+                             wname);
+                    cui_text(ui, lmsg, .font = CUI_FONT_MEDIUM, .size = 13.5f,
+                             .color = CUI_COLOR_TEXT_SECONDARY);
+                }
             }
         } else if (thread->turn_count == 0) {
             app->last_chat_scroll_thread_id[0] = '\0';

@@ -1253,6 +1253,7 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
             bool is_remote = mcode_project_is_remote(proj);
             const mcode_remote_worker *rw = (is_remote && app->remote)
                 ? mcode_remote_find_worker(app->remote, proj->remote_worker_id) : NULL;
+            bool rem_offline = is_remote && (!rw || !rw->online);
             bool rem_legacy = is_remote && rw && rw->online && rw->state_synced &&
                               !rw->supports_project_config_rpc;
 
@@ -1279,13 +1280,19 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
 
                 if (proj) {
                     cui_separator(ui);
-                    if (rem_legacy) {
+                    if (rem_legacy || rem_offline) {
                         const char *wname = proj->remote_worker_name[0] ? proj->remote_worker_name
                                           : (rw && rw->name[0]) ? rw->name : "remote machine";
                         char warn[220];
-                        snprintf(warn, sizeof warn,
-                                 "Update Mcode on %s to edit and save remote project quick actions & overrides.",
-                                 wname);
+                        if (rem_offline) {
+                            snprintf(warn, sizeof warn,
+                                     "%s is offline. Reconnect to edit and save remote project quick actions & overrides.",
+                                     wname);
+                        } else {
+                            snprintf(warn, sizeof warn,
+                                     "Update Mcode on %s to edit and save remote project quick actions & overrides.",
+                                     wname);
+                        }
                         cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
                             cui_icon(ui, CUI_ICON_TRIANGLE_ALERT, 14, CUI_COLOR_WARNING);
                             cui_text(ui, warn, .size = 12, .color = CUI_COLOR_TEXT_MUTED,
@@ -1293,7 +1300,7 @@ static void draw_project_actions_dialog(mcode_app *app, cui_ctx *ui) {
                         }
                     }
 
-                    cui_push_disabled(ui, rem_legacy);
+                    cui_push_disabled(ui, rem_legacy || rem_offline);
                     cui_text(ui, "Quick Actions", .font = CUI_FONT_MEDIUM);
 
                     int remove_idx = -1;

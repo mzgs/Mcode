@@ -47,6 +47,7 @@ typedef struct {
     char default_project_dir[MCODE_PATH_MAX];
     bool online;
     bool state_synced;
+    double offline_since_mono;
     bool supports_workspace_rpc;
     bool supports_terminal_rpc;
     bool supports_image_rpc;
@@ -232,8 +233,27 @@ void mcode_remote_configure(mcode_remote_client *rc, bool enabled,
 /* Force an immediate reconnect attempt using the current config. */
 void mcode_remote_reconnect(mcode_remote_client *rc);
 
+typedef enum {
+    MCODE_WORKER_LINK_ONLINE = 0,
+    MCODE_WORKER_LINK_GRACE,        /* briefly disconnected; avoid UI flicker */
+    MCODE_WORKER_LINK_RECONNECTING, /* disconnected past grace window */
+    MCODE_WORKER_LINK_OFFLINE,      /* disconnected longer; dismissible */
+} mcode_worker_link_state;
+
 /* Override keepalive ping idle threshold and pong deadline in ms (0 = default; used by tests). */
 void mcode_remote_set_keepalive_ms(mcode_remote_client *rc, int idle_ms, int timeout_ms);
+
+/* Override offline UI grace thresholds in ms (0 = default 3000/15000; < 0 = 0ms immediate, for tests). */
+void mcode_remote_set_offline_grace_ms(mcode_remote_client *rc,
+                                       int reconnecting_ms, int offline_ms);
+
+/* UI-facing link state for a worker (smooths brief drops before showing Reconnecting/Offline). */
+mcode_worker_link_state mcode_remote_worker_link(const mcode_remote_client *rc,
+                                                 const mcode_remote_worker *w);
+
+/* Dismiss an offline worker and remove its cached remote projects/threads from `store`. */
+bool mcode_remote_dismiss_worker(mcode_remote_client *rc, mcode_store *store,
+                                 const char *worker_id);
 
 /* Poll incoming relay messages on the UI thread and reconcile remote mirrors in `store`.
  * Returns true if any UI-visible state changed.
