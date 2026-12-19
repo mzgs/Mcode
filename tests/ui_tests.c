@@ -12149,39 +12149,61 @@ int main(int argc, char **argv) {
                 for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
                     const mcode_thread *tt = &h.mcode.store.threads[ti];
                     if (mcode_thread_is_remote(tt) && !tt->is_draft &&
-                        tt->remote_thread_id[0] && tt->stored_turn_count > 0 &&
+                        tt->remote_thread_id[0] &&
                         strcmp(tt->title, "Inspect Remote Changes") == 0) {
                         snprintf(test_rem_tid, sizeof test_rem_tid, "%s", tt->id);
                         snprintf(test_rem_pid, sizeof test_rem_pid, "%s", tt->project_id);
                         break;
                     }
                 }
-                if (!test_rem_tid[0]) {
-                    for (int ti = 0; ti < h.mcode.store.thread_count; ++ti) {
-                        const mcode_thread *tt = &h.mcode.store.threads[ti];
-                        if (mcode_thread_is_remote(tt) && !tt->is_draft &&
-                            tt->remote_thread_id[0] && tt->stored_turn_count > 0) {
-                            snprintf(test_rem_tid, sizeof test_rem_tid, "%s", tt->id);
-                            snprintf(test_rem_pid, sizeof test_rem_pid, "%s", tt->project_id);
-                            break;
-                        }
-                    }
-                }
                 CHECK(test_rem_tid[0] != '\0');
                 if (test_rem_tid[0]) {
                     /* Select the remote thread, load its diff/file panel, and type an unsent draft
                      * before simulating an outage: everything must stay visible and preserved. */
+                    while (h.mcode.tab_count > 0) {
+                        mcode_ui_close_inspector_tab(&h.mcode, h.mcode.tab_count - 1);
+                    }
                     h.mcode.store.show_sidebar = true;
                     h.mcode.store.show_diff_panel = true;
                     h.mcode.thread_search[0] = '\0';
                     h.chrome.settings_open = false;
                     h.chrome.palette_open = false;
                     mcode_ui_select_thread(&h.mcode, test_rem_tid);
+                    /* On Windows the POSIX-only prompt-image block above is skipped, so this thread
+                     * only has client-side synthetic turns (stored_turn_count == 0). Drop them and
+                     * run one real turn on the worker so reconnect & hydration match POSIX. */
+                    {
+                        mcode_thread *rt_seed = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
+                        if (rt_seed && rt_seed->stored_turn_count == 0) {
+                            mcode_store_truncate_turns(rt_seed, 0);
+                            CHECK(mcode_ui_send_prompt_ex(&h.mcode, h.ui, rt_seed,
+                                                          "Seed remote turn for reconnect check",
+                                                          NULL, 0));
+                            bool seeded = false;
+                            for (int i = 0; i < 200; ++i) {
+                                step_frames(&h, 1);
+                                rt_seed = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
+                                if (rt_seed && rt_seed->remote_hydrated && !rt_seed->remote_running &&
+                                    rt_seed->turn_count > 0 && !rt_seed->turns[0].optimistic &&
+                                    rt_seed->stored_turn_count > 0) {
+                                    seeded = true;
+                                    break;
+                                }
+#ifdef _WIN32
+                                Sleep(20);
+#else
+                                usleep(20000);
+#endif
+                            }
+                            CHECK(seeded);
+                        }
+                    }
                     for (int i = 0; i < 120; ++i) {
                         step_frames(&h, 1);
                         mcode_thread *rt_pre = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
                         if (rt_pre && rt_pre->remote_hydrated && rt_pre->turn_count > 0 &&
-                            h.mcode.git_remote_loaded) {
+                            rt_pre->stored_turn_count > 0 && h.mcode.git_remote_loaded &&
+                            (h.mcode.file_tree.count > 0 || h.mcode.git_file_count > 0)) {
                             break;
                         }
 #ifdef _WIN32
@@ -12191,7 +12213,8 @@ int main(int argc, char **argv) {
 #endif
                     }
                     mcode_thread *rt_pre = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
-                    CHECK(rt_pre != NULL && rt_pre->remote_hydrated && rt_pre->turn_count > 0);
+                    CHECK(rt_pre != NULL && rt_pre->remote_hydrated &&
+                          rt_pre->turn_count > 0 && rt_pre->stored_turn_count > 0);
                     if (rt_pre) {
                         snprintf(rt_pre->composer_draft, sizeof rt_pre->composer_draft,
                                  "Draft kept while Mac drops");
