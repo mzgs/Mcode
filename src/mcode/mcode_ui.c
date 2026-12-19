@@ -2915,6 +2915,9 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
             mcode_ui_mark_dirty(app);
         }
         proj->collapsed = false;
+        if (mcode_project_is_remote(proj)) {
+            (void)mcode_remote_set_worker_collapsed(app->remote, proj->remote_worker_id, false);
+        }
         snprintf(app->store.selected_project_id, sizeof app->store.selected_project_id,
                  "%s", proj->id);
         close_clean_inspector_tabs(app);
@@ -2935,6 +2938,9 @@ mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_proje
     mcode_thread *sel = mcode_store_selected_thread(&app->store);
     if (sel && sel->is_draft && strcmp(sel->project_id, proj->id) == 0) {
         proj->collapsed = false;
+        if (mcode_project_is_remote(proj)) {
+            (void)mcode_remote_set_worker_collapsed(app->remote, proj->remote_worker_id, false);
+        }
         snprintf(app->store.selected_project_id, sizeof app->store.selected_project_id,
                  "%s", proj->id);
         app->active_tab = -1;
@@ -3045,6 +3051,7 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                 return false;
             }
             proj->collapsed = false;
+            (void)mcode_remote_set_worker_collapsed(app->remote, proj->remote_worker_id, false);
         } else if (!mcode_remote_start_turn(app->remote, thread, prompt,
                                             images, image_count,
                                             req_id, sizeof req_id, rem_err, sizeof rem_err)) {

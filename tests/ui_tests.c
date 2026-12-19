@@ -10452,6 +10452,128 @@ int main(int argc, char **argv) {
                                 step_frames(&h, 4);
                                 save_screenshot(&h, "118_remote_sidebar_order_light.png");
                                 h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+
+                                /* Remote machine sidebar expand/collapse interaction test */
+                                {
+                                    const mcode_remote_worker *w_ec = mcode_remote_find_worker(
+                                        h.mcode.remote, "win-pc");
+                                    CHECK(w_ec && !w_ec->collapsed);
+                                    cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                    step_frames(&h, 4);
+                                    cui_push_id(h.ui, "win-pc");
+                                    cui_rect r_whdr_exp = cui_get_rect(h.ui, cui_make_id(h.ui, "whdr"));
+                                    cui_pop_id(h.ui);
+                                    CHECK(r_whdr_exp.w > 40.0f && r_whdr_exp.h >= 20.0f);
+                                    if (r_whdr_exp.w > 40.0f && r_whdr_exp.h >= 20.0f) {
+                                        /* 1. Click machine header -> collapses machine and hides its projects */
+                                        click_rect_center(&h, r_whdr_exp);
+                                        step_frames(&h, 4);
+                                        w_ec = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                                        CHECK(w_ec && w_ec->collapsed);
+                                        cui_push_id(h.ui, "win-pc");
+                                        cui_rect r_whdr = cui_get_rect(h.ui, cui_make_id(h.ui, "whdr"));
+                                        cui_pop_id(h.ui);
+                                        /* Collapsing hides both remote projects, shifting win-pc down to bottom */
+                                        CHECK(r_whdr.y > r_whdr_exp.y + 80.0f);
+
+                                        save_screenshot(&h, "152_remote_machine_collapsed_dark.png");
+                                        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                                        step_frames(&h, 3);
+                                        save_screenshot(&h, "153_remote_machine_collapsed_light.png");
+                                        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                                        step_frames(&h, 2);
+
+                                        /* 2. Clicking '+' sibling button opens modal without expanding */
+                                        cui_rect r_plus_btn = {
+                                            r_whdr.x + r_whdr.w + 4.0f, r_whdr.y, 26.0f, r_whdr.h
+                                        };
+                                        click_rect_center(&h, r_plus_btn);
+                                        step_frames(&h, 2);
+                                        CHECK(h.mcode.remote_proj_modal_open);
+                                        w_ec = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                                        CHECK(w_ec && w_ec->collapsed);
+                                        h.mcode.remote_proj_modal_open = false;
+                                        step_frames(&h, 2);
+
+                                        /* 3. Filtering temporarily reveals matching remote project without mutating collapsed */
+                                        snprintf(h.mcode.thread_search, sizeof h.mcode.thread_search,
+                                                 "RemoteTopApp");
+                                        cui_scroll_to(h.ui, "sidebar-threads", 0.0f);
+                                        step_frames(&h, 4);
+                                        cui_push_id(h.ui, "win-pc");
+                                        cui_rect r_whdr_flt = cui_get_rect(h.ui, cui_make_id(h.ui, "whdr"));
+                                        cui_push_id(h.ui, top_local_pid);
+                                        r_top = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                                        cui_pop_id(h.ui);
+                                        cui_pop_id(h.ui);
+                                        CHECK(r_top.w > 40.0f && r_top.y > r_whdr_flt.y);
+                                        w_ec = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                                        CHECK(w_ec && w_ec->collapsed);
+                                        /* Clicking header while filtering must not mutate collapsed */
+                                        if (r_whdr_flt.w > 40.0f && r_whdr_flt.h >= 20.0f) {
+                                            click_rect_center(&h, r_whdr_flt);
+                                            step_frames(&h, 2);
+                                        }
+                                        w_ec = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                                        CHECK(w_ec && w_ec->collapsed);
+                                        h.mcode.thread_search[0] = '\0';
+                                        /* Step 1 frame so full sidebar height updates before scrolling to bottom */
+                                        step_frames(&h, 1);
+                                        cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                        step_frames(&h, 4);
+                                        cui_push_id(h.ui, "win-pc");
+                                        r_whdr = cui_get_rect(h.ui, cui_make_id(h.ui, "whdr"));
+                                        cui_pop_id(h.ui);
+                                        CHECK(r_whdr.y > r_whdr_exp.y + 80.0f);
+
+                                        /* 4. Click machine header again -> expands back */
+                                        click_rect_center(&h, r_whdr);
+                                        step_frames(&h, 1);
+                                        cui_scroll_to(h.ui, "sidebar-threads", 10000.0f);
+                                        step_frames(&h, 4);
+                                        w_ec = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                                        CHECK(w_ec && !w_ec->collapsed);
+                                        cui_push_id(h.ui, "win-pc");
+                                        cui_rect r_whdr_reexp = cui_get_rect(h.ui, cui_make_id(h.ui, "whdr"));
+                                        cui_push_id(h.ui, top_local_pid);
+                                        r_top = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                                        cui_pop_id(h.ui);
+                                        cui_push_id(h.ui, rem_local_pid);
+                                        r_old = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+                                        cui_pop_id(h.ui);
+                                        cui_pop_id(h.ui);
+                                        CHECK(r_whdr_reexp.y < r_top.y && r_top.y < r_old.y);
+
+                                        /* 5. Keyboard Space/Enter on focused whdr collapses & expands */
+                                        press_key(&h, CUI_KEY_SPACE, 0);
+                                        step_frames(&h, 2);
+                                        w_ec = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                                        CHECK(w_ec && w_ec->collapsed);
+                                        press_key(&h, CUI_KEY_ENTER, 0);
+                                        step_frames(&h, 2);
+                                        w_ec = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                                        CHECK(w_ec && !w_ec->collapsed);
+
+                                        /* 6. Starting a quick new thread on a remote project auto-expands its machine */
+                                        char saved_tid_ec[MCODE_ID_MAX];
+                                        snprintf(saved_tid_ec, sizeof saved_tid_ec, "%s",
+                                                 h.mcode.store.selected_thread_id);
+                                        CHECK(mcode_remote_set_worker_collapsed(
+                                            h.mcode.remote, "win-pc", true));
+                                        mcode_project *tp_ec = mcode_store_find_project(
+                                            &h.mcode.store, top_local_pid);
+                                        CHECK(tp_ec != NULL);
+                                        if (tp_ec) {
+                                            (void)mcode_ui_quick_new_thread(&h.mcode, h.ui, tp_ec);
+                                            w_ec = mcode_remote_find_worker(h.mcode.remote, "win-pc");
+                                            CHECK(w_ec && !w_ec->collapsed);
+                                        }
+                                        if (saved_tid_ec[0]) {
+                                            mcode_ui_select_thread(&h.mcode, saved_tid_ec);
+                                        }
+                                        step_frames(&h, 2);
+                                    }
+                                }
                             }
                         }
                     }
@@ -12164,6 +12286,9 @@ int main(int argc, char **argv) {
                     }
                     mcode_remote_set_offline_grace_ms(h.mcode.remote, 0, 0);
 
+                    /* Collapse the offline machine and verify collapsed state survives reconnect */
+                    CHECK(mcode_remote_set_worker_collapsed(h.mcode.remote, "win-pc", true));
+
                     /* Bring relay back live on the same port; worker must auto-reconnect and clear stale */
                     int restarted_port = 0;
                     relay = mcode_relay_start("127.0.0.1", rport, rkey, false,
@@ -12177,6 +12302,7 @@ int main(int argc, char **argv) {
                         mcode_thread *rt_back = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
                         if (ww && ww->online && ww->state_synced &&
                             rp_back && rt_back && rt_back->remote_hydrated && !rt_back->remote_stale) {
+                            CHECK(ww->collapsed);
                             CHECK_STR(rt_back->composer_draft, "Draft kept while Mac drops");
                             rem_reappeared = true;
                             break;
@@ -12188,6 +12314,7 @@ int main(int argc, char **argv) {
 #endif
                     }
                     CHECK(rem_reappeared);
+                    CHECK(mcode_remote_set_worker_collapsed(h.mcode.remote, "win-pc", false));
 
                     /* Verify unhydrated loading placeholder renders cleanly, then clicking the remote
                      * thread row in the sidebar hydrates it. */

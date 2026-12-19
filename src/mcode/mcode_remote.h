@@ -61,6 +61,7 @@ typedef struct {
     char app_update_error[192];
     bool has_projects_order;
     uint64_t projects_order_hash;
+    bool collapsed;
 } mcode_remote_worker;
 
 typedef struct {
@@ -254,6 +255,10 @@ mcode_worker_link_state mcode_remote_worker_link(const mcode_remote_client *rc,
 /* Dismiss an offline worker and remove its cached remote projects/threads from `store`. */
 bool mcode_remote_dismiss_worker(mcode_remote_client *rc, mcode_store *store,
                                  const char *worker_id);
+
+/* Expand or collapse a remote machine's sidebar section. */
+bool mcode_remote_set_worker_collapsed(mcode_remote_client *rc, const char *worker_id,
+                                       bool collapsed);
 
 /* Poll incoming relay messages on the UI thread and reconcile remote mirrors in `store`.
  * Returns true if any UI-visible state changed.

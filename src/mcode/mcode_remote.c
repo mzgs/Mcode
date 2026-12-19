@@ -589,6 +589,14 @@ static mcode_remote_worker *find_worker_mut(mcode_remote_client *rc, const char 
     return NULL;
 }
 
+bool mcode_remote_set_worker_collapsed(mcode_remote_client *rc, const char *worker_id,
+                                       bool collapsed) {
+    mcode_remote_worker *w = find_worker_mut(rc, worker_id);
+    if (!w) return false;
+    w->collapsed = collapsed;
+    return true;
+}
+
 static bool request_worker_state(mcode_remote_client *rc, const char *worker_id) {
     if (!rc || !worker_id || !worker_id[0]) return false;
     char req[32];

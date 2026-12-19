@@ -117,6 +117,7 @@ static void try_create_remote_project(mcode_app *app, const mcode_remote_worker 
         snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "Relay is not connected.");
         return;
     }
+    (void)mcode_remote_set_worker_collapsed(app->remote, app->remote_proj_worker_id, false);
     app->remote_proj_err[0] = '\0';
     app->remote_proj_modal_open = false;
 }
@@ -140,6 +141,7 @@ static void try_add_remote_project(mcode_app *app, cui_ctx *ui, const mcode_remo
         snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "Relay is not connected.");
         return;
     }
+    (void)mcode_remote_set_worker_collapsed(app->remote, app->remote_proj_worker_id, false);
     app->remote_proj_err[0] = '\0';
     app->remote_proj_modal_open = false;
     app_chrome_notify(app->chrome, ui, "Added remote project.", CUI_TONE_SUCCESS);
@@ -178,6 +180,7 @@ static void try_clone_remote_project(mcode_app *app, const mcode_remote_worker *
         snprintf(app->remote_proj_err, sizeof app->remote_proj_err, "Relay is not connected.");
         return;
     }
+    (void)mcode_remote_set_worker_collapsed(app->remote, app->remote_proj_worker_id, false);
     app->remote_proj_err[0] = '\0';
 }
 
