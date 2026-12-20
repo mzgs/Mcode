@@ -1541,8 +1541,6 @@ bool mcode_ui_save_inspector_tab_ex(mcode_app *app, cui_ctx *ui, int tab_idx, bo
             return false;
         }
     }
-    char saved_title[128];
-    snprintf(saved_title, sizeof saved_title, "%s", tab->title);
     size_t text_len = strlen(tab->text);
     char err[256] = "";
     if (!mcode_file_write(tab->workdir, tab->rel_path, tab->text, text_len,
@@ -1559,11 +1557,7 @@ bool mcode_ui_save_inspector_tab_ex(mcode_app *app, cui_ctx *ui, int tab_idx, bo
     tab->disk_changed = false;
     tab->disk_deleted = false;
     mcode_ui_refresh_workspace_git(app);
-    if (ui) {
-        char msg[192];
-        snprintf(msg, sizeof msg, "Saved %s", saved_title);
-        app_chrome_notify(app->chrome, ui, msg, CUI_TONE_SUCCESS);
-    }
+    if (ui) cui_request_redraw(ui);
     return true;
 }
 
@@ -6625,8 +6619,6 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
         tab->remote_saving = false;
         tab->remote_save_req_id[0] = '\0';
         if (ev->ok) {
-            char saved_title[128];
-            snprintf(saved_title, sizeof saved_title, "%s", tab->title);
             tab->dirty = false;
             tab->file_size = ev->file_size;
             tab->disk_size = ev->file_size;
@@ -6641,11 +6633,6 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
             tab->disk_deleted = false;
             if (mcode_remote_ws_eq(&ev->ws, &app->git_remote)) {
                 mcode_ui_refresh_workspace_git(app);
-            }
-            if (ui) {
-                char msg[192];
-                snprintf(msg, sizeof msg, "Saved %s", saved_title);
-                app_chrome_notify(app->chrome, ui, msg, CUI_TONE_SUCCESS);
             }
             maybe_complete_pending_unsaved_action(app, ui);
         } else if (ev->conflict) {

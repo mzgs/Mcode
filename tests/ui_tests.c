@@ -1371,8 +1371,10 @@ int main(int argc, char **argv) {
     type_text(&h, "/* EDITED_IN_UI */ ");
     step_frames(&h, 2);
     CHECK(h.mcode.tabs[0].dirty && h.mcode.tabs[0].text && strstr(h.mcode.tabs[0].text, "EDITED_IN_UI"));
+    uint64_t notify_seq_before = h.chrome.last_notify_seq;
     press_key(&h, CUI_KEY_S, CUI_MOD_PRIMARY);
     CHECK(!h.mcode.tabs[0].dirty);
+    CHECK(h.chrome.last_notify_seq == notify_seq_before);
     check_file_contains(repo_dir, "src/z_target_needle.c", "EDITED_IN_UI");
 
     press_key(&h, CUI_KEY_F, CUI_MOD_PRIMARY);
@@ -10944,6 +10946,7 @@ int main(int argc, char **argv) {
                                          "int compute(int x) {\n    return x * 99;\n}\n");
                                 ft->dirty = true;
                                 step_frames(&h, 2);
+                                uint64_t notify_seq_before = h.chrome.last_notify_seq;
                                 press_key(&h, CUI_KEY_S, CUI_MOD_PRIMARY);
                                 bool saved = false;
                                 for (int i = 0; i < 120; ++i) {
@@ -10960,6 +10963,7 @@ int main(int argc, char **argv) {
 #endif
                                 }
                                 CHECK(saved);
+                                CHECK(h.chrome.last_notify_seq == notify_seq_before);
                                 char eng_path[MCODE_PATH_MAX];
                                 snprintf(eng_path, sizeof eng_path, "%s/src/engine.c", rem_ws_dir);
                                 FILE *ef = fopen(eng_path, "rb");
