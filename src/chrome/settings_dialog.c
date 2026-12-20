@@ -55,6 +55,22 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
         changed = true;
     }
 
+    setting_row_begin(ui, "Threads per project", compact, true);
+    double max_threads = (double)app_settings_sidebar_max_threads(&chrome->settings);
+    if (cui_number(ui, "sidebar-max-threads", &max_threads,
+                   APP_SIDEBAR_MAX_THREADS_MIN, APP_SIDEBAR_MAX_THREADS_MAX,
+                   .step = 1, .decimals = 0,
+                   .width = compact ? CUI_FILL : CUI_PX(150))) {
+        int clamped = (int)round(max_threads);
+        if (clamped < APP_SIDEBAR_MAX_THREADS_MIN) clamped = APP_SIDEBAR_MAX_THREADS_MIN;
+        if (clamped > APP_SIDEBAR_MAX_THREADS_MAX) clamped = APP_SIDEBAR_MAX_THREADS_MAX;
+        chrome->settings.mcode.sidebar_max_threads = clamped;
+        cui_request_redraw(ui);
+        changed = true;
+    }
+    cui_box_end(ui);
+    cui_muted(ui, "Maximum threads always shown under each project in the sidebar before \"Show more\".");
+
     static const char *const busy_submit_labels[APP_BUSY_SUBMIT_COUNT] = {
         "Queue", "Steer"
     };

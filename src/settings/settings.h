@@ -22,6 +22,9 @@ enum {
     APP_GITHUB_TOKEN_MAX = 512,
     APP_MODEL_NAME_MAX = 96,
     APP_EFFORT_NAME_MAX = 32,
+    APP_SIDEBAR_MAX_THREADS_MIN = 1,
+    APP_SIDEBAR_MAX_THREADS_MAX = 50,
+    APP_SIDEBAR_MAX_THREADS_DEFAULT = 3,
 };
 
 #define FONT_SCALE_MIN 0.85f
@@ -119,6 +122,7 @@ typedef struct {
         bool notify_sound;
         bool keep_awake_while_running;
         bool project_collapse_caret_only;
+        int sidebar_max_threads;
         bool status_bar_providers[APP_AGENT_COUNT];
         char claude_bin[APP_CLI_PATH_MAX];
         char codex_bin[APP_CLI_PATH_MAX];
@@ -187,6 +191,14 @@ static inline app_permission_mode app_settings_effective_perm_mode(const app_set
     if (settings->mcode.auto_approve_permissions) return APP_PERM_FULL_ACCESS;
     app_permission_mode mode = settings->mcode.default_permission_mode;
     return (mode >= 0 && mode < APP_PERM_COUNT) ? mode : APP_PERM_ACCEPT_EDITS;
+}
+
+static inline int app_settings_sidebar_max_threads(const app_settings *settings) {
+    if (!settings) return APP_SIDEBAR_MAX_THREADS_DEFAULT;
+    int n = settings->mcode.sidebar_max_threads;
+    if (n < APP_SIDEBAR_MAX_THREADS_MIN || n > APP_SIDEBAR_MAX_THREADS_MAX)
+        return APP_SIDEBAR_MAX_THREADS_DEFAULT;
+    return n;
 }
 
 /* Register a keybinding (reusing any deferred combo loaded from settings.json).

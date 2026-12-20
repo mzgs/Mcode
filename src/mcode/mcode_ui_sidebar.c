@@ -355,10 +355,6 @@ static bool draw_thread_row(mcode_app *app, cui_ctx *ui, int idx, bool show_proj
     return !deleted;
 }
 
-enum {
-    SIDEBAR_PROJECT_DEFAULT_THREADS = 3,
-};
-
 static bool draw_sidebar_more_row(cui_ctx *ui, const char *id, const char *icon, const char *lbl) {
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_id lid = cui_make_id(ui, id);
@@ -681,6 +677,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                 cui_box(ui, .width = CUI_PX(1), .bg = rail) {}
                 cui_column(ui, .width = CUI_FILL, .gap = 2) {
                     mcode_project *cur_p = mcode_store_find_project(&app->store, proj_id);
+                    int max_threads = app_settings_sidebar_max_threads(settings);
                     bool show_all = searching || (cur_p && cur_p->show_all_threads);
                     int drawn = 0;
                     int hidden_loaded = 0;
@@ -691,7 +688,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                         if (t->state == MCODE_THREAD_SETTLED) continue;
                         mcode_project *cur = mcode_store_find_project(&app->store, proj_id);
                         if (!proj_name_matches && !thread_matches_query(app, t, cur)) continue;
-                        if (!show_all && drawn >= SIDEBAR_PROJECT_DEFAULT_THREADS) {
+                        if (!show_all && drawn >= max_threads) {
                             ++hidden_loaded;
                             continue;
                         }
@@ -725,7 +722,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                                     cui_request_redraw(ui);
                                 }
                             }
-                            if (drawn > SIDEBAR_PROJECT_DEFAULT_THREADS) {
+                            if (drawn > max_threads) {
                                 if (draw_sidebar_more_row(ui, "show-less-proj",
                                                           CUI_ICON_CHEVRON_UP, "Show less")) {
                                     mcode_project *cur = mcode_store_find_project(&app->store, proj_id);

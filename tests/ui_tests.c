@@ -8836,6 +8836,120 @@ int main(int argc, char **argv) {
                 click_rect_center(&h, r0_exp);
                 step_frames(&h, 2);
                 CHECK(strcmp(h.mcode.store.selected_thread_id, tids[0]) != 0);
+
+                /* Configurable "Threads per project" setting in Settings -> General */
+                CHECK(h.chrome.settings.mcode.sidebar_max_threads == APP_SIDEBAR_MAX_THREADS_DEFAULT);
+                h.chrome.settings_open = true;
+                h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+                step_frames(&h, 2);
+                cui_scroll_to(h.ui, "settings-page", 0.0f);
+                step_frames(&h, 4);
+
+                cui_id set_dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+                cui_push_id_int(h.ui, (int)set_dlg_id);
+                cui_rect mt_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sidebar-max-threads"));
+                cui_push_id(h.ui, "sidebar-max-threads");
+                cui_push_id(h.ui, "Decrease");
+                cui_rect mt_dec_r = cui_get_rect(h.ui, cui_make_id(h.ui, CUI_ICON_MINUS));
+                cui_pop_id(h.ui);
+                cui_push_id(h.ui, "Increase");
+                cui_rect mt_inc_r = cui_get_rect(h.ui, cui_make_id(h.ui, CUI_ICON_PLUS));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(mt_r.w >= 120.0f && mt_r.h >= 28.0f);
+                CHECK(mt_dec_r.w >= 20.0f && mt_inc_r.w >= 20.0f);
+                CHECK(mt_dec_r.x + mt_dec_r.w <= mt_inc_r.x + 0.5f);
+
+                /* Click "+" to raise cap from 3 -> 4, persist, and capture Settings screenshots */
+                click_rect_center(&h, mt_inc_r);
+                step_frames(&h, 3);
+                CHECK(h.chrome.settings.mcode.sidebar_max_threads == 4);
+                {
+                    app_settings saved_mt;
+                    memset(&saved_mt, 0, sizeof saved_mt);
+                    CHECK(app_settings_load(&saved_mt, settings_path));
+                    CHECK(saved_mt.mcode.sidebar_max_threads == 4);
+                }
+                cui_input_mouse_move(h.ui, mt_r.x - 20.0f, mt_r.y + mt_r.h * 0.5f);
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 3);
+                save_screenshot(&h, "154_settings_max_threads_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "155_settings_max_threads_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                h.chrome.settings_open = false;
+                step_frames(&h, 3);
+
+                /* Sidebar now always shows 4 threads (4,3,2,1) with "Show more (1)" below tids[1] */
+                cui_rect r1_cap4 = thread_row_rect(h.ui, cap_pid, tids[1]);
+                cui_push_id(h.ui, cap_pid);
+                cui_rect sm4_r = cui_get_rect(h.ui, cui_make_id(h.ui, "show-more-proj"));
+                cui_pop_id(h.ui);
+                CHECK(r1_cap4.h > 0.0f && r1_cap4.y > r2.y);
+                CHECK(sm4_r.w > 60.0f && sm4_r.y > r1_cap4.y);
+                save_screenshot(&h, "156_sidebar_max_threads_4_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "157_sidebar_max_threads_4_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Raise cap from 4 -> 5 via "+" button: all 5 threads shown, no "Show more" row */
+                h.chrome.settings_open = true;
+                h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+                step_frames(&h, 3);
+                click_rect_center(&h, mt_inc_r);
+                step_frames(&h, 3);
+                CHECK(h.chrome.settings.mcode.sidebar_max_threads == 5);
+                h.chrome.settings_open = false;
+                step_frames(&h, 3);
+                cui_rect r0_cap5 = thread_row_rect(h.ui, cap_pid, tids[0]);
+                CHECK(r0_cap5.h > 0.0f && r0_cap5.y > r1_cap4.y);
+                /* Old "Show more" slot is now occupied by tids[0], clicking it selects tids[0] */
+                click_rect_center(&h, sm4_r);
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.store.selected_thread_id, tids[0]);
+                cp_now = mcode_store_find_project(&h.mcode.store, cap_pid);
+                CHECK(cp_now && !cp_now->show_all_threads);
+
+                /* Type "1" directly in number field, press Escape to blur, Escape again to close */
+                h.chrome.settings_open = true;
+                h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+                step_frames(&h, 3);
+                cui_rect mt_text_r = { mt_r.x + 8.0f, mt_r.y + 4.0f, 36.0f, mt_r.h - 8.0f };
+                click_rect_center(&h, mt_text_r);
+                step_frames(&h, 2);
+                press_key(&h, CUI_KEY_A, CUI_MOD_PRIMARY);
+                type_text(&h, "1");
+                step_frames(&h, 2);
+                CHECK(h.chrome.settings.mcode.sidebar_max_threads == 1);
+                /* First Escape blurs the number field without closing Settings */
+                press_key(&h, CUI_KEY_ESCAPE, 0);
+                step_frames(&h, 2);
+                CHECK(h.chrome.settings_open);
+                /* Second Escape closes Settings cleanly */
+                press_key(&h, CUI_KEY_ESCAPE, 0);
+                step_frames(&h, 3);
+                CHECK(!h.chrome.settings_open);
+                {
+                    app_settings saved_mt1;
+                    memset(&saved_mt1, 0, sizeof saved_mt1);
+                    CHECK(app_settings_load(&saved_mt1, settings_path));
+                    CHECK(saved_mt1.mcode.sidebar_max_threads == 1);
+                }
+
+                /* With cap == 1, "Show more (4)" sits right below tids[4] (above old r3 slot) */
+                cui_push_id(h.ui, cap_pid);
+                cui_rect sm1_r = cui_get_rect(h.ui, cui_make_id(h.ui, "show-more-proj"));
+                cui_pop_id(h.ui);
+                CHECK(sm1_r.w > 60.0f && sm1_r.y > r4.y && sm1_r.y < r2.y);
+
+                /* Restore default setting (3) so subsequent tests remain isolated */
+                h.chrome.settings.mcode.sidebar_max_threads = APP_SIDEBAR_MAX_THREADS_DEFAULT;
+                CHECK(app_settings_save(&h.chrome.settings, settings_path));
+                step_frames(&h, 2);
             }
             mcode_ui_remove_project(&h.mcode, h.ui, cap_pid);
             step_frames(&h, 2);

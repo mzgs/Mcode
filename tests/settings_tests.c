@@ -59,6 +59,7 @@ int main(void) {
     s.mcode.notify_sound = false;
     s.mcode.keep_awake_while_running = true;
     s.mcode.project_collapse_caret_only = true;
+    s.mcode.sidebar_max_threads = 7;
     s.mcode.status_bar_providers[APP_AGENT_CLAUDE] = true;
     s.mcode.status_bar_providers[APP_AGENT_CODEX] = false;
     s.mcode.status_bar_providers[APP_AGENT_AGY] = true;
@@ -106,6 +107,7 @@ int main(void) {
     CHECK(!loaded.mcode.notify_sound);
     CHECK(loaded.mcode.keep_awake_while_running);
     CHECK(loaded.mcode.project_collapse_caret_only);
+    CHECK(loaded.mcode.sidebar_max_threads == 7);
     CHECK(loaded.mcode.status_bar_providers[APP_AGENT_CLAUDE]);
     CHECK(!loaded.mcode.status_bar_providers[APP_AGENT_CODEX]);
     CHECK(loaded.mcode.status_bar_providers[APP_AGENT_AGY]);
@@ -298,6 +300,46 @@ int main(void) {
         CHECK(!none_sb.mcode.status_bar_providers[APP_AGENT_AGY]);
     }
 
+    /* Sidebar max threads: default fallback, boundary round-trip, and invalid JSON ignored */
+    {
+        app_settings zeroed;
+        memset(&zeroed, 0, sizeof zeroed);
+        CHECK(app_settings_sidebar_max_threads(&zeroed) == APP_SIDEBAR_MAX_THREADS_DEFAULT);
+        zeroed.mcode.sidebar_max_threads = APP_SIDEBAR_MAX_THREADS_MAX + 1;
+        CHECK(app_settings_sidebar_max_threads(&zeroed) == APP_SIDEBAR_MAX_THREADS_DEFAULT);
+
+        static const int k_bounds[2] = { APP_SIDEBAR_MAX_THREADS_MIN, APP_SIDEBAR_MAX_THREADS_MAX };
+        for (int i = 0; i < 2; ++i) {
+            loaded2.mcode.sidebar_max_threads = k_bounds[i];
+            CHECK(app_settings_save(&loaded2, path));
+            app_settings check_mt;
+            memset(&check_mt, 0, sizeof check_mt);
+            CHECK(app_settings_load(&check_mt, path));
+            CHECK(check_mt.mcode.sidebar_max_threads == k_bounds[i]);
+        }
+
+        static const char *const k_invalid_mt[] = {
+            "{\"mcode\":{\"sidebar_max_threads\":0}}\n",
+            "{\"mcode\":{\"sidebar_max_threads\":-2}}\n",
+            "{\"mcode\":{\"sidebar_max_threads\":51}}\n",
+            "{\"mcode\":{\"sidebar_max_threads\":3.5}}\n",
+            "{\"mcode\":{\"sidebar_max_threads\":\"5\"}}\n",
+        };
+        for (size_t i = 0; i < sizeof k_invalid_mt / sizeof k_invalid_mt[0]; ++i) {
+            FILE *f = fopen(path, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                fputs(k_invalid_mt[i], f);
+                fclose(f);
+            }
+            app_settings bad_mt;
+            memset(&bad_mt, 0, sizeof bad_mt);
+            bad_mt.mcode.sidebar_max_threads = 6;
+            CHECK(!app_settings_load(&bad_mt, path));
+            CHECK(bad_mt.mcode.sidebar_max_threads == 6);
+        }
+    }
+
     /* Remote relay settings round-trip */
     {
         loaded2.mcode.remote_enabled = true;
@@ -381,6 +423,7 @@ int main(void) {
         CHECK(def_load.mcode.default_agent == APP_AGENT_AGY);
         CHECK(!def_load.mcode.keep_awake_while_running);
         CHECK(!def_load.mcode.project_collapse_caret_only);
+        CHECK(def_load.mcode.sidebar_max_threads == APP_SIDEBAR_MAX_THREADS_DEFAULT);
         CHECK(def_load.appearance.theme_mode == APP_THEME_NORD);
 
 #ifdef _WIN32
