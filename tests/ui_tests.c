@@ -143,6 +143,17 @@ static void write_test_png(const char *path, uint8_t r1, uint8_t g1, uint8_t b1,
     (void)cui_write_png(path, rgba, W, H, W * 4);
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void scrub_stack_frame(int depth) {
+    volatile unsigned char buf[2048];
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0;
+    if (depth > 0) scrub_stack_frame(depth - 1);
+}
+
 static void step_frame(ui_harness *h) {
     cui_begin_frame(h->ui, 1.0f / 60.0f);
     app_chrome_begin_frame(&h->chrome, h->ui);
@@ -2487,6 +2498,40 @@ int main(int argc, char **argv) {
             CHECK(qbtn_r.w == 0.0f && qbtn_r.h == 0.0f);
             CHECK(sbtn_r.w == 0.0f && sbtn_r.h == 0.0f);
             CHECK(stop_r.w >= 30.0f && stop_r.h >= 30.0f);
+
+            /* Busy composer placeholder must not dangle into freed stack memory at frame paint */
+            for (int mode_pass = 0; mode_pass < 2; ++mode_pass) {
+                h.chrome.settings.mcode.busy_submit_mode =
+                    (mode_pass == 0) ? APP_BUSY_SUBMIT_QUEUE : APP_BUSY_SUBMIT_STEER;
+                cui_begin_frame(h.ui, 1.0f / 60.0f);
+                app_chrome_begin_frame(&h.chrome, h.ui);
+                mcode_app_frame(&h.mcode, h.ui);
+                app_chrome_end_frame(&h.chrome, h.ui);
+                scrub_stack_frame(5);
+                cui_end_frame(h.ui);
+
+                cui_rect area_r = cui_get_rect(h.ui, (comp_id ^ 0xF1E1Du) ^ 0xED17u);
+                CHECK(area_r.w > 200.0f && area_r.h > 10.0f);
+                const cui_draw_data *dd = cui_get_draw_data(h.ui);
+                float min_x = 1e9f, max_x = -1e9f;
+                if (dd) {
+                    for (int ci = 0; ci < dd->command_count; ++ci) {
+                        const cui_draw_cmd *cmd = &dd->commands[ci];
+                        for (uint32_t ii = 0; ii < cmd->index_count; ++ii) {
+                            const cui_vertex *v = &dd->vertices[dd->indices[cmd->index_offset + ii]];
+                            if ((int)v->mode != CUI_SHADE_TEXT) continue;
+                            if (v->x < area_r.x - 2.0f || v->x > area_r.x + area_r.w + 2.0f ||
+                                v->y < area_r.y - 2.0f || v->y > area_r.y + area_r.h + 2.0f) {
+                                continue;
+                            }
+                            if (v->x < min_x) min_x = v->x;
+                            if (v->x > max_x) max_x = v->x;
+                        }
+                    }
+                }
+                CHECK(max_x - min_x > 180.0f);
+            }
+            h.chrome.settings.mcode.busy_submit_mode = APP_BUSY_SUBMIT_QUEUE;
 
             /* Typing text while busy still shows no Queue/Steer buttons; Enter queues the message */
             focus_composer_and_type(&h, bt, "Follow-up queued message");

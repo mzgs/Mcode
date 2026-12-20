@@ -4925,6 +4925,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         app->composer_cursor_to_end = false;
     }
 
+    /* CUI retains the raw placeholder pointer until frame paint; keep static storage. */
     static const char *const k_first_placeholders[APP_AGENT_COUNT] = {
         "Ask Claude Code to implement a feature, fix a bug, or inspect code...",
         "Ask Codex to implement a feature, fix a bug, or inspect code...",
@@ -4936,25 +4937,30 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         "Send a follow-up to Antigravity CLI...",
     };
 #ifdef __APPLE__
-    const char *alt_key = "Cmd+Enter";
+#define MCODE_BUSY_ALT_KEY "Cmd+Enter"
 #else
-    const char *alt_key = "Ctrl+Enter";
+#define MCODE_BUSY_ALT_KEY "Ctrl+Enter"
 #endif
-    char busy_placeholder[160];
-    if (steer_default) {
-        snprintf(busy_placeholder, sizeof busy_placeholder,
-                 "Steer %s (Enter) or queue follow-up (%s)...",
-                 mcode_agent_short_label(thread->agent), alt_key);
-    } else {
-        snprintf(busy_placeholder, sizeof busy_placeholder,
-                 "Queue follow-up (Enter) or steer %s (%s)...",
-                 mcode_agent_short_label(thread->agent), alt_key);
-    }
+    static const char *const k_busy_steer_placeholders[APP_AGENT_COUNT] = {
+        "Steer Claude (Enter) or queue follow-up (" MCODE_BUSY_ALT_KEY ")...",
+        "Steer Codex (Enter) or queue follow-up (" MCODE_BUSY_ALT_KEY ")...",
+        "Steer Agy (Enter) or queue follow-up (" MCODE_BUSY_ALT_KEY ")...",
+    };
+    static const char *const k_busy_queue_placeholders[APP_AGENT_COUNT] = {
+        "Queue follow-up (Enter) or steer Claude (" MCODE_BUSY_ALT_KEY ")...",
+        "Queue follow-up (Enter) or steer Codex (" MCODE_BUSY_ALT_KEY ")...",
+        "Queue follow-up (Enter) or steer Agy (" MCODE_BUSY_ALT_KEY ")...",
+    };
+#undef MCODE_BUSY_ALT_KEY
+    int ph_agent = (thread->agent >= 0 && thread->agent < APP_AGENT_COUNT)
+        ? (int)thread->agent
+        : APP_AGENT_CLAUDE;
     const char *placeholder = busy
-        ? busy_placeholder
+        ? (steer_default ? k_busy_steer_placeholders[ph_agent]
+                         : k_busy_queue_placeholders[ph_agent])
         : (thread->turn_count == 0
-               ? k_first_placeholders[thread->agent]
-               : k_followup_placeholders[thread->agent]);
+               ? k_first_placeholders[ph_agent]
+               : k_followup_placeholders[ph_agent]);
 
     int ev = 0;
     float toolbar_left = 10.0f + cui_theme_get(ui)->control_sm + 6.0f;
