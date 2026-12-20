@@ -13101,6 +13101,247 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Interactive test: Hover tooltips on Files, Changes, Commit button, and shortcut buttons adapt to active theme */
+    {
+        char tt_repo[MCODE_PATH_MAX];
+        make_temp_dir(tt_repo, sizeof tt_repo, "tt-repo");
+        {
+            const char *init_argv[] = { "git", "init", NULL };
+            const char *name_argv[] = { "git", "config", "user.name", "Test User", NULL };
+            const char *email_argv[] = { "git", "config", "user.email", "test@example.com", NULL };
+            CHECK(run_git(tt_repo, init_argv));
+            CHECK(run_git(tt_repo, name_argv));
+            CHECK(run_git(tt_repo, email_argv));
+            char f1[MCODE_PATH_MAX], f2[MCODE_PATH_MAX];
+            snprintf(f1, sizeof f1, "%s/install-relay.sh", tt_repo);
+            snprintf(f2, sizeof f2, "%s/main.c", tt_repo);
+            write_text_file(f1, "#!/bin/sh\necho relay\n");
+            write_text_file(f2, "int main(void) { return 0; }\n");
+            const char *add_argv[] = { "git", "add", ".", NULL };
+            const char *commit_argv[] = { "git", "commit", "-m", "init", NULL };
+            CHECK(run_git(tt_repo, add_argv));
+            CHECK(run_git(tt_repo, commit_argv));
+            /* Modify main.c so Changes list and Commit button are active */
+            write_text_file(f2, "int main(void) { return 42; }\n");
+        }
+
+        h.chrome.settings_open = false;
+        h.chrome.palette_open = false;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.changes_expanded = true;
+        h.mcode.store.files_expanded = true;
+        h.mcode.sidebar_commit_msg[0] = '\0';
+
+        mcode_project *tp = mcode_store_add_project(&h.mcode.store, tt_repo, "tt-repo");
+        CHECK(tp != NULL);
+        char tp_id[MCODE_ID_MAX] = "";
+        char tt_id[MCODE_ID_MAX] = "";
+        if (tp) {
+            snprintf(tp_id, sizeof tp_id, "%s", tp->id);
+            mcode_thread *tth = mcode_store_add_thread(&h.mcode.store, tp,
+                                                       "Tooltip Theme Check", APP_AGENT_CLAUDE,
+                                                       "", false, tt_repo, "");
+            CHECK(tth != NULL);
+            if (tth) {
+                snprintf(tt_id, sizeof tt_id, "%s", tth->id);
+                tth->is_draft = false;
+                mcode_ui_promote_project(&h.mcode, tp->id);
+                mcode_ui_select_thread(&h.mcode, tth->id);
+            }
+        }
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 6);
+
+        const cui_id k_tooltip_id = 0x7001718u;
+        cui_push_id(h.ui, "install-relay.sh");
+        cui_rect file_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-row"));
+        cui_pop_id(h.ui);
+        CHECK(file_r.w > 60.0f && file_r.h >= 16.0f);
+
+        /* Helper lambda-like macro: hover target rect, wait past 0.55s tooltip delay,
+         * and assert rendered tooltip interior matches active theme SURFACE_RAISED with >= 4.5 contrast. */
+        app_theme_mode tip_themes[] = {
+            APP_THEME_TOKYO_NIGHT,
+            APP_THEME_DARK,
+            APP_THEME_LIGHT,
+            APP_THEME_SOLARIZED_LIGHT,
+        };
+        const char *tip_shots[] = {
+            "145_tooltip_file_tokyo_night.png",
+            "146_tooltip_file_dark.png",
+            "147_tooltip_file_light.png",
+            "148_tooltip_file_solarized_light.png",
+        };
+        for (size_t ti = 0; ti < sizeof tip_themes / sizeof tip_themes[0]; ++ti) {
+            h.chrome.settings.appearance.theme_mode = tip_themes[ti];
+            cui_input_mouse_move(h.ui, file_r.x + file_r.w * 0.5f, file_r.y + file_r.h * 0.5f);
+            step_frames(&h, 52);
+            cui_rect tip_r = cui_get_rect(h.ui, k_tooltip_id);
+            CHECK(tip_r.w > 50.0f && tip_r.h >= 18.0f);
+            CHECK(tip_r.y + tip_r.h <= file_r.y + 4.0f);
+            const cui_draw_data *dd = cui_get_draw_data(h.ui);
+            CHECK(dd != NULL);
+            if (dd && tip_r.w > 12.0f && tip_r.h > 10.0f) {
+                cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+                int sx = (int)floorf(tip_r.x + tip_r.w * 0.5f);
+                int sy = (int)floorf(tip_r.y + tip_r.h) - 3;
+                CHECK(sx >= 0 && sx < h.width && sy >= 0 && sy < h.height);
+                if (sx >= 0 && sx < h.width && sy >= 0 && sy < h.height) {
+                    const uint8_t *px = h.pixels + ((size_t)sy * (size_t)h.width + (size_t)sx) * 4u;
+                    cui_color want = cui_color_of(h.ui, CUI_COLOR_SURFACE_RAISED);
+                    CHECK(abs((int)px[0] - (int)want.r) <= 8);
+                    CHECK(abs((int)px[1] - (int)want.g) <= 8);
+                    CHECK(abs((int)px[2] - (int)want.b) <= 8);
+                }
+                CHECK(rect_max_contrast(&h, tip_r) >= 4.5f);
+            }
+            save_screenshot(&h, tip_shots[ti]);
+        }
+
+        /* Hover Changes row tooltip (warm-hover swap from file row) */
+        int chg_idx = -1;
+        for (int i = 0; i < h.mcode.git_file_count; ++i) {
+            if (!h.mcode.git_files[i].staged && strcmp(h.mcode.git_files[i].path, "main.c") == 0) {
+                chg_idx = i;
+                break;
+            }
+        }
+        CHECK(chg_idx >= 0);
+        if (chg_idx >= 0) {
+            h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
+            step_frames(&h, 2);
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, chg_idx);
+            cui_rect chg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(chg_r.w > 60.0f && chg_r.h >= 16.0f);
+            cui_input_mouse_move(h.ui, chg_r.x + chg_r.w * 0.5f, chg_r.y + chg_r.h * 0.5f);
+            step_frames(&h, 48);
+            cui_rect tip_r = cui_get_rect(h.ui, k_tooltip_id);
+            CHECK(tip_r.w > 60.0f && tip_r.h >= 18.0f);
+            CHECK(rect_max_contrast(&h, tip_r) >= 4.5f);
+            save_screenshot(&h, "149_tooltip_change_tokyo_night.png");
+        }
+
+        /* Hover Commit button tooltip in Dark & Light */
+        cui_rect commit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit###sc-primary-action"));
+        CHECK(commit_r.w > 60.0f && commit_r.h >= 22.0f);
+        if (commit_r.w > 60.0f) {
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            cui_input_mouse_move(h.ui, commit_r.x + commit_r.w * 0.5f, commit_r.y + commit_r.h * 0.5f);
+            step_frames(&h, 48);
+            cui_rect tip_r = cui_get_rect(h.ui, k_tooltip_id);
+            CHECK(tip_r.w > 60.0f && tip_r.h >= 18.0f);
+            const cui_draw_data *dd = cui_get_draw_data(h.ui);
+            if (dd && tip_r.w > 12.0f && tip_r.h > 10.0f) {
+                cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+                int sx = (int)floorf(tip_r.x + tip_r.w * 0.5f);
+                int sy = (int)floorf(tip_r.y + tip_r.h) - 3;
+                const uint8_t *px = h.pixels + ((size_t)sy * (size_t)h.width + (size_t)sx) * 4u;
+                cui_color want = cui_color_of(h.ui, CUI_COLOR_SURFACE_RAISED);
+                CHECK(abs((int)px[0] - (int)want.r) <= 8);
+                CHECK(abs((int)px[1] - (int)want.g) <= 8);
+                CHECK(abs((int)px[2] - (int)want.b) <= 8);
+                CHECK(rect_max_contrast(&h, tip_r) >= 4.5f);
+            }
+            save_screenshot(&h, "150_tooltip_commit_dark.png");
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 6);
+            dd = cui_get_draw_data(h.ui);
+            if (dd && tip_r.w > 12.0f && tip_r.h > 10.0f) {
+                cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+                int sx = (int)floorf(tip_r.x + tip_r.w * 0.5f);
+                int sy = (int)floorf(tip_r.y + tip_r.h) - 3;
+                const uint8_t *px = h.pixels + ((size_t)sy * (size_t)h.width + (size_t)sx) * 4u;
+                cui_color want = cui_color_of(h.ui, CUI_COLOR_SURFACE_RAISED);
+                CHECK(abs((int)px[0] - (int)want.r) <= 8);
+                CHECK(abs((int)px[1] - (int)want.g) <= 8);
+                CHECK(abs((int)px[2] - (int)want.b) <= 8);
+                CHECK(rect_max_contrast(&h, tip_r) >= 4.5f);
+            }
+            save_screenshot(&h, "151_tooltip_commit_light.png");
+        }
+
+        /* Hover Refresh Changes & Files button (shortcut keycap tooltip) */
+        cui_rect branch_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-branch-btn"));
+        if (branch_r.w > 20.0f && branch_r.h >= 20.0f) {
+            /* Row layout: [branch btn] gap(4) [history 24px] gap(4) [refresh 24px] */
+            float ref_x = branch_r.x + branch_r.w + 4.0f + 24.0f + 4.0f + 12.0f;
+            float ref_y = branch_r.y + branch_r.h * 0.5f;
+            h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
+            cui_input_mouse_move(h.ui, ref_x, ref_y);
+            step_frames(&h, 48);
+            cui_rect tip_r = cui_get_rect(h.ui, k_tooltip_id);
+            CHECK(tip_r.w > 120.0f && tip_r.h >= 18.0f);
+            CHECK(rect_max_contrast(&h, tip_r) >= 4.5f);
+            save_screenshot(&h, "152_tooltip_shortcut_tokyo_night.png");
+        }
+
+        /* Hover a button inside Settings modal to verify tooltip renders above modal dialogs */
+        {
+            h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
+            h.chrome.settings_open = true;
+            h.chrome.settings_section = SETTINGS_SECTION_GENERAL;
+            step_frames(&h, 3);
+            cui_id set_dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            cui_scroll_to(h.ui, "settings-page", 0.0f);
+            cui_pop_id(h.ui);
+            step_frames(&h, 5);
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            cui_rect page_r = cui_get_rect(h.ui, cui_make_id(h.ui, "settings-page"));
+            cui_rect tok_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Create Token"));
+            if (page_r.h > 80.0f && tok_r.y + tok_r.h > page_r.y + page_r.h - 8.0f) {
+                cui_scroll_to(h.ui, "settings-page",
+                              (tok_r.y + tok_r.h) - (page_r.y + page_r.h) + 24.0f);
+            }
+            cui_pop_id(h.ui);
+            step_frames(&h, 5);
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            tok_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Create Token"));
+            cui_pop_id(h.ui);
+            CHECK(tok_r.w > 60.0f && tok_r.h >= 20.0f);
+            if (tok_r.w > 60.0f && tok_r.h >= 20.0f) {
+                cui_input_mouse_move(h.ui, tok_r.x + tok_r.w * 0.5f, tok_r.y + tok_r.h * 0.5f);
+                step_frames(&h, 48);
+                cui_rect tip_r = cui_get_rect(h.ui, k_tooltip_id);
+                CHECK(tip_r.w > 80.0f && tip_r.h >= 18.0f);
+                CHECK(tip_r.y + tip_r.h <= tok_r.y + 4.0f);
+                const cui_draw_data *dd = cui_get_draw_data(h.ui);
+                if (dd && tip_r.w > 12.0f && tip_r.h > 10.0f) {
+                    cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+                    int sx = (int)floorf(tip_r.x + tip_r.w * 0.5f);
+                    int sy = (int)floorf(tip_r.y + tip_r.h) - 3;
+                    const uint8_t *px = h.pixels + ((size_t)sy * (size_t)h.width + (size_t)sx) * 4u;
+                    cui_color want = cui_color_of(h.ui, CUI_COLOR_SURFACE_RAISED);
+                    CHECK(abs((int)px[0] - (int)want.r) <= 8);
+                    CHECK(abs((int)px[1] - (int)want.g) <= 8);
+                    CHECK(abs((int)px[2] - (int)want.b) <= 8);
+                    CHECK(rect_max_contrast(&h, tip_r) >= 4.5f);
+                }
+                save_screenshot(&h, "153_tooltip_modal_tokyo_night.png");
+            }
+            /* Escape still closes Settings cleanly while a tooltip is visible */
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 3);
+            CHECK(!h.chrome.settings_open);
+        }
+
+        /* Cleanup: clear hover so tooltip fades away, restore theme and remove temp project/thread */
+        cui_input_mouse_leave(h.ui);
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 16);
+        if (tt_id[0]) {
+            CHECK(mcode_store_remove_thread(&h.mcode.store, tt_id));
+        }
+        if (tp_id[0]) {
+            CHECK(mcode_store_remove_project(&h.mcode.store, tp_id));
+            step_frames(&h, 2);
+        }
+    }
+
     /* Interactive test: Command Palette "Collapse All Projects" */
     {
         h.mcode.store.show_sidebar = true;

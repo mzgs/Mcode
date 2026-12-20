@@ -1117,6 +1117,7 @@ void app_chrome_end_frame(app_chrome *chrome, cui_ctx *ui) {
     }
     chrome_draw_settings_dialog(chrome, ui);
     chrome_poll_updater(chrome, ui);
+    chrome_render_tooltip(ui);
 #ifdef __APPLE__
     if (chrome->injected_edit_key != CUI_KEY_NONE) {
         cui_input_key(ui, chrome->injected_edit_key, false, 0);

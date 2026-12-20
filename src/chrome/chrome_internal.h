@@ -31,5 +31,6 @@ void chrome_updater_snapshot(app_chrome *chrome, app_update_snapshot *out);
 
 void chrome_draw_command_palette(app_chrome *chrome, cui_ctx *ui);
 void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui);
+void chrome_render_tooltip(cui_ctx *ui);
 
 #endif

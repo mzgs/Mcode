@@ -135,9 +135,16 @@ endif()
 add_library(app_chrome STATIC
     src/chrome/app_chrome.c
     src/chrome/app_theme.c
+    src/chrome/app_tooltip.c
     src/chrome/settings_dialog.c
     src/chrome/command_palette.c
     src/chrome/updater.c)
+set_source_files_properties(src/chrome/app_tooltip.c PROPERTIES
+    INCLUDE_DIRECTORIES "${cui_SOURCE_DIR}/src")
+if(CUI_TEXT_SHAPING)
+    set_source_files_properties(src/chrome/app_tooltip.c PROPERTIES
+        COMPILE_DEFINITIONS "CUI_TEXT_SHAPING")
+endif()
 target_include_directories(app_chrome PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/chrome")
 target_link_libraries(app_chrome PUBLIC app_settings PRIVATE app_common Threads::Threads)
 if(APPLE)
