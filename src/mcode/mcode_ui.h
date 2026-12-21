@@ -441,7 +441,13 @@ typedef struct {
     int quick_open_selected;
 
     bool project_search_open;
+    bool project_search_active;
     bool project_search_want_focus;
+    bool project_search_show_replace;
+    bool project_search_show_filters;
+    bool project_search_scroll_pending;
+    int project_search_selected;
+    cui_id project_search_restore_focus;
     char project_search_root[MCODE_PATH_MAX];
     mcode_remote_ws_ref project_search_remote;
     bool project_search_loading;
@@ -451,6 +457,8 @@ typedef struct {
     char project_search_include[160];
     char project_search_exclude[160];
     char project_search_last_query[160];
+    bool project_search_last_case;
+    bool project_search_last_regex;
     char project_search_err[192];
     char project_search_status[160];
     bool project_search_case;

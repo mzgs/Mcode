@@ -4206,6 +4206,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     app->git_selected_idx = -1;
     app->active_tab = -1;
     app->active_term = -1;
+    app->project_search_selected = -1;
     app->staged_expanded = true;
     if (chrome) app->last_focus_generation = chrome->focus_generation;
     app->last_focus_refresh_at = mcode_now_mono();
@@ -6386,7 +6387,6 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
            app->git_tools_open ||
            app->fs_modal_open ||
            app->quick_open_open ||
-           app->project_search_open ||
            app->remote_proj_modal_open ||
            app->remote_claude_modal_open ||
            (app->remote && mcode_remote_auth_prompt_get(app->remote)->active) ||
@@ -6767,6 +6767,7 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
                  "%s", ev->query);
         if (!ev->ok) {
             app->project_search_hit_count = 0;
+            app->project_search_selected = -1;
             snprintf(app->project_search_err, sizeof app->project_search_err, "%s",
                      ev->error[0] ? ev->error : "Search failed.");
         } else {
@@ -6777,6 +6778,7 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
                 memcpy(app->project_search_hits, ev->hits, (size_t)n * sizeof ev->hits[0]);
             }
             app->project_search_hit_count = n;
+            app->project_search_selected = -1;
         }
     } else if (ev->kind == MCODE_REM_WS_REPLACE) {
         if (!mcode_remote_ws_eq(&ev->ws, &app->project_search_remote)) return;
@@ -7898,16 +7900,25 @@ void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui) {
         !mcode_remote_ws_eq(&app->project_search_remote, &rem)) {
         snprintf(app->project_search_root, sizeof app->project_search_root, "%s", root);
         app->project_search_remote = rem;
+        app->project_search_include[0] = '\0';
+        app->project_search_exclude[0] = '\0';
         app->project_search_hit_count = 0;
+        app->project_search_selected = -1;
         app->project_search_last_query[0] = '\0';
         app->project_search_loading = false;
         app->project_search_req[0] = '\0';
+    }
+    if (!app->store.show_diff_panel) {
+        app->store.show_diff_panel = true;
+        mcode_ui_mark_dirty(app);
     }
     app->project_search_err[0] = '\0';
     app->project_search_status[0] = '\0';
     app->project_search_confirm_replace = false;
     app->project_search_want_focus = true;
     app->project_search_open = true;
+    app->project_search_active = true;
+    if (ui) cui_request_redraw(ui);
 }
 
 void mcode_ui_fork_thread(mcode_app *app, cui_ctx *ui, const char *thread_id, int up_to_turn) {

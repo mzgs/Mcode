@@ -1702,24 +1702,29 @@ static void draw_files_header(mcode_app *app, cui_ctx *ui, const char *project_n
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
     int sel_count = mcode_file_tree_selected_count(&app->file_tree);
+    bool hover_blocked = mcode_ui_any_modal_open(app) || app->file_ctx_open;
 
     cui_vec2 mp = cui_mouse_pos(ui);
+    cui_id row_id = cui_make_id(ui, "exp-proj-row");
     cui_id hid = cui_make_id(ui, "exp-proj-hdr");
+    cui_id sid = cui_make_id(ui, "exp-search");
     cui_id nfid = cui_make_id(ui, "exp-new-file");
     cui_id ndid = cui_make_id(ui, "exp-new-dir");
     cui_id cid = cui_make_id(ui, "exp-collapse");
     cui_id rid = cui_make_id(ui, "exp-refresh");
-    bool hdr_hov = rect_contains(cui_get_rect(ui, hid), mp);
-    bool nf_hov = rect_contains(cui_get_rect(ui, nfid), mp);
-    bool nd_hov = rect_contains(cui_get_rect(ui, ndid), mp);
-    bool col_hov = rect_contains(cui_get_rect(ui, cid), mp);
-    bool ref_hov = rect_contains(cui_get_rect(ui, rid), mp);
+    bool row_hov = !hover_blocked && rect_contains(cui_get_rect(ui, row_id), mp);
+    bool hdr_hov = !hover_blocked && rect_contains(cui_get_rect(ui, hid), mp);
     bool dragging = app->file_drag.active;
     bool root_ok = dragging && can_drop_files(&app->file_tree, -1);
-    bool any_hov = !dragging && (hdr_hov || nf_hov || nd_hov || col_hov || ref_hov);
+    bool any_hov = !dragging && (row_hov || hdr_hov);
+    bool sch_hov = any_hov && rect_contains(cui_get_rect(ui, sid), mp);
+    bool nf_hov = any_hov && rect_contains(cui_get_rect(ui, nfid), mp);
+    bool nd_hov = any_hov && rect_contains(cui_get_rect(ui, ndid), mp);
+    bool col_hov = any_hov && rect_contains(cui_get_rect(ui, cid), mp);
+    bool ref_hov = any_hov && rect_contains(cui_get_rect(ui, rid), mp);
 
-    cui_row(ui, .width = CUI_FILL, .pad_left = 6, .pad_right = 8, .pad_top = 2, .pad_bottom = 2,
-            .gap = 2, .align = CUI_ALIGN_CENTER) {
+    cui_row(ui, .id = "exp-proj-row", .width = CUI_FILL, .pad_left = 6, .pad_right = 8,
+            .pad_top = 2, .pad_bottom = 2, .gap = 2, .align = CUI_ALIGN_CENTER) {
         bool clicked = cui_card_begin(ui, &(cui_card_opts){
             .id = "exp-proj-hdr",
             .dir = CUI_ROW,
@@ -1764,6 +1769,11 @@ static void draw_files_header(mcode_app *app, cui_ctx *ui, const char *project_n
         if (any_hov) {
             cui_color hbg = right_hover_bg(ui, dark ? 0.12f : 0.08f);
             if (workdir && workdir[0]) {
+                if (draw_mini_icon_btn(ui, "exp-search", CUI_ICON_SEARCH, 22.0f, 11.5f, 5.0f,
+                                       sch_hov, hbg, CUI_COLOR_FOREGROUND,
+                                       "Search in Files  \xc2\xb7  " MCODE_MOD_LABEL " Shift G")) {
+                    mcode_ui_open_project_search(app, ui);
+                }
                 if (draw_mini_icon_btn(ui, "exp-new-file", CUI_ICON_PLUS, 22.0f, 11.5f, 5.0f,
                                        nf_hov, hbg, CUI_COLOR_FOREGROUND, "New File...")) {
                     mcode_ui_open_fs_modal(app, MCODE_FS_MODAL_NEW_FILE, workdir, "");
@@ -2062,7 +2072,650 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
     }
 }
 
-/* ---- Right Sidebar (VS Code-style Changes + Project Files Tree) ---- */
+/* ---- Right Sidebar (VS Code-style Changes + Project Files Tree + Search Tab) ---- */
+
+static void run_project_search_now(mcode_app *app, const char *root, bool is_git,
+                                   const mcode_remote_ws_ref *rem) {
+    if (!app || !root || !root[0] || !app->project_search_query[0]) return;
+    mcode_search_opts opts = {
+        .case_sensitive = app->project_search_case,
+        .use_regex = app->project_search_regex,
+        .include_glob = app->project_search_include,
+        .exclude_glob = app->project_search_exclude,
+    };
+    app->project_search_err[0] = '\0';
+    app->project_search_selected = -1;
+    app->project_search_last_case = app->project_search_case;
+    app->project_search_last_regex = app->project_search_regex;
+    snprintf(app->project_search_root, sizeof app->project_search_root, "%s", root);
+    if (rem && mcode_remote_ws_is_set(rem)) {
+        app->project_search_remote = *rem;
+        if (mcode_ui_remote_ws_is_ready(app, rem) &&
+            mcode_remote_fs_search(app->remote, rem, app->project_search_query, &opts,
+                                   app->project_search_req, sizeof app->project_search_req)) {
+            app->project_search_loading = true;
+        } else {
+            snprintf(app->project_search_err, sizeof app->project_search_err,
+                     "Remote machine is not connected.");
+        }
+        return;
+    }
+    int n = mcode_project_search_text_ex(
+        root, is_git, app->project_search_query, &opts,
+        app->project_search_hits, MCODE_MAX_SEARCH_HITS,
+        app->project_search_err, sizeof app->project_search_err);
+    app->project_search_hit_count = n < 0 ? 0 : n;
+    snprintf(app->project_search_last_query, sizeof app->project_search_last_query,
+             "%s", app->project_search_query);
+}
+
+static void open_project_search_hit(mcode_app *app, cui_ctx *ui, const char *root,
+                                    const mcode_remote_ws_ref *rem, int idx, cui_id keep_focus) {
+    if (!app || !root || !root[0] || idx < 0 || idx >= app->project_search_hit_count) return;
+    app->project_search_selected = idx;
+    app->project_search_scroll_pending = true;
+    /* Keep Search tab focus after cui_code_editor_goto() centers the target line. */
+    app->project_search_restore_focus = keep_focus;
+    const mcode_search_hit *h = &app->project_search_hits[idx];
+    mcode_ui_open_file_at_line_ex(app, ui, root, rem, h->rel_path, h->line);
+}
+
+static bool draw_search_toggle_btn(cui_ctx *ui, const char *id,
+                                   const char *icon_or_label, bool is_icon,
+                                   bool active, bool hov, const char *tooltip) {
+    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    cui_color accent = app_theme_has_accent(ui)
+        ? cui_color_of(ui, CUI_COLOR_ACCENT)
+        : cui_color_of(ui, CUI_COLOR_INFO);
+    cui_color bg = active
+        ? cui_mix(right_sidebar_bg(ui), accent, dark ? 0.28f : 0.16f)
+        : (hov ? right_hover_bg(ui, dark ? 0.12f : 0.08f) : CUI_RGBA(0x00000001u));
+    cui_color bdr = active ? cui_alpha(accent, dark ? 0.55f : 0.40f) : CUI_RGBA(0x00000001u);
+    cui_color fg = active
+        ? CUI_COLOR_FOREGROUND
+        : (hov ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED);
+    cui_card_opts opts = {
+        .id = id,
+        .width = is_icon ? CUI_PX(22) : CUI_FIT,
+        .height = CUI_PX(22),
+        .pad_x = is_icon ? 1 : 6,
+        .pad_y = 1,
+        .dir = CUI_ROW,
+        .align = CUI_ALIGN_CENTER,
+        .hoverable = true,
+        .border = active ? 1.0f : -1.0f,
+        .border_color = bdr,
+        .radius = 5.0f,
+        .bg = bg,
+    };
+    bool clk = cui_card_begin(ui, &opts);
+    if (is_icon) {
+        cui_box(ui, .width = CUI_FILL, .height = CUI_FILL,
+                .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+            cui_icon(ui, icon_or_label, 11.5f, fg);
+        }
+    } else {
+        cui_text(ui, icon_or_label, .font = CUI_FONT_MONO, .size = 11.0f,
+                 .color = fg, .nowrap = true);
+    }
+    cui_card_end(ui);
+    if (tooltip) cui_tooltip(ui, tooltip);
+    return clk;
+}
+
+static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
+    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
+    bool hover_blocked = mcode_ui_any_modal_open(app) || app->file_ctx_open;
+    cui_vec2 mp = cui_mouse_pos(ui);
+
+    bool files_active = !app->project_search_active;
+    bool search_active = app->project_search_active;
+    cui_color act_bdr = dark ? cui_color_of(ui, CUI_COLOR_BORDER) : cui_alpha(fg, 0.12f);
+
+    cui_row(ui, .id = "rs-tab-bar", .width = CUI_FILL, .height = CUI_PX(36),
+            .pad_left = 8, .pad_right = 8, .gap = 4, .align = CUI_ALIGN_CENTER) {
+        /* Files (Changes & Explorer) tab */
+        cui_id ft_id = cui_make_id(ui, "rs-tab-files");
+        bool ft_hov = !hover_blocked && rect_contains(cui_get_rect(ui, ft_id), mp);
+        bool ft_clk = cui_card_begin(ui, &(cui_card_opts){
+            .id = "rs-tab-files",
+            .dir = CUI_ROW,
+            .align = CUI_ALIGN_CENTER,
+            .pad_x = 8,
+            .pad_y = 4,
+            .gap = 5,
+            .hoverable = true,
+            .radius = 6.0f,
+            .border = files_active ? 1.0f : -1.0f,
+            .border_color = act_bdr,
+            .bg = files_active
+                ? cui_color_of(ui, CUI_COLOR_SURFACE)
+                : (ft_hov ? right_hover_bg(ui, dark ? 0.08f : 0.05f) : CUI_RGBA(0x00000001u)),
+        });
+        cui_icon(ui, CUI_ICON_FOLDER, 12.0f,
+                 files_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED);
+        cui_text(ui, "Files",
+                 .font = files_active ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                 .size = 12.0f,
+                 .color = files_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
+                 .nowrap = true);
+        cui_card_end(ui);
+        if (ft_clk && !hover_blocked) {
+            app->project_search_active = false;
+            app->project_search_restore_focus = 0;
+        }
+
+        /* Closeable Search tab */
+        cui_id st_id = cui_make_id(ui, "rs-tab-search");
+        cui_id sx_id = cui_make_id(ui, "rs-tab-search-x");
+        bool st_hov = !hover_blocked && rect_contains(cui_get_rect(ui, st_id), mp);
+        bool sx_hov = !hover_blocked && rect_contains(cui_get_rect(ui, sx_id), mp);
+        bool close_search = false;
+        cui_row(ui, .gap = 0, .radius = 6.0f, .align = CUI_ALIGN_CENTER,
+                .border = search_active ? 1.0f : 0.0f,
+                .border_color = act_bdr,
+                .bg = search_active
+                    ? cui_color_of(ui, CUI_COLOR_SURFACE)
+                    : ((st_hov || sx_hov) ? right_hover_bg(ui, dark ? 0.08f : 0.05f)
+                                          : CUI_RGBA(0x00000001u))) {
+            bool st_clk = cui_card_begin(ui, &(cui_card_opts){
+                .id = "rs-tab-search",
+                .dir = CUI_ROW,
+                .align = CUI_ALIGN_CENTER,
+                .pad_x = 7,
+                .pad_y = 4,
+                .gap = 5,
+                .hoverable = true,
+                .border = -1.0f,
+                .radius = 6.0f,
+                .bg = CUI_RGBA(0x00000001u),
+            });
+            bool st_hot = cui_last_hovered(ui);
+            cui_icon(ui, CUI_ICON_SEARCH, 12.0f,
+                     search_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED);
+            cui_text(ui, "Search",
+                     .font = search_active ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                     .size = 12.0f,
+                     .color = search_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
+                     .nowrap = true);
+            cui_card_end(ui);
+            if (st_clk && !hover_blocked) {
+                app->project_search_active = true;
+                app->project_search_want_focus = true;
+            }
+            if (draw_mini_icon_btn(ui, "rs-tab-search-x", CUI_ICON_X, 20.0f, 11.0f, 4.0f,
+                                   sx_hov, right_hover_bg(ui, dark ? 0.14f : 0.10f),
+                                   CUI_COLOR_FOREGROUND, hover_blocked ? NULL : "Close Search Tab") &&
+                !hover_blocked) {
+                close_search = true;
+            }
+            if (!hover_blocked && (st_hot || cui_last_hovered(ui)) &&
+                cui_mouse_clicked(ui, CUI_MOUSE_MIDDLE)) {
+                close_search = true;
+            }
+        }
+        if (close_search) {
+            app->project_search_open = false;
+            app->project_search_active = false;
+            app->project_search_confirm_replace = false;
+            app->project_search_restore_focus = 0;
+        }
+    }
+}
+
+static void draw_right_sidebar_search(mcode_app *app, cui_ctx *ui, const char *root,
+                                      bool is_git, const mcode_remote_ws_ref *rem) {
+    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    bool ps_is_rem = rem && mcode_remote_ws_is_set(rem);
+    bool hover_blocked = mcode_ui_any_modal_open(app) || app->file_ctx_open;
+    cui_vec2 mp = cui_mouse_pos(ui);
+    cui_color bg = right_sidebar_bg(ui);
+    cui_color inp_bg = mcode_ui_chrome_input_bg(ui);
+    cui_color inp_bdr = cui_color_of(ui, CUI_COLOR_BORDER);
+
+    if (strcmp(app->project_search_root, root) != 0 ||
+        !mcode_remote_ws_eq(&app->project_search_remote, rem)) {
+        snprintf(app->project_search_root, sizeof app->project_search_root, "%s", root);
+        if (rem) app->project_search_remote = *rem;
+        else memset(&app->project_search_remote, 0, sizeof app->project_search_remote);
+        app->project_search_include[0] = '\0';
+        app->project_search_exclude[0] = '\0';
+        app->project_search_hit_count = 0;
+        app->project_search_selected = -1;
+        app->project_search_last_query[0] = '\0';
+        app->project_search_err[0] = '\0';
+        app->project_search_status[0] = '\0';
+        app->project_search_confirm_replace = false;
+        app->project_search_loading = false;
+        app->project_search_req[0] = '\0';
+    }
+
+    /* Capture focus & Escape before text inputs clear ui->focus on Escape. */
+    cui_id q_pre_id = cui_make_id(ui, "ps-query");
+    cui_id r_pre_id = cui_make_id(ui, "ps-replace");
+    cui_id i_pre_id = cui_make_id(ui, "ps-include");
+    cui_id e_pre_id = cui_make_id(ui, "ps-exclude");
+    bool q_was_focused = cui_is_focused(ui, q_pre_id);
+    bool input_was_focused = q_was_focused || cui_is_focused(ui, r_pre_id) ||
+                             cui_is_focused(ui, i_pre_id) || cui_is_focused(ui, e_pre_id);
+    bool esc_pressed = !mcode_ui_any_modal_open(app) && !app->file_ctx_open &&
+                       cui_key_pressed(ui, CUI_KEY_ESCAPE);
+    bool ctrl_focused = false;
+    cui_id nav_focus_id = q_was_focused ? q_pre_id : 0;
+    int nav_step = 0;
+
+    bool show_replace = app->project_search_show_replace ||
+                        app->project_search_replace[0] != '\0' ||
+                        app->project_search_confirm_replace;
+    bool has_filters = app->project_search_include[0] != '\0' ||
+                       app->project_search_exclude[0] != '\0';
+    bool show_filters = app->project_search_show_filters || has_filters;
+
+    bool q_empty = !app->project_search_query[0];
+    bool run_now = false;
+    bool inputs_changed = false;
+
+    cui_column(ui, .id = "rs-search-panel", .width = CUI_FILL, .height = CUI_FILL,
+               .bg = bg, .gap = 0) {
+        cui_column(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8,
+                   .pad_top = 8, .pad_bottom = 6, .gap = 6) {
+            /* Row 1: Search query input */
+            int fl = cui_search(ui, "ps-query", app->project_search_query,
+                                sizeof app->project_search_query,
+                                .placeholder = "Search in files...",
+                                .size = CUI_SIZE_SM, .width = CUI_FILL,
+                                .bg = inp_bg, .border_color = inp_bdr);
+            cui_id qid = cui_last_id(ui);
+            if (app->project_search_want_focus && qid != 0) {
+                cui_set_focus(ui, qid);
+                cui_request_redraw(ui);
+                app->project_search_want_focus = false;
+            }
+            q_empty = !app->project_search_query[0];
+            if ((fl & CUI_CHANGED) != 0) inputs_changed = true;
+            if ((fl & CUI_SUBMITTED) != 0 && !q_empty) run_now = true;
+
+            /* Row 2: Case / Regex / Replace / Filters toggles + Search button */
+            cui_row(ui, .width = CUI_FILL, .gap = 4, .align = CUI_ALIGN_CENTER) {
+                bool case_hov = !hover_blocked &&
+                                rect_contains(cui_get_rect(ui, cui_make_id(ui, "ps-case")), mp);
+                bool regex_hov = !hover_blocked &&
+                                 rect_contains(cui_get_rect(ui, cui_make_id(ui, "ps-regex")), mp);
+                bool repl_hov = !hover_blocked &&
+                                rect_contains(cui_get_rect(ui, cui_make_id(ui, "ps-toggle-replace")), mp);
+                bool filt_hov = !hover_blocked &&
+                                rect_contains(cui_get_rect(ui, cui_make_id(ui, "ps-toggle-filters")), mp);
+                bool case_ch = false;
+                bool regex_ch = false;
+                if (draw_search_toggle_btn(ui, "ps-case", "Aa", false,
+                                           app->project_search_case, case_hov, "Match Case")) {
+                    app->project_search_case = !app->project_search_case;
+                    case_ch = true;
+                }
+                if (cui_is_focused(ui, cui_last_id(ui))) ctrl_focused = true;
+                if (draw_search_toggle_btn(ui, "ps-regex", ".*", false,
+                                           app->project_search_regex, regex_hov, "Use Regular Expression")) {
+                    app->project_search_regex = !app->project_search_regex;
+                    regex_ch = true;
+                }
+                if (cui_is_focused(ui, cui_last_id(ui))) ctrl_focused = true;
+                if (draw_search_toggle_btn(ui, "ps-toggle-replace", CUI_ICON_REPEAT, true,
+                                           show_replace, repl_hov, "Toggle Replace")) {
+                    app->project_search_show_replace = !show_replace;
+                    if (!app->project_search_show_replace) {
+                        app->project_search_replace[0] = '\0';
+                        app->project_search_confirm_replace = false;
+                    }
+                    show_replace = app->project_search_show_replace;
+                }
+                if (cui_is_focused(ui, cui_last_id(ui))) ctrl_focused = true;
+                if (draw_search_toggle_btn(ui, "ps-toggle-filters", CUI_ICON_FILTER, true,
+                                           show_filters, filt_hov, "Files to Include / Exclude")) {
+                    app->project_search_show_filters = !show_filters;
+                    show_filters = app->project_search_show_filters || has_filters;
+                }
+                if (cui_is_focused(ui, cui_last_id(ui))) ctrl_focused = true;
+
+                cui_spacer(ui);
+
+                if (case_ch || regex_ch) inputs_changed = true;
+                if (((case_ch || regex_ch) && !q_empty) ||
+                    cui_button(ui, "Search",
+                               .variant = q_empty ? CUI_BUTTON_SECONDARY : CUI_BUTTON_PRIMARY,
+                               .size = CUI_SIZE_SM, .disabled = q_empty)) {
+                    run_now = true;
+                }
+                if (cui_is_focused(ui, cui_last_id(ui))) ctrl_focused = true;
+            }
+
+            /* Optional Replace row */
+            if (show_replace) {
+                cui_row(ui, .width = CUI_FILL, .gap = 4, .align = CUI_ALIGN_CENTER) {
+                    int rfl = cui_input(ui, "ps-replace", app->project_search_replace,
+                                        sizeof app->project_search_replace,
+                                        .placeholder = app->project_search_regex
+                                            ? "Replace ($1, $&)..."
+                                            : "Replace with...",
+                                        .size = CUI_SIZE_SM, .width = CUI_FILL,
+                                        .clearable = true,
+                                        .bg = inp_bg, .border_color = inp_bdr);
+                    if ((rfl & CUI_CHANGED) != 0) inputs_changed = true;
+                    bool req_replace = cui_button(ui, "Replace All",
+                                                  .variant = CUI_BUTTON_SECONDARY,
+                                                  .size = CUI_SIZE_SM,
+                                                  .disabled = q_empty || !root[0]);
+                    if (cui_is_focused(ui, cui_last_id(ui))) ctrl_focused = true;
+                    if (req_replace && root[0] && !q_empty) {
+                        app->project_search_status[0] = '\0';
+                        if (ps_is_rem) {
+                            app->project_search_confirm_replace = true;
+                        } else {
+                            run_project_search_now(app, root, is_git, rem);
+                            app->project_search_confirm_replace =
+                                (app->project_search_err[0] == '\0' && app->project_search_hit_count > 0);
+                        }
+                    }
+                }
+            }
+
+            /* Optional Include / Exclude glob filters */
+            if (show_filters) {
+                int ifl = cui_input(ui, "ps-include", app->project_search_include,
+                                    sizeof app->project_search_include,
+                                    .placeholder = "Include globs (e.g. *.c, src/**)",
+                                    .size = CUI_SIZE_SM, .width = CUI_FILL,
+                                    .clearable = true,
+                                    .bg = inp_bg, .border_color = inp_bdr);
+                int efl = cui_input(ui, "ps-exclude", app->project_search_exclude,
+                                    sizeof app->project_search_exclude,
+                                    .placeholder = "Exclude globs (e.g. tests/*, *.md)",
+                                    .size = CUI_SIZE_SM, .width = CUI_FILL,
+                                    .clearable = true,
+                                    .bg = inp_bg, .border_color = inp_bdr);
+                if (((ifl | efl) & CUI_CHANGED) != 0) inputs_changed = true;
+                if (((ifl | efl) & CUI_SUBMITTED) != 0 && !q_empty) run_now = true;
+            }
+
+            if (inputs_changed) {
+                app->project_search_confirm_replace = false;
+                app->project_search_status[0] = '\0';
+            }
+            if (run_now && root[0] && !q_empty) {
+                app->project_search_confirm_replace = false;
+                app->project_search_status[0] = '\0';
+                run_project_search_now(app, root, is_git, rem);
+            }
+
+            /* Inline Replace All confirmation */
+            if (app->project_search_confirm_replace && root[0] && !q_empty) {
+                cui_column(ui, .width = CUI_FILL, .pad_x = 8, .pad_y = 7, .gap = 6,
+                           .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
+                           .border = 1.0f, .border_color = CUI_COLOR_WARNING) {
+                    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_START) {
+                        cui_icon(ui, CUI_ICON_TRIANGLE_ALERT, 13.0f, CUI_COLOR_WARNING);
+                        char cmsg[256];
+                        snprintf(cmsg, sizeof cmsg,
+                                 "Replace all matches of \"%s\" with \"%s\"?",
+                                 app->project_search_query, app->project_search_replace);
+                        cui_text(ui, cmsg, .size = 11.5f, .color = CUI_COLOR_FOREGROUND,
+                                 .width = CUI_FILL);
+                    }
+                    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                        if (cui_button(ui, "Confirm Replace",
+                                       .variant = CUI_BUTTON_DANGER, .size = CUI_SIZE_SM)) {
+                            mcode_search_opts opts = {
+                                .case_sensitive = app->project_search_case,
+                                .use_regex = app->project_search_regex,
+                                .include_glob = app->project_search_include,
+                                .exclude_glob = app->project_search_exclude,
+                            };
+                            mcode_replace_result rres;
+                            app->project_search_err[0] = '\0';
+                            app->project_search_confirm_replace = false;
+                            if (ps_is_rem) {
+                                if (mcode_ui_remote_ws_is_ready(app, rem) &&
+                                    mcode_remote_fs_replace(app->remote, rem,
+                                                            app->project_search_query,
+                                                            app->project_search_replace,
+                                                            &opts,
+                                                            app->project_search_req,
+                                                            sizeof app->project_search_req)) {
+                                    app->project_search_loading = true;
+                                } else {
+                                    snprintf(app->project_search_err, sizeof app->project_search_err,
+                                             "Remote machine is not connected.");
+                                }
+                            } else if (mcode_project_replace_text(root, is_git,
+                                                           app->project_search_query,
+                                                           app->project_search_replace,
+                                                           &opts, &rres,
+                                                           app->project_search_err,
+                                                           sizeof app->project_search_err)) {
+                                snprintf(app->project_search_status, sizeof app->project_search_status,
+                                         "Replaced %d occurrence%s in %d file%s%s.",
+                                         rres.replacements, rres.replacements == 1 ? "" : "s",
+                                         rres.files_changed, rres.files_changed == 1 ? "" : "s",
+                                         rres.files_skipped > 0 ? " (some large/binary files skipped)" : "");
+                                mcode_ui_sync_open_file_tabs(app, root);
+                                mcode_ui_refresh_workspace_git(app);
+                                run_project_search_now(app, root, is_git, rem);
+                                app_chrome_notify(app->chrome, ui, app->project_search_status,
+                                                  rres.files_changed > 0 ? CUI_TONE_SUCCESS : CUI_TONE_INFO);
+                            }
+                        }
+                        if (cui_is_focused(ui, cui_last_id(ui))) ctrl_focused = true;
+                        if (cui_button(ui, "Cancel###ps-cancel-replace",
+                                       .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM)) {
+                            app->project_search_confirm_replace = false;
+                        }
+                        if (cui_is_focused(ui, cui_last_id(ui))) ctrl_focused = true;
+                    }
+                }
+            }
+
+            if (app->project_search_err[0]) {
+                cui_alert(ui, app->project_search_err, .tone = CUI_TONE_DANGER);
+            } else if (app->project_search_status[0]) {
+                cui_alert(ui, app->project_search_status, .tone = CUI_TONE_SUCCESS);
+            }
+
+            /* Summary & Prev/Next result navigation */
+            if (app->project_search_last_query[0] && !app->project_search_err[0]) {
+                int file_count = 0;
+                for (int i = 0; i < app->project_search_hit_count; ++i) {
+                    bool dup = false;
+                    for (int j = 0; j < i; ++j) {
+                        if (strcmp(app->project_search_hits[j].rel_path,
+                                   app->project_search_hits[i].rel_path) == 0) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) file_count++;
+                }
+                char summary[160];
+                if (app->project_search_hit_count > 0 &&
+                    app->project_search_selected >= 0 &&
+                    app->project_search_selected < app->project_search_hit_count) {
+                    snprintf(summary, sizeof summary, "%d / %d  \xc2\xb7  %d file%s",
+                             app->project_search_selected + 1, app->project_search_hit_count,
+                             file_count, file_count == 1 ? "" : "s");
+                } else {
+                    snprintf(summary, sizeof summary, "%d match%s in %d file%s",
+                             app->project_search_hit_count,
+                             app->project_search_hit_count == 1 ? "" : "es",
+                             file_count, file_count == 1 ? "" : "s");
+                }
+                cui_row(ui, .width = CUI_FILL, .pad_left = 2, .gap = 2, .align = CUI_ALIGN_CENTER) {
+                    cui_text(ui, summary, .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
+                             .width = CUI_FILL, .tabular = true, .nowrap = true);
+                    if (app->project_search_hit_count > 0) {
+                        cui_color hbg = right_hover_bg(ui, dark ? 0.12f : 0.08f);
+                        bool phov = !hover_blocked &&
+                                    rect_contains(cui_get_rect(ui, cui_make_id(ui, "ps-prev")), mp);
+                        bool nhov = !hover_blocked &&
+                                    rect_contains(cui_get_rect(ui, cui_make_id(ui, "ps-next")), mp);
+                        if (draw_mini_icon_btn(ui, "ps-prev", CUI_ICON_CHEVRON_UP,
+                                               22.0f, 12.0f, 5.0f, phov, hbg,
+                                               CUI_COLOR_FOREGROUND, "Previous Result")) {
+                            nav_step = -1;
+                            nav_focus_id = cui_last_id(ui);
+                        }
+                        if (cui_is_focused(ui, cui_last_id(ui))) {
+                            ctrl_focused = true;
+                            nav_focus_id = cui_last_id(ui);
+                        }
+                        if (draw_mini_icon_btn(ui, "ps-next", CUI_ICON_CHEVRON_DOWN,
+                                               22.0f, 12.0f, 5.0f, nhov, hbg,
+                                               CUI_COLOR_FOREGROUND, "Next Result")) {
+                            nav_step = 1;
+                            nav_focus_id = cui_last_id(ui);
+                        }
+                        if (cui_is_focused(ui, cui_last_id(ui))) {
+                            ctrl_focused = true;
+                            nav_focus_id = cui_last_id(ui);
+                        }
+                    }
+                }
+            }
+        }
+
+        cui_separator(ui);
+
+        /* Scrollable results grouped by file */
+        cui_color sel_tint = app_theme_has_accent(ui)
+            ? cui_color_of(ui, CUI_COLOR_ACCENT)
+            : cui_color_of(ui, CUI_COLOR_INFO);
+        cui_rect view_r = cui_get_rect(ui, cui_make_id(ui, "ps-hits"));
+        cui_rect list_r = cui_get_rect(ui, cui_make_id(ui, "ps-hits-list"));
+
+        cui_scroll(ui, .id = "ps-hits", .width = CUI_FILL, .height = CUI_FILL,
+                   .gap = 0, .fade_edges = true, .fade_color = bg) {
+            cui_column(ui, .id = "ps-hits-list", .width = CUI_FILL,
+                       .pad_left = 6, .pad_right = 10, .pad_top = 4, .pad_bottom = 12,
+                       .gap = 1) {
+                if (app->project_search_loading) {
+                    cui_row(ui, .pad_x = 6, .pad_y = 8, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                        cui_spinner(ui, 13.0f);
+                        cui_text(ui, "Searching remote project...", .size = 12.0f,
+                                 .color = CUI_COLOR_TEXT_MUTED);
+                    }
+                } else if (app->project_search_hit_count == 0 && !app->project_search_err[0]) {
+                    cui_box(ui, .width = CUI_FILL, .pad_x = 6, .pad_y = 8) {
+                        cui_text(ui, app->project_search_last_query[0]
+                                     ? "No matches found."
+                                     : "Enter text or regex and press Enter to search across all files.",
+                                 .size = 12.0f, .color = CUI_COLOR_TEXT_MUTED);
+                    }
+                }
+
+                for (int i = 0; i < app->project_search_hit_count; ++i) {
+                    const mcode_search_hit *h = &app->project_search_hits[i];
+                    if (i == 0 || strcmp(h->rel_path, app->project_search_hits[i - 1].rel_path) != 0) {
+                        int group_n = 1;
+                        while (i + group_n < app->project_search_hit_count &&
+                               strcmp(app->project_search_hits[i + group_n].rel_path, h->rel_path) == 0) {
+                            group_n++;
+                        }
+                        char dir[512];
+                        const char *base = h->rel_path;
+                        mcode_ui_split_path_dir_base(h->rel_path, dir, sizeof dir, &base);
+                        char cnt_buf[16];
+                        snprintf(cnt_buf, sizeof cnt_buf, "%d", group_n);
+                        cui_row(ui, .width = CUI_FILL, .pad_left = 4, .pad_right = 4,
+                                .pad_top = (i == 0) ? 2 : 8, .pad_bottom = 2,
+                                .gap = 5, .align = CUI_ALIGN_CENTER) {
+                            mcode_ui_draw_file_type_icon(ui, base, false);
+                            cui_text(ui, base, .font = CUI_FONT_MEDIUM, .size = 12.0f,
+                                     .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+                            if (dir[0]) {
+                                cui_text(ui, dir, .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED,
+                                         .width = CUI_FILL, .nowrap = true);
+                            } else {
+                                cui_spacer(ui);
+                            }
+                            cui_text(ui, cnt_buf, .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED,
+                                     .tabular = true, .nowrap = true);
+                        }
+                    }
+
+                    cui_push_id_int(ui, i);
+                    cui_id hid = cui_make_id(ui, "ps-hit");
+                    cui_rect hit_r = cui_get_rect(ui, hid);
+                    bool selected = (i == app->project_search_selected);
+                    bool hov = !hover_blocked && rect_contains(hit_r, mp);
+                    cui_color row_bg = selected
+                        ? cui_mix(bg, sel_tint, hov ? (dark ? 0.27f : 0.19f)
+                                                    : (dark ? 0.21f : 0.14f))
+                        : (hov ? right_hover_bg(ui, dark ? 0.065f : 0.045f)
+                               : CUI_RGBA(0x00000001u));
+                    bool clk = cui_card_begin(ui, &(cui_card_opts){
+                        .id = "ps-hit", .dir = CUI_ROW, .align = CUI_ALIGN_CENTER,
+                        .width = CUI_FILL, .pad_x = 8, .pad_y = 3, .gap = 6,
+                        .hoverable = true, .border = -1.0f, .radius = 5.0f,
+                        .bg = row_bg,
+                    });
+                    char lbuf[16];
+                    snprintf(lbuf, sizeof lbuf, "%d", h->line);
+                    cui_text(ui, lbuf, .font = CUI_FONT_MONO, .size = 11.0f,
+                             .color = selected ? CUI_COLOR_ACCENT : CUI_COLOR_TEXT_MUTED,
+                             .tabular = true, .nowrap = true);
+                    cui_text(ui, h->snippet, .font = CUI_FONT_MONO, .size = 11.5f,
+                             .color = selected ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
+                             .width = CUI_FILL, .nowrap = true);
+                    cui_card_end(ui);
+                    if (cui_is_focused(ui, hid)) {
+                        ctrl_focused = true;
+                        nav_focus_id = hid;
+                    }
+                    if (selected && app->project_search_scroll_pending &&
+                        hit_r.h > 0.0f && view_r.h > 0.0f && list_r.h > 0.0f) {
+                        if (hit_r.y < view_r.y || hit_r.y + hit_r.h > view_r.y + view_r.h) {
+                            float target = (hit_r.y - list_r.y) - (view_r.h - hit_r.h) * 0.5f;
+                            cui_scroll_to(ui, "ps-hits", target > 0.0f ? target : 0.0f);
+                        }
+                        app->project_search_scroll_pending = false;
+                    }
+                    if (clk) {
+                        open_project_search_hit(app, ui, root, rem, i, hid);
+                    }
+                    cui_pop_id(ui);
+                }
+            }
+        }
+    }
+
+    if (nav_step == 0 && nav_focus_id != 0 && !mcode_ui_any_modal_open(app) && !app->file_ctx_open &&
+        app->project_search_hit_count > 0) {
+        if (cui_key_pressed(ui, CUI_KEY_DOWN)) {
+            cui_key_consume(ui, CUI_KEY_DOWN);
+            nav_step = 1;
+        } else if (cui_key_pressed(ui, CUI_KEY_UP)) {
+            cui_key_consume(ui, CUI_KEY_UP);
+            nav_step = -1;
+        }
+    }
+    if (nav_step != 0 && app->project_search_hit_count > 0) {
+        int cur = app->project_search_selected;
+        int next = (nav_step > 0)
+            ? ((cur < 0 || cur + 1 >= app->project_search_hit_count) ? 0 : cur + 1)
+            : ((cur <= 0 || cur >= app->project_search_hit_count)
+                   ? (app->project_search_hit_count - 1) : cur - 1);
+        open_project_search_hit(app, ui, root, rem, next, nav_focus_id);
+    }
+
+    if (esc_pressed && (input_was_focused || ctrl_focused)) {
+        cui_key_consume(ui, CUI_KEY_ESCAPE);
+        if (app->project_search_confirm_replace) {
+            app->project_search_confirm_replace = false;
+        } else {
+            app->project_search_open = false;
+            app->project_search_active = false;
+            app->project_search_restore_focus = 0;
+        }
+    }
+}
 
 void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     mcode_project *proj = NULL;
@@ -2167,22 +2820,51 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                 cui_separator(ui);
             }
 
-            update_file_drag(app, ui, workdir);
-            draw_right_sidebar_top_header(app, ui);
+            if (app->project_search_open) {
+                draw_right_sidebar_tabs(app, ui);
+                cui_separator(ui);
+            }
 
-            int staged_count = 0, unstaged_count = 0;
-            count_git_groups(app, &staged_count, &unstaged_count);
-            bool any_changes_expanded = app->store.changes_expanded ||
-                                        (staged_count > 0 && app->staged_expanded);
-            bool files_open = app->store.files_expanded;
-            bool has_git = !proj || proj->is_git_repo || (thread && thread->is_worktree);
+            if (app->project_search_open && app->project_search_active) {
+                draw_right_sidebar_search(app, ui, workdir, ws_is_git, &rem);
+            } else {
+                update_file_drag(app, ui, workdir);
+                draw_right_sidebar_top_header(app, ui);
 
-            if (any_changes_expanded && files_open) {
-                /* Both sections open: draggable vertical split just like VS Code */
-                cui_split(ui, "mcode-right-vsplit", &app->store.right_split_ratio,
-                          .vertical = true, .min_first = 140, .min_second = 120,
-                          .width = CUI_FILL, .height = CUI_FILL) {
-                    /* Upper pane: Commit + Staged/Unstaged Changes */
+                int staged_count = 0, unstaged_count = 0;
+                count_git_groups(app, &staged_count, &unstaged_count);
+                bool any_changes_expanded = app->store.changes_expanded ||
+                                            (staged_count > 0 && app->staged_expanded);
+                bool files_open = app->store.files_expanded;
+                bool has_git = !proj || proj->is_git_repo || (thread && thread->is_worktree);
+
+                if (any_changes_expanded && files_open) {
+                    /* Both sections open: draggable vertical split just like VS Code */
+                    cui_split(ui, "mcode-right-vsplit", &app->store.right_split_ratio,
+                              .vertical = true, .min_first = 140, .min_second = 120,
+                              .width = CUI_FILL, .height = CUI_FILL) {
+                        /* Upper pane: Commit + Staged/Unstaged Changes */
+                        cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
+                            if (has_git) {
+                                draw_source_control_commit_box(app, ui, thread, proj, workdir);
+                            }
+                            if (staged_count == 0) {
+                                draw_change_group_header(app, ui, workdir, "sc-grp-changes",
+                                                         "Changes", unstaged_count,
+                                                         &app->store.changes_expanded, false, true);
+                            }
+                            proj = proj_id[0] ? mcode_store_find_project(&app->store, proj_id) : NULL;
+                            draw_source_control_lists(app, ui, proj, workdir, has_git);
+                        }
+                        cui_split_next(ui);
+                        /* Lower pane: Project Files Tree */
+                        cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
+                            cui_separator(ui);
+                            draw_files_header(app, ui, proj_name, workdir);
+                            draw_files_tree_body(app, ui, workdir);
+                        }
+                    }
+                } else if (any_changes_expanded && !files_open) {
                     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
                         if (has_git) {
                             draw_source_control_commit_box(app, ui, thread, proj, workdir);
@@ -2195,60 +2877,40 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                         proj = proj_id[0] ? mcode_store_find_project(&app->store, proj_id) : NULL;
                         draw_source_control_lists(app, ui, proj, workdir, has_git);
                     }
-                    cui_split_next(ui);
-                    /* Lower pane: Project Files Tree */
-                    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
-                        cui_separator(ui);
-                        draw_files_header(app, ui, proj_name, workdir);
-                        draw_files_tree_body(app, ui, workdir);
-                    }
-                }
-            } else if (any_changes_expanded && !files_open) {
-                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
+                    cui_separator(ui);
+                    draw_files_header(app, ui, proj_name, workdir);
+                } else if (!any_changes_expanded && files_open) {
                     if (has_git) {
                         draw_source_control_commit_box(app, ui, thread, proj, workdir);
                     }
-                    if (staged_count == 0) {
-                        draw_change_group_header(app, ui, workdir, "sc-grp-changes",
-                                                 "Changes", unstaged_count,
-                                                 &app->store.changes_expanded, false, true);
+                    if (staged_count > 0) {
+                        draw_change_group_header(app, ui, workdir, "sc-grp-staged",
+                                                 "Staged Changes", staged_count,
+                                                 &app->staged_expanded, true, false);
                     }
-                    proj = proj_id[0] ? mcode_store_find_project(&app->store, proj_id) : NULL;
-                    draw_source_control_lists(app, ui, proj, workdir, has_git);
-                }
-                cui_separator(ui);
-                draw_files_header(app, ui, proj_name, workdir);
-            } else if (!any_changes_expanded && files_open) {
-                if (has_git) {
-                    draw_source_control_commit_box(app, ui, thread, proj, workdir);
-                }
-                if (staged_count > 0) {
-                    draw_change_group_header(app, ui, workdir, "sc-grp-staged",
-                                             "Staged Changes", staged_count,
-                                             &app->staged_expanded, true, false);
-                }
-                draw_change_group_header(app, ui, workdir, "sc-grp-changes",
-                                         "Changes", unstaged_count,
-                                         &app->store.changes_expanded, false, true);
-                cui_separator(ui);
-                cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
+                    draw_change_group_header(app, ui, workdir, "sc-grp-changes",
+                                             "Changes", unstaged_count,
+                                             &app->store.changes_expanded, false, true);
+                    cui_separator(ui);
+                    cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
+                        draw_files_header(app, ui, proj_name, workdir);
+                        draw_files_tree_body(app, ui, workdir);
+                    }
+                } else {
+                    if (has_git) {
+                        draw_source_control_commit_box(app, ui, thread, proj, workdir);
+                    }
+                    if (staged_count > 0) {
+                        draw_change_group_header(app, ui, workdir, "sc-grp-staged",
+                                                 "Staged Changes", staged_count,
+                                                 &app->staged_expanded, true, false);
+                    }
+                    draw_change_group_header(app, ui, workdir, "sc-grp-changes",
+                                             "Changes", unstaged_count,
+                                             &app->store.changes_expanded, false, true);
+                    cui_separator(ui);
                     draw_files_header(app, ui, proj_name, workdir);
-                    draw_files_tree_body(app, ui, workdir);
                 }
-            } else {
-                if (has_git) {
-                    draw_source_control_commit_box(app, ui, thread, proj, workdir);
-                }
-                if (staged_count > 0) {
-                    draw_change_group_header(app, ui, workdir, "sc-grp-staged",
-                                             "Staged Changes", staged_count,
-                                             &app->staged_expanded, true, false);
-                }
-                draw_change_group_header(app, ui, workdir, "sc-grp-changes",
-                                         "Changes", unstaged_count,
-                                         &app->store.changes_expanded, false, true);
-                cui_separator(ui);
-                draw_files_header(app, ui, proj_name, workdir);
             }
         }
     }
@@ -3488,6 +4150,134 @@ static void draw_visual_image_diff(mcode_app *app, cui_ctx *ui, mcode_inspector_
     }
 }
 
+static int collect_editor_search_marks(const char *buf, const char *query,
+                                       bool case_sensitive, bool use_regex,
+                                       int active_line, int active_col,
+                                       cui_text_mark *marks, int max_marks,
+                                       int *out_active_start, int *out_active_end) {
+    if (out_active_start) *out_active_start = 0;
+    if (out_active_end) *out_active_end = 0;
+    if (!buf || !query || !query[0] || !marks || max_marks <= 0) return 0;
+
+    size_t blen = strlen(buf);
+    size_t qlen = strlen(query);
+    /* shortcut: skip per-frame scan on files > 1 MB, upgrade to cached marks if needed */
+    if (blen == 0 || blen > 1024u * 1024u) return 0;
+    if (!use_regex && qlen > blen) return 0;
+
+    int rflags = case_sensitive ? 0 : CUI_REGEX_ICASE;
+    int count = 0;
+    int active_mark_idx = -1;
+    bool active_exact = false;
+
+    int line = 1;
+    size_t pos = 0;
+    while (pos <= blen) {
+        const char *nl = memchr(buf + pos, '\n', blen - pos);
+        size_t line_end = nl ? (size_t)(nl - buf) : blen;
+        size_t clean_end = line_end;
+        if (clean_end > pos && buf[clean_end - 1] == '\r') clean_end--;
+
+        bool is_active_line = (active_line > 0 && line == active_line);
+        bool reserve_slot = (active_line > 0 && line < active_line && max_marks > 1);
+        int limit = reserve_slot ? (max_marks - 1) : max_marks;
+
+        if (count < limit || is_active_line) {
+            size_t llen = clean_end - pos;
+            size_t lpos = 0;
+            while (lpos < llen) {
+                int mstart = -1, mend = -1;
+                if (use_regex) {
+                    cui_regex_match rm;
+                    const char *rerr = NULL;
+                    int r = cui_regex_search(query, rflags, buf + pos, (int)llen,
+                                             (int)lpos, &rm, &rerr);
+                    if (r < 0) return 0;
+                    if (r == 0) break;
+                    mstart = rm.start;
+                    mend = rm.end;
+                    lpos = (mend > mstart) ? (size_t)mend : (size_t)mstart + 1;
+                    if (mend <= mstart) continue;
+                } else {
+                    size_t found = llen;
+                    if (case_sensitive) {
+                        for (size_t k = lpos; k + qlen <= llen; ) {
+                            const char *hit = memchr(buf + pos + k, query[0], llen - qlen - k + 1);
+                            if (!hit) break;
+                            size_t idx = (size_t)(hit - (buf + pos));
+                            if (qlen == 1 || memcmp(hit + 1, query + 1, qlen - 1) == 0) {
+                                found = idx;
+                                break;
+                            }
+                            k = idx + 1;
+                        }
+                    } else {
+                        for (size_t k = lpos; k + qlen <= llen; ++k) {
+                            size_t j = 0;
+                            while (j < qlen &&
+                                   tolower((unsigned char)buf[pos + k + j]) ==
+                                   tolower((unsigned char)query[j])) {
+                                ++j;
+                            }
+                            if (j == qlen) { found = k; break; }
+                        }
+                    }
+                    if (found >= llen) break;
+                    mstart = (int)found;
+                    mend = (int)(found + qlen);
+                    lpos = (size_t)mend;
+                }
+
+                int abs_start = (int)(pos + (size_t)mstart);
+                int abs_end = (int)(pos + (size_t)mend);
+                bool take_active = false;
+                if (is_active_line) {
+                    int col1 = mstart + 1;
+                    if (active_col > 1 && col1 == active_col) {
+                        take_active = true;
+                        active_exact = true;
+                    } else if (!active_exact && active_mark_idx < 0) {
+                        take_active = true;
+                    }
+                }
+
+                if (take_active && active_mark_idx >= 0) {
+                    marks[active_mark_idx].color = 5;
+                }
+
+                if (count < limit || (take_active && count < max_marks)) {
+                    if (take_active) {
+                        active_mark_idx = count;
+                        if (out_active_start) *out_active_start = abs_start;
+                        if (out_active_end) *out_active_end = abs_end;
+                    }
+                    marks[count++] = (cui_text_mark){
+                        .start = abs_start,
+                        .end = abs_end,
+                        .color = take_active ? 2 : 5,
+                    };
+                } else if (take_active) {
+                    if (out_active_start) *out_active_start = abs_start;
+                    if (out_active_end) *out_active_end = abs_end;
+                    if (active_mark_idx >= 0) {
+                        marks[active_mark_idx] = (cui_text_mark){
+                            .start = abs_start,
+                            .end = abs_end,
+                            .color = 2,
+                        };
+                    }
+                }
+            }
+        }
+
+        if (!nl) break;
+        pos = line_end + 1;
+        line++;
+        if (count >= max_marks && (active_line <= 0 || line > active_line)) break;
+    }
+    return count;
+}
+
 static cui_code_editor_result draw_code_editor_pane(mcode_app *app, cui_ctx *ui,
                                                     mcode_inspector_tab *tab,
                                                     const char *id, const char *lang,
@@ -3501,21 +4291,62 @@ static cui_code_editor_result draw_code_editor_pane(mcode_app *app, cui_ctx *ui,
         cui_key_consume(ui, CUI_KEY_G);
         mcode_ui_open_project_search(app, ui);
     }
+
+    cui_text_mark search_marks[256];
+    int search_mark_count = 0;
+    int active_line = 0, active_col = 0;
+    int active_start = 0, active_end = 0;
+    if (app->project_search_open &&
+        app->project_search_last_query[0] != '\0' &&
+        app->project_search_err[0] == '\0' &&
+        tab->text != NULL &&
+        strcmp(tab->workdir, app->project_search_root) == 0 &&
+        mcode_remote_ws_eq(&tab->remote, &app->project_search_remote)) {
+        if (app->project_search_selected >= 0 &&
+            app->project_search_selected < app->project_search_hit_count) {
+            const mcode_search_hit *sh = &app->project_search_hits[app->project_search_selected];
+            if (strcmp(sh->rel_path, tab->rel_path) == 0) {
+                active_line = sh->line;
+                active_col = sh->col;
+            }
+        }
+        search_mark_count = collect_editor_search_marks(
+            buf, app->project_search_last_query,
+            app->project_search_last_case, app->project_search_last_regex,
+            active_line, active_col,
+            search_marks, (int)(sizeof search_marks / sizeof search_marks[0]),
+            &active_start, &active_end);
+    }
+
     cui_push_id_int(ui, tab->id ? tab->id : 1);
     cui_push_id_int(ui, tab->reload_gen);
+    bool ran_goto = false;
     if (tab->pending_goto_line > 0) {
         /* Wait until the editor has a measured viewport so goto centers in the real height. */
         cui_rect prev_r = cui_get_rect(ui, cui_make_id(ui, id));
         if (prev_r.w > 0.0f && prev_r.h > 0.0f) {
-            cui_code_editor_goto(ui, id, tab->pending_goto_line, 1);
+            if (active_end > active_start && active_line == tab->pending_goto_line) {
+                cui_code_editor_select(ui, id, active_start, active_end);
+            } else {
+                cui_code_editor_goto(ui, id, tab->pending_goto_line, 1);
+            }
             tab->pending_goto_line = 0;
+            ran_goto = true;
         } else {
             cui_request_redraw(ui);
         }
     }
     cui_code_editor_result er = cui_code_editor(
-        ui, id, buf, cap, .lang = lang, .read_only = read_only, .height = -1, .size = font_size);
+        ui, id, buf, cap, .lang = lang, .read_only = read_only, .height = -1, .size = font_size,
+        .marks = search_mark_count > 0 ? search_marks : NULL,
+        .mark_count = search_mark_count);
     cui_id ed_id = cui_last_id(ui);
+    if (ran_goto && app->project_search_restore_focus != 0) {
+        if (app->project_search_open && app->project_search_active) {
+            cui_set_focus(ui, app->project_search_restore_focus);
+        }
+        app->project_search_restore_focus = 0;
+    }
     tab->editor_cursor = er.cursor;
     tab->editor_anchor = er.anchor;
     tab->editor_line = er.line;

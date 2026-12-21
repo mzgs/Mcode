@@ -6829,10 +6829,7 @@ int main(int argc, char **argv) {
             snprintf(h.mcode.project_search_exclude, sizeof h.mcode.project_search_exclude,
                      "*.md");
             step_frames(&h, 2);
-            cui_id ps_dlg_id = cui_make_id(h.ui, "Search in Project") ^ 0xD1A106u;
-            cui_push_id_int(h.ui, (int)ps_dlg_id);
             cui_rect search_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Search"));
-            cui_pop_id(h.ui);
             CHECK(search_btn_r.w > 20.0f && search_btn_r.h > 16.0f);
             click_rect_center(&h, search_btn_r);
             step_frames(&h, 3);
@@ -6851,9 +6848,7 @@ int main(int argc, char **argv) {
             step_frames(&h, 2);
 
             /* Click Replace All -> opens inline confirmation bar */
-            cui_push_id_int(h.ui, (int)ps_dlg_id);
             cui_rect repl_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Replace All"));
-            cui_pop_id(h.ui);
             CHECK(repl_btn_r.w > 30.0f && repl_btn_r.h > 16.0f);
             click_rect_center(&h, repl_btn_r);
             step_frames(&h, 3);
@@ -6866,9 +6861,7 @@ int main(int argc, char **argv) {
             step_frames(&h, 2);
 
             /* Click Confirm Replace -> applies regex capture replace and reloads clean open tab */
-            cui_push_id_int(h.ui, (int)ps_dlg_id);
             cui_rect conf_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Confirm Replace"));
-            cui_pop_id(h.ui);
             CHECK(conf_btn_r.w > 40.0f && conf_btn_r.h > 16.0f);
             click_rect_center(&h, conf_btn_r);
             step_frames(&h, 3);
@@ -6885,9 +6878,7 @@ int main(int argc, char **argv) {
             /* Invalid regex surfaces clear error alert without crashing */
             snprintf(h.mcode.project_search_query, sizeof h.mcode.project_search_query, "[bad");
             step_frames(&h, 2);
-            cui_push_id_int(h.ui, (int)ps_dlg_id);
             search_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Search"));
-            cui_pop_id(h.ui);
             click_rect_center(&h, search_btn_r);
             step_frames(&h, 2);
             CHECK(h.mcode.project_search_err[0] != '\0');
@@ -13497,6 +13488,252 @@ int main(int argc, char **argv) {
         }
         if (tp_id[0]) {
             CHECK(mcode_store_remove_project(&h.mcode.store, tp_id));
+            step_frames(&h, 2);
+        }
+    }
+
+    /* Interactive test: Files panel project header hover shows search icon for content search across all files */
+    {
+        char sr_dir[MCODE_PATH_MAX];
+        make_temp_dir(sr_dir, sizeof sr_dir, "fs-srch");
+        char ferr[256] = "";
+        const char *sr_readme = "# Demo\nLine 2 NEEDLE_ALL_FILES_42 in readme\n";
+        const char *sr_app = "int run(void) {\n    /* NEEDLE_ALL_FILES_42 */\n    /* also NEEDLE_ALL_FILES_42 */\n    return 0;\n}\n";
+        const char *sr_notes = "alpha\nbeta\ngamma NEEDLE_ALL_FILES_42\n";
+        const char *sr_other = "nothing here\n";
+        CHECK(mcode_file_write(sr_dir, "README.md", sr_readme, strlen(sr_readme), ferr, sizeof ferr));
+        CHECK(mcode_file_write(sr_dir, "src/app.c", sr_app, strlen(sr_app), ferr, sizeof ferr));
+        CHECK(mcode_file_write(sr_dir, "docs/notes.txt", sr_notes, strlen(sr_notes), ferr, sizeof ferr));
+        CHECK(mcode_file_write(sr_dir, "other.txt", sr_other, strlen(sr_other), ferr, sizeof ferr));
+
+        h.chrome.settings_open = false;
+        h.chrome.palette_open = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.changes_expanded = true;
+        h.mcode.store.files_expanded = true;
+        h.mcode.project_search_open = false;
+        h.mcode.project_search_query[0] = '\0';
+        h.mcode.project_search_replace[0] = '\0';
+        h.mcode.project_search_regex = false;
+        h.mcode.project_search_case = false;
+        /* Seed stale globs from another root to verify switching projects clears them */
+        snprintf(h.mcode.project_search_root, sizeof h.mcode.project_search_root, "/stale/other");
+        snprintf(h.mcode.project_search_include, sizeof h.mcode.project_search_include, "src/**");
+        snprintf(h.mcode.project_search_exclude, sizeof h.mcode.project_search_exclude, "*.md");
+
+        mcode_project *sp = mcode_store_add_project(&h.mcode.store, sr_dir, "fs-srch-project");
+        CHECK(sp != NULL);
+        char sp_id[MCODE_ID_MAX] = "";
+        char st_id[MCODE_ID_MAX] = "";
+        if (sp) {
+            snprintf(sp_id, sizeof sp_id, "%s", sp->id);
+            mcode_thread *sth = mcode_store_add_thread(&h.mcode.store, sp,
+                                                       "Files Header Search", APP_AGENT_CLAUDE,
+                                                       "", false, sr_dir, "");
+            CHECK(sth != NULL);
+            if (sth) {
+                snprintf(st_id, sizeof st_id, "%s", sth->id);
+                sth->is_draft = false;
+                mcode_ui_promote_project(&h.mcode, sp->id);
+                mcode_ui_select_thread(&h.mcode, sth->id);
+            }
+        }
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 6);
+
+        cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-proj-row"));
+        cui_rect hdr_idle = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-proj-hdr"));
+        CHECK(row_r.w > 160.0f && row_r.h >= 20.0f);
+        CHECK(hdr_idle.w > 120.0f && hdr_idle.h >= 16.0f);
+
+        /* Hover project name -> search icon and sibling actions appear inside the row */
+        if (hdr_idle.w > 120.0f) {
+            cui_input_mouse_move(h.ui, hdr_idle.x + 24.0f, hdr_idle.y + hdr_idle.h * 0.5f);
+            step_frames(&h, 3);
+            cui_rect hdr_hov = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-proj-hdr"));
+            cui_rect srch_r = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-search"));
+            cui_rect ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-refresh"));
+            CHECK(hdr_hov.w < hdr_idle.w - 80.0f);
+            CHECK(srch_r.w >= 20.0f && srch_r.h >= 20.0f);
+            CHECK(srch_r.x >= hdr_hov.x + hdr_hov.w);
+            CHECK(ref_r.x + ref_r.w <= row_r.x + row_r.w + 1.0f);
+
+            /* Moving across the 2px gap between project name and search icon keeps hover active */
+            cui_input_mouse_move(h.ui, srch_r.x - 1.0f, srch_r.y + srch_r.h * 0.5f);
+            step_frames(&h, 2);
+            cui_rect hdr_gap = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-proj-hdr"));
+            CHECK(hdr_gap.w < hdr_idle.w - 80.0f);
+
+            /* Hover search icon and verify tooltip + dark/light visuals */
+            const cui_id k_tooltip_id = 0x7001718u;
+            cui_input_mouse_move(h.ui, srch_r.x + srch_r.w * 0.5f, srch_r.y + srch_r.h * 0.5f);
+            step_frames(&h, 48);
+            cui_rect tip_r = cui_get_rect(h.ui, k_tooltip_id);
+            CHECK(tip_r.w > 100.0f && tip_r.h >= 18.0f);
+            CHECK(rect_max_contrast(&h, tip_r) >= 4.5f);
+            save_screenshot(&h, "154_files_hdr_search_hover_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 4);
+            save_screenshot(&h, "155_files_hdr_search_hover_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Click search icon -> opens Search tab in right sidebar (non-modal), focuses query */
+            click_rect_center(&h, srch_r);
+            step_frames(&h, 3);
+            CHECK(h.mcode.project_search_open);
+            CHECK(h.mcode.project_search_active);
+            CHECK(!mcode_ui_any_modal_open(&h.mcode));
+            CHECK_STR(h.mcode.project_search_include, "");
+            CHECK_STR(h.mcode.project_search_exclude, "");
+
+            cui_rect rs_tabs_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-bar"));
+            cui_rect rs_files_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-files"));
+            cui_rect rs_srch_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-search"));
+            cui_rect rs_srch_x = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-search-x"));
+            CHECK(rs_tabs_r.w > 160.0f && rs_tabs_r.h >= 28.0f);
+            CHECK(rs_files_r.w > 40.0f && rs_srch_r.w > 45.0f && rs_srch_x.w >= 18.0f);
+
+            type_text(&h, "NEEDLE_ALL_FILES_42");
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 3);
+            CHECK(h.mcode.project_search_err[0] == '\0');
+            CHECK(h.mcode.project_search_hit_count == 4);
+            bool saw_readme = false, saw_app = false, saw_notes = false;
+            for (int i = 0; i < h.mcode.project_search_hit_count; ++i) {
+                const char *rp = h.mcode.project_search_hits[i].rel_path;
+                if (strcmp(rp, "README.md") == 0) saw_readme = true;
+                else if (strcmp(rp, "src/app.c") == 0) saw_app = true;
+                else if (strcmp(rp, "docs/notes.txt") == 0) saw_notes = true;
+            }
+            CHECK(saw_readme && saw_app && saw_notes);
+
+            /* Click hit 0 -> opens file in center editor, highlights & selects matched word */
+            if (h.mcode.project_search_hit_count == 4) {
+                char hit_paths[4][512];
+                int hit_lines[4];
+                for (int i = 0; i < 4; ++i) {
+                    snprintf(hit_paths[i], sizeof hit_paths[i], "%s",
+                             h.mcode.project_search_hits[i].rel_path);
+                    hit_lines[i] = h.mcode.project_search_hits[i].line;
+                }
+                cui_push_id_int(h.ui, 0);
+                cui_rect hit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ps-hit"));
+                cui_pop_id(h.ui);
+                CHECK(hit_r.w > 100.0f && hit_r.h >= 18.0f);
+                if (hit_r.w > 100.0f) {
+                    click_rect_center(&h, hit_r);
+                    step_frames(&h, 3);
+                    CHECK(h.mcode.project_search_open && h.mcode.project_search_active);
+                    CHECK(h.mcode.project_search_selected == 0);
+                    CHECK(h.mcode.active_tab >= 0);
+                    if (h.mcode.active_tab >= 0) {
+                        const mcode_inspector_tab *t = &h.mcode.tabs[h.mcode.active_tab];
+                        CHECK_STR(t->rel_path, hit_paths[0]);
+                        CHECK(t->editor_line == hit_lines[0]);
+                        int a = t->editor_anchor < t->editor_cursor ? t->editor_anchor : t->editor_cursor;
+                        int b = t->editor_anchor > t->editor_cursor ? t->editor_anchor : t->editor_cursor;
+                        CHECK(t->text != NULL && b - a == (int)strlen("NEEDLE_ALL_FILES_42") &&
+                              strncmp(t->text + a, "NEEDLE_ALL_FILES_42", (size_t)(b - a)) == 0);
+                    }
+                }
+
+                /* Save screenshots with active & secondary match highlights in live editor */
+                save_screenshot(&h, "156_files_hdr_search_results_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 3);
+                save_screenshot(&h, "157_files_hdr_search_results_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Navigate between results with Next button, Down arrow, and Prev button */
+                cui_rect next_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ps-next"));
+                cui_rect prev_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ps-prev"));
+                CHECK(next_r.w >= 20.0f && prev_r.w >= 20.0f);
+                click_rect_center(&h, next_r);
+                step_frames(&h, 3);
+                CHECK(h.mcode.project_search_selected == 1);
+                if (h.mcode.active_tab >= 0) {
+                    const mcode_inspector_tab *t = &h.mcode.tabs[h.mcode.active_tab];
+                    CHECK_STR(t->rel_path, hit_paths[1]);
+                    CHECK(t->editor_line == hit_lines[1]);
+                    int a = t->editor_anchor < t->editor_cursor ? t->editor_anchor : t->editor_cursor;
+                    int b = t->editor_anchor > t->editor_cursor ? t->editor_anchor : t->editor_cursor;
+                    CHECK(t->text != NULL && b - a == (int)strlen("NEEDLE_ALL_FILES_42") &&
+                          strncmp(t->text + a, "NEEDLE_ALL_FILES_42", (size_t)(b - a)) == 0);
+                }
+
+                press_key(&h, CUI_KEY_DOWN, 0);
+                step_frames(&h, 3);
+                CHECK(h.mcode.project_search_selected == 2);
+                if (h.mcode.active_tab >= 0) {
+                    const mcode_inspector_tab *t = &h.mcode.tabs[h.mcode.active_tab];
+                    CHECK_STR(t->rel_path, hit_paths[2]);
+                    CHECK(t->editor_line == hit_lines[2]);
+                    int a = t->editor_anchor < t->editor_cursor ? t->editor_anchor : t->editor_cursor;
+                    int b = t->editor_anchor > t->editor_cursor ? t->editor_anchor : t->editor_cursor;
+                    CHECK(t->text != NULL && b - a == (int)strlen("NEEDLE_ALL_FILES_42") &&
+                          strncmp(t->text + a, "NEEDLE_ALL_FILES_42", (size_t)(b - a)) == 0);
+                }
+
+                click_rect_center(&h, prev_r);
+                step_frames(&h, 3);
+                CHECK(h.mcode.project_search_selected == 1);
+                if (h.mcode.active_tab >= 0) {
+                    const mcode_inspector_tab *t = &h.mcode.tabs[h.mcode.active_tab];
+                    CHECK_STR(t->rel_path, hit_paths[1]);
+                    CHECK(t->editor_line == hit_lines[1]);
+                }
+
+                /* Switch between Files and Search tabs without losing search results */
+                click_rect_center(&h, rs_files_r);
+                step_frames(&h, 2);
+                CHECK(h.mcode.project_search_open && !h.mcode.project_search_active);
+                click_rect_center(&h, rs_srch_r);
+                step_frames(&h, 2);
+                CHECK(h.mcode.project_search_open && h.mcode.project_search_active);
+                CHECK(h.mcode.project_search_hit_count == 4);
+
+                /* Close Search tab via its close button */
+                click_rect_center(&h, rs_srch_x);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.project_search_open && !h.mcode.project_search_active);
+
+                /* Reopen via shortcut while right sidebar is hidden -> shows sidebar & Search tab */
+                h.mcode.store.show_diff_panel = false;
+                step_frames(&h, 2);
+                press_key(&h, CUI_KEY_G, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+                step_frames(&h, 3);
+                CHECK(h.mcode.store.show_diff_panel);
+                CHECK(h.mcode.project_search_open && h.mcode.project_search_active);
+                press_key(&h, CUI_KEY_ESCAPE, 0);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.project_search_open && !h.mcode.project_search_active);
+            }
+        }
+
+        /* Cleanup: close inspector tabs, reset search state, remove temp project/thread */
+        mcode_ui_close_inspector(&h.mcode);
+        h.mcode.project_search_open = false;
+        h.mcode.project_search_active = false;
+        h.mcode.project_search_show_replace = false;
+        h.mcode.project_search_show_filters = false;
+        h.mcode.project_search_selected = -1;
+        h.mcode.project_search_query[0] = '\0';
+        h.mcode.project_search_last_query[0] = '\0';
+        h.mcode.project_search_err[0] = '\0';
+        h.mcode.project_search_status[0] = '\0';
+        h.mcode.project_search_hit_count = 0;
+        cui_input_mouse_leave(h.ui);
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 16);
+        if (st_id[0]) {
+            CHECK(mcode_store_remove_thread(&h.mcode.store, st_id));
+        }
+        if (sp_id[0]) {
+            CHECK(mcode_store_remove_project(&h.mcode.store, sp_id));
             step_frames(&h, 2);
         }
     }
