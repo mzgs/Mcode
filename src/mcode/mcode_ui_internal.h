@@ -95,6 +95,12 @@ void mcode_ui_open_fs_modal(mcode_app *app, mcode_fs_modal_kind kind,
                             const char *workdir, const char *target_rel);
 void mcode_ui_open_quick_open(mcode_app *app, cui_ctx *ui);
 void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui);
+void mcode_ui_open_android_emulator(mcode_app *app, cui_ctx *ui);
+void mcode_ui_toggle_android_emulator(mcode_app *app, cui_ctx *ui);
+bool mcode_ui_android_is_connected(const mcode_app *app);
+void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui);
+void mcode_ui_android_begin_shutdown(mcode_app *app);
+void mcode_ui_android_shutdown(mcode_app *app);
 void mcode_ui_fork_thread(mcode_app *app, cui_ctx *ui, const char *thread_id, int up_to_turn);
 void mcode_ui_rewind_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                           int turn_idx, bool restore_checkpoint);
@@ -273,6 +279,8 @@ void mcode_ui_keep_thread_scrolls_alive(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
+void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui);
+void mcode_ui_draw_smartphone_icon(cui_ctx *ui, const char *id, float size, cui_color color);
 typedef bool (*mcode_open_url_fn)(const char *url, void *user);
 void mcode_ui_set_test_open_url(mcode_open_url_fn fn, void *user);
 bool mcode_ui_open_chat_file(mcode_app *app, cui_ctx *ui,

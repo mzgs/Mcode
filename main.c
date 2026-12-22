@@ -148,6 +148,15 @@ int main(int argc, char **argv) {
             .on_trigger = mcode_app_action_toggle_diff,
         },
         {
+            .id = "toggle_android",
+            .title = "Android Emulator Preview",
+            .icon = CUI_ICON_PHONE,
+            .group = "View",
+            .menu = APP_MENU_VIEW,
+            .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_M },
+            .on_trigger = mcode_app_action_toggle_android,
+        },
+        {
             .id = "toggle_terminal",
             .title = "Toggle Integrated Terminal",
             .icon = CUI_ICON_SQUARE_TERMINAL,

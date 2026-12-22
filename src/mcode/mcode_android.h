@@ -1,0 +1,114 @@
+#ifndef MCODE_ANDROID_H
+#define MCODE_ANDROID_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    MCODE_ANDROID_MAX_DEVICES = 16,
+    MCODE_ANDROID_MAX_AVDS = 32,
+    MCODE_ANDROID_SERIAL_MAX = 96,
+    MCODE_ANDROID_NAME_MAX = 128,
+    MCODE_ANDROID_ERR_MAX = 256,
+};
+
+typedef enum {
+    MCODE_ANDROID_DEV_ONLINE = 0,
+    MCODE_ANDROID_DEV_OFFLINE,
+    MCODE_ANDROID_DEV_UNAUTHORIZED,
+    MCODE_ANDROID_DEV_BOOTING,
+} mcode_android_dev_state;
+
+typedef struct {
+    char serial[MCODE_ANDROID_SERIAL_MAX];
+    char model[MCODE_ANDROID_NAME_MAX];
+    char avd_name[MCODE_ANDROID_NAME_MAX];
+    mcode_android_dev_state state;
+    bool is_emulator;
+} mcode_android_device;
+
+typedef struct {
+    char name[MCODE_ANDROID_NAME_MAX];
+    char display_name[MCODE_ANDROID_NAME_MAX];
+} mcode_android_avd;
+
+typedef struct {
+    bool has_adb;
+    bool has_emulator;
+    char adb_path[1024];
+    char emulator_path[1024];
+
+    mcode_android_device devices[MCODE_ANDROID_MAX_DEVICES];
+    int device_count;
+    mcode_android_avd avds[MCODE_ANDROID_MAX_AVDS];
+    int avd_count;
+
+    char selected_serial[MCODE_ANDROID_SERIAL_MAX];
+    bool refreshing;
+    bool launching;
+    char launching_avd[MCODE_ANDROID_NAME_MAX];
+    bool paused;
+    bool connected;
+    bool using_grpc;
+    bool has_frame;
+    int device_w;
+    int device_h;
+    int frame_w;
+    int frame_h;
+    int screen_rotation; /* 0=portrait, 1=landscape, 2=rev-portrait, 3=rev-landscape */
+    uint64_t frame_gen;
+    float fps;
+    int rotation; /* 0..3 user_rotation tracked locally */
+    char error[MCODE_ANDROID_ERR_MAX];
+} mcode_android_snapshot;
+
+typedef struct mcode_android_mgr mcode_android_mgr;
+
+/* Pure helpers (exposed for unit tests) */
+bool mcode_android_resolve_tools(char *adb_out, size_t adb_cap,
+                                 char *emu_out, size_t emu_cap);
+int mcode_android_parse_devices(const char *text, mcode_android_device *out, int max_out);
+int mcode_android_parse_avds(const char *text, mcode_android_avd *out, int max_out);
+bool mcode_android_decode_screencap(const unsigned char *data, size_t len,
+                                    unsigned char **out_rgba,
+                                    int *out_frame_w, int *out_frame_h,
+                                    int *out_device_w, int *out_device_h);
+bool mcode_android_escape_input_text(const char *utf8, char *out, size_t cap);
+
+/* Lifecycle */
+mcode_android_mgr *mcode_android_create(void);
+void mcode_android_set_wakeup(mcode_android_mgr *mgr, void *native_win, const char *backend);
+void mcode_android_begin_shutdown(mcode_android_mgr *mgr);
+void mcode_android_destroy(mcode_android_mgr *mgr);
+
+/* Control (non-blocking, thread-safe) */
+void mcode_android_set_active(mcode_android_mgr *mgr, bool active);
+void mcode_android_set_paused(mcode_android_mgr *mgr, bool paused);
+void mcode_android_set_viewport_hint(mcode_android_mgr *mgr, int px_w, int px_h);
+void mcode_android_refresh(mcode_android_mgr *mgr);
+void mcode_android_select_device(mcode_android_mgr *mgr, const char *serial);
+void mcode_android_launch_avd(mcode_android_mgr *mgr, const char *avd_name);
+void mcode_android_stop_emulator(mcode_android_mgr *mgr, const char *serial);
+void mcode_android_clear_error(mcode_android_mgr *mgr);
+
+/* Live real-time touch stream (natural device panel coordinates, <1ms via gRPC) */
+void mcode_android_touch_down(mcode_android_mgr *mgr, int x, int y);
+void mcode_android_touch_move(mcode_android_mgr *mgr, int x, int y);
+void mcode_android_touch_up(mcode_android_mgr *mgr, int x, int y);
+
+/* Input commands (queued asynchronously to the selected online device) */
+void mcode_android_send_tap(mcode_android_mgr *mgr, int x, int y);
+void mcode_android_send_swipe(mcode_android_mgr *mgr, int x1, int y1, int x2, int y2, int duration_ms);
+void mcode_android_send_keyevent(mcode_android_mgr *mgr, int keycode);
+void mcode_android_send_text(mcode_android_mgr *mgr, const char *utf8);
+void mcode_android_toggle_rotation(mcode_android_mgr *mgr);
+
+/* Read current state snapshot and optionally copy the latest RGBA frame when gen differs.
+ * Returns true if *out_rgba was filled with a newly allocated buffer (caller frees). */
+void mcode_android_get_snapshot(mcode_android_mgr *mgr, mcode_android_snapshot *out);
+bool mcode_android_copy_frame(mcode_android_mgr *mgr, uint64_t known_gen,
+                              unsigned char **out_rgba, int *out_w, int *out_h,
+                              int *out_device_w, int *out_device_h, uint64_t *out_gen);
+
+#endif

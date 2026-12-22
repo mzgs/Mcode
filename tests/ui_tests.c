@@ -350,6 +350,15 @@ static void wait_win_term_prompt(ui_harness *h) {
 }
 #endif
 
+static void ui_sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+#endif
+}
+
 static const char *s_fake_clip_text = "";
 static char s_fake_clip_set_buf[MCODE_PATH_MAX] = "";
 static const char *fake_get_clipboard(void *user) { (void)user; return s_fake_clip_text; }
@@ -499,6 +508,8 @@ static void register_all_actions(app_chrome *chrome, mcode_app *mcode) {
           .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_B }, .checked = true, .on_trigger = mcode_app_action_toggle_sidebar },
         { .id = "toggle_diff", .title = "Toggle Changes & Files", .icon = CUI_ICON_LAYERS, .group = "View",
           .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_D }, .checked = true, .on_trigger = mcode_app_action_toggle_diff },
+        { .id = "toggle_android", .title = "Android Emulator Preview", .icon = CUI_ICON_PHONE, .group = "View",
+          .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_M }, .on_trigger = mcode_app_action_toggle_android },
         { .id = "toggle_terminal", .title = "Toggle Integrated Terminal", .icon = CUI_ICON_SQUARE_TERMINAL, .group = "View",
           .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_J }, .on_trigger = mcode_app_action_toggle_terminal },
         { .id = "quick_open", .title = "Quick Open File...", .icon = CUI_ICON_FILE_TEXT, .group = "Navigation",
@@ -13736,6 +13747,379 @@ int main(int argc, char **argv) {
             CHECK(mcode_store_remove_project(&h.mcode.store, sp_id));
             step_frames(&h, 2);
         }
+    }
+
+    /* Interactive test: Android Emulator Preview right sidebar tab (Files / Search / Android) */
+    {
+        char old_adb[1024] = "", old_emu[1024] = "", old_gdir[1024] = "";
+        const char *ea = getenv("MCODE_ANDROID_ADB");
+        const char *ee = getenv("MCODE_ANDROID_EMULATOR");
+        const char *eg = getenv("MCODE_ANDROID_GRPC_DIR");
+        if (ea) snprintf(old_adb, sizeof old_adb, "%s", ea);
+        if (ee) snprintf(old_emu, sizeof old_emu, "%s", ee);
+        if (eg) snprintf(old_gdir, sizeof old_gdir, "%s", eg);
+
+        float saved_diff_ratio = h.mcode.store.diff_ratio;
+        h.chrome.settings_open = false;
+        h.chrome.palette_open = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.project_search_open = false;
+        h.mcode.project_search_active = false;
+        h.mcode.emulator_open = false;
+        h.mcode.emulator_active = false;
+
+        /* 1. Missing SDK state via topbar phone button */
+#ifdef _WIN32
+        _putenv_s("MCODE_ANDROID_ADB", "__disabled__");
+        _putenv_s("MCODE_ANDROID_EMULATOR", "__disabled__");
+        _putenv_s("MCODE_ANDROID_GRPC_DIR", "__disabled__");
+#else
+        setenv("MCODE_ANDROID_ADB", "__disabled__", 1);
+        setenv("MCODE_ANDROID_EMULATOR", "__disabled__", 1);
+        setenv("MCODE_ANDROID_GRPC_DIR", "__disabled__", 1);
+#endif
+        step_frames(&h, 2);
+        cui_rect tb_an_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android"));
+        CHECK(tb_an_r.w >= 24.0f && tb_an_r.h >= 24.0f);
+        click_rect_center(&h, tb_an_r);
+        for (int i = 0; i < 40; ++i) {
+            step_frame(&h);
+            cui_rect ns_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-no-sdk"));
+            if (ns_r.w > 100.0f && ns_r.h > 40.0f) break;
+            ui_sleep_ms(15);
+        }
+        CHECK(h.mcode.emulator_open && h.mcode.emulator_active);
+        CHECK(cui_get_rect(h.ui, cui_make_id(h.ui, "an-no-sdk")).w > 100.0f);
+        save_screenshot(&h, "135a_android_no_sdk_dark.png");
+
+        /* 2. Mock Android SDK: AVD quick-launch list -> live emulator preview + touch/keys/controls */
+        char an_dir[MCODE_PATH_MAX];
+        make_temp_dir(an_dir, sizeof an_dir, "anui");
+        char raw_path[MCODE_PATH_MAX], log_path[MCODE_PATH_MAX], mode_path[MCODE_PATH_MAX];
+        char mock_adb[MCODE_PATH_MAX], mock_emu[MCODE_PATH_MAX];
+        snprintf(raw_path, sizeof raw_path, "%s/screen.raw", an_dir);
+        snprintf(log_path, sizeof log_path, "%s/adb.log", an_dir);
+        snprintf(mode_path, sizeof mode_path, "%s/mode.txt", an_dir);
+#ifdef _WIN32
+        snprintf(mock_adb, sizeof mock_adb, "%s/adb.cmd", an_dir);
+        snprintf(mock_emu, sizeof mock_emu, "%s/emu.cmd", an_dir);
+#else
+        snprintf(mock_adb, sizeof mock_adb, "%s/adb.sh", an_dir);
+        snprintf(mock_emu, sizeof mock_emu, "%s/emu.sh", an_dir);
+#endif
+
+        /* Synthesize a crisp 360x640 Android app screen raw screencap (16-byte header + RGBA8888) */
+        {
+            enum { SW = 360, SH = 640 };
+            size_t rsz = 16 + (size_t)SW * (size_t)SH * 4u;
+            unsigned char *raw = (unsigned char *)calloc(1, rsz);
+            CHECK(raw != NULL);
+            if (raw) {
+                raw[0] = (unsigned char)(SW & 0xFF); raw[1] = (unsigned char)((SW >> 8) & 0xFF);
+                raw[4] = (unsigned char)(SH & 0xFF); raw[5] = (unsigned char)((SH >> 8) & 0xFF);
+                raw[8] = 1; /* PIXEL_FORMAT_RGBA_8888 */
+                unsigned char *px = raw + 16;
+                for (int y = 0; y < SH; ++y) {
+                    for (int x = 0; x < SW; ++x) {
+                        unsigned char r = 18, g = 21, b = 28;
+                        if (y < 36) { r = 13; g = 16; b = 22; } /* status bar */
+                        else if (y < 92) { r = 24; g = 30; b = 42; } /* app bar */
+                        else if (y >= 112 && y < 232 && x >= 20 && x < SW - 20) {
+                            /* hero card gradient */
+                            r = (unsigned char)(38 + (x * 42) / SW);
+                            g = (unsigned char)(92 + (y - 112) / 2);
+                            b = (unsigned char)(215 - (x * 35) / SW);
+                        } else if (y >= 252 && y < 332 && x >= 20 && x < SW - 20) {
+                            r = 28; g = 33; b = 44;
+                        } else if (y >= 348 && y < 428 && x >= 20 && x < SW - 20) {
+                            r = 28; g = 33; b = 44;
+                        } else if (y >= 444 && y < 524 && x >= 20 && x < SW - 20) {
+                            r = 28; g = 33; b = 44;
+                        } else if (y >= 544 && y < 596 && x >= SW - 76 && x < SW - 24) {
+                            r = 52; g = 184; b = 132; /* FAB */
+                        } else if (y >= 618 && y < 624 && x >= 120 && x < 240) {
+                            r = 165; g = 175; b = 192; /* gesture pill */
+                        }
+                        size_t off = ((size_t)y * (size_t)SW + (size_t)x) * 4u;
+                        px[off + 0] = r; px[off + 1] = g; px[off + 2] = b; px[off + 3] = 255;
+                    }
+                }
+                FILE *rf = fopen(raw_path, "wb");
+                CHECK(rf != NULL);
+                if (rf) {
+                    CHECK(fwrite(raw, 1, rsz, rf) == rsz);
+                    fclose(rf);
+                }
+                free(raw);
+            }
+        }
+
+        /* Start in "avds" mode (0 running devices, 2 AVDs) */
+        {
+            FILE *mf = fopen(mode_path, "wb");
+            CHECK(mf != NULL);
+            if (mf) { fputs("avds\n", mf); fclose(mf); }
+        }
+        {
+            FILE *af = fopen(mock_adb, "wb");
+            CHECK(af != NULL);
+            if (af) {
+#ifdef _WIN32
+                fprintf(af,
+                        "@echo off\r\n"
+                        "if \"%%~1\"==\"devices\" (\r\n"
+                        "  echo List of devices attached\r\n"
+                        "  findstr /c:\"live\" \"%s\" >nul && echo emulator-5554\tdevice model:sdk_gphone64_arm64\r\n"
+                        "  exit /b 0\r\n"
+                        ")\r\n"
+                        "if \"%%~3\"==\"emu\" if \"%%~4\"==\"avd\" (\r\n"
+                        "  echo Pixel_10a\r\n"
+                        "  echo OK\r\n"
+                        "  exit /b 0\r\n"
+                        ")\r\n"
+                        "if \"%%~3\"==\"exec-out\" (\r\n"
+                        "  powershell -NoProfile -Command \"$b=[IO.File]::ReadAllBytes('%s');[Console]::OpenStandardOutput().Write($b,0,$b.Length)\"\r\n"
+                        "  exit /b 0\r\n"
+                        ")\r\n"
+                        "echo %%*>> \"%s\"\r\n"
+                        "exit /b 0\r\n",
+                        mode_path, raw_path, log_path);
+#else
+                fprintf(af,
+                        "#!/bin/sh\n"
+                        "if [ \"$1\" = \"devices\" ]; then\n"
+                        "  printf 'List of devices attached\\n'\n"
+                        "  if grep -q live '%s' 2>/dev/null; then\n"
+                        "    printf 'emulator-5554\\tdevice model:sdk_gphone64_arm64\\n'\n"
+                        "  fi\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "if [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ]; then\n"
+                        "  printf 'Pixel_10a\\nOK\\n'\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "if [ \"$3\" = \"exec-out\" ] && [ \"$4\" = \"screencap\" ]; then\n"
+                        "  cat '%s'\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "echo \"$@\" >> '%s'\n"
+                        "exit 0\n",
+                        mode_path, raw_path, log_path);
+#endif
+                fclose(af);
+#ifndef _WIN32
+                chmod(mock_adb, 0755);
+#endif
+            }
+            FILE *ef = fopen(mock_emu, "wb");
+            CHECK(ef != NULL);
+            if (ef) {
+#ifdef _WIN32
+                fprintf(ef,
+                        "@echo off\r\n"
+                        "if \"%%~1\"==\"-list-avds\" (\r\n"
+                        "  echo Pixel_10a\r\n"
+                        "  echo Medium_Phone_API_35\r\n"
+                        "  exit /b 0\r\n"
+                        ")\r\n"
+                        "exit /b 0\r\n");
+#else
+                fprintf(ef,
+                        "#!/bin/sh\n"
+                        "if [ \"$1\" = \"-list-avds\" ]; then\n"
+                        "  printf 'Pixel_10a\\nMedium_Phone_API_35\\n'\n"
+                        "fi\n"
+                        "exit 0\n");
+#endif
+                fclose(ef);
+#ifndef _WIN32
+                chmod(mock_emu, 0755);
+#endif
+            }
+        }
+
+#ifdef _WIN32
+        _putenv_s("MCODE_ANDROID_ADB", mock_adb);
+        _putenv_s("MCODE_ANDROID_EMULATOR", mock_emu);
+#else
+        setenv("MCODE_ANDROID_ADB", mock_adb, 1);
+        setenv("MCODE_ANDROID_EMULATOR", mock_emu, 1);
+#endif
+        cui_rect an_ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-refresh"));
+        CHECK(an_ref_r.w >= 22.0f && an_ref_r.h >= 22.0f);
+        click_rect_center(&h, an_ref_r);
+
+        cui_rect avd0_r = { 0 };
+        for (int i = 0; i < 100; ++i) {
+            step_frame(&h);
+            get_indexed_id(h.ui, 0, "an-avd-card", &avd0_r);
+            if (avd0_r.w > 100.0f && avd0_r.h > 28.0f) break;
+            ui_sleep_ms(20);
+        }
+        CHECK(avd0_r.w > 100.0f && avd0_r.h > 28.0f);
+        save_screenshot(&h, "135b_android_avd_list_dark.png");
+
+        /* Switch mock adb to live connected emulator + stream frame */
+        {
+            FILE *mf = fopen(mode_path, "wb");
+            CHECK(mf != NULL);
+            if (mf) { fputs("live\n", mf); fclose(mf); }
+        }
+        click_rect_center(&h, an_ref_r);
+        cui_rect vp_r = { 0 };
+        for (int i = 0; i < 160; ++i) {
+            step_frame(&h);
+            vp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
+            if (mcode_ui_android_is_connected(&h.mcode) && vp_r.w > 120.0f && vp_r.h > 200.0f) break;
+            ui_sleep_ms(25);
+        }
+        CHECK(mcode_ui_android_is_connected(&h.mcode));
+        CHECK(vp_r.w > 120.0f && vp_r.h > 200.0f);
+
+        /* Open Search tab too so Files + Search + Android tabs all render in rs-tab-bar */
+        press_key(&h, CUI_KEY_G, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+        step_frames(&h, 2);
+        CHECK(h.mcode.project_search_open && h.mcode.project_search_active && !h.mcode.emulator_active);
+
+        cui_rect tab_bar_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-bar"));
+        cui_rect tab_files_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-files"));
+        cui_rect tab_srch_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-search"));
+        cui_rect tab_srch_x = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-search-x"));
+        cui_rect tab_an_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android"));
+        cui_rect tab_an_x = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x"));
+        CHECK(tab_bar_r.w >= 240.0f);
+        CHECK(tab_files_r.w > 35.0f && tab_srch_r.w > 45.0f && tab_an_r.w > 45.0f);
+        CHECK(tab_files_r.x + tab_files_r.w <= tab_srch_r.x + 1.0f);
+        CHECK(tab_srch_x.x + tab_srch_x.w <= tab_an_r.x + 1.0f);
+        CHECK(tab_an_x.x + tab_an_x.w <= tab_bar_r.x + tab_bar_r.w + 1.0f);
+
+        click_rect_center(&h, tab_an_r);
+        step_frames(&h, 3);
+        CHECK(h.mcode.emulator_open && h.mcode.emulator_active && !h.mcode.project_search_active);
+        save_screenshot(&h, "135c_android_live_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "135d_android_live_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Verify narrow right sidebar (~250px) keeps all 3 tabs and bottom controls inside bounds */
+        h.mcode.store.diff_ratio = 0.80f;
+        step_frames(&h, 3);
+        cui_rect narrow_bar_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-bar"));
+        cui_rect narrow_an_x = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x"));
+        cui_rect narrow_ctrl_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-controls"));
+        cui_rect narrow_pause_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-pause"));
+        CHECK(narrow_an_x.x + narrow_an_x.w <= narrow_bar_r.x + narrow_bar_r.w + 2.0f);
+        CHECK(narrow_pause_r.x + narrow_pause_r.w <= narrow_ctrl_r.x + narrow_ctrl_r.w + 2.0f);
+        h.mcode.store.diff_ratio = saved_diff_ratio;
+        step_frames(&h, 3);
+
+        /* Interactive touch tap, drag swipe, keyboard input, and bottom hardware controls */
+        vp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
+        click_rect_center(&h, vp_r);
+        step_frames(&h, 2);
+
+        /* Swipe upward inside phone viewport */
+        float sx = vp_r.x + vp_r.w * 0.5f;
+        float sy1 = vp_r.y + vp_r.h * 0.65f;
+        float sy2 = vp_r.y + vp_r.h * 0.35f;
+        cui_input_mouse_move(h.ui, sx, sy1);
+        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+        step_frames(&h, 2);
+        cui_input_mouse_move(h.ui, sx, sy2);
+        step_frames(&h, 2);
+        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+        step_frames(&h, 2);
+
+        /* Keyboard typing & Enter while viewport is focused */
+        type_text(&h, "Hi 1");
+        press_key(&h, CUI_KEY_ENTER, 0);
+
+        /* Bottom control bar buttons: Back, Home, Recents, Rotate, Pause */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-back")));
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-home")));
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-recents")));
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-rotate")));
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-pause")));
+        step_frames(&h, 3);
+        save_screenshot(&h, "135e_android_paused_dark.png");
+
+        bool saw_cmds = false;
+        for (int i = 0; i < 160; ++i) {
+            FILE *lf = fopen(log_path, "rb");
+            if (lf) {
+                char lbuf[4096] = "";
+                size_t n = fread(lbuf, 1, sizeof(lbuf) - 1, lf);
+                lbuf[n] = '\0';
+                fclose(lf);
+                if (strstr(lbuf, "input tap ") &&
+                    strstr(lbuf, "input swipe ") &&
+                    strstr(lbuf, "input text Hi%s1") &&
+                    strstr(lbuf, "input keyevent 66") &&
+                    strstr(lbuf, "input keyevent 4") &&
+                    strstr(lbuf, "input keyevent 3") &&
+                    strstr(lbuf, "input keyevent 187") &&
+                    strstr(lbuf, "user_rotation 1")) {
+                    saw_cmds = true;
+                    break;
+                }
+            }
+            ui_sleep_ms(25);
+        }
+        CHECK(saw_cmds);
+
+        /* Attach emulator screenshot to active chat thread */
+        mcode_thread *an_t = mcode_store_selected_thread(&h.mcode.store);
+        int att_before = an_t ? an_t->composer_images.count : 0;
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-shot")));
+        step_frames(&h, 2);
+        if (an_t) {
+            CHECK(an_t->composer_images.count == att_before + 1);
+            if (an_t->composer_images.count > att_before) {
+                (void)mcode_image_list_remove(&an_t->composer_images, an_t->composer_images.count - 1);
+            }
+        }
+
+        /* Device picker popover opens and closes cleanly */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-dev-picker")));
+        step_frames(&h, 2);
+        CHECK(cui_popover_is_open(h.ui, "an-dev-pop"));
+        save_screenshot(&h, "135f_android_picker_dark.png");
+        cui_popover_close(h.ui, "an-dev-pop");
+        step_frames(&h, 2);
+
+        /* Close Android tab via its tab X button, then verify Cmd+Shift+M re-opens & toggles closed */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x")));
+        step_frames(&h, 2);
+        CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+        press_key(&h, CUI_KEY_M, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+        step_frames(&h, 2);
+        CHECK(h.mcode.emulator_open && h.mcode.emulator_active);
+        press_key(&h, CUI_KEY_M, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+
+        /* Clean up test isolation completely */
+        h.mcode.project_search_open = false;
+        h.mcode.project_search_active = false;
+        h.mcode.store.diff_ratio = saved_diff_ratio;
+        mcode_ui_android_shutdown(&h.mcode);
+#ifdef _WIN32
+        _putenv_s("MCODE_ANDROID_ADB", old_adb);
+        _putenv_s("MCODE_ANDROID_EMULATOR", old_emu);
+        _putenv_s("MCODE_ANDROID_GRPC_DIR", old_gdir);
+#else
+        if (old_adb[0]) setenv("MCODE_ANDROID_ADB", old_adb, 1);
+        else unsetenv("MCODE_ANDROID_ADB");
+        if (old_emu[0]) setenv("MCODE_ANDROID_EMULATOR", old_emu, 1);
+        else unsetenv("MCODE_ANDROID_EMULATOR");
+        if (old_gdir[0]) setenv("MCODE_ANDROID_GRPC_DIR", old_gdir, 1);
+        else unsetenv("MCODE_ANDROID_GRPC_DIR");
+#endif
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 16);
     }
 
     /* Interactive test: Command Palette "Collapse All Projects" */

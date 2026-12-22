@@ -4317,6 +4317,7 @@ void mcode_app_shutdown(mcode_app *app) {
     mcode_model_catalog_begin_shutdown(&app->models);
     mcode_command_catalog_begin_shutdown(&app->commands);
     mcode_cli_updates_begin_shutdown(&app->cli_updates);
+    mcode_ui_android_begin_shutdown(app);
     mcode_ui_images_shutdown(app);
     if (app->clone_proc) {
         mcode_proc_stop(app->clone_proc);
@@ -4368,6 +4369,7 @@ void mcode_app_shutdown(mcode_app *app) {
     mcode_command_catalog_free(&app->commands);
     free_skill_scan(app);
     mcode_cli_updates_free(&app->cli_updates);
+    mcode_ui_android_shutdown(app);
 
     /* Reap active agent turns, git ops, and clones sharing a single short grace budget. */
     enum { SHUTDOWN_GRACE_MS = 80 };
@@ -5235,6 +5237,7 @@ enum {
     TOPBAR_ICON_SIDEBAR_OPEN = 0,
     TOPBAR_ICON_SIDEBAR_CLOSED,
     TOPBAR_ICON_ACTIONS,
+    TOPBAR_ICON_ANDROID,
     TOPBAR_ICON_BOTTOM_PANEL,
     TOPBAR_ICON_RIGHT_PANEL,
 };
@@ -5276,6 +5279,16 @@ static void paint_topbar_icon_btn(cui_ctx *ui, cui_rect r, void *user) {
         cui_draw_line(ui, (cui_vec2){ x + 3.4f, y + 4.2f }, (cui_vec2){ x + w - 3.4f, y + 4.2f }, t, stroke);
         cui_draw_line(ui, (cui_vec2){ x + 3.4f, y + 7.0f }, (cui_vec2){ x + w - 3.4f, y + 7.0f }, t, stroke);
         cui_draw_line(ui, (cui_vec2){ x + 3.4f, y + 9.8f }, (cui_vec2){ x + w - 3.4f, y + 9.8f }, t, stroke);
+        return;
+    }
+
+    if (p->kind == TOPBAR_ICON_ANDROID) {
+        float w = 10.0f, h = 15.0f;
+        float x = floorf(r.x + (r.w - w) * 0.5f) + 0.5f;
+        float y = floorf(r.y + (r.h - h) * 0.5f) + 0.5f;
+        cui_draw_rect_border(ui, (cui_rect){ x, y, w, h }, CUI_CORNERS(2.4f), clear, stroke, t);
+        cui_draw_line(ui, (cui_vec2){ x + 3.2f, y + h - 2.6f },
+                      (cui_vec2){ x + w - 3.2f, y + h - 2.6f }, t, stroke);
         return;
     }
 
@@ -5661,6 +5674,11 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
                     cui_separator(ui);
                 }
 
+                if (draw_actions_pop_item(ui, "act-android", CUI_ICON_PHONE,
+                                          "Android Emulator Preview", MCODE_MOD_STR " Shift M", false)) {
+                    mcode_ui_open_android_emulator(app, ui);
+                    close_actions = true;
+                }
                 if (draw_actions_pop_item(ui, "act-palette", CUI_ICON_COMMAND,
                                           "Command Palette...", MCODE_MOD_STR " K", false)) {
                     app->chrome->palette_open = true;
@@ -5678,6 +5696,12 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
             cui_popover_close(ui, "topbar-actions-pop");
         }
 
+        if (draw_topbar_icon_btn(ui, "tb-android", TOPBAR_ICON_ANDROID,
+                                 app->store.show_diff_panel && app->emulator_open && app->emulator_active,
+                                 "Android Emulator Preview", MCODE_MOD_STR " Shift M")) {
+            mcode_app_action_toggle_android(ui, app);
+        }
+
         if (draw_topbar_icon_btn(ui, "tb-terminal", TOPBAR_ICON_BOTTOM_PANEL,
                                  app->store.show_terminal_panel,
                                  "Toggle Terminal", MCODE_MOD_STR " J")) {
@@ -5692,7 +5716,7 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
         } else {
             snprintf(diff_tip, sizeof diff_tip, "Toggle Changes & Files");
         }
-        bool has_project = (thread != NULL || app->store.project_count > 0);
+        bool has_project = (thread != NULL || app->store.project_count > 0 || app->emulator_open);
         if (draw_topbar_icon_btn(ui, "tb-diff", TOPBAR_ICON_RIGHT_PANEL,
                                  app->store.show_diff_panel && has_project,
                                  diff_tip, MCODE_MOD_STR " D")) {
@@ -6345,7 +6369,7 @@ static void draw_center_workspace_body(mcode_app *app, cui_ctx *ui, mcode_thread
 static void draw_workspace_area(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                 bool include_left_controls, cui_color sidebar_bg) {
     bool has_project = (thread != NULL || app->store.project_count > 0);
-    if (app->store.show_diff_panel && has_project) {
+    if (app->store.show_diff_panel && (has_project || app->emulator_open)) {
         cui_split(ui, "mcode-diff-split", &app->store.diff_ratio,
                   .min_first = 360, .min_second = 248,
                   .width = CUI_FILL, .height = CUI_FILL) {
@@ -7180,6 +7204,7 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         else cui_request_wakeup(ui, 0.05f);
     }
     mcode_ui_images_begin_frame(app, ui);
+    mcode_ui_android_poll(app, ui);
     poll_provider_test(app, ui);
     int running_count = 0;
     poll_background_work(app, ui, &running_count);
@@ -7337,6 +7362,8 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     app_chrome_set_modal_open(app->chrome, mcode_ui_any_modal_open(app));
     app_chrome_set_action_checked(app->chrome, "toggle_sidebar", app->store.show_sidebar);
     app_chrome_set_action_checked(app->chrome, "toggle_diff", app->store.show_diff_panel);
+    app_chrome_set_action_checked(app->chrome, "toggle_android",
+                                  app->store.show_diff_panel && app->emulator_open && app->emulator_active);
     app_chrome_set_action_checked(app->chrome, "toggle_terminal", app->store.show_terminal_panel);
     app_chrome_set_action_enabled(app->chrome, "commit", thread != NULL);
     app_chrome_set_action_enabled(app->chrome, "create_pr", thread != NULL);
@@ -7918,6 +7945,7 @@ void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui) {
     app->project_search_want_focus = true;
     app->project_search_open = true;
     app->project_search_active = true;
+    app->emulator_active = false;
     if (ui) cui_request_redraw(ui);
 }
 
@@ -8024,6 +8052,7 @@ void mcode_ui_export_thread_markdown(mcode_app *app, cui_ctx *ui, const mcode_th
 
 void mcode_app_action_quick_open(cui_ctx *ui, void *user)     { if (user) mcode_ui_open_quick_open((mcode_app *)user, ui); }
 void mcode_app_action_project_search(cui_ctx *ui, void *user) { if (user) mcode_ui_open_project_search((mcode_app *)user, ui); }
+void mcode_app_action_toggle_android(cui_ctx *ui, void *user) { if (user) mcode_ui_toggle_android_emulator((mcode_app *)user, ui); }
 void mcode_app_action_git_tools(cui_ctx *ui, void *user)      { if (user) mcode_ui_open_git_tools((mcode_app *)user, ui, 0); }
 
 void mcode_app_action_find_in_chat(cui_ctx *ui, void *user) {

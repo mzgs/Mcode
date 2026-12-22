@@ -2169,8 +2169,14 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
     bool hover_blocked = mcode_ui_any_modal_open(app) || app->file_ctx_open;
     cui_vec2 mp = cui_mouse_pos(ui);
 
-    bool files_active = !app->project_search_active;
-    bool search_active = app->project_search_active;
+    bool search_open = app->project_search_open;
+    bool emu_open = app->emulator_open;
+    bool search_active = search_open && app->project_search_active && !app->emulator_active;
+    bool emu_active = emu_open && app->emulator_active;
+    bool files_active = !search_active && !emu_active;
+    bool compact = search_open && emu_open;
+    float tab_px = compact ? 6.0f : 7.0f;
+    float tab_gap = compact ? 4.0f : 5.0f;
     cui_color act_bdr = dark ? cui_color_of(ui, CUI_COLOR_BORDER) : cui_alpha(fg, 0.12f);
 
     cui_row(ui, .id = "rs-tab-bar", .width = CUI_FILL, .height = CUI_PX(36),
@@ -2182,9 +2188,9 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
             .id = "rs-tab-files",
             .dir = CUI_ROW,
             .align = CUI_ALIGN_CENTER,
-            .pad_x = 8,
+            .pad_x = compact ? 6 : 8,
             .pad_y = 4,
-            .gap = 5,
+            .gap = tab_gap,
             .hoverable = true,
             .radius = 6.0f,
             .border = files_active ? 1.0f : -1.0f,
@@ -2203,63 +2209,127 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
         cui_card_end(ui);
         if (ft_clk && !hover_blocked) {
             app->project_search_active = false;
+            app->emulator_active = false;
             app->project_search_restore_focus = 0;
         }
 
         /* Closeable Search tab */
-        cui_id st_id = cui_make_id(ui, "rs-tab-search");
-        cui_id sx_id = cui_make_id(ui, "rs-tab-search-x");
-        bool st_hov = !hover_blocked && rect_contains(cui_get_rect(ui, st_id), mp);
-        bool sx_hov = !hover_blocked && rect_contains(cui_get_rect(ui, sx_id), mp);
-        bool close_search = false;
-        cui_row(ui, .gap = 0, .radius = 6.0f, .align = CUI_ALIGN_CENTER,
-                .border = search_active ? 1.0f : 0.0f,
-                .border_color = act_bdr,
-                .bg = search_active
-                    ? cui_color_of(ui, CUI_COLOR_SURFACE)
-                    : ((st_hov || sx_hov) ? right_hover_bg(ui, dark ? 0.08f : 0.05f)
-                                          : CUI_RGBA(0x00000001u))) {
-            bool st_clk = cui_card_begin(ui, &(cui_card_opts){
-                .id = "rs-tab-search",
-                .dir = CUI_ROW,
-                .align = CUI_ALIGN_CENTER,
-                .pad_x = 7,
-                .pad_y = 4,
-                .gap = 5,
-                .hoverable = true,
-                .border = -1.0f,
-                .radius = 6.0f,
-                .bg = CUI_RGBA(0x00000001u),
-            });
-            bool st_hot = cui_last_hovered(ui);
-            cui_icon(ui, CUI_ICON_SEARCH, 12.0f,
-                     search_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED);
-            cui_text(ui, "Search",
-                     .font = search_active ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
-                     .size = 12.0f,
-                     .color = search_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
-                     .nowrap = true);
-            cui_card_end(ui);
-            if (st_clk && !hover_blocked) {
-                app->project_search_active = true;
-                app->project_search_want_focus = true;
+        if (search_open) {
+            cui_id st_id = cui_make_id(ui, "rs-tab-search");
+            cui_id sx_id = cui_make_id(ui, "rs-tab-search-x");
+            bool st_hov = !hover_blocked && rect_contains(cui_get_rect(ui, st_id), mp);
+            bool sx_hov = !hover_blocked && rect_contains(cui_get_rect(ui, sx_id), mp);
+            bool close_search = false;
+            cui_row(ui, .gap = 0, .radius = 6.0f, .align = CUI_ALIGN_CENTER,
+                    .border = search_active ? 1.0f : 0.0f,
+                    .border_color = act_bdr,
+                    .bg = search_active
+                        ? cui_color_of(ui, CUI_COLOR_SURFACE)
+                        : ((st_hov || sx_hov) ? right_hover_bg(ui, dark ? 0.08f : 0.05f)
+                                              : CUI_RGBA(0x00000001u))) {
+                bool st_clk = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "rs-tab-search",
+                    .dir = CUI_ROW,
+                    .align = CUI_ALIGN_CENTER,
+                    .pad_x = tab_px,
+                    .pad_y = 4,
+                    .gap = tab_gap,
+                    .hoverable = true,
+                    .border = -1.0f,
+                    .radius = 6.0f,
+                    .bg = CUI_RGBA(0x00000001u),
+                });
+                bool st_hot = cui_last_hovered(ui);
+                cui_icon(ui, CUI_ICON_SEARCH, 12.0f,
+                         search_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED);
+                cui_text(ui, "Search",
+                         .font = search_active ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                         .size = 12.0f,
+                         .color = search_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
+                         .nowrap = true);
+                cui_card_end(ui);
+                if (st_clk && !hover_blocked) {
+                    app->project_search_active = true;
+                    app->emulator_active = false;
+                    app->project_search_want_focus = true;
+                }
+                if (draw_mini_icon_btn(ui, "rs-tab-search-x", CUI_ICON_X, 20.0f, 11.0f, 4.0f,
+                                       sx_hov, right_hover_bg(ui, dark ? 0.14f : 0.10f),
+                                       CUI_COLOR_FOREGROUND, hover_blocked ? NULL : "Close Search Tab") &&
+                    !hover_blocked) {
+                    close_search = true;
+                }
+                if (!hover_blocked && (st_hot || cui_last_hovered(ui)) &&
+                    cui_mouse_clicked(ui, CUI_MOUSE_MIDDLE)) {
+                    close_search = true;
+                }
             }
-            if (draw_mini_icon_btn(ui, "rs-tab-search-x", CUI_ICON_X, 20.0f, 11.0f, 4.0f,
-                                   sx_hov, right_hover_bg(ui, dark ? 0.14f : 0.10f),
-                                   CUI_COLOR_FOREGROUND, hover_blocked ? NULL : "Close Search Tab") &&
-                !hover_blocked) {
-                close_search = true;
-            }
-            if (!hover_blocked && (st_hot || cui_last_hovered(ui)) &&
-                cui_mouse_clicked(ui, CUI_MOUSE_MIDDLE)) {
-                close_search = true;
+            if (close_search) {
+                app->project_search_open = false;
+                app->project_search_active = false;
+                app->project_search_confirm_replace = false;
+                app->project_search_restore_focus = 0;
             }
         }
-        if (close_search) {
-            app->project_search_open = false;
-            app->project_search_active = false;
-            app->project_search_confirm_replace = false;
-            app->project_search_restore_focus = 0;
+
+        /* Closeable Android Emulator tab */
+        if (emu_open) {
+            cui_id et_id = cui_make_id(ui, "rs-tab-android");
+            cui_id ex_id = cui_make_id(ui, "rs-tab-android-x");
+            bool et_hov = !hover_blocked && rect_contains(cui_get_rect(ui, et_id), mp);
+            bool ex_hov = !hover_blocked && rect_contains(cui_get_rect(ui, ex_id), mp);
+            bool close_emu = false;
+            bool emu_live = mcode_ui_android_is_connected(app);
+            cui_row(ui, .gap = 0, .radius = 6.0f, .align = CUI_ALIGN_CENTER,
+                    .border = emu_active ? 1.0f : 0.0f,
+                    .border_color = act_bdr,
+                    .bg = emu_active
+                        ? cui_color_of(ui, CUI_COLOR_SURFACE)
+                        : ((et_hov || ex_hov) ? right_hover_bg(ui, dark ? 0.08f : 0.05f)
+                                              : CUI_RGBA(0x00000001u))) {
+                bool et_clk = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "rs-tab-android",
+                    .dir = CUI_ROW,
+                    .align = CUI_ALIGN_CENTER,
+                    .pad_x = tab_px,
+                    .pad_y = 4,
+                    .gap = tab_gap,
+                    .hoverable = true,
+                    .border = -1.0f,
+                    .radius = 6.0f,
+                    .bg = CUI_RGBA(0x00000001u),
+                });
+                bool et_hot = cui_last_hovered(ui);
+                mcode_ui_draw_smartphone_icon(ui, "rs-tab-android-ic", 13.0f,
+                                              emu_live ? CUI_COLOR_SUCCESS
+                                                       : (emu_active ? CUI_COLOR_FOREGROUND
+                                                                     : CUI_COLOR_TEXT_MUTED));
+                cui_text(ui, "Android",
+                         .font = emu_active ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                         .size = 12.0f,
+                         .color = emu_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
+                         .nowrap = true);
+                cui_card_end(ui);
+                if (et_clk && !hover_blocked) {
+                    app->emulator_active = true;
+                    app->project_search_active = false;
+                    app->project_search_restore_focus = 0;
+                }
+                if (draw_mini_icon_btn(ui, "rs-tab-android-x", CUI_ICON_X, 20.0f, 11.0f, 4.0f,
+                                       ex_hov, right_hover_bg(ui, dark ? 0.14f : 0.10f),
+                                       CUI_COLOR_FOREGROUND, hover_blocked ? NULL : "Close Android Tab") &&
+                    !hover_blocked) {
+                    close_emu = true;
+                }
+                if (!hover_blocked && (et_hot || cui_last_hovered(ui)) &&
+                    cui_mouse_clicked(ui, CUI_MOUSE_MIDDLE)) {
+                    close_emu = true;
+                }
+            }
+            if (close_emu) {
+                app->emulator_open = false;
+                app->emulator_active = false;
+            }
         }
     }
 }
@@ -2746,9 +2816,17 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                              (app->git_file_count > 0 || app->file_tree.count > 0);
 
     cui_color bg = right_sidebar_bg(ui);
+    bool show_tabs = app->project_search_open || app->emulator_open;
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
-        if (rem_legacy || ((rem_offline || rem_connecting) && !has_cached_remote)) {
+        if (show_tabs) {
+            draw_right_sidebar_tabs(app, ui);
+            cui_separator(ui);
+        }
+
+        if (app->emulator_open && app->emulator_active) {
+            mcode_ui_draw_android(app, ui);
+        } else if (rem_legacy || ((rem_offline || rem_connecting) && !has_cached_remote)) {
             const char *wname = (act_thread && act_thread->remote_worker_name[0]) ? act_thread->remote_worker_name
                               : (proj && proj->remote_worker_name[0]) ? proj->remote_worker_name
                               : (rem_worker && rem_worker->name[0]) ? rem_worker->name
@@ -2817,11 +2895,6 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                              .size = 11.5f, .color = CUI_COLOR_TEXT_SECONDARY,
                              .width = CUI_FILL, .nowrap = true);
                 }
-                cui_separator(ui);
-            }
-
-            if (app->project_search_open) {
-                draw_right_sidebar_tabs(app, ui);
                 cui_separator(ui);
             }
 

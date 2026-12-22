@@ -9,6 +9,8 @@
 
 #include "app_config.h"
 #include "mcode_agent.h"
+#include "mcode_android.h"
+#include "mcode_android_grpc.h"
 #include "mcode_cli_updates.h"
 #include "mcode_crypto.h"
 #include "mcode_editor.h"
@@ -7907,7 +7909,657 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
     if (relay) mcode_relay_stop(relay);
 }
 
+static void write_le32_bytes(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+    p[2] = (unsigned char)((v >> 16) & 0xFFu);
+    p[3] = (unsigned char)((v >> 24) & 0xFFu);
+}
+
+static void android_test_setenv(const char *k, const char *v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) setenv(k, v, 1);
+    else unsetenv(k);
+#endif
+}
+
+static void test_android_emulator(void) {
+    /* 1. Device list parser (CRLF + daemon banner + states + models) */
+    const char *dev_txt =
+        "* daemon not running; starting now at tcp:5037\r\n"
+        "* daemon started successfully\r\n"
+        "List of devices attached\r\n"
+        "emulator-5554          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64 device:emu64a transport_id:1\r\n"
+        "R58M123456A            device usb:1-1 product:dm1q model:Pixel_9_Pro device:dm1q transport_id:2\r\n"
+        "emulator-5556          offline transport_id:3\r\n"
+        "ABC999                 unauthorized transport_id:4\r\n";
+    mcode_android_device devs[8];
+    int dn = mcode_android_parse_devices(dev_txt, devs, 8);
+    CHECK(dn == 4);
+    if (dn == 4) {
+        CHECK_STR(devs[0].serial, "emulator-5554");
+        CHECK(devs[0].is_emulator && devs[0].state == MCODE_ANDROID_DEV_ONLINE);
+        CHECK_STR(devs[1].serial, "R58M123456A");
+        CHECK(!devs[1].is_emulator && devs[1].state == MCODE_ANDROID_DEV_ONLINE);
+        CHECK_STR(devs[1].model, "Pixel 9 Pro");
+        CHECK(devs[2].is_emulator && devs[2].state == MCODE_ANDROID_DEV_OFFLINE);
+        CHECK(!devs[3].is_emulator && devs[3].state == MCODE_ANDROID_DEV_UNAUTHORIZED);
+    }
+
+    /* 2. AVD list parser (skips INFO/WARNING log lines) */
+    const char *avd_txt =
+        "INFO    | Storing crashdata in: /tmp/emu\r\n"
+        "Pixel_10a\r\n"
+        "Medium_Phone_API_35\n"
+        "WARNING | ignoring extra line\n";
+    mcode_android_avd avds[8];
+    int an = mcode_android_parse_avds(avd_txt, avds, 8);
+    CHECK(an == 2);
+    if (an == 2) {
+        CHECK_STR(avds[0].name, "Pixel_10a");
+        CHECK_STR(avds[0].display_name, "Pixel 10a");
+        CHECK_STR(avds[1].name, "Medium_Phone_API_35");
+        CHECK_STR(avds[1].display_name, "Medium Phone API 35");
+    }
+
+    /* 3. Raw screencap decoder: 16-byte RGBA8888, 12-byte BGRA8888, RGB565, 2x downscale, bad inputs */
+    {
+        unsigned char raw[16 + 4 * 2 * 4];
+        write_le32_bytes(raw + 0, 4);
+        write_le32_bytes(raw + 4, 2);
+        write_le32_bytes(raw + 8, 1); /* RGBA_8888 */
+        write_le32_bytes(raw + 12, 0);
+        for (int i = 0; i < 8; ++i) {
+            raw[16 + i * 4 + 0] = (unsigned char)(10 + i);
+            raw[16 + i * 4 + 1] = 120;
+            raw[16 + i * 4 + 2] = 200;
+            raw[16 + i * 4 + 3] = 255;
+        }
+        unsigned char *rgba = NULL;
+        int fw = 0, fh = 0, dw = 0, dh = 0;
+        CHECK(mcode_android_decode_screencap(raw, sizeof raw, &rgba, &fw, &fh, &dw, &dh));
+        CHECK(rgba != NULL && fw == 4 && fh == 2 && dw == 4 && dh == 2);
+        if (rgba) {
+            CHECK(rgba[0] == 10 && rgba[1] == 120 && rgba[2] == 200 && rgba[3] == 255);
+            free(rgba);
+        }
+
+        /* 12-byte header BGRA_8888 */
+        unsigned char bgra[12 + 2 * 2 * 4];
+        write_le32_bytes(bgra + 0, 2);
+        write_le32_bytes(bgra + 4, 2);
+        write_le32_bytes(bgra + 8, 5); /* BGRA_8888 */
+        for (int i = 0; i < 4; ++i) {
+            bgra[12 + i * 4 + 0] = 30;  /* B */
+            bgra[12 + i * 4 + 1] = 140; /* G */
+            bgra[12 + i * 4 + 2] = 250; /* R */
+            bgra[12 + i * 4 + 3] = 255;
+        }
+        CHECK(mcode_android_decode_screencap(bgra, sizeof bgra, &rgba, &fw, &fh, &dw, &dh));
+        CHECK(rgba != NULL && fw == 2 && fh == 2 && rgba[0] == 250 && rgba[1] == 140 && rgba[2] == 30);
+        free(rgba);
+
+        /* 16-byte header RGB_565 (pure red 0xF800 -> R=255, G=0, B=0) */
+        unsigned char rgb565[16 + 2 * 1 * 2];
+        write_le32_bytes(rgb565 + 0, 2);
+        write_le32_bytes(rgb565 + 4, 1);
+        write_le32_bytes(rgb565 + 8, 4); /* RGB_565 */
+        write_le32_bytes(rgb565 + 12, 0);
+        rgb565[16] = 0x00; rgb565[17] = 0xF8;
+        rgb565[18] = 0x1F; rgb565[19] = 0x00; /* pure blue */
+        CHECK(mcode_android_decode_screencap(rgb565, sizeof rgb565, &rgba, &fw, &fh, &dw, &dh));
+        CHECK(rgba != NULL && fw == 2 && fh == 1 && rgba[0] == 255 && rgba[1] == 0 && rgba[2] == 0 &&
+              rgba[4] == 0 && rgba[5] == 0 && rgba[6] == 255);
+        free(rgba);
+
+        /* Oversized 1080 x 1920 -> 2x downscale to 540 x 960 while preserving device_w/h */
+        size_t big_sz = 16 + (size_t)1080 * 1920 * 4;
+        unsigned char *big = (unsigned char *)calloc(1, big_sz);
+        CHECK(big != NULL);
+        if (big) {
+            write_le32_bytes(big + 0, 1080);
+            write_le32_bytes(big + 4, 1920);
+            write_le32_bytes(big + 8, 1);
+            big[16] = 200; big[17] = 100; big[18] = 50; big[19] = 255;
+            CHECK(mcode_android_decode_screencap(big, big_sz, &rgba, &fw, &fh, &dw, &dh));
+            CHECK(rgba != NULL && fw == 540 && fh == 960 && dw == 1080 && dh == 1920);
+            free(rgba);
+            free(big);
+        }
+
+        /* Reject truncated & bogus headers */
+        CHECK(!mcode_android_decode_screencap(raw, 12, &rgba, &fw, &fh, &dw, &dh));
+        write_le32_bytes(raw + 0, 99999);
+        CHECK(!mcode_android_decode_screencap(raw, sizeof raw, &rgba, &fw, &fh, &dw, &dh));
+    }
+
+    /* 4. Input text escaping */
+    {
+        char esc[128] = "";
+        CHECK(mcode_android_escape_input_text("hello world", esc, sizeof esc));
+        CHECK_STR(esc, "hello%sworld");
+        CHECK(mcode_android_escape_input_text("a&b;c'd$e", esc, sizeof esc));
+        CHECK_STR(esc, "a\\&b\\;c\\'d\\$e");
+        CHECK(!mcode_android_escape_input_text("\n\t", esc, sizeof esc));
+    }
+
+    /* 5. Disabled SDK override & end-to-end mock adb + emulator lifecycle */
+    {
+        char old_adb[1024] = "", old_emu[1024] = "", old_gdir[1024] = "";
+        const char *ea = getenv("MCODE_ANDROID_ADB");
+        const char *ee = getenv("MCODE_ANDROID_EMULATOR");
+        const char *eg = getenv("MCODE_ANDROID_GRPC_DIR");
+        if (ea) snprintf(old_adb, sizeof old_adb, "%s", ea);
+        if (ee) snprintf(old_emu, sizeof old_emu, "%s", ee);
+        if (eg) snprintf(old_gdir, sizeof old_gdir, "%s", eg);
+
+        android_test_setenv("MCODE_ANDROID_ADB", "__disabled__");
+        android_test_setenv("MCODE_ANDROID_EMULATOR", "__disabled__");
+        android_test_setenv("MCODE_ANDROID_GRPC_DIR", "__disabled__");
+        char pa[1024] = "", pe[1024] = "";
+        CHECK(!mcode_android_resolve_tools(pa, sizeof pa, pe, sizeof pe));
+        CHECK(pa[0] == '\0' && pe[0] == '\0');
+
+#ifndef _WIN32
+        char tdir[MCODE_PATH_MAX];
+        make_temp_dir(tdir, sizeof tdir, "android");
+        char raw_path[MCODE_PATH_MAX], log_path[MCODE_PATH_MAX];
+        char adb_path[MCODE_PATH_MAX], emu_path[MCODE_PATH_MAX];
+        snprintf(raw_path, sizeof raw_path, "%s/frame.raw", tdir);
+        snprintf(log_path, sizeof log_path, "%s/adb.log", tdir);
+        snprintf(adb_path, sizeof adb_path, "%s/mock_adb.sh", tdir);
+        snprintf(emu_path, sizeof emu_path, "%s/mock_emu.sh", tdir);
+
+        /* Write a valid 64x128 RGBA raw screencap */
+        size_t rsz = 16 + 64 * 128 * 4;
+        unsigned char *rbuf = (unsigned char *)calloc(1, rsz);
+        CHECK(rbuf != NULL);
+        if (rbuf) {
+            write_le32_bytes(rbuf + 0, 64);
+            write_le32_bytes(rbuf + 4, 128);
+            write_le32_bytes(rbuf + 8, 1);
+            for (size_t p = 16; p < rsz; p += 4) {
+                rbuf[p] = 40; rbuf[p + 1] = 160; rbuf[p + 2] = 220; rbuf[p + 3] = 255;
+            }
+            FILE *rf = fopen(raw_path, "wb");
+            CHECK(rf != NULL);
+            if (rf) {
+                CHECK(fwrite(rbuf, 1, rsz, rf) == rsz);
+                fclose(rf);
+            }
+            free(rbuf);
+        }
+
+        FILE *af = fopen(adb_path, "wb");
+        CHECK(af != NULL);
+        if (af) {
+            fprintf(af,
+                    "#!/bin/sh\n"
+                    "if [ \"$1\" = \"devices\" ]; then\n"
+                    "  printf 'List of devices attached\\nemulator-5554\\tdevice model:sdk_gphone64_arm64\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ]; then\n"
+                    "  printf 'Pixel_10a\\nOK\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$3\" = \"exec-out\" ] && [ \"$4\" = \"screencap\" ]; then\n"
+                    "  cat '%s'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "echo \"$@\" >> '%s'\n"
+                    "exit 0\n",
+                    raw_path, log_path);
+            fclose(af);
+            chmod(adb_path, 0755);
+        }
+
+        FILE *ef = fopen(emu_path, "wb");
+        CHECK(ef != NULL);
+        if (ef) {
+            fprintf(ef, "#!/bin/sh\nif [ \"$1\" = \"-list-avds\" ]; then printf 'Pixel_10a\\n'; fi\n");
+            fclose(ef);
+            chmod(emu_path, 0755);
+        }
+
+        android_test_setenv("MCODE_ANDROID_ADB", adb_path);
+        android_test_setenv("MCODE_ANDROID_EMULATOR", emu_path);
+
+        mcode_android_mgr *mgr = mcode_android_create();
+        CHECK(mgr != NULL);
+        if (mgr) {
+            mcode_android_set_active(mgr, true);
+            mcode_android_refresh(mgr);
+            mcode_android_snapshot *snap = (mcode_android_snapshot *)calloc(1, sizeof *snap);
+            CHECK(snap != NULL);
+            bool got_frame = false;
+            for (int i = 0; i < 160 && snap; ++i) {
+                mcode_android_get_snapshot(mgr, snap);
+                if (snap->connected && snap->has_frame && snap->device_w == 64 && snap->device_h == 128) {
+                    got_frame = true;
+                    break;
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(got_frame);
+            if (snap && got_frame) {
+                CHECK(snap->device_count == 1);
+                CHECK_STR(snap->devices[0].avd_name, "Pixel_10a");
+                CHECK_STR(snap->devices[0].model, "Pixel 10a");
+                CHECK(snap->avd_count == 1);
+                unsigned char *cpy = NULL;
+                int cw = 0, ch = 0, dw = 0, dh = 0;
+                uint64_t gen = 0;
+                CHECK(mcode_android_copy_frame(mgr, 0, &cpy, &cw, &ch, &dw, &dh, &gen));
+                CHECK(cpy != NULL && cw == 64 && ch == 128 && dw == 64 && dh == 128 && gen > 0);
+                CHECK(!mcode_android_copy_frame(mgr, gen, &cpy, &cw, &ch, &dw, &dh, &gen));
+                free(cpy);
+            }
+            free(snap);
+
+            mcode_android_send_tap(mgr, 32, 64);
+            mcode_android_send_swipe(mgr, 10, 100, 10, 20, 180);
+            mcode_android_send_keyevent(mgr, 4);
+            mcode_android_send_text(mgr, "ok test");
+            mcode_android_toggle_rotation(mgr);
+
+            bool saw_all = false;
+            for (int i = 0; i < 160; ++i) {
+                FILE *lf = fopen(log_path, "rb");
+                if (lf) {
+                    char lbuf[2048] = "";
+                    size_t n = fread(lbuf, 1, sizeof(lbuf) - 1, lf);
+                    lbuf[n] = '\0';
+                    fclose(lf);
+                    if (strstr(lbuf, "input tap 32 64") &&
+                        strstr(lbuf, "input swipe 10 100 10 20 180") &&
+                        strstr(lbuf, "input keyevent 4") &&
+                        strstr(lbuf, "input text ok%stest") &&
+                        strstr(lbuf, "user_rotation 1")) {
+                        saw_all = true;
+                        break;
+                    }
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(saw_all);
+            mcode_android_destroy(mgr);
+        }
+#endif
+
+        android_test_setenv("MCODE_ANDROID_ADB", old_adb[0] ? old_adb : NULL);
+        android_test_setenv("MCODE_ANDROID_EMULATOR", old_emu[0] ? old_emu : NULL);
+        android_test_setenv("MCODE_ANDROID_GRPC_DIR", old_gdir[0] ? old_gdir : NULL);
+    }
+}
+
+typedef struct {
+    mcode_sock listen_fd;
+    mcode_mutex mu;
+    bool saw_preface;
+    bool saw_settings_ack;
+    bool saw_ping_ack;
+    int input_msgs;
+    bool saw_touch_down;
+    bool saw_touch_up;
+    bool saw_key_goback;
+    bool saw_text_hello;
+    bool saw_rotate;
+    bool saw_shutdown;
+    bool stop;
+} mock_grpc_srv;
+
+static bool srv_write_all(mcode_sock fd, const void *buf, size_t len) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+#ifdef _WIN32
+        int n = send((SOCKET)fd, (const char *)(p + sent), (int)(len - sent), 0);
+#else
+        ssize_t n = send(fd, p + sent, len - sent, 0);
+#endif
+        if (n <= 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static bool srv_read_exact(mcode_sock fd, void *buf, size_t len) {
+    unsigned char *p = (unsigned char *)buf;
+    size_t got = 0;
+    while (got < len) {
+#ifdef _WIN32
+        int n = recv((SOCKET)fd, (char *)(p + got), (int)(len - got), 0);
+#else
+        ssize_t n = recv(fd, p + got, len - got, 0);
+#endif
+        if (n <= 0) return false;
+        got += (size_t)n;
+    }
+    return true;
+}
+
+static bool srv_send_h2(mcode_sock fd, uint8_t type, uint8_t flags, uint32_t sid,
+                        const void *pay, uint32_t len) {
+    unsigned char hdr[9];
+    hdr[0] = (unsigned char)((len >> 16) & 0xFFu);
+    hdr[1] = (unsigned char)((len >> 8) & 0xFFu);
+    hdr[2] = (unsigned char)(len & 0xFFu);
+    hdr[3] = type;
+    hdr[4] = flags;
+    hdr[5] = (unsigned char)((sid >> 24) & 0x7Fu);
+    hdr[6] = (unsigned char)((sid >> 16) & 0xFFu);
+    hdr[7] = (unsigned char)((sid >> 8) & 0xFFu);
+    hdr[8] = (unsigned char)(sid & 0xFFu);
+    return srv_write_all(fd, hdr, 9) && (len == 0 || srv_write_all(fd, pay, len));
+}
+
+static bool srv_send_grpc_msg(mcode_sock fd, uint32_t sid, const unsigned char *pb,
+                              uint32_t pb_len, bool end_stream) {
+    unsigned char *buf = (unsigned char *)malloc(5 + (size_t)pb_len);
+    if (!buf) return false;
+    buf[0] = 0;
+    buf[1] = (unsigned char)((pb_len >> 24) & 0xFFu);
+    buf[2] = (unsigned char)((pb_len >> 16) & 0xFFu);
+    buf[3] = (unsigned char)((pb_len >> 8) & 0xFFu);
+    buf[4] = (unsigned char)(pb_len & 0xFFu);
+    if (pb_len > 0) memcpy(buf + 5, pb, pb_len);
+    bool ok = srv_send_h2(fd, 0x00, end_stream ? 0x01 : 0x00, sid, buf, 5 + pb_len);
+    free(buf);
+    return ok;
+}
+
+static bool buf_contains_str(const unsigned char *buf, size_t len, const char *lit) {
+    size_t n = strlen(lit);
+    if (n == 0 || n > len) return false;
+    for (size_t i = 0; i + n <= len; ++i) {
+        if (memcmp(buf + i, lit, n) == 0) return true;
+    }
+    return false;
+}
+
+static void *mock_grpc_conn_handler(void *arg) {
+    void **pair = (void **)arg;
+    mock_grpc_srv *s = (mock_grpc_srv *)pair[0];
+    mcode_sock fd = *(mcode_sock *)pair[1];
+    free(pair[1]);
+    free(pair);
+
+    char preface[24];
+    if (!srv_read_exact(fd, preface, 24) || memcmp(preface, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24) != 0) {
+        mcode_net_close(fd);
+        return NULL;
+    }
+    mcode_mutex_lock(&s->mu);
+    s->saw_preface = true;
+    mcode_mutex_unlock(&s->mu);
+
+    /* Send server SETTINGS + PING to verify client protocol ACKs */
+    static const unsigned char ping_pay[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    (void)srv_send_h2(fd, 0x04, 0x00, 0, NULL, 0);
+    (void)srv_send_h2(fd, 0x06, 0x00, 0, ping_pay, 8);
+
+    char cur_path[256] = "";
+    for (;;) {
+        unsigned char hdr[9];
+        if (!srv_read_exact(fd, hdr, 9)) break;
+        uint32_t flen = ((uint32_t)hdr[0] << 16) | ((uint32_t)hdr[1] << 8) | (uint32_t)hdr[2];
+        uint8_t ftype = hdr[3], flags = hdr[4];
+        uint32_t sid = (((uint32_t)hdr[5] & 0x7Fu) << 24) | ((uint32_t)hdr[6] << 16) |
+                       ((uint32_t)hdr[7] << 8) | (uint32_t)hdr[8];
+        unsigned char *pay = flen > 0 ? (unsigned char *)malloc(flen + 1) : NULL;
+        if (flen > 0 && (!pay || !srv_read_exact(fd, pay, flen))) {
+            free(pay);
+            break;
+        }
+        if (pay) pay[flen] = '\0';
+
+        if (ftype == 0x04 && (flags & 0x01)) {
+            mcode_mutex_lock(&s->mu); s->saw_settings_ack = true; mcode_mutex_unlock(&s->mu);
+        } else if (ftype == 0x06 && (flags & 0x01)) {
+            mcode_mutex_lock(&s->mu); s->saw_ping_ack = true; mcode_mutex_unlock(&s->mu);
+        } else if (ftype == 0x01 && pay) {
+            /* Extract raw ASCII RPC method substring from uncompressed HPACK headers */
+            cur_path[0] = '\0';
+            for (uint32_t i = 0; i < flen; ++i) {
+                if (pay[i] == '/' && i + 10 < flen &&
+                    memcmp(pay + i, "/android.", 9) == 0) {
+                    size_t w = 0;
+                    while (i + w < flen && pay[i + w] >= 0x21 && pay[i + w] < 0x7F &&
+                           w + 1 < sizeof cur_path) {
+                        cur_path[w] = (char)pay[i + w];
+                        ++w;
+                    }
+                    cur_path[w] = '\0';
+                    break;
+                }
+            }
+        } else if (ftype == 0x00) {
+            static const unsigned char resp_hdr[1] = { 0x88 }; /* :status: 200 */
+            if (strstr(cur_path, "getDisplayConfigurations")) {
+                /* DisplayConfigurations { displays: [ DisplayConfiguration { w=1080, h=2424 } ] } */
+                unsigned char dc[] = { 0x08, 0xb8, 0x08, 0x10, 0xf8, 0x12 }; /* w=1080, h=2424 */
+                unsigned char resp[8];
+                resp[0] = 0x0a; resp[1] = (unsigned char)sizeof dc;
+                memcpy(resp + 2, dc, sizeof dc);
+                (void)srv_send_h2(fd, 0x01, 0x04, sid, resp_hdr, 1);
+                (void)srv_send_grpc_msg(fd, sid, resp, (uint32_t)(2 + sizeof dc), false);
+                (void)srv_send_h2(fd, 0x01, 0x05, sid, resp_hdr, 1);
+            } else if (strstr(cur_path, "streamScreenshot")) {
+                /* Send 2 tiny 4x2 RGBA8888 Image frames (frame 1 rot=0, frame 2 rot=1) */
+                (void)srv_send_h2(fd, 0x01, 0x04, sid, resp_hdr, 1);
+                for (int fi = 0; fi < 2; ++fi) {
+                    unsigned char fmt_pb[] = {
+                        0x08, 0x01,             /* format = RGBA8888 */
+                        0x12, 0x02, 0x08, (unsigned char)fi, /* rotation = fi */
+                        0x18, 0x04,             /* width = 4 */
+                        0x20, 0x02,             /* height = 2 */
+                    };
+                    unsigned char px[4 * 2 * 4];
+                    for (size_t k = 0; k < sizeof px; k += 4) {
+                        px[k] = (unsigned char)(fi ? 20 : 220);
+                        px[k + 1] = 100; px[k + 2] = 180; px[k + 3] = 255;
+                    }
+                    unsigned char img_pb[128];
+                    size_t p = 0;
+                    img_pb[p++] = 0x0a; img_pb[p++] = (unsigned char)sizeof fmt_pb;
+                    memcpy(img_pb + p, fmt_pb, sizeof fmt_pb); p += sizeof fmt_pb;
+                    img_pb[p++] = 0x22; img_pb[p++] = (unsigned char)sizeof px;
+                    memcpy(img_pb + p, px, sizeof px); p += sizeof px;
+                    img_pb[p++] = 0x28; img_pb[p++] = (unsigned char)(fi + 1);
+                    (void)srv_send_grpc_msg(fd, sid, img_pb, (uint32_t)p, false);
+                }
+                (void)srv_send_h2(fd, 0x01, 0x05, sid, resp_hdr, 1);
+            } else if (strstr(cur_path, "streamInputEvent") && pay && flen >= 5) {
+                const unsigned char *pb = pay + 5;
+                size_t pbl = flen - 5;
+                mcode_mutex_lock(&s->mu);
+                s->input_msgs++;
+                if (pbl > 2 && pb[0] == 0x12) { /* touch_event */
+                    /* pressure=1024 encodes as tag 0x20 0x80 0x08; lift omits field 4 */
+                    bool has_pressure = false;
+                    for (size_t i = 0; i + 2 < pbl; ++i) {
+                        if (pb[i] == 0x20 && pb[i + 1] == 0x80 && pb[i + 2] == 0x08) {
+                            has_pressure = true;
+                            break;
+                        }
+                    }
+                    if (has_pressure) s->saw_touch_down = true;
+                    else s->saw_touch_up = true;
+                } else if (pbl > 2 && pb[0] == 0x0a) { /* key_event */
+                    if (buf_contains_str(pb, pbl, "GoBack")) s->saw_key_goback = true;
+                    if (buf_contains_str(pb, pbl, "hello")) s->saw_text_hello = true;
+                }
+                mcode_mutex_unlock(&s->mu);
+            } else if (strstr(cur_path, "setPhysicalModel")) {
+                mcode_mutex_lock(&s->mu); s->saw_rotate = true; mcode_mutex_unlock(&s->mu);
+                (void)srv_send_h2(fd, 0x01, 0x05, sid, resp_hdr, 1);
+            } else if (strstr(cur_path, "setVmState")) {
+                mcode_mutex_lock(&s->mu); s->saw_shutdown = true; mcode_mutex_unlock(&s->mu);
+                (void)srv_send_h2(fd, 0x01, 0x05, sid, resp_hdr, 1);
+            }
+        }
+        free(pay);
+    }
+    mcode_net_close(fd);
+    return NULL;
+}
+
+static void *mock_grpc_accept_loop(void *arg) {
+    mock_grpc_srv *s = (mock_grpc_srv *)arg;
+    for (;;) {
+        mcode_mutex_lock(&s->mu);
+        bool stop = s->stop;
+        mcode_mutex_unlock(&s->mu);
+        if (stop) break;
+        bool fatal = false;
+        mcode_sock cfd = mcode_net_accept(s->listen_fd, 50, &fatal);
+        if (cfd == MCODE_SOCK_INVALID) {
+            if (fatal) break;
+            continue;
+        }
+        void **pair = (void **)malloc(2 * sizeof(void *));
+        mcode_sock *fdp = (mcode_sock *)malloc(sizeof(mcode_sock));
+        if (!pair || !fdp) { free(pair); free(fdp); mcode_net_close(cfd); continue; }
+        *fdp = cfd;
+        pair[0] = s;
+        pair[1] = fdp;
+        (void)mcode_thread_create(NULL, mock_grpc_conn_handler, pair);
+    }
+    return NULL;
+}
+
+static void test_android_grpc(void) {
+    /* 1. pid_*.ini parser */
+    {
+        const char *ini =
+            "emulator.version=37.3.10.0\r\n"
+            "port.serial=5554\r\n"
+            "avd.id=Pixel_9\r\n"
+            "avd.name=Pixel 9\r\n"
+            "grpc.port=8554\r\n"
+            "grpc.token=secret-tok-123\r\n";
+        mcode_android_grpc_endpoint ep;
+        CHECK(mcode_android_grpc_parse_ini(ini, &ep));
+        CHECK(ep.port == 8554 && ep.serial_port == 5554);
+        CHECK_STR(ep.serial, "emulator-5554");
+        CHECK_STR(ep.avd_id, "Pixel_9");
+        CHECK_STR(ep.avd_name, "Pixel 9");
+        CHECK_STR(ep.token, "secret-tok-123");
+    }
+
+    /* 2. Protobuf Image decoder (RGB888 -> RGBA8888 + rotation + rejection of bad payload) */
+    {
+        unsigned char fmt_pb[] = { 0x08, 0x02, 0x12, 0x02, 0x08, 0x01, 0x18, 0x02, 0x20, 0x01 };
+        unsigned char px[] = { 10, 20, 30, 40, 50, 60 };
+        unsigned char img_pb[64];
+        size_t p = 0;
+        img_pb[p++] = 0x0a; img_pb[p++] = (unsigned char)sizeof fmt_pb;
+        memcpy(img_pb + p, fmt_pb, sizeof fmt_pb); p += sizeof fmt_pb;
+        img_pb[p++] = 0x22; img_pb[p++] = (unsigned char)sizeof px;
+        memcpy(img_pb + p, px, sizeof px); p += sizeof px;
+        img_pb[p++] = 0x28; img_pb[p++] = 7;
+
+        mcode_android_grpc_frame f;
+        CHECK(mcode_android_grpc_decode_image_pb(img_pb, p, &f));
+        CHECK(f.rgba != NULL && f.width == 2 && f.height == 1 && f.rotation == 1 && f.seq == 7);
+        if (f.rgba) {
+            CHECK(f.rgba[0] == 10 && f.rgba[1] == 20 && f.rgba[2] == 30 && f.rgba[3] == 255);
+            CHECK(f.rgba[4] == 40 && f.rgba[5] == 50 && f.rgba[6] == 60 && f.rgba[7] == 255);
+            free(f.rgba);
+        }
+        CHECK(!mcode_android_grpc_decode_image_pb(img_pb, 4, &f));
+    }
+
+    /* 3. Live loopback HTTP/2 gRPC client <-> mock server test */
+#ifndef _WIN32
+    if (mcode_net_init()) {
+        int port = 0;
+        mcode_sock lfd = mcode_net_listen("127.0.0.1", 0, &port, NULL, 0);
+        CHECK(lfd != MCODE_SOCK_INVALID && port > 0);
+        if (lfd != MCODE_SOCK_INVALID) {
+            mock_grpc_srv srv;
+            memset(&srv, 0, sizeof srv);
+            srv.listen_fd = lfd;
+            mcode_mutex_init(&srv.mu);
+            mcode_thread_handle th;
+            bool started = mcode_thread_create(&th, mock_grpc_accept_loop, &srv);
+            CHECK(started);
+
+            /* Display size + screenshot streaming */
+            mcode_android_grpc_conn *sc = mcode_android_grpc_connect(port, "tok-abc", 2000);
+            CHECK(sc != NULL);
+            if (sc) {
+                int dw = 0, dh = 0;
+                CHECK(mcode_android_grpc_get_display_size(sc, &dw, &dh));
+                CHECK(dw == 1080 && dh == 2424);
+                CHECK(mcode_android_grpc_start_screenshot_stream(sc, 540, 1200));
+
+                mcode_android_grpc_frame f1, f2;
+                CHECK(mcode_android_grpc_read_screenshot(sc, 2000, &f1) == 1);
+                CHECK(f1.rgba && f1.width == 4 && f1.height == 2 && f1.rotation == 0 && f1.rgba[0] == 220);
+                free(f1.rgba);
+
+                CHECK(mcode_android_grpc_read_screenshot(sc, 2000, &f2) == 1);
+                CHECK(f2.rgba && f2.width == 4 && f2.height == 2 && f2.rotation == 1 && f2.rgba[0] == 20);
+                free(f2.rgba);
+                mcode_android_grpc_close(sc);
+            }
+
+            /* Persistent streamInputEvent: touch down -> move -> up + key + text */
+            mcode_android_grpc_conn *ic = mcode_android_grpc_connect(port, "tok-abc", 2000);
+            CHECK(ic != NULL);
+            if (ic) {
+                CHECK(mcode_android_grpc_start_input_stream(ic));
+                CHECK(mcode_android_grpc_send_touch(ic, 200, 400, 0, 1024));
+                CHECK(mcode_android_grpc_send_touch(ic, 200, 200, 0, 1024));
+                CHECK(mcode_android_grpc_send_touch(ic, 200, 200, 0, 0));
+                CHECK(mcode_android_grpc_send_key(ic, "GoBack"));
+                CHECK(mcode_android_grpc_send_text(ic, "hello"));
+                remote_test_sleep_ms(60);
+                mcode_android_grpc_close(ic);
+            }
+
+            /* Unary rotation & VM shutdown */
+            CHECK(mcode_android_grpc_set_rotation(port, "tok-abc", 90.0f));
+            CHECK(mcode_android_grpc_shutdown_vm(port, "tok-abc"));
+
+            for (int i = 0; i < 40; ++i) {
+                mcode_mutex_lock(&srv.mu);
+                bool done = srv.saw_preface && srv.saw_settings_ack && srv.saw_ping_ack &&
+                            srv.saw_touch_down && srv.saw_touch_up &&
+                            srv.saw_key_goback && srv.saw_text_hello &&
+                            srv.saw_rotate && srv.saw_shutdown;
+                mcode_mutex_unlock(&srv.mu);
+                if (done) break;
+                remote_test_sleep_ms(25);
+            }
+            mcode_mutex_lock(&srv.mu);
+            CHECK(srv.saw_preface);
+            CHECK(srv.saw_settings_ack);
+            CHECK(srv.saw_ping_ack);
+            CHECK(srv.input_msgs == 5);
+            CHECK(srv.saw_touch_down && srv.saw_touch_up);
+            CHECK(srv.saw_key_goback && srv.saw_text_hello);
+            CHECK(srv.saw_rotate && srv.saw_shutdown);
+            srv.stop = true;
+            mcode_mutex_unlock(&srv.mu);
+
+            mcode_net_shutdown(lfd);
+            mcode_net_close(lfd);
+            if (started) mcode_thread_join(th);
+            remote_test_sleep_ms(30);
+            mcode_mutex_destroy(&srv.mu);
+        }
+    }
+#endif
+}
+
 int main(void) {
+    test_android_grpc();
+    test_android_emulator();
     test_serve_auto_update_cli_and_schedule();
     test_remote_update_all_workers();
     test_remote_crypto_and_net();

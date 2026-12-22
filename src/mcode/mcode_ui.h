@@ -237,6 +237,7 @@ typedef struct {
 } mcode_file_drag;
 
 typedef struct mcode_provider_test_setup mcode_provider_test_setup;
+typedef struct mcode_android_ui mcode_android_ui;
 
 typedef struct {
     app_chrome *chrome;
@@ -442,6 +443,9 @@ typedef struct {
 
     bool project_search_open;
     bool project_search_active;
+    bool emulator_open;
+    bool emulator_active;
+    mcode_android_ui *android_ui;
     bool project_search_want_focus;
     bool project_search_show_replace;
     bool project_search_show_filters;
@@ -656,6 +660,7 @@ void mcode_app_action_create_project(cui_ctx *ui, void *user);
 void mcode_app_action_new_thread(cui_ctx *ui, void *user);
 void mcode_app_action_toggle_sidebar(cui_ctx *ui, void *user);
 void mcode_app_action_toggle_diff(cui_ctx *ui, void *user);
+void mcode_app_action_toggle_android(cui_ctx *ui, void *user);
 void mcode_app_action_toggle_terminal(cui_ctx *ui, void *user);
 void mcode_app_action_commit(cui_ctx *ui, void *user);
 void mcode_app_action_create_pr(cui_ctx *ui, void *user);
