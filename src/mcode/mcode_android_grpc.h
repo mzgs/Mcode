@@ -14,6 +14,7 @@ typedef struct {
     char avd_name[128];
     int lcd_width;
     int lcd_height;
+    int skin_corner_radius;
 } mcode_android_grpc_endpoint;
 
 typedef struct {

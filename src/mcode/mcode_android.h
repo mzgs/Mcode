@@ -57,6 +57,7 @@ typedef struct {
     int frame_w;
     int frame_h;
     int screen_rotation; /* 0=portrait, 1=landscape, 2=rev-portrait, 3=rev-landscape */
+    int corner_radii[4]; /* TL, TR, BR, BL in natural display pixels (0 = square) */
     uint64_t frame_gen;
     float fps;
     int rotation; /* 0..3 user_rotation tracked locally */
@@ -70,6 +71,7 @@ bool mcode_android_resolve_tools(char *adb_out, size_t adb_cap,
                                  char *emu_out, size_t emu_cap);
 int mcode_android_parse_devices(const char *text, mcode_android_device *out, int max_out);
 int mcode_android_parse_avds(const char *text, mcode_android_avd *out, int max_out);
+bool mcode_android_parse_rounded_corners(const char *dumpsys_text, int out_radii[4]);
 bool mcode_android_decode_screencap(const unsigned char *data, size_t len,
                                     unsigned char **out_rgba,
                                     int *out_frame_w, int *out_frame_h,

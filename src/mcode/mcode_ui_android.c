@@ -210,6 +210,10 @@ typedef struct {
     cui_texture tex;
     int tex_w;
     int tex_h;
+    int dev_w;
+    int dev_h;
+    int screen_rotation;
+    int corner_radii[4]; /* TL, TR, BR, BL in natural display pixels */
     bool focused;
     bool paused;
     bool using_grpc;
@@ -221,6 +225,47 @@ typedef struct {
     float tap_alpha;
 } viewport_paint_data;
 
+static void compute_device_corners(const viewport_paint_data *p, cui_rect screen_r,
+                                   float bezel_w, cui_corners *out_screen,
+                                   cui_corners *out_bezel) {
+    float short_screen = screen_r.w < screen_r.h ? screen_r.w : screen_r.h;
+    int short_dev = (p->dev_w > 0 && p->dev_h > 0)
+        ? (p->dev_w < p->dev_h ? p->dev_w : p->dev_h)
+        : 0;
+    float scale = (short_dev > 0) ? (short_screen / (float)short_dev) : 0.0f;
+    float max_r = short_screen * 0.5f;
+
+    /* Rotate natural (TL, TR, BR, BL) corner radii into current display orientation */
+    int r[4] = { p->corner_radii[0], p->corner_radii[1],
+                 p->corner_radii[2], p->corner_radii[3] };
+    int rot_r[4];
+    if (p->screen_rotation == 1) {       /* 90 deg CCW: TR->TL, BR->TR, BL->BR, TL->BL */
+        rot_r[0] = r[1]; rot_r[1] = r[2]; rot_r[2] = r[3]; rot_r[3] = r[0];
+    } else if (p->screen_rotation == 2) { /* 180 deg */
+        rot_r[0] = r[2]; rot_r[1] = r[3]; rot_r[2] = r[0]; rot_r[3] = r[1];
+    } else if (p->screen_rotation == 3) { /* 270 deg CCW */
+        rot_r[0] = r[3]; rot_r[1] = r[0]; rot_r[2] = r[1]; rot_r[3] = r[2];
+    } else {
+        rot_r[0] = r[0]; rot_r[1] = r[1]; rot_r[2] = r[2]; rot_r[3] = r[3];
+    }
+
+    float sr[4], br[4];
+    for (int i = 0; i < 4; ++i) {
+        if (rot_r[i] > 0 && scale > 0.0f) {
+            float v = (float)rot_r[i] * scale;
+            if (v < 2.0f) v = 2.0f;
+            if (v > max_r) v = max_r;
+            sr[i] = v;
+        } else {
+            /* Square-cornered or unknown device: avoid clipping status bar or corner UI */
+            sr[i] = 2.0f;
+        }
+        br[i] = sr[i] + bezel_w;
+    }
+    *out_screen = (cui_corners){ sr[0], sr[1], sr[2], sr[3] };
+    *out_bezel  = (cui_corners){ br[0], br[1], br[2], br[3] };
+}
+
 static void paint_android_viewport(cui_ctx *ui, cui_rect rect, void *user) {
     const viewport_paint_data *p = (const viewport_paint_data *)user;
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
@@ -228,25 +273,30 @@ static void paint_android_viewport(cui_ctx *ui, cui_rect rect, void *user) {
     cui_rect bezel_r, screen_r;
     compute_phone_rects(rect, p->tex_w, p->tex_h, &bezel_r, &screen_r);
 
+    float bezel_w = (bezel_r.w - screen_r.w) * 0.5f;
+    cui_corners screen_c, bezel_c;
+    compute_device_corners(p, screen_r, bezel_w, &screen_c, &bezel_c);
+
     cui_color shadow_col = (cui_color){ 0, 0, 0, dark ? 110 : 48 };
-    cui_draw_shadow(ui, bezel_r, CUI_CORNERS(15.0f), 14.0f, 0.0f,
+    cui_draw_shadow(ui, bezel_r, bezel_c, 14.0f, 0.0f,
                     (cui_vec2){ 0.0f, 4.0f }, shadow_col);
 
-    cui_color bezel_fill = dark ? (cui_color){ 20, 22, 27, 255 } : (cui_color){ 28, 31, 38, 255 };
+    /* Pure black OLED bezel blends seamlessly with Android's per-device corner mask */
+    cui_color bezel_fill = (cui_color){ 0, 0, 0, 255 };
     cui_color bezel_bdr = p->focused
         ? cui_color_of(ui, CUI_COLOR_ACCENT)
-        : (dark ? (cui_color){ 255, 255, 255, 36 } : (cui_color){ 15, 18, 24, 52 });
-    cui_draw_rect_border(ui, bezel_r, CUI_CORNERS(15.0f), bezel_fill, bezel_bdr,
+        : (dark ? (cui_color){ 255, 255, 255, 42 } : (cui_color){ 15, 18, 24, 64 });
+    cui_draw_rect_border(ui, bezel_r, bezel_c, bezel_fill, bezel_bdr,
                          p->focused ? 1.5f : 1.0f);
 
     /* Screen background & live texture */
-    cui_draw_rect(ui, screen_r, CUI_CORNERS(9.0f), (cui_color){ 8, 10, 14, 255 });
+    cui_draw_rect(ui, screen_r, screen_c, (cui_color){ 0, 0, 0, 255 });
     if (p->tex) {
         cui_color tint = p->paused
             ? (cui_color){ 200, 205, 215, 255 }
             : (cui_color){ 255, 255, 255, 255 };
         cui_draw_image(ui, p->tex, screen_r, (cui_rect){ 0.0f, 0.0f, 1.0f, 1.0f },
-                       CUI_CORNERS(9.0f), tint);
+                       screen_c, tint);
     }
 
     /* Visual touch feedback */
@@ -962,6 +1012,11 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                 .tex = au->tex,
                 .tex_w = au->tex_w,
                 .tex_h = au->tex_h,
+                .dev_w = au->dev_w,
+                .dev_h = au->dev_h,
+                .screen_rotation = snap->screen_rotation,
+                .corner_radii = { snap->corner_radii[0], snap->corner_radii[1],
+                                  snap->corner_radii[2], snap->corner_radii[3] },
                 .focused = vp_focused,
                 .paused = snap->paused,
                 .using_grpc = snap->using_grpc,

@@ -8035,7 +8035,33 @@ static void test_android_emulator(void) {
         CHECK(!mcode_android_decode_screencap(raw, sizeof raw, &rgba, &fw, &fh, &dw, &dh));
     }
 
-    /* 4. Input text escaping */
+    /* 4. Rounded corner parser (Pixel 9, asymmetric foldable, square, absent) */
+    {
+        const char *p9_dump =
+            "  DisplayDeviceInfo{\"Built-in Screen\", 1080 x 2424, roundedCorners "
+            "RoundedCorners{[RoundedCorner{position=TopLeft, radius=132, center=Point(132, 132)}, "
+            "RoundedCorner{position=TopRight, radius=132, center=Point(948, 132)}, "
+            "RoundedCorner{position=BottomRight, radius=132, center=Point(948, 2292)}, "
+            "RoundedCorner{position=BottomLeft, radius=132, center=Point(132, 2292)}]}, state ON}\n";
+        int cr[4] = { 0 };
+        CHECK(mcode_android_parse_rounded_corners(p9_dump, cr));
+        CHECK(cr[0] == 132 && cr[1] == 132 && cr[2] == 132 && cr[3] == 132);
+
+        const char *fold_dump =
+            "DisplayDeviceInfo{roundedCorners RoundedCorners{["
+            "RoundedCorner{position=TopLeft, radius=0}, "
+            "RoundedCorner{position=TopRight, radius=120}, "
+            "RoundedCorner{position=BottomRight, radius=120}, "
+            "RoundedCorner{position=BottomLeft, radius=0}]}}\n";
+        CHECK(mcode_android_parse_rounded_corners(fold_dump, cr));
+        CHECK(cr[0] == 0 && cr[1] == 120 && cr[2] == 120 && cr[3] == 0);
+
+        const char *sq_dump = "DisplayDeviceInfo{\"Built-in Screen\", 1080 x 1920, state ON}\n";
+        CHECK(!mcode_android_parse_rounded_corners(sq_dump, cr));
+        CHECK(cr[0] == 0 && cr[1] == 0 && cr[2] == 0 && cr[3] == 0);
+    }
+
+    /* 5. Input text escaping */
     {
         char esc[128] = "";
         CHECK(mcode_android_escape_input_text("hello world", esc, sizeof esc));

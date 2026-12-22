@@ -104,6 +104,8 @@ struct mcode_android_mgr {
     int viewport_hint_h;
     int rotation;
     int screen_rotation;
+    int corner_radii[4];
+    char corner_queried_serial[MCODE_ANDROID_SERIAL_MAX];
     char error[MCODE_ANDROID_ERR_MAX];
 
     /* Latest decoded RGBA frame */
@@ -331,6 +333,53 @@ int mcode_android_parse_avds(const char *text, mcode_android_avd *out, int max_o
         while (*p == '\r' || *p == '\n') ++p;
     }
     return count;
+}
+
+static int parse_corner_pos_radius(const char *blk, const char *blk_end, const char *pos_name) {
+    char needle[64];
+    snprintf(needle, sizeof needle, "position=%s", pos_name);
+    size_t nlen = strlen(needle);
+    for (const char *p = blk; p + nlen < blk_end; ++p) {
+        if (memcmp(p, needle, nlen) != 0) continue;
+        const char *q = p + nlen;
+        const char *lim = blk_end;
+        for (const char *r = q; r < lim; ++r) {
+            if (*r == '}') { lim = r; break; }
+        }
+        for (const char *r = q; r + 7 < lim; ++r) {
+            if (memcmp(r, "radius=", 7) == 0) {
+                int v = atoi(r + 7);
+                if (v >= 0 && v <= 2048) return v;
+            }
+        }
+    }
+    return -1;
+}
+
+bool mcode_android_parse_rounded_corners(const char *dumpsys_text, int out_radii[4]) {
+    if (out_radii) {
+        out_radii[0] = out_radii[1] = out_radii[2] = out_radii[3] = 0;
+    }
+    if (!dumpsys_text || !out_radii) return false;
+
+    /* Prefer primary DisplayDeviceInfo block so secondary virtual displays don't override it */
+    const char *base = strstr(dumpsys_text, "DisplayDeviceInfo{");
+    const char *rc = strstr(base ? base : dumpsys_text, "RoundedCorners{");
+    if (!rc) return false;
+    const char *end = strchr(rc, '\n');
+    if (!end) end = rc + strlen(rc);
+
+    int tl = parse_corner_pos_radius(rc, end, "TopLeft");
+    int tr = parse_corner_pos_radius(rc, end, "TopRight");
+    int br = parse_corner_pos_radius(rc, end, "BottomRight");
+    int bl = parse_corner_pos_radius(rc, end, "BottomLeft");
+    if (tl < 0 && tr < 0 && br < 0 && bl < 0) return false;
+
+    out_radii[0] = tl > 0 ? tl : 0;
+    out_radii[1] = tr > 0 ? tr : 0;
+    out_radii[2] = br > 0 ? br : 0;
+    out_radii[3] = bl > 0 ? bl : 0;
+    return true;
 }
 
 static uint32_t read_le32(const unsigned char *p) {
@@ -886,20 +935,25 @@ static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
     }
     mgr->connected = (sel_idx >= 0 && mgr->devices[sel_idx].state == MCODE_ANDROID_DEV_ONLINE);
 
-    /* Resolve native EmulatorController gRPC endpoint for the selected emulator */
+    /* Resolve native EmulatorController gRPC endpoint & display corner radii for the selected device */
     char sel_serial_copy[MCODE_ANDROID_SERIAL_MAX] = "";
     char sel_avd_copy[MCODE_ANDROID_NAME_MAX] = "";
     bool sel_is_emu = false;
+    bool sel_online = (sel_idx >= 0 && mgr->connected);
+    bool need_corner_query = sel_online &&
+                             strcmp(mgr->corner_queried_serial, mgr->selected_serial) != 0;
     int launched_port = 0;
-    if (sel_idx >= 0 && mgr->connected && mgr->devices[sel_idx].is_emulator) {
-        sel_is_emu = true;
+    if (sel_online) {
         snprintf(sel_serial_copy, sizeof sel_serial_copy, "%s", mgr->devices[sel_idx].serial);
-        snprintf(sel_avd_copy, sizeof sel_avd_copy, "%s", mgr->devices[sel_idx].avd_name);
-        for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
-            if (mgr->launched[i] && !mgr->launched[i]->exited && mgr->launched[i]->grpc_port > 0 &&
-                sel_avd_copy[0] && strcmp(mgr->launched[i]->avd_name, sel_avd_copy) == 0) {
-                launched_port = mgr->launched[i]->grpc_port;
-                break;
+        if (mgr->devices[sel_idx].is_emulator) {
+            sel_is_emu = true;
+            snprintf(sel_avd_copy, sizeof sel_avd_copy, "%s", mgr->devices[sel_idx].avd_name);
+            for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
+                if (mgr->launched[i] && !mgr->launched[i]->exited && mgr->launched[i]->grpc_port > 0 &&
+                    sel_avd_copy[0] && strcmp(mgr->launched[i]->avd_name, sel_avd_copy) == 0) {
+                    launched_port = mgr->launched[i]->grpc_port;
+                    break;
+                }
             }
         }
     }
@@ -913,7 +967,47 @@ static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
         found_ep = true;
     }
 
+    bool corners_resolved = false;
+    int queried_corners[4] = { 0, 0, 0, 0 };
+    if (need_corner_query && has_adb && sel_serial_copy[0]) {
+        const char *argv[] = { adb_path, "-s", sel_serial_copy, "shell", "dumpsys", "display", NULL };
+        int ec = -1;
+        char *buf = NULL;
+        size_t len = 0;
+        if (run_proc_cancellable(mgr, true, argv, false, 256 * 1024, 2000, &ec, &buf, &len) &&
+            ec == 0 && buf && len > 0) {
+            if (mcode_android_parse_rounded_corners(buf, queried_corners)) {
+                corners_resolved = true;
+            } else if (strstr(buf, "DisplayDeviceInfo{") != NULL ||
+                       strstr(buf, "DisplayInfo{") != NULL) {
+                /* Device booted and has no RoundedCorners (square or API <= 30): fall back to skin */
+                if (found_ep && ep.skin_corner_radius > 0) {
+                    queried_corners[0] = queried_corners[1] =
+                    queried_corners[2] = queried_corners[3] = ep.skin_corner_radius;
+                }
+                corners_resolved = true;
+            }
+        }
+        free(buf);
+    }
+
     mcode_mutex_lock(&mgr->mu);
+    if (sel_online && strcmp(mgr->selected_serial, sel_serial_copy) == 0) {
+        if (corners_resolved) {
+            memcpy(mgr->corner_radii, queried_corners, sizeof mgr->corner_radii);
+            snprintf(mgr->corner_queried_serial, sizeof mgr->corner_queried_serial,
+                     "%s", sel_serial_copy);
+        } else if (found_ep && ep.skin_corner_radius > 0 &&
+                   mgr->corner_radii[0] == 0 && mgr->corner_radii[1] == 0 &&
+                   mgr->corner_radii[2] == 0 && mgr->corner_radii[3] == 0) {
+            /* Use skin corner_radius immediately while waiting for dumpsys display */
+            mgr->corner_radii[0] = mgr->corner_radii[1] =
+            mgr->corner_radii[2] = mgr->corner_radii[3] = ep.skin_corner_radius;
+        }
+    } else if (!sel_online) {
+        memset(mgr->corner_radii, 0, sizeof mgr->corner_radii);
+        mgr->corner_queried_serial[0] = '\0';
+    }
     if (sel_is_emu && found_ep && strcmp(mgr->selected_serial, sel_serial_copy) == 0) {
         bool ep_changed = (mgr->grpc_port != ep.port || strcmp(mgr->grpc_token, ep.token) != 0);
         mgr->grpc_port = ep.port;
@@ -1669,6 +1763,8 @@ void mcode_android_select_device(mcode_android_mgr *mgr, const char *serial) {
         mgr->frame_w = mgr->frame_h = 0;
         mgr->device_w = mgr->device_h = 0;
         mgr->screen_rotation = 0;
+        memset(mgr->corner_radii, 0, sizeof mgr->corner_radii);
+        mgr->corner_queried_serial[0] = '\0';
         mgr->frame_hash = 0;
         mgr->fps = 0.0f;
         mgr->frame_gen++;
@@ -1943,6 +2039,7 @@ void mcode_android_get_snapshot(mcode_android_mgr *mgr, mcode_android_snapshot *
     out->frame_w = mgr->frame_w;
     out->frame_h = mgr->frame_h;
     out->screen_rotation = mgr->screen_rotation;
+    memcpy(out->corner_radii, mgr->corner_radii, sizeof out->corner_radii);
     out->frame_gen = mgr->frame_gen;
     out->fps = mgr->fps;
     out->rotation = mgr->rotation;

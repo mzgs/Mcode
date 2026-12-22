@@ -97,7 +97,29 @@ static bool pid_is_alive(long pid) {
 #endif
 }
 
-static void read_avd_lcd_size(const char *avd_dir, int *out_w, int *out_h) {
+static int read_skin_corner_radius(const char *skin_path) {
+    if (!skin_path || !skin_path[0]) return 0;
+    char lay[4096];
+    int n = snprintf(lay, sizeof lay, "%s/layout", skin_path);
+    if (n <= 0 || (size_t)n >= sizeof lay) return 0;
+    FILE *f = fopen(lay, "rb");
+    if (!f) return 0;
+    char line[512];
+    int r = 0;
+    while (fgets(line, (int)sizeof line, f)) {
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (strncmp(p, "corner_radius", 13) == 0 &&
+            (p[13] == ' ' || p[13] == '\t')) {
+            int v = atoi(p + 14);
+            if (v > 0 && v <= 2048) { r = v; break; }
+        }
+    }
+    fclose(f);
+    return r;
+}
+
+static void read_avd_lcd_size(const char *avd_dir, int *out_w, int *out_h, int *out_skin_r) {
     if (!avd_dir || !avd_dir[0]) return;
     char cfg[4096];
     int n = snprintf(cfg, sizeof cfg, "%s/config.ini", avd_dir);
@@ -105,15 +127,24 @@ static void read_avd_lcd_size(const char *avd_dir, int *out_w, int *out_h) {
     FILE *f = fopen(cfg, "rb");
     if (!f) return;
     char line[512];
+    char skin_path[1024] = "";
     int w = 0, h = 0;
     while (fgets(line, (int)sizeof line, f)) {
         if (strncmp(line, "hw.lcd.width=", 13) == 0) w = atoi(line + 13);
         else if (strncmp(line, "hw.lcd.height=", 14) == 0) h = atoi(line + 14);
+        else if (strncmp(line, "skin.path=", 10) == 0) {
+            snprintf(skin_path, sizeof skin_path, "%s", line + 10);
+            char *nl = strpbrk(skin_path, "\r\n");
+            if (nl) *nl = '\0';
+        }
     }
     fclose(f);
     if (w > 0 && h > 0 && w <= 8192 && h <= 8192) {
         if (out_w) *out_w = w;
         if (out_h) *out_h = h;
+    }
+    if (out_skin_r && skin_path[0] && strcmp(skin_path, "_no_skin") != 0) {
+        *out_skin_r = read_skin_corner_radius(skin_path);
     }
 }
 
@@ -165,7 +196,7 @@ bool mcode_android_grpc_parse_ini(const char *text, mcode_android_grpc_endpoint 
     }
 
     if (avd_dir[0]) {
-        read_avd_lcd_size(avd_dir, &out->lcd_width, &out->lcd_height);
+        read_avd_lcd_size(avd_dir, &out->lcd_width, &out->lcd_height, &out->skin_corner_radius);
     }
     return out->port > 0 && out->port <= 65535;
 }
