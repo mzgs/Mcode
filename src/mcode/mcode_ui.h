@@ -245,6 +245,10 @@ typedef struct {
     char state_path[MCODE_PATH_MAX];
     bool state_dirty;
     double state_dirty_since;
+    bool stream_dirty;
+    double last_state_save_mono;
+    int state_save_fail_count;
+    double state_save_retry_after;
     bool remote_config_dirty;
     double remote_config_dirty_since;
 

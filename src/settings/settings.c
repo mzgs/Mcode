@@ -702,6 +702,11 @@ bool app_settings_load(app_settings *settings, const char *override) {
             memcpy(loaded.mcode.mcp_config_path, text, len + 1);
             applied = true;
         }
+        text = json_cstr(yyjson_obj_get(mcode, "android_sdk_path"), &len);
+        if (text && len < sizeof loaded.mcode.android_sdk_path) {
+            memcpy(loaded.mcode.android_sdk_path, text, len + 1);
+            applied = true;
+        }
         text = json_cstr(yyjson_obj_get(mcode, "github_token"), &len);
         if (text && len < sizeof loaded.mcode.github_token) {
             memcpy(loaded.mcode.github_token, text, len + 1);
@@ -898,6 +903,7 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         yyjson_mut_obj_add_str(doc, mcode, "custom_instructions", settings->mcode.custom_instructions) &&
         yyjson_mut_obj_add_str(doc, mcode, "env_vars", settings->mcode.env_vars) &&
         yyjson_mut_obj_add_str(doc, mcode, "mcp_config_path", settings->mcode.mcp_config_path) &&
+        yyjson_mut_obj_add_str(doc, mcode, "android_sdk_path", settings->mcode.android_sdk_path) &&
         yyjson_mut_obj_add_str(doc, mcode, "github_token", settings->mcode.github_token) &&
         yyjson_mut_obj_add_str(doc, mcode, "external_editor", editor_name) &&
         yyjson_mut_obj_add_str(doc, mcode, "external_editor_cmd", settings->mcode.external_editor_cmd) &&

@@ -292,6 +292,58 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
     cui_box_end(ui);
 
     cui_separator(ui);
+    cui_text(ui, "Android SDK", .font = CUI_FONT_MEDIUM);
+
+    setting_row_begin(ui, "SDK directory", compact, true);
+    cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+        bool had_sdk = chrome->settings.mcode.android_sdk_path[0] != '\0';
+        int f_sdk = cui_input(ui, "android-sdk-path",
+                              chrome->settings.mcode.android_sdk_path,
+                              sizeof chrome->settings.mcode.android_sdk_path,
+                              .placeholder = "Auto-detect (ANDROID_HOME / default SDK)",
+                              .clearable = true,
+                              .width = CUI_FILL);
+        cui_id sdk_id = cui_last_id(ui);
+        if (chrome->focus_android_sdk && sdk_id != 0) {
+            cui_set_focus(ui, sdk_id);
+            cui_rect field = cui_get_rect(ui, sdk_id);
+            cui_rect view = cui_get_rect(ui, cui_make_id(ui, "settings-page"));
+            cui_rect content = cui_get_rect(ui, cui_make_id(ui, "settings-page-content"));
+            if (view.h > 0.0f && field.h > 0.0f && content.h > 0.0f) {
+                if (field.y < view.y || field.y + field.h > view.y + view.h) {
+                    cui_scroll_to(ui, "settings-page", fmaxf(0.0f, field.y - content.y - 48.0f));
+                }
+                chrome->focus_android_sdk = false;
+            }
+            cui_request_redraw(ui);
+        }
+        if (f_sdk & CUI_CHANGED) {
+            chrome->settings_dirty = true;
+            if (had_sdk && chrome->settings.mcode.android_sdk_path[0] == '\0') {
+                changed = true;
+            }
+        }
+        if (chrome->settings_dirty && (f_sdk & (CUI_SUBMITTED | CUI_BLURRED))) {
+            trim_token_inplace(chrome->settings.mcode.android_sdk_path);
+            changed = true;
+        }
+        if (cui_button(ui, "Browse###android-sdk-browse", .variant = CUI_BUTTON_SECONDARY,
+                       .size = CUI_SIZE_SM)) {
+            char dir[APP_CLI_PATH_MAX] = "";
+            if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+                    .kind = CUI_FILE_FOLDER,
+                    .title = "Select Android SDK Directory",
+                }, dir, sizeof dir) && dir[0]) {
+                snprintf(chrome->settings.mcode.android_sdk_path,
+                         sizeof chrome->settings.mcode.android_sdk_path, "%s", dir);
+                changed = true;
+            }
+        }
+    }
+    cui_box_end(ui);
+    cui_muted(ui, "Path to your Android SDK root containing platform-tools, emulator, and system-images. Leave empty to auto-detect.");
+
+    cui_separator(ui);
 
     setting_row_begin(ui, "Settings file", compact, false);
     cui_row(ui, .width = CUI_FILL, .gap = 8, .wrap = true) {
@@ -803,6 +855,7 @@ void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui) {
                                              .group = "settings-sections")) {
                                 if (i != chrome->settings_section && chrome->settings_dirty) {
                                     trim_token_inplace(chrome->settings.mcode.github_token);
+                                    trim_token_inplace(chrome->settings.mcode.android_sdk_path);
                                     chrome_save_settings(chrome, ui);
                                 }
                                 chrome->settings_section = i;
@@ -857,8 +910,10 @@ void chrome_draw_settings_dialog(app_chrome *chrome, cui_ctx *ui) {
     }
     if (!chrome->settings_open) {
         chrome->focus_github_token = false;
+        chrome->focus_android_sdk = false;
         if (chrome->settings_dirty) {
             trim_token_inplace(chrome->settings.mcode.github_token);
+            trim_token_inplace(chrome->settings.mcode.android_sdk_path);
             chrome_save_settings(chrome, ui);
         }
     }

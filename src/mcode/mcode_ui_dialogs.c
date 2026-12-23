@@ -2315,4 +2315,5 @@ void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui) {
     draw_image_lightbox_dialog(app, ui);
     draw_git_tools_dialog(app, ui);
     draw_fs_modal_dialog(app, ui);
+    mcode_ui_android_draw_dialogs(app, ui);
 }

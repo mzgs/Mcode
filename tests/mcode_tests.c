@@ -26,6 +26,7 @@
 #include "mcode_ui_internal.h"
 #include "platform.h"
 
+#include <math.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7925,6 +7926,19 @@ static void android_test_setenv(const char *k, const char *v) {
 #endif
 }
 
+static void android_test_write_file(const char *dir, const char *name, const char *content) {
+    CHECK(mcode_mkdir_p(dir));
+    char full[MCODE_PATH_MAX];
+    snprintf(full, sizeof full, "%s/%s", dir, name);
+    FILE *f = fopen(full, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        size_t n = strlen(content);
+        if (n > 0) (void)fwrite(content, 1, n, f);
+        fclose(f);
+    }
+}
+
 static void test_android_emulator(void) {
     /* 1. Device list parser (CRLF + daemon banner + states + models) */
     const char *dev_txt =
@@ -8071,7 +8085,121 @@ static void test_android_emulator(void) {
         CHECK(!mcode_android_escape_input_text("\n\t", esc, sizeof esc));
     }
 
-    /* 5. Disabled SDK override & end-to-end mock adb + emulator lifecycle */
+    /* 6. Logcat line parser (-v time, -v brief, -v threadtime, fallback, banners) */
+    {
+        mcode_android_log_entry e;
+        CHECK(mcode_android_parse_logcat_line(
+            "12-22 17:04:01.123 E/AndroidRuntime( 1234): FATAL EXCEPTION: main\r\n", &e));
+        CHECK(e.level == 'E');
+        CHECK_STR(e.time_str, "17:04:01.123");
+        CHECK_STR(e.tag, "AndroidRuntime");
+        CHECK_STR(e.msg, "FATAL EXCEPTION: main");
+
+        CHECK(mcode_android_parse_logcat_line("W/OkHttp(  42): Slow response 820ms", &e));
+        CHECK(e.level == 'W');
+        CHECK_STR(e.time_str, "");
+        CHECK_STR(e.tag, "OkHttp");
+        CHECK_STR(e.msg, "Slow response 820ms");
+
+        CHECK(mcode_android_parse_logcat_line(
+            "12-22 17:04:02.456  1024  2048 I ActivityTaskManager: Displayed com.demo/.Main", &e));
+        CHECK(e.level == 'I');
+        CHECK_STR(e.time_str, "17:04:02.456");
+        CHECK_STR(e.tag, "ActivityTaskManager");
+        CHECK_STR(e.msg, "Displayed com.demo/.Main");
+
+        CHECK(mcode_android_parse_logcat_line("plain raw diagnostic message", &e));
+        CHECK(e.level == 'I');
+        CHECK_STR(e.tag, "");
+        CHECK_STR(e.msg, "plain raw diagnostic message");
+
+        CHECK(!mcode_android_parse_logcat_line("--------- beginning of main\n", &e));
+        CHECK(!mcode_android_parse_logcat_line("   \r\n", &e));
+    }
+
+    /* 7. System image discovery & direct AVD creation (cross-platform) */
+    {
+        char old_avd_home[1024] = "";
+        const char *eah = getenv("MCODE_ANDROID_AVD_HOME");
+        if (eah) snprintf(old_avd_home, sizeof old_avd_home, "%s", eah);
+
+        char tdir[MCODE_PATH_MAX];
+        make_temp_dir(tdir, sizeof tdir, "avdgen");
+        char sdk_dir[MCODE_PATH_MAX], avd_home[MCODE_PATH_MAX];
+        snprintf(sdk_dir, sizeof sdk_dir, "%s/sdk", tdir);
+        snprintf(avd_home, sizeof avd_home, "%s/avds", tdir);
+
+        char img1_dir[MCODE_PATH_MAX], img2_dir[MCODE_PATH_MAX], skin_dir[MCODE_PATH_MAX];
+        snprintf(img1_dir, sizeof img1_dir, "%s/system-images/android-35/google_apis_playstore/arm64-v8a", sdk_dir);
+        snprintf(img2_dir, sizeof img2_dir, "%s/system-images/android-34/google_apis/x86_64", sdk_dir);
+        snprintf(skin_dir, sizeof skin_dir, "%s/skins/pixel_9", sdk_dir);
+        android_test_write_file(img1_dir, "system.img", "dummy");
+        android_test_write_file(img2_dir, "source.properties", "Pkg.Revision=1\n");
+        android_test_write_file(skin_dir, "layout", "corner_radius 132\n");
+
+        mcode_android_sysimg imgs[8];
+        int sc = mcode_android_list_sysimgs(sdk_dir, imgs, 8);
+        CHECK(sc == 2);
+        if (sc == 2) {
+            bool found35 = false, found34 = false;
+            for (int i = 0; i < sc; ++i) {
+                if (strcmp(imgs[i].api, "android-35") == 0) {
+                    found35 = true;
+                    CHECK(imgs[i].has_playstore);
+                    CHECK_STR(imgs[i].abi, "arm64-v8a");
+                    CHECK(strstr(imgs[i].label, "API 35") != NULL);
+                    CHECK(strstr(imgs[i].label, "Google Play") != NULL);
+                } else if (strcmp(imgs[i].api, "android-34") == 0) {
+                    found34 = true;
+                    CHECK(!imgs[i].has_playstore);
+                    CHECK_STR(imgs[i].abi, "x86_64");
+                }
+            }
+            CHECK(found35 && found34);
+
+            android_test_setenv("MCODE_ANDROID_AVD_HOME", avd_home);
+            char err[256] = "", created_id[128] = "";
+            CHECK(!mcode_android_create_avd(NULL, sdk_dir, "   ", &imgs[0], 0, created_id, sizeof created_id, err, sizeof err));
+            CHECK(!mcode_android_create_avd(NULL, sdk_dir, "../bad", &imgs[0], 0, created_id, sizeof created_id, err, sizeof err));
+            CHECK(mcode_android_create_avd(NULL, sdk_dir, "My Pixel 9", &imgs[0], 0, created_id, sizeof created_id, err, sizeof err));
+            CHECK_STR(created_id, "My_Pixel_9");
+
+            /* Verify duplicate rejection */
+            CHECK(!mcode_android_create_avd(NULL, sdk_dir, "My Pixel 9", &imgs[0], 0, created_id, sizeof created_id, err, sizeof err));
+            CHECK(strstr(err, "already exists") != NULL);
+
+            /* Verify written .ini and config.ini contents */
+            char ini_f[MCODE_PATH_MAX], cfg_f[MCODE_PATH_MAX];
+            snprintf(ini_f, sizeof ini_f, "%s/My_Pixel_9.ini", avd_home);
+            snprintf(cfg_f, sizeof cfg_f, "%s/My_Pixel_9.avd/config.ini", avd_home);
+            FILE *f1 = fopen(ini_f, "rb");
+            CHECK(f1 != NULL);
+            if (f1) {
+                char buf[1024] = "";
+                size_t n = fread(buf, 1, sizeof(buf) - 1, f1);
+                buf[n] = '\0';
+                fclose(f1);
+                CHECK(strstr(buf, "path.rel=avd/My_Pixel_9.avd") != NULL);
+                CHECK(strstr(buf, "target=") != NULL);
+            }
+            FILE *f2 = fopen(cfg_f, "rb");
+            CHECK(f2 != NULL);
+            if (f2) {
+                char buf[2048] = "";
+                size_t n = fread(buf, 1, sizeof(buf) - 1, f2);
+                buf[n] = '\0';
+                fclose(f2);
+                CHECK(strstr(buf, "AvdId=My_Pixel_9") != NULL);
+                CHECK(strstr(buf, "hw.lcd.width=1080") != NULL);
+                CHECK(strstr(buf, "hw.lcd.height=2424") != NULL);
+                CHECK(strstr(buf, "skin.name=pixel_9") != NULL);
+                CHECK(strstr(buf, "image.sysdir.1=system-images/") != NULL);
+            }
+        }
+        android_test_setenv("MCODE_ANDROID_AVD_HOME", old_avd_home[0] ? old_avd_home : NULL);
+    }
+
+    /* 8. Custom SDK tool resolution, disabled override, mock adb/emulator + APK install + logcat */
     {
         char old_adb[1024] = "", old_emu[1024] = "", old_gdir[1024] = "";
         const char *ea = getenv("MCODE_ANDROID_ADB");
@@ -8089,14 +8217,42 @@ static void test_android_emulator(void) {
         CHECK(pa[0] == '\0' && pe[0] == '\0');
 
 #ifndef _WIN32
+        /* Custom SDK path takes precedence over defaults when env overrides are unset */
+        {
+            char cdir[MCODE_PATH_MAX];
+            make_temp_dir(cdir, sizeof cdir, "csdk");
+            char c_pt[MCODE_PATH_MAX], c_ed[MCODE_PATH_MAX];
+            char c_adb[MCODE_PATH_MAX], c_emu[MCODE_PATH_MAX];
+            snprintf(c_pt, sizeof c_pt, "%s/platform-tools", cdir);
+            snprintf(c_ed, sizeof c_ed, "%s/emulator", cdir);
+            snprintf(c_adb, sizeof c_adb, "%s/adb", c_pt);
+            snprintf(c_emu, sizeof c_emu, "%s/emulator", c_ed);
+            android_test_write_file(c_pt, "adb", "#!/bin/sh\nexit 0\n");
+            android_test_write_file(c_ed, "emulator", "#!/bin/sh\nexit 0\n");
+            chmod(c_adb, 0755);
+            chmod(c_emu, 0755);
+            android_test_setenv("MCODE_ANDROID_ADB", NULL);
+            android_test_setenv("MCODE_ANDROID_EMULATOR", NULL);
+            char ra[1024] = "", re[1024] = "", rroot[1024] = "";
+            CHECK(mcode_android_resolve_tools_ex(cdir, ra, sizeof ra, re, sizeof re, rroot, sizeof rroot));
+            CHECK_STR(ra, c_adb);
+            CHECK_STR(re, c_emu);
+            CHECK_STR(rroot, cdir);
+        }
+
         char tdir[MCODE_PATH_MAX];
         make_temp_dir(tdir, sizeof tdir, "android");
         char raw_path[MCODE_PATH_MAX], log_path[MCODE_PATH_MAX];
         char adb_path[MCODE_PATH_MAX], emu_path[MCODE_PATH_MAX];
+        char ok_apk[MCODE_PATH_MAX], bad_apk[MCODE_PATH_MAX];
         snprintf(raw_path, sizeof raw_path, "%s/frame.raw", tdir);
         snprintf(log_path, sizeof log_path, "%s/adb.log", tdir);
         snprintf(adb_path, sizeof adb_path, "%s/mock_adb.sh", tdir);
         snprintf(emu_path, sizeof emu_path, "%s/mock_emu.sh", tdir);
+        snprintf(ok_apk, sizeof ok_apk, "%s/app-debug.apk", tdir);
+        snprintf(bad_apk, sizeof bad_apk, "%s/bad-app.apk", tdir);
+        android_test_write_file(tdir, "app-debug.apk", "PK\x03\x04");
+        android_test_write_file(tdir, "bad-app.apk", "PK\x03\x04");
 
         /* Write a valid 64x128 RGBA raw screencap */
         size_t rsz = 16 + 64 * 128 * 4;
@@ -8135,9 +8291,22 @@ static void test_android_emulator(void) {
                     "  cat '%s'\n"
                     "  exit 0\n"
                     "fi\n"
+                    "if [ \"$3\" = \"install\" ]; then\n"
+                    "  echo \"$@\" >> '%s'\n"
+                    "  case \"$5\" in\n"
+                    "    *bad-app.apk) printf 'Failure [INSTALL_FAILED_VERSION_DOWNGRADE]\\n'; exit 1 ;;\n"
+                    "    *) printf 'Performing Streamed Install\\nSuccess\\n'; exit 0 ;;\n"
+                    "  esac\n"
+                    "fi\n"
+                    "if [ \"$3\" = \"logcat\" ]; then\n"
+                    "  printf '12-22 17:10:00.100 I/McodeApp(  42): Booted cleanly\\n'\n"
+                    "  printf '12-22 17:10:00.200 W/OkHttp(  42): Retrying request\\n'\n"
+                    "  printf '12-22 17:10:00.300 E/AndroidRuntime(  42): NullPointerException\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
                     "echo \"$@\" >> '%s'\n"
                     "exit 0\n",
-                    raw_path, log_path);
+                    raw_path, log_path, log_path);
             fclose(af);
             chmod(adb_path, 0755);
         }
@@ -8211,6 +8380,72 @@ static void test_android_emulator(void) {
                 remote_test_sleep_ms(25);
             }
             CHECK(saw_all);
+
+            /* Async APK installation: success + failure reporting */
+            {
+                mcode_android_snapshot *asnap = (mcode_android_snapshot *)calloc(1, sizeof *asnap);
+                CHECK(asnap != NULL);
+                if (asnap) {
+                    mcode_android_get_snapshot(mgr, asnap);
+                    uint64_t seq0 = asnap->apk_status_seq;
+                    CHECK(mcode_android_install_apk(mgr, ok_apk));
+                    bool done_ok = false;
+                    for (int i = 0; i < 160; ++i) {
+                        mcode_android_get_snapshot(mgr, asnap);
+                        if (asnap->apk_status_seq > seq0 && !asnap->apk_installing) {
+                            done_ok = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(20);
+                    }
+                    CHECK(done_ok && asnap->apk_status_ok);
+                    CHECK(strstr(asnap->apk_status, "app-debug.apk") != NULL);
+
+                    uint64_t seq1 = asnap->apk_status_seq;
+                    CHECK(mcode_android_install_apk(mgr, bad_apk));
+                    bool done_fail = false;
+                    for (int i = 0; i < 160; ++i) {
+                        mcode_android_get_snapshot(mgr, asnap);
+                        if (asnap->apk_status_seq > seq1 && !asnap->apk_installing) {
+                            done_fail = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(20);
+                    }
+                    CHECK(done_fail && !asnap->apk_status_ok);
+                    CHECK(strstr(asnap->apk_status, "INSTALL_FAILED_VERSION_DOWNGRADE") != NULL);
+                    free(asnap);
+                }
+            }
+
+            /* Live Logcat streaming + copy + clear */
+            {
+                mcode_android_set_logcat_enabled(mgr, true);
+                mcode_android_log_entry *logs = (mcode_android_log_entry *)calloc(
+                    16, sizeof *logs);
+                CHECK(logs != NULL);
+                int lc = 0;
+                uint64_t lgen = 0;
+                for (int i = 0; i < 160 && logs; ++i) {
+                    lc = mcode_android_copy_logcat(mgr, logs, 16, &lgen);
+                    if (lc >= 3) break;
+                    remote_test_sleep_ms(25);
+                }
+                CHECK(lc >= 3);
+                if (lc >= 3 && logs) {
+                    CHECK(logs[0].level == 'I');
+                    CHECK_STR(logs[0].tag, "McodeApp");
+                    CHECK(logs[1].level == 'W');
+                    CHECK(logs[2].level == 'E');
+                    CHECK_STR(logs[2].tag, "AndroidRuntime");
+                }
+                mcode_android_set_logcat_paused(mgr, true);
+                mcode_android_clear_logcat(mgr);
+                CHECK(mcode_android_copy_logcat(mgr, logs, 16, &lgen) == 0);
+                mcode_android_set_logcat_enabled(mgr, false);
+                free(logs);
+            }
+
             mcode_android_destroy(mgr);
         }
 #endif
@@ -8583,6 +8818,508 @@ static void test_android_grpc(void) {
 #endif
 }
 
+static void test_utf8_and_save_poison_pill(void) {
+    /* 1. UTF-8 validation, boundary-safe truncation, sanitization, and copy helpers */
+    CHECK(mcode_utf8_is_valid("hello world", 11));
+    const char *valid_mb = "o\xCC\x88nemli \xE2\x80\x94 \xF0\x9F\x9A\x80";
+    CHECK(mcode_utf8_is_valid(valid_mb, strlen(valid_mb)));
+    CHECK(!mcode_utf8_is_valid("abc\xCC", 4));           /* truncated 2-byte lead */
+    CHECK(!mcode_utf8_is_valid("\x80", 1));              /* stray continuation */
+    CHECK(!mcode_utf8_is_valid("\xC0\xAF", 2));          /* overlong ASCII */
+    CHECK(!mcode_utf8_is_valid("\xED\xA0\x80", 3));      /* UTF-16 surrogate */
+    CHECK(!mcode_utf8_is_valid("\xF4\x90\x80\x80", 4));  /* > U+10FFFF */
+
+    /* Exact Turkish NFD path whose byte 91 was 0xCC (lead byte of combining diaeresis o\xCC\x88) */
+    const char *nfd_path =
+        "/Users/mustafa/Downloads/            your apps yat\xC4\xB1r\xC4\xB1m getirisini optimize "
+        "etmek ic\xCC\xA7in o\xCC\x88nemli veri sinyallerine sahip deg\xCC\x86il.pdf";
+    size_t nfd_len = strlen(nfd_path);
+    CHECK(mcode_utf8_is_valid(nfd_path, nfd_len));
+    size_t cut92 = mcode_utf8_truncate_len(nfd_path, 92);
+    CHECK(cut92 > 80 && cut92 <= 92);
+    CHECK(mcode_utf8_is_valid(nfd_path, cut92));
+    CHECK((unsigned char)nfd_path[cut92 - 1] != 0xCCu);
+
+    /* 3-byte and 4-byte truncation boundaries */
+    const char *mb = "ab\xE2\x80\x94\xF0\x9F\x9A\x80z";
+    CHECK(mcode_utf8_truncate_len(mb, 3) == 2);
+    CHECK(mcode_utf8_truncate_len(mb, 4) == 2);
+    CHECK(mcode_utf8_truncate_len(mb, 5) == 5);
+    CHECK(mcode_utf8_truncate_len(mb, 8) == 5);
+    CHECK(mcode_utf8_truncate_len(mb, 9) == 9);
+
+    mcode_str san;
+    mcode_str_init(&san);
+    const char *bad_mix = "ok \xCC bad \xF0\x9F end";
+    CHECK(mcode_utf8_sanitize(&san, bad_mix, strlen(bad_mix)));
+    CHECK(mcode_utf8_is_valid(mcode_str_cstr(&san), san.len));
+    CHECK(strstr(mcode_str_cstr(&san), "\xEF\xBF\xBD") != NULL);
+    CHECK(strstr(mcode_str_cstr(&san), "end") != NULL);
+    mcode_str_free(&san);
+
+    char small_buf[7];
+    mcode_utf8_copy(small_buf, sizeof small_buf, "abcde\xC3\xB6z");
+    CHECK(mcode_utf8_is_valid(small_buf, strlen(small_buf)));
+    CHECK_STR(small_buf, "abcde");
+
+    char fit_buf[8];
+    mcode_utf8_copy(fit_buf, sizeof fit_buf, "abcde\xC3\xB6z");
+    CHECK(mcode_utf8_is_valid(fit_buf, strlen(fit_buf)));
+    CHECK_STR(fit_buf, "abcde\xC3\xB6");
+
+    char san_buf[32];
+    mcode_utf8_copy(san_buf, sizeof san_buf, "hi\xCCthere");
+    CHECK(mcode_utf8_is_valid(san_buf, strlen(san_buf)));
+    CHECK(strstr(san_buf, "\xEF\xBF\xBD") != NULL);
+
+    /* 2. Store save & remote JSON serialization must never poison-pill on invalid UTF-8 or NaN/Inf */
+    char dir[MCODE_PATH_MAX], db_path[MCODE_PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "utf8-poison");
+    snprintf(db_path, sizeof db_path, "%s/mcode.db", dir);
+
+    char bad_tid[MCODE_ID_MAX] = "";
+    char good_tid[MCODE_ID_MAX] = "";
+    char after_tid[MCODE_ID_MAX] = "";
+    {
+        mcode_store s;
+        mcode_store_init(&s);
+        mcode_project *p = mcode_store_add_project(&s, dir, "PoisonProj");
+        CHECK(p != NULL);
+        if (p) {
+            p->action_count = 1;
+            memcpy(p->actions[0].name, "Act\xCC", 5);
+            snprintf(p->actions[0].command, sizeof p->actions[0].command, "echo \x80 ok");
+
+            mcode_thread *t_bad = mcode_store_add_thread(&s, p, "BadThread",
+                                                         APP_AGENT_AGY, "", false, dir, "main");
+            mcode_thread *t_good = mcode_store_add_thread(&s, p, "GoodThread",
+                                                          APP_AGENT_CLAUDE, "", false, dir, "main");
+            CHECK(t_bad != NULL && t_good != NULL);
+            if (t_bad && t_good) {
+                snprintf(bad_tid, sizeof bad_tid, "%s", t_bad->id);
+                snprintf(good_tid, sizeof good_tid, "%s", t_good->id);
+                t_bad->has_scroll_y = true;
+                t_bad->scroll_y = (float)NAN;
+
+                mcode_turn *tr = mcode_thread_add_turn(t_bad, "Analyze \xCC file");
+                CHECK(tr != NULL);
+                if (tr) {
+                    tr->duration_sec = (float)NAN;
+                    tr->cost_usd = (double)INFINITY;
+                    tr->plan_steps = (mcode_plan_step *)calloc(1, sizeof *tr->plan_steps);
+                    if (tr->plan_steps) {
+                        tr->plan_step_count = 1;
+                        memcpy(tr->plan_steps[0].title, "Step \xCC 1", 9);
+                    }
+                    mcode_block *tb = mcode_turn_add_block(tr, MCODE_BLOCK_TOOL);
+                    CHECK(tb != NULL);
+                    if (tb) {
+                        snprintf(tb->tool_name, sizeof tb->tool_name, "Read");
+                        static const char bad_detail[] = "...ic\xCC\xA7in o\xCC...";
+                        memcpy(tb->tool_detail, bad_detail, sizeof bad_detail);
+                        mcode_str_set(&tb->input, "in\xFFput");
+                        mcode_str_set(&tb->output, "out\xFEput");
+                        tb->duration_sec = -(float)INFINITY;
+                    }
+                    mcode_block *rb = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+                    if (rb) mcode_str_set(&rb->text, "Reply with \x80 byte");
+                }
+                (void)mcode_thread_queue_push_ex(t_bad, "Queued \xCC follow-up", NULL, 0);
+
+                mcode_turn *gtr = mcode_thread_add_turn(t_good, "Healthy prompt");
+                if (gtr) {
+                    mcode_block *gb = mcode_turn_add_block(gtr, MCODE_BLOCK_TEXT);
+                    if (gb) mcode_str_set(&gb->text, "Healthy reply");
+                }
+
+                /* Remote JSON serializer must also succeed with strict yyjson_mut_write + yyjson_read */
+                yyjson_mut_doc *rdoc = yyjson_mut_doc_new(NULL);
+                yyjson_mut_val *rroot = mcode_remote_json_thread_full(rdoc, t_bad);
+                yyjson_mut_doc_set_root(rdoc, rroot);
+                size_t rlen = 0;
+                char *rwire = yyjson_mut_write(rdoc, 0, &rlen);
+                yyjson_mut_doc_free(rdoc);
+                CHECK(rwire != NULL && rlen > 0);
+                if (rwire) {
+                    yyjson_doc *parsed = yyjson_read(rwire, rlen, 0);
+                    CHECK(parsed != NULL);
+                    yyjson_doc_free(parsed);
+                    free(rwire);
+                }
+
+                /* Save must succeed and clear turns_dirty (no 33-hour rollback loop!) */
+                CHECK(mcode_store_save(&s, db_path));
+                CHECK(!t_bad->turns_dirty);
+                CHECK(!t_good->turns_dirty);
+
+                /* Subsequent threads added in the same session must also persist */
+                mcode_thread *t_after = mcode_store_add_thread(&s, p, "AfterThread",
+                                                               APP_AGENT_CODEX, "", false, dir, "main");
+                CHECK(t_after != NULL);
+                if (t_after) {
+                    snprintf(after_tid, sizeof after_tid, "%s", t_after->id);
+                    mcode_turn *atr = mcode_thread_add_turn(t_after, "Next prompt");
+                    if (atr) {
+                        mcode_block *ab = mcode_turn_add_block(atr, MCODE_BLOCK_TEXT);
+                        if (ab) mcode_str_set(&ab->text, "Next reply");
+                    }
+                    CHECK(mcode_store_save(&s, db_path));
+                }
+            }
+        }
+        mcode_store_free(&s);
+    }
+
+    {
+        mcode_store reloaded;
+        mcode_store_init(&reloaded);
+        CHECK(mcode_store_load(&reloaded, db_path));
+        mcode_thread *rb = mcode_store_find_or_load_thread(&reloaded, bad_tid);
+        mcode_thread *rg = mcode_store_find_or_load_thread(&reloaded, good_tid);
+        mcode_thread *ra = mcode_store_find_or_load_thread(&reloaded, after_tid);
+        CHECK(rb != NULL && rg != NULL && ra != NULL);
+        if (rb) {
+            CHECK(mcode_store_ensure_turns_loaded(&reloaded, rb));
+            CHECK(rb->turn_count == 1 && rb->turns[0].block_count == 2);
+            CHECK(isfinite(rb->turns[0].duration_sec) && rb->turns[0].duration_sec == 0.0f);
+            CHECK(isfinite(rb->turns[0].cost_usd) && rb->turns[0].cost_usd == 0.0);
+            CHECK(mcode_utf8_is_valid(rb->turns[0].blocks[0].tool_detail,
+                                      strlen(rb->turns[0].blocks[0].tool_detail)));
+            CHECK(strstr(rb->turns[0].blocks[0].tool_detail, "\xEF\xBF\xBD") != NULL);
+            CHECK(strstr(mcode_str_cstr(&rb->turns[0].blocks[1].text), "Reply with ") != NULL);
+        }
+        if (rg) {
+            CHECK(mcode_store_ensure_turns_loaded(&reloaded, rg));
+            CHECK(rg->turn_count == 1 && rg->turns[0].block_count == 1);
+            CHECK_STR(mcode_str_cstr(&rg->turns[0].blocks[0].text), "Healthy reply");
+        }
+        if (ra) {
+            CHECK(mcode_store_ensure_turns_loaded(&reloaded, ra));
+            CHECK(ra->turn_count == 1 && ra->turns[0].block_count == 1);
+            CHECK_STR(mcode_str_cstr(&ra->turns[0].blocks[0].text), "Next reply");
+        }
+        mcode_store_free(&reloaded);
+    }
+
+#ifndef _WIN32
+    /* 3. End-to-end mock Antigravity ACP with long Turkish NFD path + >256KB multibyte tool output */
+    {
+        char mock_agy[MCODE_PATH_MAX], agy_db[MCODE_PATH_MAX];
+        snprintf(mock_agy, sizeof mock_agy, "%s/mock-agy-nfd.sh", dir);
+        snprintf(agy_db, sizeof agy_db, "%s/agy-nfd.db", dir);
+        FILE *f = fopen(mock_agy, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                "#!/bin/sh\n"
+                "while IFS= read -r line; do\n"
+                "  case \"$line\" in\n"
+                "    *'\"method\":\"initialize\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'\n"
+                "      ;;\n"
+                "    *'\"method\":\"session/new\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"agy_nfd_1\"}}\\n'\n"
+                "      ;;\n"
+                "    *'\"method\":\"session/prompt\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy_nfd_1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc1\",\"title\":\"Read PDF\",\"kind\":\"read\",\"rawInput\":{\"command\":\"cat %s\"}}}}\\n'\n"
+                "      python3 -c 'import json; s=\"o\\u0308\"*100000; print(json.dumps({\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy_nfd_1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc1\",\"status\":\"completed\",\"rawOutput\":{\"output\":s}}}}))' 2>/dev/null || true\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy_nfd_1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"PDF analyzed cleanly\"}}}}\\n'\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"stopReason\":\"end_turn\"}}\\n'\n"
+                "      exit 0\n"
+                "      ;;\n"
+                "  esac\n"
+                "done\n",
+                nfd_path);
+            fclose(f);
+            (void)chmod(mock_agy, 0755);
+        }
+
+        app_settings st;
+        memset(&st, 0, sizeof st);
+        snprintf(st.mcode.agy_bin, sizeof st.mcode.agy_bin, "%s", mock_agy);
+
+        mcode_store s;
+        mcode_store_init(&s);
+        mcode_project *p = mcode_store_add_project(&s, dir, "AgyProj");
+        mcode_thread *t = p ? mcode_store_add_thread(&s, p, "PDF Thread",
+                                                     APP_AGENT_AGY, "", false, dir, "") : NULL;
+        CHECK(t != NULL);
+        char tid[MCODE_ID_MAX] = "";
+        if (t) {
+            snprintf(tid, sizeof tid, "%s", t->id);
+            char err[128] = "";
+            mcode_agent_run *run = mcode_agent_start_ex(t, &st, NULL, NULL,
+                                                        "Read the Turkish PDF", NULL, 0,
+                                                        err, sizeof err);
+            CHECK(run != NULL);
+            if (run) poll_agent_run_to_completion(run, t);
+            CHECK(t->turn_count == 1 && t->turns[0].block_count >= 2);
+            for (int bi = 0; bi < t->turns[0].block_count; ++bi) {
+                const mcode_block *b = &t->turns[0].blocks[bi];
+                CHECK(mcode_utf8_is_valid(b->tool_detail, strlen(b->tool_detail)));
+                CHECK(mcode_utf8_is_valid(mcode_str_cstr(&b->output), b->output.len));
+                CHECK(mcode_utf8_is_valid(mcode_str_cstr(&b->text), b->text.len));
+            }
+            CHECK(mcode_store_save(&s, agy_db));
+        }
+        mcode_store_free(&s);
+
+        mcode_store s2;
+        mcode_store_init(&s2);
+        CHECK(mcode_store_load(&s2, agy_db));
+        mcode_thread *rt = mcode_store_find_or_load_thread(&s2, tid);
+        CHECK(rt != NULL);
+        if (rt) {
+            CHECK(mcode_store_ensure_turns_loaded(&s2, rt));
+            CHECK(rt->turn_count == 1);
+            bool saw_reply = false;
+            for (int bi = 0; bi < rt->turns[0].block_count; ++bi) {
+                if (strstr(mcode_str_cstr(&rt->turns[0].blocks[bi].text), "PDF analyzed cleanly")) {
+                    saw_reply = true;
+                }
+            }
+            CHECK(saw_reply);
+        }
+        mcode_store_free(&s2);
+    }
+#endif
+}
+
+static void test_store_multi_instance_races_and_dup_positions(void) {
+    char dir[MCODE_PATH_MAX], db_path[MCODE_PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "store-races");
+    snprintf(db_path, sizeof db_path, "%s/mcode.db", dir);
+
+    char proj_id[MCODE_ID_MAX] = "";
+    char t1_id[MCODE_ID_MAX] = "";
+    char t2_id[MCODE_ID_MAX] = "";
+
+    /* Seed DB with 1 project and 2 threads (1 turn each) */
+    {
+        mcode_store seed;
+        mcode_store_init(&seed);
+        mcode_project *p = mcode_store_add_project(&seed, dir, "RaceProj");
+        CHECK(p != NULL);
+        if (p) {
+            snprintf(proj_id, sizeof proj_id, "%s", p->id);
+            mcode_thread *t1 = mcode_store_add_thread(&seed, p, "Thread One",
+                                                      APP_AGENT_CLAUDE, "", false, dir, "main");
+            mcode_thread *t2 = mcode_store_add_thread(&seed, p, "Thread Two",
+                                                      APP_AGENT_CODEX, "", false, dir, "main");
+            CHECK(t1 != NULL && t2 != NULL);
+            if (t1 && t2) {
+                snprintf(t1_id, sizeof t1_id, "%s", t1->id);
+                snprintf(t2_id, sizeof t2_id, "%s", t2->id);
+                mcode_turn *tr1 = mcode_thread_add_turn(t1, "p1");
+                if (tr1) {
+                    mcode_block *b = mcode_turn_add_block(tr1, MCODE_BLOCK_TEXT);
+                    if (b) mcode_str_set(&b->text, "r1");
+                }
+                mcode_turn *tr2 = mcode_thread_add_turn(t2, "p2");
+                if (tr2) {
+                    mcode_block *b = mcode_turn_add_block(tr2, MCODE_BLOCK_TEXT);
+                    if (b) mcode_str_set(&b->text, "r2");
+                }
+                snprintf(seed.selected_thread_id, sizeof seed.selected_thread_id, "%s", t2->id);
+                CHECK(mcode_store_save(&seed, db_path));
+            }
+        }
+        mcode_store_free(&seed);
+    }
+
+    /* 1. Untouched thread in Instance A must NOT clobber turns/turn_count saved by Instance B */
+    {
+        mcode_store inst_a, inst_b;
+        mcode_store_init(&inst_a);
+        mcode_store_init(&inst_b);
+        CHECK(mcode_store_load(&inst_a, db_path));
+        CHECK(mcode_store_load(&inst_b, db_path));
+
+        mcode_thread *b_t1 = mcode_store_find_thread(&inst_b, t1_id);
+        CHECK(b_t1 != NULL);
+        if (b_t1) {
+            CHECK(mcode_store_ensure_turns_loaded(&inst_b, b_t1));
+            mcode_turn *tr2 = mcode_thread_add_turn(b_t1, "p1-second");
+            if (tr2) {
+                mcode_block *b = mcode_turn_add_block(tr2, MCODE_BLOCK_TEXT);
+                if (b) mcode_str_set(&b->text, "r1-second");
+            }
+            mcode_turn *tr3 = mcode_thread_add_turn(b_t1, "p1-third");
+            if (tr3) {
+                mcode_block *b = mcode_turn_add_block(tr3, MCODE_BLOCK_TEXT);
+                if (b) mcode_str_set(&b->text, "r1-third");
+            }
+            CHECK(mcode_store_save(&inst_b, db_path));
+        }
+
+        /* Instance A edits T2 title (leaving T1 untouched with stale stored_turn_count==1) and saves */
+        mcode_thread *a_t2 = mcode_store_find_thread(&inst_a, t2_id);
+        CHECK(a_t2 != NULL);
+        if (a_t2) {
+            snprintf(a_t2->title, sizeof a_t2->title, "Thread Two Renamed");
+        }
+        /* Even a header-only edit on T1 while turns are unloaded must preserve DB's turn_count==3 */
+        mcode_thread *a_t1 = mcode_store_find_thread(&inst_a, t1_id);
+        CHECK(a_t1 != NULL && !a_t1->turns_loaded);
+        if (a_t1) {
+            snprintf(a_t1->title, sizeof a_t1->title, "Thread One Header Edit");
+        }
+        CHECK(mcode_store_save(&inst_a, db_path));
+        mcode_store_free(&inst_a);
+        mcode_store_free(&inst_b);
+
+        mcode_store verify;
+        mcode_store_init(&verify);
+        CHECK(mcode_store_load(&verify, db_path));
+        mcode_thread *v_t1 = mcode_store_find_thread(&verify, t1_id);
+        mcode_thread *v_t2 = mcode_store_find_thread(&verify, t2_id);
+        CHECK(v_t1 != NULL && v_t2 != NULL);
+        if (v_t1) {
+            CHECK_STR(v_t1->title, "Thread One Header Edit");
+            CHECK(v_t1->stored_turn_count == 3);
+            CHECK(mcode_store_ensure_turns_loaded(&verify, v_t1));
+            CHECK(v_t1->turn_count == 3);
+            CHECK_STR(mcode_str_cstr(&v_t1->turns[2].blocks[0].text), "r1-third");
+        }
+        if (v_t2) {
+            CHECK_STR(v_t2->title, "Thread Two Renamed");
+            CHECK(mcode_store_ensure_turns_loaded(&verify, v_t2));
+            CHECK(v_t2->turn_count == 1);
+        }
+        mcode_store_free(&verify);
+    }
+
+    /* 2. Thread deleted by Instance B must NOT be resurrected as a 0-turn ghost by Instance A */
+    {
+        mcode_store inst_a, inst_b;
+        mcode_store_init(&inst_a);
+        mcode_store_init(&inst_b);
+        CHECK(mcode_store_load(&inst_a, db_path));
+        CHECK(mcode_store_load(&inst_b, db_path));
+
+        CHECK(mcode_store_remove_thread(&inst_b, t1_id));
+        CHECK(mcode_store_save(&inst_b, db_path));
+
+        /* Instance A still has t1 unloaded; even if header changed, it has no dirty turns to write */
+        mcode_thread *a_t1 = mcode_store_find_thread(&inst_a, t1_id);
+        CHECK(a_t1 != NULL && !a_t1->turns_loaded);
+        if (a_t1) snprintf(a_t1->title, sizeof a_t1->title, "Stale Ghost Title");
+        CHECK(mcode_store_save(&inst_a, db_path));
+        mcode_store_free(&inst_a);
+        mcode_store_free(&inst_b);
+
+        mcode_store verify;
+        mcode_store_init(&verify);
+        CHECK(mcode_store_load(&verify, db_path));
+        CHECK(mcode_store_find_or_load_thread(&verify, t1_id) == NULL);
+        CHECK(mcode_store_find_or_load_thread(&verify, t2_id) != NULL);
+        mcode_store_free(&verify);
+    }
+
+    /* 3. Concurrent new threads get distinct DB positions instead of colliding */
+    {
+        mcode_store inst_a, inst_b;
+        mcode_store_init(&inst_a);
+        mcode_store_init(&inst_b);
+        CHECK(mcode_store_load(&inst_a, db_path));
+        CHECK(mcode_store_load(&inst_b, db_path));
+
+        mcode_project *pa = mcode_store_find_project(&inst_a, proj_id);
+        mcode_project *pb = mcode_store_find_project(&inst_b, proj_id);
+        CHECK(pa != NULL && pb != NULL);
+        char ta_id[MCODE_ID_MAX] = "", tb_id[MCODE_ID_MAX] = "";
+        if (pa && pb) {
+            mcode_thread *ta = mcode_store_add_thread(&inst_a, pa, "Conc A",
+                                                      APP_AGENT_CLAUDE, "", false, dir, "main");
+            mcode_thread *tb = mcode_store_add_thread(&inst_b, pb, "Conc B",
+                                                      APP_AGENT_CODEX, "", false, dir, "main");
+            CHECK(ta != NULL && tb != NULL);
+            if (ta && tb) {
+                CHECK(ta->position == tb->position); /* Both initially picked the same position */
+                snprintf(ta_id, sizeof ta_id, "%s", ta->id);
+                snprintf(tb_id, sizeof tb_id, "%s", tb->id);
+                (void)mcode_thread_add_turn(ta, "from A");
+                (void)mcode_thread_add_turn(tb, "from B");
+                CHECK(mcode_store_save(&inst_a, db_path));
+                CHECK(mcode_store_save(&inst_b, db_path));
+            }
+        }
+        mcode_store_free(&inst_a);
+        mcode_store_free(&inst_b);
+
+        mcode_store verify;
+        mcode_store_init(&verify);
+        CHECK(mcode_store_load(&verify, db_path));
+        mcode_thread *va = mcode_store_find_thread(&verify, ta_id);
+        mcode_thread *vb = mcode_store_find_thread(&verify, tb_id);
+        CHECK(va != NULL && vb != NULL);
+        if (va && vb) {
+            CHECK(va->position != vb->position);
+            CHECK(vb->position > va->position);
+        }
+        mcode_store_free(&verify);
+    }
+
+    /* 4. Duplicate positions at pagination boundaries must never skip threads */
+    {
+        char dup_db[MCODE_PATH_MAX];
+        snprintf(dup_db, sizeof dup_db, "%s/dup-pos.db", dir);
+        const int n_open = MCODE_THREADS_PAGE_SIZE + 7;
+        const int n_settled = MCODE_THREADS_PAGE_SIZE + 5;
+        char dproj_id[MCODE_ID_MAX] = "";
+        {
+            mcode_store s;
+            mcode_store_init(&s);
+            mcode_project *p = mcode_store_add_project(&s, dir, "DupPosProj");
+            CHECK(p != NULL);
+            if (p) {
+                snprintf(dproj_id, sizeof dproj_id, "%s", p->id);
+                for (int i = 0; i < n_open; ++i) {
+                    char title[48];
+                    snprintf(title, sizeof title, "Open %03d", i);
+                    mcode_thread *t = mcode_store_add_thread(&s, p, title, APP_AGENT_CLAUDE,
+                                                             "", false, dir, "");
+                    if (t) (void)mcode_thread_add_turn(t, "open turn");
+                }
+                for (int i = 0; i < n_settled; ++i) {
+                    char title[48];
+                    snprintf(title, sizeof title, "Settled %03d", i);
+                    mcode_thread *t = mcode_store_add_thread(&s, p, title, APP_AGENT_CODEX,
+                                                             "", false, dir, "");
+                    if (t) {
+                        t->state = MCODE_THREAD_SETTLED;
+                        (void)mcode_thread_add_turn(t, "settled turn");
+                    }
+                }
+                CHECK(mcode_store_save(&s, dup_db));
+            }
+            mcode_store_free(&s);
+        }
+
+        /* Force every thread row to share position = 100 to simulate historical duplicate positions */
+        sqlite3 *raw_db = NULL;
+        CHECK(sqlite3_open(dup_db, &raw_db) == SQLITE_OK);
+        if (raw_db) {
+            CHECK(sqlite3_exec(raw_db, "UPDATE threads SET position = 100;", NULL, NULL, NULL) == SQLITE_OK);
+            sqlite3_close(raw_db);
+        }
+
+        mcode_store s;
+        mcode_store_init(&s);
+        CHECK(mcode_store_load(&s, dup_db));
+        CHECK(mcode_store_project_unloaded_open_count(&s, dproj_id) == 7);
+        CHECK(mcode_store_unloaded_settled_count(&s) == 5);
+        int more_open = mcode_store_load_more_project_threads(&s, dproj_id, MCODE_THREADS_PAGE_SIZE);
+        int more_settled = mcode_store_load_more_settled_threads(&s, MCODE_THREADS_PAGE_SIZE);
+        CHECK(more_open == 7);
+        CHECK(more_settled == 5);
+        CHECK(mcode_store_project_unloaded_open_count(&s, dproj_id) == 0);
+        CHECK(mcode_store_unloaded_settled_count(&s) == 0);
+        CHECK(s.thread_count == n_open + n_settled);
+        mcode_store_free(&s);
+    }
+}
+
 int main(void) {
     test_android_grpc();
     test_android_emulator();
@@ -8607,6 +9344,8 @@ int main(void) {
 #endif
     test_cli_updates_helpers();
     test_store_sqlite();
+    test_utf8_and_save_poison_pill();
+    test_store_multi_instance_races_and_dup_positions();
     test_store_concurrent_project_save();
     test_store_pagination_lazy_fts_and_usage();
     test_files_crud_and_search();

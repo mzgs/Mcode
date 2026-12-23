@@ -65,6 +65,7 @@ typedef struct {
     int64_t next_thread_pos;
     int total_settled_threads;
     int64_t settled_cursor_pos;
+    char settled_cursor_id[MCODE_ID_MAX];
     bool settled_cursor_exhausted;
     uint64_t revision;
     uint64_t turn_access_seq;

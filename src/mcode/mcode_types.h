@@ -70,6 +70,7 @@ typedef struct {
     /* SQLite pagination & sidebar UI tracking (not persisted) */
     int total_open_threads;
     int64_t open_cursor_pos;
+    char open_cursor_id[MCODE_ID_MAX];
     bool open_cursor_exhausted;
     bool show_all_threads;
 
@@ -346,6 +347,7 @@ typedef struct {
     int64_t position;
     bool in_db;
     mcode_thread_state db_state;
+    uint64_t saved_header_hash;
     uint64_t last_turn_access_seq;
 
     /* Queued follow-up messages (FIFO, persisted) */
@@ -414,6 +416,11 @@ int64_t mcode_now_epoch(void);
 void mcode_gen_id(char *out, size_t cap, const char *prefix);
 /* Copy a filesystem path and strip redundant trailing slashes. */
 void mcode_normalize_path(char *out, size_t cap, const char *path);
+/* UTF-8 validation, boundary-safe truncation/copy, and U+FFFD sanitization. */
+bool mcode_utf8_is_valid(const char *s, size_t len);
+size_t mcode_utf8_truncate_len(const char *s, size_t max_bytes);
+bool mcode_utf8_sanitize(mcode_str *out, const char *s, size_t len);
+void mcode_utf8_copy(char *dst, size_t cap, const char *src);
 /* Resolve user's home directory (HOME, with USERPROFILE fallback on Windows). */
 const char *mcode_home_dir(void);
 

@@ -8,6 +8,8 @@
 enum {
     MCODE_ANDROID_MAX_DEVICES = 16,
     MCODE_ANDROID_MAX_AVDS = 32,
+    MCODE_ANDROID_MAX_SYSIMGS = 32,
+    MCODE_ANDROID_LOGCAT_CAP = 400,
     MCODE_ANDROID_SERIAL_MAX = 96,
     MCODE_ANDROID_NAME_MAX = 128,
     MCODE_ANDROID_ERR_MAX = 256,
@@ -34,10 +36,38 @@ typedef struct {
 } mcode_android_avd;
 
 typedef struct {
+    char api[48];
+    char tag[64];
+    char abi[32];
+    char rel_sysdir[256];
+    char label[128];
+    bool has_playstore;
+} mcode_android_sysimg;
+
+typedef struct {
+    const char *id;
+    const char *label;
+    const char *skin_name;
+    int width;
+    int height;
+    int density;
+    int ram_mb;
+} mcode_android_device_preset;
+
+typedef struct {
+    uint64_t seq;
+    char level; /* 'V', 'D', 'I', 'W', 'E', 'F' */
+    char time_str[20];
+    char tag[48];
+    char msg[256];
+} mcode_android_log_entry;
+
+typedef struct {
     bool has_adb;
     bool has_emulator;
     char adb_path[1024];
     char emulator_path[1024];
+    char sdk_root[1024];
 
     mcode_android_device devices[MCODE_ANDROID_MAX_DEVICES];
     int device_count;
@@ -62,6 +92,19 @@ typedef struct {
     float fps;
     int rotation; /* 0..3 user_rotation tracked locally */
     char error[MCODE_ANDROID_ERR_MAX];
+
+    /* Async APK installation status */
+    bool apk_installing;
+    char apk_status[MCODE_ANDROID_ERR_MAX];
+    bool apk_status_ok;
+    uint64_t apk_status_seq;
+
+    /* Live logcat stream status */
+    bool logcat_enabled;
+    bool logcat_paused;
+    bool logcat_running;
+    int logcat_count;
+    uint64_t logcat_gen;
 } mcode_android_snapshot;
 
 typedef struct mcode_android_mgr mcode_android_mgr;
@@ -69,14 +112,28 @@ typedef struct mcode_android_mgr mcode_android_mgr;
 /* Pure helpers (exposed for unit tests) */
 bool mcode_android_resolve_tools(char *adb_out, size_t adb_cap,
                                  char *emu_out, size_t emu_cap);
+bool mcode_android_resolve_tools_ex(const char *custom_sdk,
+                                    char *adb_out, size_t adb_cap,
+                                    char *emu_out, size_t emu_cap,
+                                    char *sdk_root_out, size_t sdk_root_cap);
 int mcode_android_parse_devices(const char *text, mcode_android_device *out, int max_out);
 int mcode_android_parse_avds(const char *text, mcode_android_avd *out, int max_out);
 bool mcode_android_parse_rounded_corners(const char *dumpsys_text, int out_radii[4]);
+bool mcode_android_parse_logcat_line(const char *line, mcode_android_log_entry *out);
 bool mcode_android_decode_screencap(const unsigned char *data, size_t len,
                                     unsigned char **out_rgba,
                                     int *out_frame_w, int *out_frame_h,
                                     int *out_device_w, int *out_device_h);
 bool mcode_android_escape_input_text(const char *utf8, char *out, size_t cap);
+
+/* AVD discovery & creation (works without avdmanager / Java) */
+const mcode_android_device_preset *mcode_android_device_presets(int *out_count);
+bool mcode_android_resolve_avd_home(char *out, size_t cap);
+int mcode_android_list_sysimgs(const char *sdk_root, mcode_android_sysimg *out, int max_out);
+bool mcode_android_create_avd(mcode_android_mgr *mgr, const char *sdk_root,
+                              const char *display_name, const mcode_android_sysimg *sysimg,
+                              int preset_idx, char *out_avd_id, size_t id_cap,
+                              char *err, size_t err_cap);
 
 /* Lifecycle */
 mcode_android_mgr *mcode_android_create(void);
@@ -85,6 +142,7 @@ void mcode_android_begin_shutdown(mcode_android_mgr *mgr);
 void mcode_android_destroy(mcode_android_mgr *mgr);
 
 /* Control (non-blocking, thread-safe) */
+void mcode_android_set_sdk_path(mcode_android_mgr *mgr, const char *sdk_path);
 void mcode_android_set_active(mcode_android_mgr *mgr, bool active);
 void mcode_android_set_paused(mcode_android_mgr *mgr, bool paused);
 void mcode_android_set_viewport_hint(mcode_android_mgr *mgr, int px_w, int px_h);
@@ -93,6 +151,16 @@ void mcode_android_select_device(mcode_android_mgr *mgr, const char *serial);
 void mcode_android_launch_avd(mcode_android_mgr *mgr, const char *avd_name);
 void mcode_android_stop_emulator(mcode_android_mgr *mgr, const char *serial);
 void mcode_android_clear_error(mcode_android_mgr *mgr);
+
+/* Async APK installation (non-blocking; progress & result reported in snapshot) */
+bool mcode_android_install_apk(mcode_android_mgr *mgr, const char *apk_path);
+
+/* Live Logcat streaming */
+void mcode_android_set_logcat_enabled(mcode_android_mgr *mgr, bool enabled);
+void mcode_android_set_logcat_paused(mcode_android_mgr *mgr, bool paused);
+void mcode_android_clear_logcat(mcode_android_mgr *mgr);
+int mcode_android_copy_logcat(mcode_android_mgr *mgr, mcode_android_log_entry *out,
+                              int max_out, uint64_t *out_gen);
 
 /* Live real-time touch stream (natural device panel coordinates, <1ms via gRPC) */
 void mcode_android_touch_down(mcode_android_mgr *mgr, int x, int y);

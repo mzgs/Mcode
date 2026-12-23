@@ -4,6 +4,7 @@
 
 #include "mcode_android.h"
 #include "mcode_android_grpc.h"
+#include "mcode_files.h"
 #include "mcode_proc.h"
 #include "mcode_thread.h"
 #include "mcode_types.h"
@@ -15,8 +16,12 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <direct.h>
 #include <windows.h>
 #else
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -26,7 +31,14 @@ enum {
     ANDROID_SCREENCAP_MAX_BYTES = 48 * 1024 * 1024,
     ANDROID_ADB_TIMEOUT_MS = 5000,
     ANDROID_SCREENCAP_TIMEOUT_MS = 4000,
+    ANDROID_APK_TIMEOUT_MS = 120000,
 };
+
+typedef enum {
+    PROC_SLOT_CAPTURE = 0,
+    PROC_SLOT_INPUT,
+    PROC_SLOT_APK,
+} android_proc_slot;
 
 typedef enum {
     ANDROID_CMD_TAP = 0,
@@ -81,6 +93,8 @@ struct mcode_android_mgr {
 
     bool has_adb;
     bool has_emulator;
+    char custom_sdk_path[1024];
+    char sdk_root[1024];
     char adb_path[1024];
     char emulator_path[1024];
 
@@ -122,8 +136,37 @@ struct mcode_android_mgr {
     /* In-flight cancellable processes & gRPC sockets */
     mcode_proc *active_capture_proc;
     mcode_proc *active_input_proc;
+    mcode_proc *active_apk_proc;
     mcode_android_grpc_conn *active_grpc_stream;
     mcode_android_grpc_conn *active_grpc_input;
+
+    /* Async APK installation worker */
+    mcode_thread_handle apk_thread;
+    bool apk_thread_valid;
+    bool apk_thread_done;
+    bool apk_installing;
+    char apk_pending_path[1024];
+    char apk_pending_serial[MCODE_ANDROID_SERIAL_MAX];
+    char apk_pending_adb[1024];
+    char apk_status[MCODE_ANDROID_ERR_MAX];
+    bool apk_status_ok;
+    uint64_t apk_status_seq;
+
+    /* Live logcat stream & bounded ring buffer (heap-allocated on demand) */
+    bool logcat_enabled;
+    bool logcat_paused;
+    bool logcat_dirty;
+    bool logcat_exited;
+    char logcat_serial[MCODE_ANDROID_SERIAL_MAX];
+    mcode_proc *logcat_proc;
+    mcode_str logcat_partial;
+    mcode_android_log_entry *logcat_ring;
+    int logcat_head;
+    int logcat_count;
+    uint64_t logcat_next_seq;
+    uint64_t logcat_gen;
+    double logcat_last_wake;
+    double logcat_restart_after;
 
     /* Headless emulators spawned by Mcode (terminated on shutdown) */
     launched_emu_slot *launched[ANDROID_MAX_LAUNCHED_EMUS];
@@ -134,24 +177,122 @@ struct mcode_android_mgr {
     int input_count;
 };
 
-/* ---- SDK Tool Resolution ---- */
+/* ---- Filesystem & SDK Tool Resolution ---- */
+
+static bool path_is_dir(const char *path) {
+    if (!path || !path[0]) return false;
+#ifdef _WIN32
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+static bool path_exists(const char *path) {
+    if (!path || !path[0]) return false;
+#ifdef _WIN32
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+#else
+    struct stat st;
+    return stat(path, &st) == 0;
+#endif
+}
+
+static int list_subdirs(const char *dir_path, char out[][64], int max_out) {
+    if (!dir_path || !dir_path[0] || !out || max_out <= 0) return 0;
+    int count = 0;
+#ifdef _WIN32
+    char pattern[2048];
+    int n = snprintf(pattern, sizeof pattern, "%s\\*", dir_path);
+    if (n <= 0 || (size_t)n >= sizeof pattern) return 0;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        if (fd.cFileName[0] == '.') continue;
+        snprintf(out[count], 64, "%s", fd.cFileName);
+        count++;
+    } while (count < max_out && FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir_path);
+    if (!d) return 0;
+    struct dirent *ent;
+    while (count < max_out && (ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char full[2048];
+        int n = snprintf(full, sizeof full, "%s/%s", dir_path, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof full) continue;
+        if (!path_is_dir(full)) continue;
+        snprintf(out[count], 64, "%s", ent->d_name);
+        count++;
+    }
+    closedir(d);
+#endif
+    return count;
+}
+
+static void trim_sdk_path(const char *src, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!src) return;
+    while (*src && isspace((unsigned char)*src)) ++src;
+    size_t len = strlen(src);
+    while (len > 0 && isspace((unsigned char)src[len - 1])) --len;
+    while (len > 1 && (src[len - 1] == '/' || src[len - 1] == '\\')) {
+        if (len == 3 && src[1] == ':') break;
+        --len;
+    }
+    if (len >= cap) len = cap - 1;
+    memcpy(out, src, len);
+    out[len] = '\0';
+}
 
 static bool try_sdk_tool(const char *sdk_root, const char *rel_posix, const char *rel_win,
                          char *out, size_t cap) {
     if (!sdk_root || !sdk_root[0] || !out || cap == 0) return false;
-    char cand[4096];
+    char clean[1024];
+    trim_sdk_path(sdk_root, clean, sizeof clean);
+    if (!clean[0]) return false;
+    char cand[2048];
 #ifdef _WIN32
     (void)rel_posix;
-    int n = snprintf(cand, sizeof cand, "%s\\%s", sdk_root, rel_win);
+    int n = snprintf(cand, sizeof cand, "%s\\%s", clean, rel_win);
 #else
     (void)rel_win;
-    int n = snprintf(cand, sizeof cand, "%s/%s", sdk_root, rel_posix);
+    int n = snprintf(cand, sizeof cand, "%s/%s", clean, rel_posix);
 #endif
     if (n <= 0 || (size_t)n >= sizeof cand) return false;
     return mcode_find_executable(cand, out, cap);
 }
 
-static bool resolve_single_tool(const char *override_env, const char *bin_name,
+static bool derive_sdk_root_from_tool(const char *tool_path, const char *subdir_name,
+                                      char *out, size_t cap) {
+    if (!tool_path || !tool_path[0] || !subdir_name || !out || cap == 0) return false;
+    /* Expect .../<sdk_root>/<subdir_name>/<exe> */
+    char buf[1024];
+    snprintf(buf, sizeof buf, "%s", tool_path);
+    char *s1 = strrchr(buf, '/');
+    char *b1 = strrchr(buf, '\\');
+    if (b1 && (!s1 || b1 > s1)) s1 = b1;
+    if (!s1) return false;
+    *s1 = '\0';
+    char *s2 = strrchr(buf, '/');
+    char *b2 = strrchr(buf, '\\');
+    if (b2 && (!s2 || b2 > s2)) s2 = b2;
+    if (!s2) return false;
+    if (strcmp(s2 + 1, subdir_name) != 0) return false;
+    *s2 = '\0';
+    if (!buf[0] || !path_is_dir(buf)) return false;
+    snprintf(out, cap, "%s", buf);
+    return true;
+}
+
+static bool resolve_single_tool(const char *override_env, const char *custom_sdk,
+                                const char *bin_name,
                                 const char *sdk_rel_posix, const char *sdk_rel_win,
                                 char *out, size_t cap) {
     if (out && cap > 0) out[0] = '\0';
@@ -161,6 +302,10 @@ static bool resolve_single_tool(const char *override_env, const char *bin_name,
     if (ov && ov[0]) {
         if (strcmp(ov, "__disabled__") == 0 || strcmp(ov, "none") == 0) return false;
         return mcode_find_executable(ov, out, cap);
+    }
+
+    if (custom_sdk && custom_sdk[0]) {
+        if (try_sdk_tool(custom_sdk, sdk_rel_posix, sdk_rel_win, out, cap)) return true;
     }
 
     static const char *const k_sdk_envs[] = { "ANDROID_HOME", "ANDROID_SDK_ROOT" };
@@ -174,13 +319,13 @@ static bool resolve_single_tool(const char *override_env, const char *bin_name,
 #ifdef _WIN32
     const char *local_app = getenv("LOCALAPPDATA");
     if (local_app && local_app[0]) {
-        char sdk[4096];
+        char sdk[1024];
         snprintf(sdk, sizeof sdk, "%s\\Android\\Sdk", local_app);
         if (try_sdk_tool(sdk, sdk_rel_posix, sdk_rel_win, out, cap)) return true;
     }
     const char *user_prof = getenv("USERPROFILE");
     if (user_prof && user_prof[0]) {
-        char sdk[4096];
+        char sdk[1024];
         snprintf(sdk, sizeof sdk, "%s\\AppData\\Local\\Android\\Sdk", user_prof);
         if (try_sdk_tool(sdk, sdk_rel_posix, sdk_rel_win, out, cap)) return true;
     }
@@ -188,7 +333,7 @@ static bool resolve_single_tool(const char *override_env, const char *bin_name,
 #elif defined(__APPLE__)
     const char *home = getenv("HOME");
     if (home && home[0]) {
-        char sdk[4096];
+        char sdk[1024];
         snprintf(sdk, sizeof sdk, "%s/Library/Android/sdk", home);
         if (try_sdk_tool(sdk, sdk_rel_posix, sdk_rel_win, out, cap)) return true;
         snprintf(sdk, sizeof sdk, "%s/Android/Sdk", home);
@@ -197,7 +342,7 @@ static bool resolve_single_tool(const char *override_env, const char *bin_name,
 #else
     const char *home = getenv("HOME");
     if (home && home[0]) {
-        char sdk[4096];
+        char sdk[1024];
         snprintf(sdk, sizeof sdk, "%s/Android/Sdk", home);
         if (try_sdk_tool(sdk, sdk_rel_posix, sdk_rel_win, out, cap)) return true;
         snprintf(sdk, sizeof sdk, "%s/android-sdk", home);
@@ -209,15 +354,86 @@ static bool resolve_single_tool(const char *override_env, const char *bin_name,
     return false;
 }
 
-bool mcode_android_resolve_tools(char *adb_out, size_t adb_cap,
-                                 char *emu_out, size_t emu_cap) {
-    bool has_adb = resolve_single_tool("MCODE_ANDROID_ADB", "adb",
+static void resolve_sdk_root(const char *custom_sdk, const char *adb_path, const char *emu_path,
+                             char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+
+    if (custom_sdk && custom_sdk[0]) {
+        char clean[1024];
+        trim_sdk_path(custom_sdk, clean, sizeof clean);
+        if (clean[0] && path_is_dir(clean)) {
+            snprintf(out, cap, "%s", clean);
+            return;
+        }
+    }
+    if (derive_sdk_root_from_tool(emu_path, "emulator", out, cap)) return;
+    if (derive_sdk_root_from_tool(adb_path, "platform-tools", out, cap)) return;
+
+    static const char *const k_sdk_envs[] = { "ANDROID_HOME", "ANDROID_SDK_ROOT" };
+    for (size_t i = 0; i < sizeof k_sdk_envs / sizeof k_sdk_envs[0]; ++i) {
+        const char *sdk = getenv(k_sdk_envs[i]);
+        if (sdk && sdk[0]) {
+            char clean[1024];
+            trim_sdk_path(sdk, clean, sizeof clean);
+            if (clean[0] && path_is_dir(clean)) {
+                snprintf(out, cap, "%s", clean);
+                return;
+            }
+        }
+    }
+
+#ifdef _WIN32
+    const char *local_app = getenv("LOCALAPPDATA");
+    if (local_app && local_app[0]) {
+        char sdk[1024];
+        snprintf(sdk, sizeof sdk, "%s\\Android\\Sdk", local_app);
+        if (path_is_dir(sdk)) { snprintf(out, cap, "%s", sdk); return; }
+    }
+    if (path_is_dir("C:\\Android\\Sdk")) { snprintf(out, cap, "C:\\Android\\Sdk"); return; }
+#elif defined(__APPLE__)
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char sdk[1024];
+        snprintf(sdk, sizeof sdk, "%s/Library/Android/sdk", home);
+        if (path_is_dir(sdk)) { snprintf(out, cap, "%s", sdk); return; }
+        snprintf(sdk, sizeof sdk, "%s/Android/Sdk", home);
+        if (path_is_dir(sdk)) { snprintf(out, cap, "%s", sdk); return; }
+    }
+#else
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char sdk[1024];
+        snprintf(sdk, sizeof sdk, "%s/Android/Sdk", home);
+        if (path_is_dir(sdk)) { snprintf(out, cap, "%s", sdk); return; }
+        snprintf(sdk, sizeof sdk, "%s/android-sdk", home);
+        if (path_is_dir(sdk)) { snprintf(out, cap, "%s", sdk); return; }
+    }
+    if (path_is_dir("/opt/android-sdk")) { snprintf(out, cap, "/opt/android-sdk"); return; }
+    if (path_is_dir("/usr/lib/android-sdk")) { snprintf(out, cap, "/usr/lib/android-sdk"); return; }
+#endif
+}
+
+bool mcode_android_resolve_tools_ex(const char *custom_sdk,
+                                    char *adb_out, size_t adb_cap,
+                                    char *emu_out, size_t emu_cap,
+                                    char *sdk_root_out, size_t sdk_root_cap) {
+    bool has_adb = resolve_single_tool("MCODE_ANDROID_ADB", custom_sdk, "adb",
                                        "platform-tools/adb", "platform-tools\\adb.exe",
                                        adb_out, adb_cap);
-    (void)resolve_single_tool("MCODE_ANDROID_EMULATOR", "emulator",
+    (void)resolve_single_tool("MCODE_ANDROID_EMULATOR", custom_sdk, "emulator",
                               "emulator/emulator", "emulator\\emulator.exe",
                               emu_out, emu_cap);
+    if (sdk_root_out && sdk_root_cap > 0) {
+        resolve_sdk_root(custom_sdk, adb_out ? adb_out : "", emu_out ? emu_out : "",
+                         sdk_root_out, sdk_root_cap);
+    }
     return has_adb;
+}
+
+bool mcode_android_resolve_tools(char *adb_out, size_t adb_cap,
+                                 char *emu_out, size_t emu_cap) {
+    return mcode_android_resolve_tools_ex(NULL, adb_out, adb_cap, emu_out, emu_cap, NULL, 0);
 }
 
 /* ---- Pure Parsers & Frame Decoder ---- */
@@ -379,6 +595,481 @@ bool mcode_android_parse_rounded_corners(const char *dumpsys_text, int out_radii
     out_radii[1] = tr > 0 ? tr : 0;
     out_radii[2] = br > 0 ? br : 0;
     out_radii[3] = bl > 0 ? bl : 0;
+    return true;
+}
+
+static bool is_logcat_level(char c) {
+    return c == 'V' || c == 'D' || c == 'I' || c == 'W' || c == 'E' || c == 'F';
+}
+
+bool mcode_android_parse_logcat_line(const char *line, mcode_android_log_entry *out) {
+    if (!line || !out) return false;
+    memset(out, 0, sizeof *out);
+
+    while (*line == ' ' || *line == '\t') ++line;
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' ||
+                       line[len - 1] == ' ' || line[len - 1] == '\t')) {
+        --len;
+    }
+    if (len == 0) return false;
+    if (len >= 10 && strncmp(line, "--------- ", 10) == 0) return false;
+
+    const char *p = line;
+    const char *end = line + len;
+
+    /* Optional leading date+time: "MM-DD HH:MM:SS.mmm " or "YYYY-MM-DD HH:MM:SS.mmm " */
+    if ((end - p) >= 19 && isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1]) &&
+        p[2] == '-' && isdigit((unsigned char)p[3]) && isdigit((unsigned char)p[4]) &&
+        p[5] == ' ' && isdigit((unsigned char)p[6]) && isdigit((unsigned char)p[7]) &&
+        p[8] == ':') {
+        const char *ts_start = p + 6;
+        const char *ts_end = ts_start;
+        while (ts_end < end && *ts_end != ' ' && *ts_end != '\t') ++ts_end;
+        size_t tlen = (size_t)(ts_end - ts_start);
+        if (tlen >= sizeof out->time_str) tlen = sizeof(out->time_str) - 1;
+        memcpy(out->time_str, ts_start, tlen);
+        out->time_str[tlen] = '\0';
+        p = ts_end;
+        while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    }
+
+    /* Format 1 & 2 (-v time / -v brief): "L/Tag( PID): message" */
+    if ((end - p) >= 3 && is_logcat_level(p[0]) && p[1] == '/') {
+        out->level = p[0];
+        const char *tag_start = p + 2;
+        const char *colon = NULL;
+        const char *paren = NULL;
+        for (const char *q = tag_start; q < end; ++q) {
+            if (*q == '(' && !paren) paren = q;
+            if (*q == ':') { colon = q; break; }
+        }
+        const char *tag_end = paren ? paren : (colon ? colon : end);
+        while (tag_end > tag_start && (tag_end[-1] == ' ' || tag_end[-1] == '\t')) --tag_end;
+        size_t tag_len = (size_t)(tag_end - tag_start);
+        if (tag_len >= sizeof out->tag) tag_len = sizeof(out->tag) - 1;
+        memcpy(out->tag, tag_start, tag_len);
+        out->tag[tag_len] = '\0';
+
+        const char *msg_start = colon ? (colon + 1) : end;
+        if (msg_start < end && *msg_start == ' ') ++msg_start;
+        size_t msg_len = (size_t)(end - msg_start);
+        if (msg_len >= sizeof out->msg) msg_len = sizeof(out->msg) - 1;
+        memcpy(out->msg, msg_start, msg_len);
+        out->msg[msg_len] = '\0';
+        return true;
+    }
+
+    /* Format 3 (-v threadtime): "PID TID L Tag : message" */
+    if (out->time_str[0] && p < end && isdigit((unsigned char)*p)) {
+        const char *q = p;
+        while (q < end && isdigit((unsigned char)*q)) ++q;
+        while (q < end && (*q == ' ' || *q == '\t')) ++q;
+        if (q < end && isdigit((unsigned char)*q)) {
+            while (q < end && isdigit((unsigned char)*q)) ++q;
+            while (q < end && (*q == ' ' || *q == '\t')) ++q;
+            if ((end - q) >= 2 && is_logcat_level(q[0]) && (q[1] == ' ' || q[1] == '\t')) {
+                out->level = q[0];
+                q += 2;
+                while (q < end && (*q == ' ' || *q == '\t')) ++q;
+                const char *colon = memchr(q, ':', (size_t)(end - q));
+                if (colon) {
+                    const char *tag_end = colon;
+                    while (tag_end > q && (tag_end[-1] == ' ' || tag_end[-1] == '\t')) --tag_end;
+                    size_t tag_len = (size_t)(tag_end - q);
+                    if (tag_len >= sizeof out->tag) tag_len = sizeof(out->tag) - 1;
+                    memcpy(out->tag, q, tag_len);
+                    out->tag[tag_len] = '\0';
+                    const char *msg_start = colon + 1;
+                    if (msg_start < end && *msg_start == ' ') ++msg_start;
+                    size_t msg_len = (size_t)(end - msg_start);
+                    if (msg_len >= sizeof out->msg) msg_len = sizeof(out->msg) - 1;
+                    memcpy(out->msg, msg_start, msg_len);
+                    out->msg[msg_len] = '\0';
+                    return true;
+                }
+            }
+        }
+    }
+
+    /* Fallback for plain/unformatted lines */
+    out->level = 'I';
+    size_t msg_len = len < sizeof(out->msg) - 1 ? len : sizeof(out->msg) - 1;
+    memcpy(out->msg, line, msg_len);
+    out->msg[msg_len] = '\0';
+    return true;
+}
+
+/* ---- AVD Discovery & Creation (Direct, No avdmanager / Java Required) ---- */
+
+static const mcode_android_device_preset k_avd_presets[] = {
+    { "pixel_9",      "Pixel 9 (1080\xc3\x97" "2424)",      "pixel_9",      1080, 2424, 420, 2048 },
+    { "medium_phone", "Medium Phone (1080\xc3\x97" "2400)", "pixel_7",      1080, 2400, 420, 2048 },
+    { "compact_phone","Compact Phone (720\xc3\x97" "1280)", "nexus_5",       720, 1280, 320, 2048 },
+    { "pixel_tablet", "Pixel Tablet (2560\xc3\x97" "1600)", "pixel_tablet", 2560, 1600, 320, 3072 },
+};
+
+const mcode_android_device_preset *mcode_android_device_presets(int *out_count) {
+    if (out_count) *out_count = (int)(sizeof k_avd_presets / sizeof k_avd_presets[0]);
+    return k_avd_presets;
+}
+
+bool mcode_android_resolve_avd_home(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+
+    const char *ov = getenv("MCODE_ANDROID_AVD_HOME");
+    if (ov && ov[0]) {
+        trim_sdk_path(ov, out, cap);
+        return out[0] != '\0';
+    }
+    const char *ah = getenv("ANDROID_AVD_HOME");
+    if (ah && ah[0]) {
+        trim_sdk_path(ah, out, cap);
+        return out[0] != '\0';
+    }
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+    if (!home || !home[0]) return false;
+    int n = snprintf(out, cap, "%s\\.android\\avd", home);
+#else
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return false;
+    int n = snprintf(out, cap, "%s/.android/avd", home);
+#endif
+    return n > 0 && (size_t)n < cap;
+}
+
+static const char *friendly_sysimg_tag(const char *tag, char *buf, size_t cap) {
+    if (strcmp(tag, "google_apis_playstore") == 0) return "Google Play";
+    if (strcmp(tag, "google_apis") == 0) return "Google APIs";
+    if (strcmp(tag, "google_atd") == 0) return "Google ATD";
+    if (strcmp(tag, "aosp_atd") == 0) return "AOSP ATD";
+    if (strcmp(tag, "default") == 0) return "AOSP";
+    copy_friendly_name(tag, buf, cap);
+    return buf;
+}
+
+static bool abi_matches_host(const char *abi) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return strcmp(abi, "arm64-v8a") == 0;
+#else
+    return strcmp(abi, "x86_64") == 0;
+#endif
+}
+
+static double parse_api_sort_key(const char *api) {
+    if (strncmp(api, "android-", 8) == 0) {
+        return atof(api + 8);
+    }
+    return 0.0;
+}
+
+static int cmp_sysimg_desc(const void *a, const void *b) {
+    const mcode_android_sysimg *sa = (const mcode_android_sysimg *)a;
+    const mcode_android_sysimg *sb = (const mcode_android_sysimg *)b;
+    bool ha = abi_matches_host(sa->abi);
+    bool hb = abi_matches_host(sb->abi);
+    if (ha != hb) return hb ? 1 : -1;
+    double ka = parse_api_sort_key(sa->api);
+    double kb = parse_api_sort_key(sb->api);
+    if (ka != kb) return (kb > ka) ? 1 : -1;
+    if (sa->has_playstore != sb->has_playstore) return sb->has_playstore ? 1 : -1;
+    return strcmp(sa->label, sb->label);
+}
+
+int mcode_android_list_sysimgs(const char *sdk_root, mcode_android_sysimg *out, int max_out) {
+    if (!sdk_root || !sdk_root[0] || !out || max_out <= 0) return 0;
+    char clean_sdk[1024];
+    trim_sdk_path(sdk_root, clean_sdk, sizeof clean_sdk);
+    if (!clean_sdk[0]) return 0;
+
+    char sys_base[1280];
+#ifdef _WIN32
+    snprintf(sys_base, sizeof sys_base, "%s\\system-images", clean_sdk);
+#else
+    snprintf(sys_base, sizeof sys_base, "%s/system-images", clean_sdk);
+#endif
+    if (!path_is_dir(sys_base)) return 0;
+
+    char apis[32][64];
+    int api_count = list_subdirs(sys_base, apis, 32);
+    int count = 0;
+
+    for (int i = 0; i < api_count && count < max_out; ++i) {
+        char api_dir[1408];
+#ifdef _WIN32
+        snprintf(api_dir, sizeof api_dir, "%s\\%s", sys_base, apis[i]);
+#else
+        snprintf(api_dir, sizeof api_dir, "%s/%s", sys_base, apis[i]);
+#endif
+        char tags[16][64];
+        int tag_count = list_subdirs(api_dir, tags, 16);
+        for (int j = 0; j < tag_count && count < max_out; ++j) {
+            char tag_dir[1536];
+#ifdef _WIN32
+            snprintf(tag_dir, sizeof tag_dir, "%s\\%s", api_dir, tags[j]);
+#else
+            snprintf(tag_dir, sizeof tag_dir, "%s/%s", api_dir, tags[j]);
+#endif
+            char abis[8][64];
+            int abi_count = list_subdirs(tag_dir, abis, 8);
+            for (int k = 0; k < abi_count && count < max_out; ++k) {
+                char abi_dir[1664];
+                char check_img[1792];
+                char check_props[1792];
+                char check_build[1792];
+#ifdef _WIN32
+                snprintf(abi_dir, sizeof abi_dir, "%s\\%s", tag_dir, abis[k]);
+                snprintf(check_img, sizeof check_img, "%s\\system.img", abi_dir);
+                snprintf(check_props, sizeof check_props, "%s\\source.properties", abi_dir);
+                snprintf(check_build, sizeof check_build, "%s\\build.prop", abi_dir);
+#else
+                snprintf(abi_dir, sizeof abi_dir, "%s/%s", tag_dir, abis[k]);
+                snprintf(check_img, sizeof check_img, "%s/system.img", abi_dir);
+                snprintf(check_props, sizeof check_props, "%s/source.properties", abi_dir);
+                snprintf(check_build, sizeof check_build, "%s/build.prop", abi_dir);
+#endif
+                if (!path_exists(check_img) && !path_exists(check_props) && !path_exists(check_build)) {
+                    continue;
+                }
+
+                mcode_android_sysimg *s = &out[count++];
+                memset(s, 0, sizeof *s);
+                snprintf(s->api, sizeof s->api, "%s", apis[i]);
+                snprintf(s->tag, sizeof s->tag, "%s", tags[j]);
+                snprintf(s->abi, sizeof s->abi, "%s", abis[k]);
+                snprintf(s->rel_sysdir, sizeof s->rel_sysdir,
+                         "system-images/%s/%s/%s/", s->api, s->tag, s->abi);
+                s->has_playstore = (strstr(s->tag, "playstore") != NULL);
+
+                char tag_tmp[64];
+                const char *tag_lbl = friendly_sysimg_tag(s->tag, tag_tmp, sizeof tag_tmp);
+                const char *api_num = (strncmp(s->api, "android-", 8) == 0) ? (s->api + 8) : s->api;
+                snprintf(s->label, sizeof s->label, "API %s \xc2\xb7 %s (%s)",
+                         api_num, tag_lbl, s->abi);
+            }
+        }
+    }
+
+    if (count > 1) {
+        qsort(out, (size_t)count, sizeof out[0], cmp_sysimg_desc);
+    }
+    return count;
+}
+
+static const char *abi_to_cpu_arch(const char *abi) {
+    if (!abi) return "arm64";
+    if (strcmp(abi, "arm64-v8a") == 0) return "arm64";
+    if (strcmp(abi, "x86_64") == 0) return "x86_64";
+    if (strcmp(abi, "x86") == 0) return "x86";
+    if (strncmp(abi, "armeabi", 7) == 0) return "arm";
+    return "arm64";
+}
+
+bool mcode_android_create_avd(mcode_android_mgr *mgr, const char *sdk_root,
+                              const char *display_name, const mcode_android_sysimg *sysimg,
+                              int preset_idx, char *out_avd_id, size_t id_cap,
+                              char *err, size_t err_cap) {
+    if (out_avd_id && id_cap > 0) out_avd_id[0] = '\0';
+    if (err && err_cap > 0) err[0] = '\0';
+
+    if (!display_name) {
+        if (err) snprintf(err, err_cap, "Enter a name for the virtual device.");
+        return false;
+    }
+    while (*display_name && isspace((unsigned char)*display_name)) ++display_name;
+    size_t dlen = strlen(display_name);
+    while (dlen > 0 && isspace((unsigned char)display_name[dlen - 1])) --dlen;
+    if (dlen == 0) {
+        if (err) snprintf(err, err_cap, "Enter a name for the virtual device.");
+        return false;
+    }
+    if (dlen > 64) {
+        if (err) snprintf(err, err_cap, "AVD name must be 64 characters or fewer.");
+        return false;
+    }
+
+    char clean_display[80];
+    memcpy(clean_display, display_name, dlen);
+    clean_display[dlen] = '\0';
+
+    char avd_id[80];
+    size_t w = 0;
+    for (size_t i = 0; i < dlen; ++i) {
+        unsigned char c = (unsigned char)clean_display[i];
+        if (c == ' ') {
+            avd_id[w++] = '_';
+        } else if (isalnum(c) || c == '_' || c == '-' || c == '.') {
+            avd_id[w++] = (char)c;
+        } else {
+            if (err) snprintf(err, err_cap, "AVD name may only contain letters, numbers, spaces, '.', '_', and '-'.");
+            return false;
+        }
+    }
+    avd_id[w] = '\0';
+    if (avd_id[0] == '.' || strstr(avd_id, "..") != NULL) {
+        if (err) snprintf(err, err_cap, "Invalid AVD name.");
+        return false;
+    }
+
+    if (!sysimg || !sysimg->api[0] || !sysimg->abi[0] || !sysimg->rel_sysdir[0]) {
+        if (err) snprintf(err, err_cap, "Select an installed Android system image.");
+        return false;
+    }
+
+    int preset_count = 0;
+    const mcode_android_device_preset *presets = mcode_android_device_presets(&preset_count);
+    if (preset_idx < 0 || preset_idx >= preset_count) preset_idx = 0;
+    const mcode_android_device_preset *pr = &presets[preset_idx];
+
+    char avd_home[1024];
+    if (!mcode_android_resolve_avd_home(avd_home, sizeof avd_home)) {
+        if (err) snprintf(err, err_cap, "Could not determine AVD home directory.");
+        return false;
+    }
+    if (!mcode_mkdir_p(avd_home)) {
+        if (err) snprintf(err, err_cap, "Could not create AVD directory: %s", avd_home);
+        return false;
+    }
+
+    char ini_path[1280];
+    char avd_dir[1280];
+    char cfg_path[1408];
+#ifdef _WIN32
+    snprintf(ini_path, sizeof ini_path, "%s\\%s.ini", avd_home, avd_id);
+    snprintf(avd_dir, sizeof avd_dir, "%s\\%s.avd", avd_home, avd_id);
+    snprintf(cfg_path, sizeof cfg_path, "%s\\config.ini", avd_dir);
+#else
+    snprintf(ini_path, sizeof ini_path, "%s/%s.ini", avd_home, avd_id);
+    snprintf(avd_dir, sizeof avd_dir, "%s/%s.avd", avd_home, avd_id);
+    snprintf(cfg_path, sizeof cfg_path, "%s/config.ini", avd_dir);
+#endif
+
+    if (path_exists(ini_path) || path_exists(avd_dir)) {
+        if (err) snprintf(err, err_cap, "An AVD named \"%s\" already exists.", avd_id);
+        return false;
+    }
+
+    if (!mcode_mkdir_p(avd_dir)) {
+        if (err) snprintf(err, err_cap, "Could not create AVD folder.");
+        return false;
+    }
+
+    /* Attach matching SDK hardware skin when installed (enables accurate corner_radius too) */
+    char skin_path[1280] = "_no_skin";
+    char skin_name[64];
+    snprintf(skin_name, sizeof skin_name, "%dx%d", pr->width, pr->height);
+    if (sdk_root && sdk_root[0] && pr->skin_name && pr->skin_name[0]) {
+        char clean_sdk[1024];
+        trim_sdk_path(sdk_root, clean_sdk, sizeof clean_sdk);
+        char cand_skin[1280];
+#ifdef _WIN32
+        snprintf(cand_skin, sizeof cand_skin, "%s\\skins\\%s", clean_sdk, pr->skin_name);
+#else
+        snprintf(cand_skin, sizeof cand_skin, "%s/skins/%s", clean_sdk, pr->skin_name);
+#endif
+        if (path_is_dir(cand_skin)) {
+            snprintf(skin_path, sizeof skin_path, "%s", cand_skin);
+            snprintf(skin_name, sizeof skin_name, "%s", pr->skin_name);
+        }
+    }
+
+    char tag_tmp[64];
+    const char *tag_disp = friendly_sysimg_tag(sysimg->tag, tag_tmp, sizeof tag_tmp);
+    const char *cpu_arch = abi_to_cpu_arch(sysimg->abi);
+
+    FILE *cf = fopen(cfg_path, "wb");
+    if (!cf) {
+        if (err) snprintf(err, err_cap, "Could not write AVD config.ini.");
+        return false;
+    }
+    int cw = fprintf(cf,
+        "AvdId=%s\n"
+        "PlayStore.enabled=%s\n"
+        "abi.type=%s\n"
+        "avd.ini.displayname=%s\n"
+        "avd.ini.encoding=UTF-8\n"
+        "disk.dataPartition.size=6G\n"
+        "fastboot.forceFastBoot=yes\n"
+        "hw.accelerometer=yes\n"
+        "hw.audioInput=yes\n"
+        "hw.battery=yes\n"
+        "hw.camera.back=virtualscene\n"
+        "hw.camera.front=emulated\n"
+        "hw.cpu.arch=%s\n"
+        "hw.cpu.ncore=4\n"
+        "hw.dPad=no\n"
+        "hw.device.name=%s\n"
+        "hw.gps=yes\n"
+        "hw.gpu.enabled=yes\n"
+        "hw.gpu.mode=auto\n"
+        "hw.keyboard=yes\n"
+        "hw.lcd.density=%d\n"
+        "hw.lcd.height=%d\n"
+        "hw.lcd.width=%d\n"
+        "hw.mainKeys=no\n"
+        "hw.ramSize=%d\n"
+        "hw.sdCard=yes\n"
+        "hw.sensors.orientation=yes\n"
+        "hw.sensors.proximity=yes\n"
+        "image.sysdir.1=%s\n"
+        "runtime.network.latency=none\n"
+        "runtime.network.speed=full\n"
+        "showDeviceFrame=no\n"
+        "skin.dynamic=yes\n"
+        "skin.name=%s\n"
+        "skin.path=%s\n"
+        "tag.display=%s\n"
+        "tag.id=%s\n"
+        "tag.ids=%s\n"
+        "target=%s\n",
+        avd_id,
+        sysimg->has_playstore ? "true" : "false",
+        sysimg->abi,
+        clean_display,
+        cpu_arch,
+        pr->id,
+        pr->density,
+        pr->height,
+        pr->width,
+        pr->ram_mb,
+        sysimg->rel_sysdir,
+        skin_name,
+        skin_path,
+        tag_disp,
+        sysimg->tag,
+        sysimg->tag,
+        sysimg->api);
+    bool cf_ok = (cw > 0 && fclose(cf) == 0);
+    if (!cf_ok) {
+        (void)remove(cfg_path);
+        if (err) snprintf(err, err_cap, "Failed writing AVD config.ini.");
+        return false;
+    }
+
+    FILE *inf = fopen(ini_path, "wb");
+    if (!inf) {
+        (void)remove(cfg_path);
+        if (err) snprintf(err, err_cap, "Could not write AVD metadata file.");
+        return false;
+    }
+    int iw = fprintf(inf,
+        "avd.ini.encoding=UTF-8\n"
+        "path=%s\n"
+        "path.rel=avd/%s.avd\n"
+        "target=%s\n",
+        avd_dir, avd_id, sysimg->api);
+    bool inf_ok = (iw > 0 && fclose(inf) == 0);
+    if (!inf_ok) {
+        (void)remove(ini_path);
+        (void)remove(cfg_path);
+        if (err) snprintf(err, err_cap, "Failed writing AVD metadata file.");
+        return false;
+    }
+
+    if (out_avd_id && id_cap > 0) snprintf(out_avd_id, id_cap, "%s", avd_id);
+    if (mgr) mcode_android_refresh(mgr);
     return true;
 }
 
@@ -653,10 +1344,10 @@ static void adb_on_exit(int exit_code, bool killed, void *user) {
     mcode_mutex_unlock(&c->mu);
 }
 
-static bool run_proc_cancellable(mcode_android_mgr *mgr, bool is_capture_slot,
-                                 const char *const *argv, bool merge_stderr,
-                                 size_t max_bytes, int timeout_ms,
-                                 int *out_exit, char **out_buf, size_t *out_len) {
+static bool run_proc_cancellable_slot(mcode_android_mgr *mgr, android_proc_slot slot,
+                                      const char *const *argv, bool merge_stderr,
+                                      size_t max_bytes, int timeout_ms,
+                                      int *out_exit, char **out_buf, size_t *out_len) {
     if (out_exit) *out_exit = -1;
     if (out_buf) *out_buf = NULL;
     if (out_len) *out_len = 0;
@@ -699,8 +1390,9 @@ static bool run_proc_cancellable(mcode_android_mgr *mgr, bool is_capture_slot,
         mcode_str_free(&ctx.buf);
         return false;
     }
-    if (is_capture_slot) mgr->active_capture_proc = proc;
-    else mgr->active_input_proc = proc;
+    if (slot == PROC_SLOT_CAPTURE) mgr->active_capture_proc = proc;
+    else if (slot == PROC_SLOT_INPUT) mgr->active_input_proc = proc;
+    else mgr->active_apk_proc = proc;
     mcode_mutex_unlock(&mgr->mu);
 
     bool timed_out = false;
@@ -722,8 +1414,9 @@ static bool run_proc_cancellable(mcode_android_mgr *mgr, bool is_capture_slot,
     if (timed_out) mcode_proc_kill(proc);
 
     mcode_mutex_lock(&mgr->mu);
-    if (is_capture_slot && mgr->active_capture_proc == proc) mgr->active_capture_proc = NULL;
-    if (!is_capture_slot && mgr->active_input_proc == proc) mgr->active_input_proc = NULL;
+    if (slot == PROC_SLOT_CAPTURE && mgr->active_capture_proc == proc) mgr->active_capture_proc = NULL;
+    if (slot == PROC_SLOT_INPUT && mgr->active_input_proc == proc) mgr->active_input_proc = NULL;
+    if (slot == PROC_SLOT_APK && mgr->active_apk_proc == proc) mgr->active_apk_proc = NULL;
     mcode_mutex_unlock(&mgr->mu);
 
     mcode_proc_destroy_timeout(proc, 0);
@@ -739,6 +1432,15 @@ static bool run_proc_cancellable(mcode_android_mgr *mgr, bool is_capture_slot,
     }
     if (out_len) *out_len = ctx.buf.len;
     return !timed_out;
+}
+
+static bool run_proc_cancellable(mcode_android_mgr *mgr, bool is_capture_slot,
+                                 const char *const *argv, bool merge_stderr,
+                                 size_t max_bytes, int timeout_ms,
+                                 int *out_exit, char **out_buf, size_t *out_len) {
+    return run_proc_cancellable_slot(mgr, is_capture_slot ? PROC_SLOT_CAPTURE : PROC_SLOT_INPUT,
+                                     argv, merge_stderr, max_bytes, timeout_ms,
+                                     out_exit, out_buf, out_len);
 }
 
 static void wake_ui(mcode_android_mgr *mgr) {
@@ -778,10 +1480,18 @@ static void query_emulator_avd_name(mcode_android_mgr *mgr, const char *adb_path
 }
 
 static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
+    char custom_sdk[1024] = "";
+    mcode_mutex_lock(&mgr->mu);
+    snprintf(custom_sdk, sizeof custom_sdk, "%s", mgr->custom_sdk_path);
+    mcode_mutex_unlock(&mgr->mu);
+
     char adb_path[1024] = "";
     char emu_path[1024] = "";
-    bool has_adb = mcode_android_resolve_tools(adb_path, sizeof adb_path,
-                                               emu_path, sizeof emu_path);
+    char sdk_root[1024] = "";
+    bool has_adb = mcode_android_resolve_tools_ex(custom_sdk,
+                                                  adb_path, sizeof adb_path,
+                                                  emu_path, sizeof emu_path,
+                                                  sdk_root, sizeof sdk_root);
     bool has_emu = (emu_path[0] != '\0');
 
     mcode_android_device devs[MCODE_ANDROID_MAX_DEVICES];
@@ -838,6 +1548,7 @@ static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
     mgr->has_emulator = has_emu;
     snprintf(mgr->adb_path, sizeof mgr->adb_path, "%s", adb_path);
     snprintf(mgr->emulator_path, sizeof mgr->emulator_path, "%s", emu_path);
+    snprintf(mgr->sdk_root, sizeof mgr->sdk_root, "%s", sdk_root);
     memcpy(mgr->devices, devs, (size_t)dev_count * sizeof devs[0]);
     mgr->device_count = dev_count;
     memcpy(mgr->avds, avds, (size_t)avd_count * sizeof avds[0]);
@@ -934,6 +1645,7 @@ static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
         mgr->device_switched = true;
     }
     mgr->connected = (sel_idx >= 0 && mgr->devices[sel_idx].state == MCODE_ANDROID_DEV_ONLINE);
+    if (mgr->logcat_enabled) mgr->logcat_dirty = true;
 
     /* Resolve native EmulatorController gRPC endpoint & display corner radii for the selected device */
     char sel_serial_copy[MCODE_ANDROID_SERIAL_MAX] = "";
@@ -1031,6 +1743,169 @@ static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
     wake_ui(mgr);
 }
 
+/* ---- Live Logcat Streaming ---- */
+
+static void push_logcat_line_locked(mcode_android_mgr *mgr, const char *line) {
+    if (!mgr->logcat_ring || mgr->logcat_paused) return;
+    mcode_android_log_entry ent;
+    if (!mcode_android_parse_logcat_line(line, &ent)) return;
+    ent.seq = ++mgr->logcat_next_seq;
+    if (mgr->logcat_count < MCODE_ANDROID_LOGCAT_CAP) {
+        int idx = (mgr->logcat_head + mgr->logcat_count) % MCODE_ANDROID_LOGCAT_CAP;
+        mgr->logcat_ring[idx] = ent;
+        mgr->logcat_count++;
+    } else {
+        mgr->logcat_ring[mgr->logcat_head] = ent;
+        mgr->logcat_head = (mgr->logcat_head + 1) % MCODE_ANDROID_LOGCAT_CAP;
+    }
+    mgr->logcat_gen++;
+}
+
+static void logcat_on_bytes(const char *data, size_t len, bool is_stderr, void *user) {
+    (void)is_stderr;
+    mcode_android_mgr *mgr = (mcode_android_mgr *)user;
+    if (!mgr || !data || len == 0) return;
+
+    bool should_wake = false;
+    mcode_mutex_lock(&mgr->mu);
+    if (!mgr->shutdown && mgr->logcat_enabled && mgr->logcat_ring) {
+        uint64_t before_gen = mgr->logcat_gen;
+        const char *p = data;
+        const char *end = data + len;
+        while (p < end) {
+            const char *nl = memchr(p, '\n', (size_t)(end - p));
+            if (!nl) {
+                /* Cap partial line buffer so a malformed binary chunk cannot grow unbounded */
+                if (mgr->logcat_partial.len < 4096) {
+                    size_t rem = (size_t)(end - p);
+                    if (rem > 4096 - mgr->logcat_partial.len) rem = 4096 - mgr->logcat_partial.len;
+                    mcode_str_append(&mgr->logcat_partial, p, rem);
+                }
+                break;
+            }
+            size_t seg = (size_t)(nl - p);
+            if (mgr->logcat_partial.len > 0) {
+                if (seg > 0 && mgr->logcat_partial.len < 4096) {
+                    size_t take = seg;
+                    if (take > 4096 - mgr->logcat_partial.len) take = 4096 - mgr->logcat_partial.len;
+                    mcode_str_append(&mgr->logcat_partial, p, take);
+                }
+                if (mgr->logcat_partial.data) {
+                    push_logcat_line_locked(mgr, mgr->logcat_partial.data);
+                }
+                mgr->logcat_partial.len = 0;
+                if (mgr->logcat_partial.data) mgr->logcat_partial.data[0] = '\0';
+            } else if (seg > 0) {
+                char line[512];
+                size_t take = seg < sizeof(line) - 1 ? seg : sizeof(line) - 1;
+                memcpy(line, p, take);
+                line[take] = '\0';
+                push_logcat_line_locked(mgr, line);
+            }
+            p = nl + 1;
+        }
+        if (mgr->logcat_gen != before_gen) {
+            double now = mcode_now_mono();
+            if (now - mgr->logcat_last_wake >= 0.05) {
+                mgr->logcat_last_wake = now;
+                should_wake = true;
+            }
+        }
+    }
+    mcode_mutex_unlock(&mgr->mu);
+    if (should_wake) wake_ui(mgr);
+}
+
+static void logcat_on_exit(int exit_code, bool killed, void *user) {
+    (void)exit_code;
+    mcode_android_mgr *mgr = (mcode_android_mgr *)user;
+    if (!mgr) return;
+    mcode_mutex_lock(&mgr->mu);
+    mgr->logcat_exited = true;
+    mgr->logcat_dirty = true;
+    if (!killed) {
+        mgr->logcat_restart_after = mcode_now_mono() + 2.0;
+    }
+    mcode_cond_broadcast(&mgr->cond);
+    mcode_mutex_unlock(&mgr->mu);
+}
+
+static void sync_logcat_stream(mcode_android_mgr *mgr) {
+    mcode_proc *to_destroy = NULL;
+    bool need_spawn = false;
+    char adb_path[1024] = "";
+    char serial[MCODE_ANDROID_SERIAL_MAX] = "";
+
+    mcode_mutex_lock(&mgr->mu);
+    bool want = !mgr->shutdown && mgr->active && mgr->logcat_enabled &&
+                mgr->has_adb && mgr->connected && mgr->selected_serial[0] != '\0';
+    bool serial_changed = (mgr->logcat_serial[0] != '\0' &&
+                           strcmp(mgr->logcat_serial, mgr->selected_serial) != 0);
+    if (mgr->logcat_proc && (!want || mgr->logcat_exited || serial_changed)) {
+        mcode_proc_kill(mgr->logcat_proc);
+        to_destroy = mgr->logcat_proc;
+        mgr->logcat_proc = NULL;
+        mgr->logcat_exited = false;
+        mgr->logcat_partial.len = 0;
+        if (mgr->logcat_partial.data) mgr->logcat_partial.data[0] = '\0';
+    }
+    double now = mcode_now_mono();
+    if (want && !mgr->logcat_proc && (serial_changed || now >= mgr->logcat_restart_after)) {
+        if (!mgr->logcat_ring) {
+            mgr->logcat_ring = (mcode_android_log_entry *)calloc(
+                MCODE_ANDROID_LOGCAT_CAP, sizeof *mgr->logcat_ring);
+        }
+        if (serial_changed) {
+            mgr->logcat_head = 0;
+            mgr->logcat_count = 0;
+            mgr->logcat_gen++;
+            mgr->logcat_restart_after = 0.0;
+        }
+        if (mgr->logcat_ring) {
+            need_spawn = true;
+            snprintf(adb_path, sizeof adb_path, "%s", mgr->adb_path);
+            snprintf(serial, sizeof serial, "%s", mgr->selected_serial);
+            snprintf(mgr->logcat_serial, sizeof mgr->logcat_serial, "%s", serial);
+            mgr->logcat_exited = false;
+        }
+    }
+    mgr->logcat_dirty = false;
+    mcode_mutex_unlock(&mgr->mu);
+
+    /* Never destroy mcode_proc while holding mgr->mu (its reader thread locks mgr->mu) */
+    if (to_destroy) {
+        mcode_proc_destroy_timeout(to_destroy, 400);
+    }
+
+    if (need_spawn && adb_path[0] && serial[0]) {
+        const char *argv[] = { adb_path, "-s", serial, "logcat", "-v", "time", "-T", "150", NULL };
+        mcode_proc *p = mcode_proc_spawn(&(mcode_proc_desc){
+            .argv = argv,
+            .merge_stderr = true,
+            .on_bytes = logcat_on_bytes,
+            .on_exit = logcat_on_exit,
+            .user = mgr,
+        });
+        if (p) {
+            bool abort_now = false;
+            mcode_mutex_lock(&mgr->mu);
+            if (mgr->shutdown || !mgr->active || !mgr->logcat_enabled ||
+                strcmp(mgr->selected_serial, serial) != 0) {
+                mcode_proc_kill(p);
+                abort_now = true;
+            } else {
+                mgr->logcat_proc = p;
+            }
+            mcode_mutex_unlock(&mgr->mu);
+            if (abort_now) {
+                mcode_proc_destroy_timeout(p, 400);
+            } else {
+                wake_ui(mgr);
+            }
+        }
+    }
+}
+
 /* ---- Background Threads ---- */
 
 static void compute_grpc_stream_size(int hint_w, int hint_h, int *out_w, int *out_h) {
@@ -1091,10 +1966,12 @@ static bool run_grpc_screenshot_loop(mcode_android_mgr *mgr, const char *serial,
         mcode_mutex_lock(&mgr->mu);
         bool stop = mgr->shutdown || !mgr->active || mgr->paused ||
                     mgr->device_switched || strcmp(mgr->selected_serial, serial) != 0;
+        bool need_lc = mgr->logcat_dirty || mgr->logcat_exited;
         int cur_hw = mgr->viewport_hint_w;
         int cur_hh = mgr->viewport_hint_h;
         mcode_mutex_unlock(&mgr->mu);
         if (stop) break;
+        if (need_lc) sync_logcat_stream(mgr);
 
         /* Re-open stream cleanly if the user significantly resized the sidebar */
         int want_w = 0, want_h = 0;
@@ -1157,12 +2034,18 @@ static void *capture_thread_main(void *arg) {
 
     for (;;) {
         mcode_mutex_lock(&mgr->mu);
-        while (!mgr->shutdown && !mgr->active && !mgr->refresh_requested) {
+        while (!mgr->shutdown && !mgr->active && !mgr->refresh_requested && !mgr->logcat_dirty) {
             (void)mcode_cond_timedwait_ms(&mgr->cond, &mgr->mu, 500);
         }
         if (mgr->shutdown) {
             mcode_mutex_unlock(&mgr->mu);
             break;
+        }
+        bool need_lc_pre = mgr->logcat_dirty || mgr->logcat_exited;
+        if (!mgr->active && !mgr->refresh_requested) {
+            mcode_mutex_unlock(&mgr->mu);
+            if (need_lc_pre) sync_logcat_stream(mgr);
+            continue;
         }
 
         double now = mcode_now_mono();
@@ -1211,6 +2094,9 @@ static void *capture_thread_main(void *arg) {
                 lcd_h = mgr->grpc_lcd_h;
             }
             mcode_mutex_unlock(&mgr->mu);
+        }
+        if (need_lc_pre || need_discover) {
+            sync_logcat_stream(mgr);
         }
 
         /* Fast direct path: EmulatorController gRPC streamScreenshot (up to 60 FPS) */
@@ -1316,7 +2202,8 @@ static void *capture_thread_main(void *arg) {
         }
 
         mcode_mutex_lock(&mgr->mu);
-        if (!mgr->shutdown && !mgr->refresh_requested && !mgr->device_switched) {
+        if (!mgr->shutdown && !mgr->refresh_requested && !mgr->device_switched &&
+            !mgr->logcat_dirty) {
             (void)mcode_cond_timedwait_ms(&mgr->cond, &mgr->mu, sleep_ms);
         }
         mcode_mutex_unlock(&mgr->mu);
@@ -1618,11 +2505,82 @@ static void launched_emu_on_exit(int exit_code, bool killed, void *user) {
     mcode_mutex_unlock(&slot->mgr->mu);
 }
 
+/* ---- Async APK Install Worker ---- */
+
+static const char *path_basename(const char *path) {
+    if (!path) return "";
+    const char *s1 = strrchr(path, '/');
+    const char *s2 = strrchr(path, '\\');
+    const char *s = (s2 && (!s1 || s2 > s1)) ? s2 : s1;
+    return s ? (s + 1) : path;
+}
+
+static void *apk_thread_main(void *arg) {
+    mcode_android_mgr *mgr = (mcode_android_mgr *)arg;
+    char adb_path[1024] = "";
+    char serial[MCODE_ANDROID_SERIAL_MAX] = "";
+    char apk_path[1024] = "";
+
+    mcode_mutex_lock(&mgr->mu);
+    snprintf(adb_path, sizeof adb_path, "%s", mgr->apk_pending_adb);
+    snprintf(serial, sizeof serial, "%s", mgr->apk_pending_serial);
+    snprintf(apk_path, sizeof apk_path, "%s", mgr->apk_pending_path);
+    mcode_mutex_unlock(&mgr->mu);
+
+    const char *base = path_basename(apk_path);
+    char status[MCODE_ANDROID_ERR_MAX] = "";
+    bool ok = false;
+
+    if (!path_exists(apk_path)) {
+        snprintf(status, sizeof status, "APK file not found: %.160s", base);
+    } else {
+        const char *argv[] = { adb_path, "-s", serial, "install", "-r", apk_path, NULL };
+        int ec = -1;
+        char *buf = NULL;
+        size_t len = 0;
+        bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 64 * 1024,
+                                             ANDROID_APK_TIMEOUT_MS, &ec, &buf, &len);
+        const char *fail_tok = buf ? strstr(buf, "Failure [") : NULL;
+        if (ran && ec == 0 && !fail_tok) {
+            ok = true;
+            snprintf(status, sizeof status, "Installed %.180s.", base);
+        } else if (fail_tok) {
+            const char *eol = strpbrk(fail_tok, "\r\n");
+            size_t flen = eol ? (size_t)(eol - fail_tok) : strlen(fail_tok);
+            if (flen > 180) flen = 180;
+            snprintf(status, sizeof status, "APK install failed: %.*s", (int)flen, fail_tok);
+        } else if (!ran) {
+            snprintf(status, sizeof status, "APK install timed out or was cancelled.");
+        } else if (buf && buf[0]) {
+            const char *s = buf;
+            while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+            const char *eol = strpbrk(s, "\r\n");
+            size_t flen = eol ? (size_t)(eol - s) : strlen(s);
+            if (flen > 180) flen = 180;
+            snprintf(status, sizeof status, "APK install failed: %.*s", (int)flen, s);
+        } else {
+            snprintf(status, sizeof status, "APK install failed (exit code %d).", ec);
+        }
+        free(buf);
+    }
+
+    mcode_mutex_lock(&mgr->mu);
+    mgr->apk_installing = false;
+    mgr->apk_thread_done = true;
+    mgr->apk_status_ok = ok;
+    snprintf(mgr->apk_status, sizeof mgr->apk_status, "%s", status);
+    mgr->apk_status_seq++;
+    mcode_mutex_unlock(&mgr->mu);
+    wake_ui(mgr);
+    return NULL;
+}
+
 /* ---- Public API ---- */
 
 mcode_android_mgr *mcode_android_create(void) {
     mcode_android_mgr *mgr = (mcode_android_mgr *)calloc(1, sizeof *mgr);
     if (!mgr) return NULL;
+    mcode_str_init(&mgr->logcat_partial);
     mcode_mutex_init(&mgr->mu);
     mcode_cond_init(&mgr->cond);
     mcode_cond_init(&mgr->input_cond);
@@ -1652,6 +2610,8 @@ void mcode_android_begin_shutdown(mcode_android_mgr *mgr) {
      * worker threads cannot destroy them out from under us. */
     if (mgr->active_capture_proc) mcode_proc_kill(mgr->active_capture_proc);
     if (mgr->active_input_proc) mcode_proc_kill(mgr->active_input_proc);
+    if (mgr->active_apk_proc) mcode_proc_kill(mgr->active_apk_proc);
+    if (mgr->logcat_proc) mcode_proc_kill(mgr->logcat_proc);
     if (mgr->active_grpc_stream) mcode_android_grpc_abort(mgr->active_grpc_stream);
     if (mgr->active_grpc_input) mcode_android_grpc_abort(mgr->active_grpc_input);
     for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
@@ -1675,6 +2635,15 @@ void mcode_android_destroy(mcode_android_mgr *mgr) {
         mcode_thread_join(mgr->input_thread);
         mgr->input_started = false;
     }
+    if (mgr->apk_thread_valid) {
+        mcode_thread_join(mgr->apk_thread);
+        mgr->apk_thread_valid = false;
+    }
+    if (mgr->logcat_proc) {
+        mcode_proc *lp = mgr->logcat_proc;
+        mgr->logcat_proc = NULL;
+        mcode_proc_destroy_timeout(lp, 500);
+    }
     for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
         launched_emu_slot *slot = mgr->launched[i];
         if (!slot) continue;
@@ -1682,6 +2651,8 @@ void mcode_android_destroy(mcode_android_mgr *mgr) {
         if (slot->proc) mcode_proc_destroy_timeout(slot->proc, 1200);
         free(slot);
     }
+    free(mgr->logcat_ring);
+    mcode_str_free(&mgr->logcat_partial);
     free(mgr->frame_rgba);
     mcode_cond_destroy(&mgr->input_cond);
     mcode_cond_destroy(&mgr->cond);
@@ -1689,20 +2660,39 @@ void mcode_android_destroy(mcode_android_mgr *mgr) {
     free(mgr);
 }
 
+void mcode_android_set_sdk_path(mcode_android_mgr *mgr, const char *sdk_path) {
+    if (!mgr) return;
+    char clean[1024];
+    trim_sdk_path(sdk_path ? sdk_path : "", clean, sizeof clean);
+    mcode_mutex_lock(&mgr->mu);
+    if (strcmp(mgr->custom_sdk_path, clean) != 0) {
+        snprintf(mgr->custom_sdk_path, sizeof mgr->custom_sdk_path, "%s", clean);
+        mgr->refresh_requested = true;
+        mgr->error[0] = '\0';
+        mcode_cond_broadcast(&mgr->cond);
+    }
+    mcode_mutex_unlock(&mgr->mu);
+}
+
 void mcode_android_set_active(mcode_android_mgr *mgr, bool active) {
     if (!mgr) return;
     mcode_mutex_lock(&mgr->mu);
     bool changed = (mgr->active != active);
     mgr->active = active;
-    if (!active && changed && mgr->active_grpc_stream) {
-        mcode_android_grpc_abort(mgr->active_grpc_stream);
-    }
-    if (active && changed) {
-        if (mgr->last_discover_at <= 0.0 || (mcode_now_mono() - mgr->last_discover_at) >= 1.0) {
-            mgr->refresh_requested = true;
+    if (changed) {
+        mgr->logcat_dirty = true;
+        if (!active) {
+            if (mgr->active_grpc_stream) mcode_android_grpc_abort(mgr->active_grpc_stream);
+            if (mgr->logcat_proc) mcode_proc_kill(mgr->logcat_proc);
+            mcode_cond_broadcast(&mgr->cond);
+        } else {
+            if (mgr->last_discover_at <= 0.0 || (mcode_now_mono() - mgr->last_discover_at) >= 1.0) {
+                mgr->refresh_requested = true;
+            }
+            mgr->logcat_restart_after = 0.0;
+            mgr->boost_until = mcode_now_mono() + 2.0;
+            mcode_cond_broadcast(&mgr->cond);
         }
-        mgr->boost_until = mcode_now_mono() + 2.0;
-        mcode_cond_broadcast(&mgr->cond);
     }
     mcode_mutex_unlock(&mgr->mu);
 }
@@ -1758,6 +2748,11 @@ void mcode_android_select_device(mcode_android_mgr *mgr, const char *serial) {
         }
         if (mgr->active_grpc_stream) mcode_android_grpc_abort(mgr->active_grpc_stream);
         if (mgr->active_grpc_input) mcode_android_grpc_abort(mgr->active_grpc_input);
+        if (mgr->logcat_enabled) {
+            mgr->logcat_dirty = true;
+            mgr->logcat_restart_after = 0.0;
+            if (mgr->logcat_proc) mcode_proc_kill(mgr->logcat_proc);
+        }
         free(mgr->frame_rgba);
         mgr->frame_rgba = NULL;
         mgr->frame_w = mgr->frame_h = 0;
@@ -1952,6 +2947,106 @@ void mcode_android_clear_error(mcode_android_mgr *mgr) {
     mcode_mutex_unlock(&mgr->mu);
 }
 
+bool mcode_android_install_apk(mcode_android_mgr *mgr, const char *apk_path) {
+    if (!mgr || !apk_path || !apk_path[0]) return false;
+
+    mcode_thread_handle old_th;
+    bool join_old = false;
+
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown || mgr->apk_installing || !mgr->has_adb ||
+        !mgr->connected || !mgr->selected_serial[0]) {
+        mcode_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    if (mgr->apk_thread_valid && mgr->apk_thread_done) {
+        old_th = mgr->apk_thread;
+        mgr->apk_thread_valid = false;
+        mgr->apk_thread_done = false;
+        join_old = true;
+    }
+    mcode_mutex_unlock(&mgr->mu);
+
+    if (join_old) {
+        mcode_thread_join(old_th);
+    }
+
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown || mgr->apk_installing || !mgr->has_adb ||
+        !mgr->connected || !mgr->selected_serial[0]) {
+        mcode_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    mgr->apk_installing = true;
+    mgr->apk_thread_done = false;
+    snprintf(mgr->apk_pending_path, sizeof mgr->apk_pending_path, "%s", apk_path);
+    snprintf(mgr->apk_pending_serial, sizeof mgr->apk_pending_serial, "%s", mgr->selected_serial);
+    snprintf(mgr->apk_pending_adb, sizeof mgr->apk_pending_adb, "%s", mgr->adb_path);
+    bool spawned = mcode_thread_create(&mgr->apk_thread, apk_thread_main, mgr);
+    if (spawned) {
+        mgr->apk_thread_valid = true;
+    } else {
+        mgr->apk_installing = false;
+        mgr->apk_status_ok = false;
+        snprintf(mgr->apk_status, sizeof mgr->apk_status, "Failed to start APK install thread.");
+        mgr->apk_status_seq++;
+    }
+    mcode_mutex_unlock(&mgr->mu);
+    wake_ui(mgr);
+    return spawned;
+}
+
+void mcode_android_set_logcat_enabled(mcode_android_mgr *mgr, bool enabled) {
+    if (!mgr) return;
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->logcat_enabled != enabled) {
+        mgr->logcat_enabled = enabled;
+        mgr->logcat_dirty = true;
+        mgr->logcat_restart_after = 0.0;
+        if (!enabled && mgr->logcat_proc) {
+            mcode_proc_kill(mgr->logcat_proc);
+        }
+        mcode_cond_broadcast(&mgr->cond);
+    }
+    mcode_mutex_unlock(&mgr->mu);
+}
+
+void mcode_android_set_logcat_paused(mcode_android_mgr *mgr, bool paused) {
+    if (!mgr) return;
+    mcode_mutex_lock(&mgr->mu);
+    mgr->logcat_paused = paused;
+    mcode_mutex_unlock(&mgr->mu);
+}
+
+void mcode_android_clear_logcat(mcode_android_mgr *mgr) {
+    if (!mgr) return;
+    mcode_mutex_lock(&mgr->mu);
+    mgr->logcat_head = 0;
+    mgr->logcat_count = 0;
+    mgr->logcat_gen++;
+    mcode_mutex_unlock(&mgr->mu);
+}
+
+int mcode_android_copy_logcat(mcode_android_mgr *mgr, mcode_android_log_entry *out,
+                              int max_out, uint64_t *out_gen) {
+    if (out_gen) *out_gen = 0;
+    if (!mgr) return 0;
+    mcode_mutex_lock(&mgr->mu);
+    if (out_gen) *out_gen = mgr->logcat_gen;
+    int take = mgr->logcat_count;
+    if (!out || max_out <= 0 || !mgr->logcat_ring) {
+        mcode_mutex_unlock(&mgr->mu);
+        return 0;
+    }
+    if (take > max_out) take = max_out;
+    int start = (mgr->logcat_head + (mgr->logcat_count - take)) % MCODE_ANDROID_LOGCAT_CAP;
+    for (int i = 0; i < take; ++i) {
+        out[i] = mgr->logcat_ring[(start + i) % MCODE_ANDROID_LOGCAT_CAP];
+    }
+    mcode_mutex_unlock(&mgr->mu);
+    return take;
+}
+
 void mcode_android_send_tap(mcode_android_mgr *mgr, int x, int y) {
     if (!mgr || x < 0 || y < 0) return;
     android_cmd cmd;
@@ -2018,6 +3113,7 @@ void mcode_android_get_snapshot(mcode_android_mgr *mgr, mcode_android_snapshot *
     out->has_emulator = mgr->has_emulator;
     snprintf(out->adb_path, sizeof out->adb_path, "%s", mgr->adb_path);
     snprintf(out->emulator_path, sizeof out->emulator_path, "%s", mgr->emulator_path);
+    snprintf(out->sdk_root, sizeof out->sdk_root, "%s", mgr->sdk_root);
     out->device_count = mgr->device_count;
     if (mgr->device_count > 0) {
         memcpy(out->devices, mgr->devices, (size_t)mgr->device_count * sizeof mgr->devices[0]);
@@ -2044,6 +3140,15 @@ void mcode_android_get_snapshot(mcode_android_mgr *mgr, mcode_android_snapshot *
     out->fps = mgr->fps;
     out->rotation = mgr->rotation;
     snprintf(out->error, sizeof out->error, "%s", mgr->error);
+    out->apk_installing = mgr->apk_installing;
+    snprintf(out->apk_status, sizeof out->apk_status, "%s", mgr->apk_status);
+    out->apk_status_ok = mgr->apk_status_ok;
+    out->apk_status_seq = mgr->apk_status_seq;
+    out->logcat_enabled = mgr->logcat_enabled;
+    out->logcat_paused = mgr->logcat_paused;
+    out->logcat_running = (mgr->logcat_proc != NULL && !mgr->logcat_exited);
+    out->logcat_count = mgr->logcat_count;
+    out->logcat_gen = mgr->logcat_gen;
     mcode_mutex_unlock(&mgr->mu);
 }
 

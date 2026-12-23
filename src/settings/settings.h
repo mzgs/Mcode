@@ -138,6 +138,7 @@ typedef struct {
         char custom_instructions[2048];
         char env_vars[2048];
         char mcp_config_path[APP_CLI_PATH_MAX];
+        char android_sdk_path[APP_CLI_PATH_MAX];
         char github_token[APP_GITHUB_TOKEN_MAX];
         app_external_editor external_editor;
         char external_editor_cmd[APP_CLI_PATH_MAX];

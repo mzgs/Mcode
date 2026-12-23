@@ -247,8 +247,13 @@ static bool serve_send_doc(mcode_serve *s, yyjson_mut_doc *doc) {
     if (!active) return false;
 
     size_t len = 0;
-    char *wire = yyjson_mut_write(doc, 0, &len);
-    if (!wire) return false;
+    yyjson_write_err werr;
+    char *wire = yyjson_mut_write_opts(doc, 0, NULL, &len, &werr);
+    if (!wire) {
+        app_log_error("Remote worker JSON serialize failed (%u): %s",
+                      (unsigned)werr.code, werr.msg ? werr.msg : "unknown");
+        return false;
+    }
     double t0 = mcode_now_mono();
     bool ok = false;
     mcode_mutex_lock(&s->mu);
@@ -816,10 +821,11 @@ static void serve_save_store(mcode_serve *s, bool force) {
     if (!s->store_dirty && !force) return;
     double now = mcode_now_mono();
     if (!force && (now - s->last_save_mono) < 1.0) return;
+    bool ok = true;
     if (s->db_path[0]) {
-        (void)mcode_store_save(&s->store, s->db_path);
+        ok = mcode_store_save(&s->store, s->db_path);
     }
-    s->store_dirty = false;
+    s->store_dirty = !ok;
     s->last_save_mono = now;
 }
 
@@ -1179,7 +1185,10 @@ static bool serve_start_turn(mcode_serve *s, mcode_thread *t, const char *prompt
         if (err && err_cap) snprintf(err, err_cap, "Thread already has an active turn.");
         return false;
     }
-    (void)mcode_store_ensure_turns_loaded(&s->store, t);
+    if (!mcode_store_ensure_turns_loaded(&s->store, t)) {
+        if (err && err_cap) snprintf(err, err_cap, "Could not load thread history.");
+        return false;
+    }
 
     bool should_auto_title = (t->turn_count == 0 &&
         (strcmp(t->title, "New thread") == 0 || t->title[0] == '\0'));
@@ -1200,7 +1209,7 @@ static bool serve_start_turn(mcode_serve *s, mcode_thread *t, const char *prompt
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
         size_t n = 0;
         while (p[n] && p[n] != '\n' && p[n] != '\r' && n < 56) ++n;
-        while (n > 0 && ((unsigned char)p[n] & 0xC0) == 0x80) --n;
+        n = mcode_utf8_truncate_len(p, n);
         if (n > 0) {
             snprintf(t->title, sizeof t->title, "%.*s%s", (int)n, p, p[n] ? "..." : "");
         } else if (has_imgs) {
@@ -2676,8 +2685,9 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
         mcode_thread *t = mcode_store_find_or_load_thread(&s->store, tid);
         if (!t) {
             serve_send_error(s, from, req_id, "Thread not found on remote host.");
+        } else if (!mcode_store_ensure_turns_loaded(&s->store, t)) {
+            serve_send_error(s, from, req_id, "Could not load thread history on remote host.");
         } else {
-            (void)mcode_store_ensure_turns_loaded(&s->store, t);
             serve_send_thread_snapshot(s, t, from, req_id);
         }
     } else if (strcmp(type, "thread.delete") == 0) {
@@ -4595,16 +4605,22 @@ static void *serve_work_thread_fn(void *arg) {
     serve_stop_login_proc(s);
     mcode_cli_updates_begin_shutdown(&s->cli_updates);
 
-    /* Clean shutdown: stop all running agents and save DB */
+    /* Clean shutdown: drain pending agent events, stop all running agents, and save DB */
     for (int i = 0; i < s->store.thread_count; ++i) {
-        if (s->store.threads[i].active_run) {
-            mcode_agent_stop(s->store.threads[i].active_run);
+        mcode_thread *t = &s->store.threads[i];
+        if (t->active_run) {
+            bool ignored = false;
+            (void)mcode_agent_poll(t->active_run, t, &s->usage, &s->commands, &ignored);
+            mcode_agent_stop(t->active_run);
         }
     }
     for (int i = 0; i < s->store.thread_count; ++i) {
-        if (s->store.threads[i].active_run) {
-            mcode_agent_destroy_timeout(s->store.threads[i].active_run, 1500);
-            s->store.threads[i].active_run = NULL;
+        mcode_thread *t = &s->store.threads[i];
+        if (t->active_run) {
+            bool ignored = false;
+            (void)mcode_agent_poll(t->active_run, t, &s->usage, &s->commands, &ignored);
+            mcode_agent_destroy_timeout(t->active_run, 1500);
+            t->active_run = NULL;
         }
     }
     serve_save_store(s, true);

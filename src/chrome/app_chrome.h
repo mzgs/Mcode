@@ -96,6 +96,7 @@ typedef struct {
     /* Chrome UI state */
     bool settings_open;
     bool focus_github_token;
+    bool focus_android_sdk;
     bool palette_open;
     bool app_modal_open;
     int settings_section;

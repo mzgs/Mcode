@@ -12,6 +12,15 @@
 #ifdef __APPLE__
 #include <mach/mach_time.h>
 #endif
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 void mcode_str_init(mcode_str *s) {
     if (!s) return;
@@ -168,9 +177,17 @@ int64_t mcode_now_epoch(void) {
 
 void mcode_gen_id(char *out, size_t cap, const char *prefix) {
     if (!out || cap == 0) return;
+#ifdef _WIN32
+    static volatile LONG counter = 0;
+    uint32_t seq = (uint32_t)InterlockedIncrement(&counter);
+    uint64_t pid = (uint64_t)_getpid();
+#else
     static uint32_t counter = 0;
-    ++counter;
-    uint64_t mix = ((uint64_t)time(NULL) << 20) ^ ((uint64_t)clock() << 8) ^ (uint64_t)counter;
+    uint32_t seq = __atomic_add_fetch(&counter, 1u, __ATOMIC_RELAXED);
+    uint64_t pid = (uint64_t)getpid();
+#endif
+    uint64_t mix = ((uint64_t)time(NULL) << 20) ^ ((uint64_t)clock() << 8) ^
+                   (pid << 16) ^ (uint64_t)seq;
     mix ^= mix >> 33;
     mix *= 0xff51afd7ed558ccdULL;
     mix ^= mix >> 33;
@@ -179,6 +196,127 @@ void mcode_gen_id(char *out, size_t cap, const char *prefix) {
     } else {
         snprintf(out, cap, "%08llx", (unsigned long long)(mix & 0xffffffffULL));
     }
+}
+
+static size_t utf8_valid_seq_len(const unsigned char *s, size_t rem) {
+    if (rem == 0) return 0;
+    unsigned char c0 = s[0];
+    if (c0 < 0x80u) return 1;
+    if (c0 >= 0xC2u && c0 <= 0xDFu) {
+        return (rem >= 2 && (s[1] & 0xC0u) == 0x80u) ? 2 : 0;
+    }
+    if (c0 == 0xE0u) {
+        return (rem >= 3 && s[1] >= 0xA0u && s[1] <= 0xBFu && (s[2] & 0xC0u) == 0x80u) ? 3 : 0;
+    }
+    if ((c0 >= 0xE1u && c0 <= 0xECu) || (c0 >= 0xEEu && c0 <= 0xEFu)) {
+        return (rem >= 3 && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) ? 3 : 0;
+    }
+    if (c0 == 0xEDu) {
+        return (rem >= 3 && s[1] >= 0x80u && s[1] <= 0x9Fu && (s[2] & 0xC0u) == 0x80u) ? 3 : 0;
+    }
+    if (c0 == 0xF0u) {
+        return (rem >= 4 && s[1] >= 0x90u && s[1] <= 0xBFu &&
+                (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) ? 4 : 0;
+    }
+    if (c0 >= 0xF1u && c0 <= 0xF3u) {
+        return (rem >= 4 && (s[1] & 0xC0u) == 0x80u &&
+                (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) ? 4 : 0;
+    }
+    if (c0 == 0xF4u) {
+        return (rem >= 4 && s[1] >= 0x80u && s[1] <= 0x8Fu &&
+                (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) ? 4 : 0;
+    }
+    return 0;
+}
+
+bool mcode_utf8_is_valid(const char *s, size_t len) {
+    if (!s) return len == 0;
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0;
+    while (i < len) {
+        if (p[i] < 0x80u) {
+            ++i;
+            continue;
+        }
+        size_t n = utf8_valid_seq_len(p + i, len - i);
+        if (n == 0) return false;
+        i += n;
+    }
+    return true;
+}
+
+size_t mcode_utf8_truncate_len(const char *s, size_t max_bytes) {
+    if (!s || max_bytes == 0) return 0;
+    size_t start = max_bytes - 1;
+    while (start > 0 && (max_bytes - start) < 4 && (((unsigned char)s[start] & 0xC0u) == 0x80u)) {
+        --start;
+    }
+    unsigned char lead = (unsigned char)s[start];
+    size_t need = 1;
+    if (lead >= 0xC2u && lead <= 0xDFu) need = 2;
+    else if (lead >= 0xE0u && lead <= 0xEFu) need = 3;
+    else if (lead >= 0xF0u && lead <= 0xF4u) need = 4;
+    if (need > max_bytes - start) return start;
+    return max_bytes;
+}
+
+bool mcode_utf8_sanitize(mcode_str *out, const char *s, size_t len) {
+    if (!out) return false;
+    mcode_str_clear(out);
+    if (!s || len == 0) return true;
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0;
+    size_t run_start = 0;
+    while (i < len) {
+        if (p[i] < 0x80u) {
+            ++i;
+            continue;
+        }
+        size_t n = utf8_valid_seq_len(p + i, len - i);
+        if (n > 0) {
+            i += n;
+            continue;
+        }
+        if (i > run_start && !mcode_str_append(out, s + run_start, i - run_start)) return false;
+        if (!mcode_str_append(out, "\xEF\xBF\xBD", 3)) return false;
+        ++i;
+        run_start = i;
+    }
+    if (len > run_start && !mcode_str_append(out, s + run_start, len - run_start)) return false;
+    return true;
+}
+
+void mcode_utf8_copy(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src || !src[0]) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t max_w = cap - 1;
+    size_t w = 0;
+    const unsigned char *p = (const unsigned char *)src;
+    while (*p && w < max_w) {
+        if (*p < 0x80u) {
+            dst[w++] = (char)*p++;
+            continue;
+        }
+        size_t rem = 0;
+        while (rem < 4 && p[rem] != '\0') ++rem;
+        size_t n = utf8_valid_seq_len(p, rem);
+        if (n > 0) {
+            if (w + n > max_w) break;
+            memcpy(dst + w, p, n);
+            w += n;
+            p += n;
+        } else {
+            if (w + 3 > max_w) break;
+            dst[w++] = (char)0xEF;
+            dst[w++] = (char)0xBF;
+            dst[w++] = (char)0xBD;
+            ++p;
+        }
+    }
+    dst[w] = '\0';
 }
 
 void mcode_normalize_path(char *out, size_t cap, const char *path) {

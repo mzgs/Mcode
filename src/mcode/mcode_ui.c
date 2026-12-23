@@ -3081,7 +3081,12 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
         if (ui) cui_request_redraw(ui);
         return true;
     }
-    (void)mcode_store_ensure_turns_loaded(&app->store, thread);
+    if (!mcode_store_ensure_turns_loaded(&app->store, thread)) {
+        if (ui) app_chrome_notify(app->chrome, ui,
+                                  "Could not load conversation history for this thread.",
+                                  CUI_TONE_DANGER);
+        return false;
+    }
 
     bool should_auto_title = (!thread->comparison_id[0] && thread->turn_count == 0 &&
         (strcmp(thread->title, "New thread") == 0 || thread->title[0] == '\0'));
@@ -3146,7 +3151,7 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
         size_t n = 0;
         while (p[n] && p[n] != '\n' && p[n] != '\r' && n < 56) ++n;
-        while (n > 0 && ((unsigned char)p[n] & 0xC0) == 0x80) --n;
+        n = mcode_utf8_truncate_len(p, n);
         if (n > 0) {
             snprintf(thread->title, sizeof thread->title, "%.*s%s",
                      (int)n, p, (p[n] != '\0') ? "..." : "");
@@ -4237,6 +4242,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
         }
     }
 
+    app->last_state_save_mono = mcode_now_mono();
     mcode_agent_detect_clis(chrome ? app_chrome_settings(chrome) : NULL, &app->cli_status);
     app->cli_checked_at = mcode_now_mono();
     app->detected_editor = mcode_editor_detect();
@@ -4334,11 +4340,14 @@ void mcode_app_shutdown(mcode_app *app) {
         mcode_agent_commit_msg_kill(app->commit_gen_run);
     }
     for (int i = 0; i < app->store.thread_count; ++i) {
-        if (app->store.threads[i].title_run) {
-            mcode_agent_title_kill(app->store.threads[i].title_run);
+        mcode_thread *t = &app->store.threads[i];
+        if (t->title_run) {
+            mcode_agent_title_kill(t->title_run);
         }
-        if (app->store.threads[i].active_run) {
-            mcode_agent_stop(app->store.threads[i].active_run);
+        if (t->active_run) {
+            bool ignored = false;
+            (void)mcode_agent_poll(t->active_run, t, NULL, NULL, &ignored);
+            mcode_agent_stop(t->active_run);
         }
     }
 
@@ -4352,6 +4361,13 @@ void mcode_app_shutdown(mcode_app *app) {
     }
 
     /* Persist workspace state and close all PTYs while signaled processes exit. */
+    for (int i = 0; i < app->store.thread_count; ++i) {
+        mcode_thread *t = &app->store.threads[i];
+        if (t->active_run) {
+            bool ignored = false;
+            (void)mcode_agent_poll(t->active_run, t, NULL, NULL, &ignored);
+        }
+    }
     if (app->state_path[0]) {
         mcode_store_save(&app->store, app->state_path);
     }
@@ -4579,7 +4595,10 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
         bool had_approval = t->pending_approval.active;
         bool had_question = t->pending_question.active;
         bool finished = false;
-        (void)mcode_agent_poll(t->active_run, t, &app->usage, &app->commands, &finished);
+        bool polled = mcode_agent_poll(t->active_run, t, &app->usage, &app->commands, &finished);
+        if (polled && !finished) {
+            app->stream_dirty = true;
+        }
         const app_settings *nset = app->chrome ? app_chrome_settings(app->chrome) : NULL;
         bool bg_notify = (nset && nset->mcode.notify_when_unfocused &&
                           app->chrome && !app->chrome->env_screenshot_mode &&
@@ -5205,10 +5224,29 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
         app->cli_updates_checked_at = now;
     }
 
-    /* Debounced atomic save of workspace state */
-    if (app->state_dirty && (now - app->state_dirty_since) >= 0.45 && app->state_path[0]) {
-        mcode_store_save(&app->store, app->state_path);
-        app->state_dirty = false;
+    /* Debounced atomic save of workspace state + periodic streaming checkpoints */
+    bool want_dirty_save = app->state_dirty && (now - app->state_dirty_since) >= 0.45;
+    bool want_stream_save = app->stream_dirty && (now - app->last_state_save_mono) >= 2.0;
+    if ((want_dirty_save || want_stream_save) && app->state_path[0] &&
+        now >= app->state_save_retry_after) {
+        if (mcode_store_save(&app->store, app->state_path)) {
+            app->state_dirty = false;
+            app->stream_dirty = false;
+            app->last_state_save_mono = now;
+            app->state_save_fail_count = 0;
+            app->state_save_retry_after = 0.0;
+        } else {
+            app->state_dirty = true;
+            app->state_save_fail_count++;
+            double backoff = app->state_save_fail_count == 1 ? 2.0
+                           : app->state_save_fail_count == 2 ? 5.0 : 15.0;
+            app->state_save_retry_after = now + backoff;
+            if (app->state_save_fail_count == 1 && ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  "Could not save workspace state — check app.log",
+                                  CUI_TONE_DANGER);
+            }
+        }
     }
     if (app->remote_config_dirty && (now - app->remote_config_dirty_since) >= 0.45) {
         app->remote_config_dirty = false;
@@ -6413,6 +6451,7 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
            app->quick_open_open ||
            app->remote_proj_modal_open ||
            app->remote_claude_modal_open ||
+           mcode_ui_android_has_modal_open(app) ||
            (app->remote && mcode_remote_auth_prompt_get(app->remote)->active) ||
            (app->chrome && (app->chrome->settings_open || app->chrome->palette_open));
 }

@@ -5,6 +5,7 @@
 #include "mcode_remote_proto.h"
 #include "mcode_proc.h"
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,6 +79,46 @@ static bool jbool(yyjson_val *obj, const char *key, bool fallback) {
     return yyjson_is_bool(v) ? yyjson_get_bool(v) : fallback;
 }
 
+static bool rjson_arr_add_utf8(yyjson_mut_doc *doc, yyjson_mut_val *arr, const char *s) {
+    if (!s) s = "";
+    size_t len = strlen(s);
+    if (mcode_utf8_is_valid(s, len)) {
+        return yyjson_mut_arr_add_strncpy(doc, arr, s, len);
+    }
+    mcode_str clean;
+    mcode_str_init(&clean);
+    if (!mcode_utf8_sanitize(&clean, s, len)) {
+        mcode_str_free(&clean);
+        return false;
+    }
+    bool ok = yyjson_mut_arr_add_strncpy(doc, arr, mcode_str_cstr(&clean), clean.len);
+    mcode_str_free(&clean);
+    return ok;
+}
+
+static bool rjson_add_utf8(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+                           const char *key, const char *s) {
+    if (!s) s = "";
+    size_t len = strlen(s);
+    if (mcode_utf8_is_valid(s, len)) {
+        return yyjson_mut_obj_add_strncpy(doc, obj, key, s, len);
+    }
+    mcode_str clean;
+    mcode_str_init(&clean);
+    if (!mcode_utf8_sanitize(&clean, s, len)) {
+        mcode_str_free(&clean);
+        return false;
+    }
+    bool ok = yyjson_mut_obj_add_strncpy(doc, obj, key, mcode_str_cstr(&clean), clean.len);
+    mcode_str_free(&clean);
+    return ok;
+}
+
+static bool rjson_add_finite_real(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+                                  const char *key, double val) {
+    return yyjson_mut_obj_add_real(doc, obj, key, isfinite(val) ? val : 0.0);
+}
+
 void mcode_remote_json_project_config(yyjson_mut_doc *doc, yyjson_mut_val *obj,
                                       const mcode_project *p) {
     if (!doc || !obj || !p) return;
@@ -87,24 +128,24 @@ void mcode_remote_json_project_config(yyjson_mut_doc *doc, yyjson_mut_val *obj,
     if (n > MCODE_MAX_QUICK_ACTIONS) n = MCODE_MAX_QUICK_ACTIONS;
     for (int i = 0; i < n; ++i) {
         yyjson_mut_val *ao = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, ao, "name", p->actions[i].name);
-        yyjson_mut_obj_add_strcpy(doc, ao, "command", p->actions[i].command);
+        rjson_add_utf8(doc, ao, "name", p->actions[i].name);
+        rjson_add_utf8(doc, ao, "command", p->actions[i].command);
         yyjson_mut_arr_append(acts, ao);
     }
     yyjson_mut_obj_add_val(doc, obj, "actions", acts);
-    yyjson_mut_obj_add_strcpy(doc, obj, "custom_instructions", p->custom_instructions);
-    yyjson_mut_obj_add_strcpy(doc, obj, "env_vars", p->env_vars);
-    yyjson_mut_obj_add_strcpy(doc, obj, "mcp_config_path", p->mcp_config_path);
+    rjson_add_utf8(doc, obj, "custom_instructions", p->custom_instructions);
+    rjson_add_utf8(doc, obj, "env_vars", p->env_vars);
+    rjson_add_utf8(doc, obj, "mcp_config_path", p->mcp_config_path);
 }
 
 yyjson_mut_val *mcode_remote_json_project(yyjson_mut_doc *doc, const mcode_project *p) {
     yyjson_mut_val *o = yyjson_mut_obj(doc);
     if (!o || !p) return o;
-    yyjson_mut_obj_add_strcpy(doc, o, "id", p->id);
-    yyjson_mut_obj_add_strcpy(doc, o, "name", p->name);
-    yyjson_mut_obj_add_strcpy(doc, o, "path", p->path);
-    yyjson_mut_obj_add_strcpy(doc, o, "default_branch", p->default_branch);
-    yyjson_mut_obj_add_strcpy(doc, o, "remote_url", p->remote_url);
+    rjson_add_utf8(doc, o, "id", p->id);
+    rjson_add_utf8(doc, o, "name", p->name);
+    rjson_add_utf8(doc, o, "path", p->path);
+    rjson_add_utf8(doc, o, "default_branch", p->default_branch);
+    rjson_add_utf8(doc, o, "remote_url", p->remote_url);
     yyjson_mut_obj_add_bool(doc, o, "is_git_repo", p->is_git_repo);
     mcode_remote_json_project_config(doc, o, p);
     return o;
@@ -118,17 +159,17 @@ yyjson_mut_val *mcode_remote_json_thread_header(yyjson_mut_doc *doc, const mcode
     bool needs_question = t->pending_question.active && t->pending_question.count > 0 &&
                           (running || t->pending_question.is_async);
 
-    yyjson_mut_obj_add_strcpy(doc, o, "id", t->id);
-    yyjson_mut_obj_add_strcpy(doc, o, "project_id", t->project_id);
-    yyjson_mut_obj_add_strcpy(doc, o, "title", t->title);
+    rjson_add_utf8(doc, o, "id", t->id);
+    rjson_add_utf8(doc, o, "project_id", t->project_id);
+    rjson_add_utf8(doc, o, "title", t->title);
     yyjson_mut_obj_add_int(doc, o, "agent", (int)t->agent);
-    yyjson_mut_obj_add_strcpy(doc, o, "model", t->model);
-    yyjson_mut_obj_add_strcpy(doc, o, "reasoning_effort", t->reasoning_effort);
+    rjson_add_utf8(doc, o, "model", t->model);
+    rjson_add_utf8(doc, o, "reasoning_effort", t->reasoning_effort);
     yyjson_mut_obj_add_int(doc, o, "speed_mode", (int)t->speed_mode);
     yyjson_mut_obj_add_int(doc, o, "perm_mode", (int)t->perm_mode);
     yyjson_mut_obj_add_bool(doc, o, "auto_approve", t->auto_approve);
-    yyjson_mut_obj_add_strcpy(doc, o, "workdir", t->workdir);
-    yyjson_mut_obj_add_strcpy(doc, o, "branch", t->branch);
+    rjson_add_utf8(doc, o, "workdir", t->workdir);
+    rjson_add_utf8(doc, o, "branch", t->branch);
     yyjson_mut_obj_add_int(doc, o, "state", (int)t->state);
     yyjson_mut_obj_add_sint(doc, o, "created_at", t->created_at);
     yyjson_mut_obj_add_sint(doc, o, "updated_at", t->updated_at);
@@ -140,7 +181,7 @@ yyjson_mut_val *mcode_remote_json_thread_header(yyjson_mut_doc *doc, const mcode
     yyjson_mut_obj_add_int(doc, o, "queued_count", t->queued_count);
     yyjson_mut_obj_add_bool(doc, o, "queue_paused", t->queue_paused);
     yyjson_mut_obj_add_bool(doc, o, "steer_pending", t->steer_pending);
-    yyjson_mut_obj_add_strcpy(doc, o, "status_text", t->status_text);
+    rjson_add_utf8(doc, o, "status_text", t->status_text);
     return o;
 }
 
@@ -155,14 +196,14 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
     for (int ti = 0; ti < t->turn_count; ++ti) {
         const mcode_turn *tr = &t->turns[ti];
         yyjson_mut_val *to = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, to, "prompt", mcode_str_cstr(&tr->prompt));
+        rjson_add_utf8(doc, to, "prompt", mcode_str_cstr(&tr->prompt));
         yyjson_mut_obj_add_sint(doc, to, "created_at", tr->created_at);
         float dur = tr->duration_sec;
         if (tr->running && tr->started_mono > 0.0) {
             float live = (float)(now - tr->started_mono);
             if (live > dur) dur = live;
         }
-        yyjson_mut_obj_add_real(doc, to, "duration_sec", (double)dur);
+        rjson_add_finite_real(doc, to, "duration_sec", (double)dur);
         yyjson_mut_obj_add_bool(doc, to, "running", tr->running);
         yyjson_mut_obj_add_bool(doc, to, "failed", tr->failed);
         yyjson_mut_obj_add_bool(doc, to, "steered", tr->steered);
@@ -171,13 +212,13 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
         yyjson_mut_obj_add_sint(doc, to, "cached_tokens", tr->cached_tokens);
         yyjson_mut_obj_add_sint(doc, to, "context_tokens", tr->context_tokens);
         yyjson_mut_obj_add_sint(doc, to, "context_window", tr->context_window);
-        yyjson_mut_obj_add_real(doc, to, "cost_usd", tr->cost_usd);
-        yyjson_mut_obj_add_strcpy(doc, to, "plan_title", tr->plan_title);
+        rjson_add_finite_real(doc, to, "cost_usd", tr->cost_usd);
+        rjson_add_utf8(doc, to, "plan_title", tr->plan_title);
         if (tr->prompt_images.count > 0) {
             yyjson_mut_val *pimgs = yyjson_mut_arr(doc);
             for (int pi = 0; pi < tr->prompt_images.count; ++pi) {
                 if (tr->prompt_images.items[pi][0]) {
-                    yyjson_mut_arr_add_strcpy(doc, pimgs, tr->prompt_images.items[pi]);
+                    rjson_arr_add_utf8(doc, pimgs, tr->prompt_images.items[pi]);
                 }
             }
             yyjson_mut_obj_add_val(doc, to, "prompt_images", pimgs);
@@ -187,8 +228,8 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
         yyjson_mut_obj_add_val(doc, to, "plan_steps", plans);
         for (int pi = 0; pi < tr->plan_step_count; ++pi) {
             yyjson_mut_val *po = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, po, "title", tr->plan_steps[pi].title);
-            yyjson_mut_obj_add_strcpy(doc, po, "detail", tr->plan_steps[pi].detail);
+            rjson_add_utf8(doc, po, "title", tr->plan_steps[pi].title);
+            rjson_add_utf8(doc, po, "detail", tr->plan_steps[pi].detail);
             yyjson_mut_obj_add_int(doc, po, "status", (int)tr->plan_steps[pi].status);
             yyjson_mut_arr_append(plans, po);
         }
@@ -199,30 +240,30 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
             const mcode_block *b = &tr->blocks[bi];
             yyjson_mut_val *bo = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_int(doc, bo, "kind", (int)b->kind);
-            yyjson_mut_obj_add_strcpy(doc, bo, "text", mcode_str_cstr(&b->text));
+            rjson_add_utf8(doc, bo, "text", mcode_str_cstr(&b->text));
             if (b->kind == MCODE_BLOCK_REASONING) {
                 yyjson_mut_obj_add_bool(doc, bo, "thinking", b->thinking);
             } else if (b->kind == MCODE_BLOCK_TOOL) {
-                yyjson_mut_obj_add_strcpy(doc, bo, "tool_id", b->tool_id);
-                yyjson_mut_obj_add_strcpy(doc, bo, "tool_name", b->tool_name);
-                yyjson_mut_obj_add_strcpy(doc, bo, "tool_detail", b->tool_detail);
-                yyjson_mut_obj_add_strcpy(doc, bo, "input", mcode_str_cstr(&b->input));
-                yyjson_mut_obj_add_strcpy(doc, bo, "output", mcode_str_cstr(&b->output));
+                rjson_add_utf8(doc, bo, "tool_id", b->tool_id);
+                rjson_add_utf8(doc, bo, "tool_name", b->tool_name);
+                rjson_add_utf8(doc, bo, "tool_detail", b->tool_detail);
+                rjson_add_utf8(doc, bo, "input", mcode_str_cstr(&b->input));
+                rjson_add_utf8(doc, bo, "output", mcode_str_cstr(&b->output));
                 yyjson_mut_obj_add_int(doc, bo, "status", (int)b->status);
             } else if (b->kind == MCODE_BLOCK_IMAGE) {
-                yyjson_mut_obj_add_strcpy(doc, bo, "image_path", b->image_path);
+                rjson_add_utf8(doc, bo, "image_path", b->image_path);
             } else if (b->kind == MCODE_BLOCK_STEER && b->images.count > 0) {
                 yyjson_mut_val *simgs = yyjson_mut_arr(doc);
                 for (int si = 0; si < b->images.count; ++si) {
                     if (b->images.items[si][0]) {
-                        yyjson_mut_arr_add_strcpy(doc, simgs, b->images.items[si]);
+                        rjson_arr_add_utf8(doc, simgs, b->images.items[si]);
                     }
                 }
                 yyjson_mut_obj_add_val(doc, bo, "images", simgs);
             } else if (b->kind == MCODE_BLOCK_NOTICE) {
                 yyjson_mut_obj_add_int(doc, bo, "notice_tone", (int)b->notice_tone);
             }
-            yyjson_mut_obj_add_real(doc, bo, "duration_sec", (double)b->duration_sec);
+            rjson_add_finite_real(doc, bo, "duration_sec", (double)b->duration_sec);
             yyjson_mut_arr_append(blocks, bo);
         }
         yyjson_mut_arr_append(turns_arr, to);
@@ -231,11 +272,11 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
     if (t->pending_approval.active) {
         const mcode_pending_approval *pa = &t->pending_approval;
         yyjson_mut_val *ao = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, ao, "title", pa->title);
-        yyjson_mut_obj_add_strcpy(doc, ao, "tool_name", pa->tool_name);
-        yyjson_mut_obj_add_strcpy(doc, ao, "command", pa->command);
-        yyjson_mut_obj_add_strcpy(doc, ao, "reason", pa->reason);
-        yyjson_mut_obj_add_strcpy(doc, ao, "details", pa->details);
+        rjson_add_utf8(doc, ao, "title", pa->title);
+        rjson_add_utf8(doc, ao, "tool_name", pa->tool_name);
+        rjson_add_utf8(doc, ao, "command", pa->command);
+        rjson_add_utf8(doc, ao, "reason", pa->reason);
+        rjson_add_utf8(doc, ao, "details", pa->details);
         yyjson_mut_obj_add_bool(doc, ao, "can_allow_session", pa->can_allow_session);
         yyjson_mut_obj_add_val(doc, o, "pending_approval", ao);
     }
@@ -249,10 +290,10 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
         for (int i = 0; i < pq->count && i < MCODE_MAX_QUESTIONS; ++i) {
             const mcode_question_item *it = &pq->items[i];
             yyjson_mut_val *io = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, io, "id", it->id);
-            yyjson_mut_obj_add_strcpy(doc, io, "other_id", it->other_id);
-            yyjson_mut_obj_add_strcpy(doc, io, "header", it->header);
-            yyjson_mut_obj_add_strcpy(doc, io, "question", it->question);
+            rjson_add_utf8(doc, io, "id", it->id);
+            rjson_add_utf8(doc, io, "other_id", it->other_id);
+            rjson_add_utf8(doc, io, "header", it->header);
+            rjson_add_utf8(doc, io, "question", it->question);
             yyjson_mut_obj_add_bool(doc, io, "multi_select", it->multi_select);
             yyjson_mut_obj_add_bool(doc, io, "allow_other", it->allow_other);
             yyjson_mut_obj_add_bool(doc, io, "is_secret", it->is_secret);
@@ -261,9 +302,9 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
             yyjson_mut_obj_add_val(doc, io, "options", opts);
             for (int oi = 0; oi < it->option_count && oi < MCODE_MAX_QUESTION_OPTIONS; ++oi) {
                 yyjson_mut_val *oo = yyjson_mut_obj(doc);
-                yyjson_mut_obj_add_strcpy(doc, oo, "label", it->options[oi].label);
-                yyjson_mut_obj_add_strcpy(doc, oo, "value", it->options[oi].value);
-                yyjson_mut_obj_add_strcpy(doc, oo, "description", it->options[oi].description);
+                rjson_add_utf8(doc, oo, "label", it->options[oi].label);
+                rjson_add_utf8(doc, oo, "value", it->options[oi].value);
+                rjson_add_utf8(doc, oo, "description", it->options[oi].description);
                 yyjson_mut_arr_append(opts, oo);
             }
             yyjson_mut_arr_append(items, io);
@@ -275,14 +316,14 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
     for (int qi = 0; qi < t->queued_count; ++qi) {
         const mcode_queued_msg *qm = &t->queued_msgs[qi];
         yyjson_mut_val *qobj = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, qobj, "id", qm->id);
-        yyjson_mut_obj_add_strcpy(doc, qobj, "text", mcode_str_cstr(&qm->text));
+        rjson_add_utf8(doc, qobj, "id", qm->id);
+        rjson_add_utf8(doc, qobj, "text", mcode_str_cstr(&qm->text));
         yyjson_mut_obj_add_sint(doc, qobj, "created_at", qm->created_at);
         if (qm->images.count > 0) {
             yyjson_mut_val *qimgs = yyjson_mut_arr(doc);
             for (int ii = 0; ii < qm->images.count; ++ii) {
                 if (qm->images.items[ii][0]) {
-                    yyjson_mut_arr_add_strcpy(doc, qimgs, qm->images.items[ii]);
+                    rjson_arr_add_utf8(doc, qimgs, qm->images.items[ii]);
                 }
             }
             yyjson_mut_obj_add_val(doc, qobj, "images", qimgs);
@@ -292,12 +333,12 @@ yyjson_mut_val *mcode_remote_json_thread_full(yyjson_mut_doc *doc, const mcode_t
     yyjson_mut_obj_add_val(doc, o, "queued_msgs", qarr);
 
     if (t->steer_pending) {
-        yyjson_mut_obj_add_strcpy(doc, o, "pending_steer", mcode_str_cstr(&t->pending_steer));
+        rjson_add_utf8(doc, o, "pending_steer", mcode_str_cstr(&t->pending_steer));
         if (t->pending_steer_images.count > 0) {
             yyjson_mut_val *psimgs = yyjson_mut_arr(doc);
             for (int ii = 0; ii < t->pending_steer_images.count; ++ii) {
                 if (t->pending_steer_images.items[ii][0]) {
-                    yyjson_mut_arr_add_strcpy(doc, psimgs, t->pending_steer_images.items[ii]);
+                    rjson_arr_add_utf8(doc, psimgs, t->pending_steer_images.items[ii]);
                 }
             }
             yyjson_mut_obj_add_val(doc, o, "pending_steer_images", psimgs);
@@ -313,9 +354,9 @@ yyjson_mut_val *mcode_remote_json_question_answers(yyjson_mut_doc *doc,
     if (!arr || !pq) return arr;
     for (int i = 0; i < pq->count && i < MCODE_MAX_QUESTIONS; ++i) {
         yyjson_mut_val *ao = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, ao, "id", pq->items[i].id);
+        rjson_add_utf8(doc, ao, "id", pq->items[i].id);
         yyjson_mut_obj_add_uint(doc, ao, "selected_mask", pq->items[i].selected_mask);
-        yyjson_mut_obj_add_strcpy(doc, ao, "other_text", pq->items[i].other_text);
+        rjson_add_utf8(doc, ao, "other_text", pq->items[i].other_text);
         yyjson_mut_arr_append(arr, ao);
     }
     return arr;
@@ -675,8 +716,8 @@ void mcode_remote_apply_question_answers(mcode_pending_question *pq, yyjson_val 
 yyjson_mut_val *mcode_remote_json_diff_file(yyjson_mut_doc *doc, const mcode_diff_file *f) {
     yyjson_mut_val *o = yyjson_mut_obj(doc);
     if (!o || !f) return o;
-    yyjson_mut_obj_add_strcpy(doc, o, "path", f->path);
-    yyjson_mut_obj_add_strcpy(doc, o, "status", f->status);
+    rjson_add_utf8(doc, o, "path", f->path);
+    rjson_add_utf8(doc, o, "status", f->status);
     yyjson_mut_obj_add_int(doc, o, "added", f->added);
     yyjson_mut_obj_add_int(doc, o, "removed", f->removed);
     yyjson_mut_obj_add_bool(doc, o, "untracked", f->untracked);
@@ -711,9 +752,9 @@ yyjson_mut_val *mcode_remote_json_sync_status(yyjson_mut_doc *doc, const mcode_g
     yyjson_mut_obj_add_bool(doc, o, "has_remote", st->has_remote);
     yyjson_mut_obj_add_bool(doc, o, "has_upstream", st->has_upstream);
     yyjson_mut_obj_add_bool(doc, o, "upstream_gone", st->upstream_gone);
-    yyjson_mut_obj_add_strcpy(doc, o, "branch", st->branch);
-    yyjson_mut_obj_add_strcpy(doc, o, "upstream", st->upstream);
-    yyjson_mut_obj_add_strcpy(doc, o, "remote", st->remote);
+    rjson_add_utf8(doc, o, "branch", st->branch);
+    rjson_add_utf8(doc, o, "upstream", st->upstream);
+    rjson_add_utf8(doc, o, "remote", st->remote);
     yyjson_mut_obj_add_int(doc, o, "ahead", st->ahead);
     yyjson_mut_obj_add_int(doc, o, "behind", st->behind);
     return o;
@@ -742,7 +783,7 @@ yyjson_mut_val *mcode_remote_json_dir_entries(yyjson_mut_doc *doc,
     if (!arr || !entries || count <= 0) return arr;
     for (int i = 0; i < count; ++i) {
         yyjson_mut_val *o = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_strcpy(doc, o, "name", entries[i].name);
+        rjson_add_utf8(doc, o, "name", entries[i].name);
         yyjson_mut_obj_add_bool(doc, o, "dir", entries[i].is_dir);
         yyjson_mut_arr_append(arr, o);
     }
@@ -781,10 +822,10 @@ int mcode_remote_parse_dir_entries(yyjson_val *arr, mcode_dir_entry **out_entrie
 yyjson_mut_val *mcode_remote_json_git_branch(yyjson_mut_doc *doc, const mcode_git_branch *b) {
     yyjson_mut_val *o = yyjson_mut_obj(doc);
     if (!o || !b) return o;
-    yyjson_mut_obj_add_strcpy(doc, o, "name", b->name);
+    rjson_add_utf8(doc, o, "name", b->name);
     yyjson_mut_obj_add_bool(doc, o, "is_current", b->is_current);
     yyjson_mut_obj_add_bool(doc, o, "is_remote", b->is_remote);
-    yyjson_mut_obj_add_strcpy(doc, o, "upstream", b->upstream);
+    rjson_add_utf8(doc, o, "upstream", b->upstream);
     return o;
 }
 
@@ -803,9 +844,9 @@ bool mcode_remote_parse_git_branch(yyjson_val *obj, mcode_git_branch *out) {
 yyjson_mut_val *mcode_remote_json_git_stash(yyjson_mut_doc *doc, const mcode_git_stash_entry *s) {
     yyjson_mut_val *o = yyjson_mut_obj(doc);
     if (!o || !s) return o;
-    yyjson_mut_obj_add_strcpy(doc, o, "ref", s->ref);
-    yyjson_mut_obj_add_strcpy(doc, o, "message", s->message);
-    yyjson_mut_obj_add_strcpy(doc, o, "date", s->date);
+    rjson_add_utf8(doc, o, "ref", s->ref);
+    rjson_add_utf8(doc, o, "message", s->message);
+    rjson_add_utf8(doc, o, "date", s->date);
     return o;
 }
 
@@ -823,11 +864,11 @@ bool mcode_remote_parse_git_stash(yyjson_val *obj, mcode_git_stash_entry *out) {
 yyjson_mut_val *mcode_remote_json_git_commit(yyjson_mut_doc *doc, const mcode_git_commit *c) {
     yyjson_mut_val *o = yyjson_mut_obj(doc);
     if (!o || !c) return o;
-    yyjson_mut_obj_add_strcpy(doc, o, "hash", c->hash);
-    yyjson_mut_obj_add_strcpy(doc, o, "short_hash", c->short_hash);
-    yyjson_mut_obj_add_strcpy(doc, o, "subject", c->subject);
-    yyjson_mut_obj_add_strcpy(doc, o, "author", c->author);
-    yyjson_mut_obj_add_strcpy(doc, o, "date", c->date);
+    rjson_add_utf8(doc, o, "hash", c->hash);
+    rjson_add_utf8(doc, o, "short_hash", c->short_hash);
+    rjson_add_utf8(doc, o, "subject", c->subject);
+    rjson_add_utf8(doc, o, "author", c->author);
+    rjson_add_utf8(doc, o, "date", c->date);
     return o;
 }
 
@@ -847,9 +888,9 @@ bool mcode_remote_parse_git_commit(yyjson_val *obj, mcode_git_commit *out) {
 yyjson_mut_val *mcode_remote_json_git_worktree(yyjson_mut_doc *doc, const mcode_git_worktree *w) {
     yyjson_mut_val *o = yyjson_mut_obj(doc);
     if (!o || !w) return o;
-    yyjson_mut_obj_add_strcpy(doc, o, "path", w->path);
-    yyjson_mut_obj_add_strcpy(doc, o, "branch", w->branch);
-    yyjson_mut_obj_add_strcpy(doc, o, "head", w->head);
+    rjson_add_utf8(doc, o, "path", w->path);
+    rjson_add_utf8(doc, o, "branch", w->branch);
+    rjson_add_utf8(doc, o, "head", w->head);
     yyjson_mut_obj_add_bool(doc, o, "is_main", w->is_main);
     yyjson_mut_obj_add_bool(doc, o, "is_bare", w->is_bare);
     return o;
@@ -871,10 +912,10 @@ bool mcode_remote_parse_git_worktree(yyjson_val *obj, mcode_git_worktree *out) {
 yyjson_mut_val *mcode_remote_json_search_hit(yyjson_mut_doc *doc, const mcode_search_hit *h) {
     yyjson_mut_val *o = yyjson_mut_obj(doc);
     if (!o || !h) return o;
-    yyjson_mut_obj_add_strcpy(doc, o, "rel_path", h->rel_path);
+    rjson_add_utf8(doc, o, "rel_path", h->rel_path);
     yyjson_mut_obj_add_int(doc, o, "line", h->line);
     yyjson_mut_obj_add_int(doc, o, "col", h->col);
-    yyjson_mut_obj_add_strcpy(doc, o, "snippet", h->snippet);
+    rjson_add_utf8(doc, o, "snippet", h->snippet);
     return o;
 }
 

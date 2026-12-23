@@ -3,6 +3,7 @@
 #endif
 
 #include "mcode_remote.h"
+#include "app_log.h"
 #include "mcode_net.h"
 #include "mcode_proc.h"
 #include "mcode_remote_proto.h"
@@ -210,8 +211,13 @@ static bool send_doc(mcode_remote_client *rc, yyjson_mut_doc *doc) {
         if (w && !w->online) return false;
     }
     size_t len = 0;
-    char *wire = yyjson_mut_write(doc, 0, &len);
-    if (!wire) return false;
+    yyjson_write_err werr;
+    char *wire = yyjson_mut_write_opts(doc, 0, NULL, &len, &werr);
+    if (!wire) {
+        app_log_error("Remote client JSON serialize failed (%u): %s",
+                      (unsigned)werr.code, werr.msg ? werr.msg : "unknown");
+        return false;
+    }
     bool ok = false;
     mcode_mutex_lock(&rc->mu);
     if (rc->conn_active && rc->status == MCODE_REMOTE_CONNECTED) {
@@ -312,7 +318,12 @@ static void *remote_net_thread_fn(void *arg) {
         yyjson_mut_obj_add_strcpy(hdoc, hroot, "name", rc->client_name);
         yyjson_mut_obj_add_str(hdoc, hroot, "os", mcode_remote_os_tag());
         size_t hlen = 0;
-        char *hjson = yyjson_mut_write(hdoc, 0, &hlen);
+        yyjson_write_err hwerr;
+        char *hjson = yyjson_mut_write_opts(hdoc, 0, NULL, &hlen, &hwerr);
+        if (!hjson) {
+            app_log_error("Remote client hello serialize failed (%u): %s",
+                          (unsigned)hwerr.code, hwerr.msg ? hwerr.msg : "unknown");
+        }
         yyjson_mut_doc_free(hdoc);
         bool sent = hjson && mcode_conn_send(&rc->conn, hjson, hlen);
         free(hjson);

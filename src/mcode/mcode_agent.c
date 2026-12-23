@@ -1395,8 +1395,12 @@ static void *run_writer_main(void *arg) {
 static bool send_json_doc(mcode_proc *proc, yyjson_mut_doc *doc) {
     if (!proc || !doc) return false;
     size_t len = 0;
-    char *s = yyjson_mut_write(doc, 0, &len);
-    if (!s) return false;
+    yyjson_write_err werr;
+    char *s = yyjson_mut_write_opts(doc, 0, NULL, &len, &werr);
+    if (!s) {
+        app_log_error("Agent JSON write failed: %s", werr.msg ? werr.msg : "unknown");
+        return false;
+    }
     char *line = malloc(len + 2);
     if (!line) {
         free(s);
@@ -1414,8 +1418,12 @@ static bool send_json_doc(mcode_proc *proc, yyjson_mut_doc *doc) {
 static bool send_json_doc_run(mcode_agent_run *run, yyjson_mut_doc *doc) {
     if (!run || !doc) return false;
     size_t len = 0;
-    char *s = yyjson_mut_write(doc, 0, &len);
-    if (!s) return false;
+    yyjson_write_err werr;
+    char *s = yyjson_mut_write_opts(doc, 0, NULL, &len, &werr);
+    if (!s) {
+        app_log_error("Agent JSON write failed: %s", werr.msg ? werr.msg : "unknown");
+        return false;
+    }
     char *line = malloc(len + 2);
     if (!line) {
         free(s);
@@ -1618,6 +1626,7 @@ static void summarize_command_detail(const char *cmd, char *detail, size_t cap) 
     if (*p && !truncated) {
         if (!(quote && *p == quote && p[1] == '\0')) truncated = true;
     }
+    w = mcode_utf8_truncate_len(detail, w);
     while (w > 0 && (detail[w - 1] == ' ' || detail[w - 1] == '\t')) --w;
     if (truncated && w + 3 < cap) {
         detail[w++] = '.';
@@ -1625,6 +1634,14 @@ static void summarize_command_detail(const char *cmd, char *detail, size_t cap) 
         detail[w++] = '.';
     }
     detail[w] = '\0';
+    if (!mcode_utf8_is_valid(detail, w)) {
+        mcode_str clean;
+        mcode_str_init(&clean);
+        if (mcode_utf8_sanitize(&clean, detail, w)) {
+            mcode_utf8_copy(detail, cap, mcode_str_cstr(&clean));
+        }
+        mcode_str_free(&clean);
+    }
 }
 
 static void summarize_tool_input(yyjson_val *input, char *detail, size_t cap) {
@@ -4248,8 +4265,8 @@ static void parse_codex_rpc_json(mcode_agent_run *run, yyjson_val *root) {
             char tname[96];
             snprintf(tname, sizeof tname, "subagent_%s", (tool && tool[0]) ? tool : "call");
             char detail[256] = "";
-            if (prompt && prompt[0]) snprintf(detail, sizeof detail, "%.120s", prompt);
-            else if (model && model[0]) snprintf(detail, sizeof detail, "%s", model);
+            if (prompt && prompt[0]) mcode_utf8_copy(detail, 121, prompt);
+            else if (model && model[0]) mcode_utf8_copy(detail, sizeof detail, model);
             emit_tool_start(run, tid, tname, detail, prompt ? prompt : "");
             if (!is_done) {
                 char st[160];
@@ -5237,7 +5254,7 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
         char detail[256] = "";
         summarize_tool_input(raw_in, detail, sizeof detail);
         if (!detail[0] && tc_title && tc_title[0]) {
-            snprintf(detail, sizeof detail, "%s", tc_title);
+            mcode_utf8_copy(detail, sizeof detail, tc_title);
         }
         const char *summary = jstr(raw_in, "toolSummary");
         char *pretty_in = stringify_json_val(raw_in);
@@ -5480,7 +5497,7 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
         char detail[256] = "";
         summarize_tool_input(raw_in, detail, sizeof detail);
         if (!detail[0] && tc_title && tc_title[0] && (!tname || strcmp(tc_title, tname) != 0)) {
-            snprintf(detail, sizeof detail, "%s", tc_title);
+            mcode_utf8_copy(detail, sizeof detail, tc_title);
         }
         char *inp_json = stringify_json_val(raw_in);
         if (!is_update) emit_simple(run, EV_REASONING_DONE, NULL);
@@ -5564,7 +5581,7 @@ static void parse_agy_acp_json(mcode_agent_run *run, yyjson_val *root) {
                 const char *st = jstr(ev_item, "status");
                 if (!ct || !ct[0]) continue;
                 memset(&steps[sc], 0, sizeof steps[sc]);
-                snprintf(steps[sc].title, sizeof steps[sc].title, "%s", ct);
+                mcode_utf8_copy(steps[sc].title, sizeof steps[sc].title, ct);
                 steps[sc].status = parse_plan_step_status(st);
                 ++sc;
             }
@@ -5832,13 +5849,15 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
             if (!b) break;
             b->status = CUI_TASK_RUNNING;
         }
-        if (ev->tool_id && ev->tool_id[0]) snprintf(b->tool_id, sizeof b->tool_id, "%s", ev->tool_id);
+        if (ev->tool_id && ev->tool_id[0]) mcode_utf8_copy(b->tool_id, sizeof b->tool_id, ev->tool_id);
         if (ev->tool_name && ev->tool_name[0]) {
-            snprintf(b->tool_name, sizeof b->tool_name, "%s", ev->tool_name);
+            mcode_utf8_copy(b->tool_name, sizeof b->tool_name, ev->tool_name);
         } else if (!b->tool_name[0]) {
             snprintf(b->tool_name, sizeof b->tool_name, "tool");
         }
-        if (ev->tool_detail && ev->tool_detail[0]) snprintf(b->tool_detail, sizeof b->tool_detail, "%s", ev->tool_detail);
+        if (ev->tool_detail && ev->tool_detail[0]) {
+            mcode_utf8_copy(b->tool_detail, sizeof b->tool_detail, ev->tool_detail);
+        }
         if (ev->text && ev->text[0]) mcode_str_set(&b->input, ev->text);
         maybe_scroll_bottom(thread, 2);
         break;
@@ -5855,8 +5874,10 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
             const size_t k_max_out = 256 * 1024;
             if (b->output.len < k_max_out) {
                 size_t add = strlen(ev->text);
-                if (add > k_max_out - b->output.len) add = k_max_out - b->output.len;
-                mcode_str_append(&b->output, ev->text, add);
+                if (add > k_max_out - b->output.len) {
+                    add = mcode_utf8_truncate_len(ev->text, k_max_out - b->output.len);
+                }
+                if (add > 0) mcode_str_append(&b->output, ev->text, add);
             }
         }
         break;
@@ -5885,8 +5906,9 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
             if (ev->text && ev->text[0]) {
                 const size_t k_max_out = 256 * 1024;
                 size_t elen = strlen(ev->text);
+                size_t keep = elen > k_max_out ? mcode_utf8_truncate_len(ev->text, k_max_out) : elen;
                 mcode_str_clear(&b->output);
-                mcode_str_append(&b->output, ev->text, elen > k_max_out ? k_max_out : elen);
+                mcode_str_append(&b->output, ev->text, keep);
             }
         }
         break;
@@ -5911,13 +5933,19 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
         free(turn->plan_steps);
         turn->plan_steps = NULL;
         turn->plan_step_count = 0;
-        snprintf(turn->plan_title, sizeof turn->plan_title, "%s",
-                 (ev->text && ev->text[0]) ? ev->text : "Plan");
+        mcode_utf8_copy(turn->plan_title, sizeof turn->plan_title,
+                        (ev->text && ev->text[0]) ? ev->text : "Plan");
         if (ev->int_a > 0 && ev->plan_steps) {
             int cnt = ev->int_a > MCODE_MAX_PLAN_STEPS ? MCODE_MAX_PLAN_STEPS : ev->int_a;
             turn->plan_steps = calloc((size_t)cnt, sizeof *turn->plan_steps);
             if (turn->plan_steps) {
-                memcpy(turn->plan_steps, ev->plan_steps, (size_t)cnt * sizeof *turn->plan_steps);
+                for (int pi = 0; pi < cnt; ++pi) {
+                    mcode_utf8_copy(turn->plan_steps[pi].title,
+                                    sizeof turn->plan_steps[pi].title, ev->plan_steps[pi].title);
+                    mcode_utf8_copy(turn->plan_steps[pi].detail,
+                                    sizeof turn->plan_steps[pi].detail, ev->plan_steps[pi].detail);
+                    turn->plan_steps[pi].status = ev->plan_steps[pi].status;
+                }
                 turn->plan_step_count = cnt;
             }
         }
@@ -5967,11 +5995,11 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
         mcode_pending_approval *pa = &thread->pending_approval;
         memset(pa, 0, sizeof *pa);
         pa->active = true;
-        if (ev->text) snprintf(pa->title, sizeof pa->title, "%s", ev->text);
-        if (ev->tool_name) snprintf(pa->tool_name, sizeof pa->tool_name, "%s", ev->tool_name);
-        if (ev->tool_detail) snprintf(pa->command, sizeof pa->command, "%s", ev->tool_detail);
-        if (ev->extra_a) snprintf(pa->reason, sizeof pa->reason, "%s", ev->extra_a);
-        if (ev->extra_b) snprintf(pa->details, sizeof pa->details, "%s", ev->extra_b);
+        if (ev->text) mcode_utf8_copy(pa->title, sizeof pa->title, ev->text);
+        if (ev->tool_name) mcode_utf8_copy(pa->tool_name, sizeof pa->tool_name, ev->tool_name);
+        if (ev->tool_detail) mcode_utf8_copy(pa->command, sizeof pa->command, ev->tool_detail);
+        if (ev->extra_a) mcode_utf8_copy(pa->reason, sizeof pa->reason, ev->extra_a);
+        if (ev->extra_b) mcode_utf8_copy(pa->details, sizeof pa->details, ev->extra_b);
         pa->can_allow_session = ev->flag;
         thread->scroll_to_bottom_frames = 3;
         break;
@@ -5992,7 +6020,7 @@ static void apply_event(mcode_thread *thread, mcode_turn *turn,
         break;
     case EV_STATUS:
         if (ev->text && ev->text[0]) {
-            snprintf(thread->status_text, sizeof thread->status_text, "%s", ev->text);
+            mcode_utf8_copy(thread->status_text, sizeof thread->status_text, ev->text);
         }
         break;
     case EV_USAGE:

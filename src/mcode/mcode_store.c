@@ -565,11 +565,68 @@ static void load_image_list_from_json(mcode_image_list *dst, yyjson_val *arr) {
     }
 }
 
+static void json_arr_add_utf8(yyjson_mut_doc *doc, yyjson_mut_val *arr, const char *s) {
+    if (!s || !s[0]) {
+        yyjson_mut_arr_add_str(doc, arr, "");
+        return;
+    }
+    size_t len = strlen(s);
+    if (mcode_utf8_is_valid(s, len)) {
+        yyjson_mut_arr_add_strn(doc, arr, s, len);
+        return;
+    }
+    mcode_str clean;
+    mcode_str_init(&clean);
+    if (mcode_utf8_sanitize(&clean, s, len)) {
+        yyjson_mut_arr_add_strncpy(doc, arr, mcode_str_cstr(&clean), clean.len);
+    } else {
+        yyjson_mut_arr_add_str(doc, arr, "");
+    }
+    mcode_str_free(&clean);
+}
+
+static void json_obj_add_utf8(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+                              const char *key, const char *s) {
+    if (!s || !s[0]) {
+        yyjson_mut_obj_add_str(doc, obj, key, "");
+        return;
+    }
+    size_t len = strlen(s);
+    if (mcode_utf8_is_valid(s, len)) {
+        yyjson_mut_obj_add_strn(doc, obj, key, s, len);
+        return;
+    }
+    mcode_str clean;
+    mcode_str_init(&clean);
+    if (mcode_utf8_sanitize(&clean, s, len)) {
+        yyjson_mut_obj_add_strncpy(doc, obj, key, mcode_str_cstr(&clean), clean.len);
+    } else {
+        yyjson_mut_obj_add_str(doc, obj, key, "");
+    }
+    mcode_str_free(&clean);
+}
+
+static void json_obj_add_finite_real(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+                                     const char *key, double val) {
+    yyjson_mut_obj_add_real(doc, obj, key, isfinite(val) ? val : 0.0);
+}
+
+static char *write_mut_doc_json(yyjson_mut_doc *doc, const char *what) {
+    yyjson_write_err werr;
+    memset(&werr, 0, sizeof werr);
+    char *out = yyjson_mut_write_opts(doc, 0, NULL, NULL, &werr);
+    if (!out) {
+        app_log_error("JSON serialize (%s) failed: %s",
+                      what ? what : "unknown", werr.msg ? werr.msg : "unknown");
+    }
+    return out;
+}
+
 static yyjson_mut_val *serialize_image_list_json(yyjson_mut_doc *doc, const mcode_image_list *list) {
     yyjson_mut_val *arr = yyjson_mut_arr(doc);
     for (int i = 0; i < list->count; ++i) {
         if (list->items[i] && list->items[i][0]) {
-            yyjson_mut_arr_add_str(doc, arr, list->items[i]);
+            json_arr_add_utf8(doc, arr, list->items[i]);
         }
     }
     return arr;
@@ -679,7 +736,12 @@ static void load_plan_steps_from_arr(mcode_turn *turn, yyjson_val *psteps) {
 static yyjson_val *parse_json_str_arr(const char *json, yyjson_doc **out_doc) {
     *out_doc = NULL;
     if (!json || !json[0] || strcmp(json, "[]") == 0) return NULL;
-    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    size_t len = strlen(json);
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc) {
+        doc = yyjson_read(json, len, YYJSON_READ_ALLOW_INVALID_UNICODE);
+        if (doc) app_log_warn("Recovered SQLite JSON containing invalid UTF-8 bytes");
+    }
     if (!doc) return NULL;
     yyjson_val *root = yyjson_doc_get_root(doc);
     if (!yyjson_is_arr(root)) {
@@ -698,11 +760,11 @@ static char *serialize_actions_json_str(const mcode_project *p) {
     yyjson_mut_doc_set_root(doc, arr);
     for (int j = 0; j < p->action_count; ++j) {
         yyjson_mut_val *ao = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, ao, "name", p->actions[j].name);
-        yyjson_mut_obj_add_str(doc, ao, "command", p->actions[j].command);
+        json_obj_add_utf8(doc, ao, "name", p->actions[j].name);
+        json_obj_add_utf8(doc, ao, "command", p->actions[j].command);
         yyjson_mut_arr_append(arr, ao);
     }
-    char *out = yyjson_mut_write(doc, 0, NULL);
+    char *out = write_mut_doc_json(doc, "project_actions");
     yyjson_mut_doc_free(doc);
     return out;
 }
@@ -716,15 +778,15 @@ static char *serialize_queued_msgs_json_str(const mcode_thread *t) {
     for (int qi = 0; qi < t->queued_count; ++qi) {
         const mcode_queued_msg *qm = &t->queued_msgs[qi];
         yyjson_mut_val *qo = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, qo, "id", qm->id);
-        yyjson_mut_obj_add_str(doc, qo, "text", mcode_str_cstr(&qm->text));
+        json_obj_add_utf8(doc, qo, "id", qm->id);
+        json_obj_add_utf8(doc, qo, "text", mcode_str_cstr(&qm->text));
         if (qm->images.count > 0) {
             yyjson_mut_obj_add_val(doc, qo, "images", serialize_image_list_json(doc, &qm->images));
         }
         yyjson_mut_obj_add_sint(doc, qo, "created_at", qm->created_at);
         yyjson_mut_arr_append(arr, qo);
     }
-    char *out = yyjson_mut_write(doc, 0, NULL);
+    char *out = write_mut_doc_json(doc, "queued_msgs");
     yyjson_mut_doc_free(doc);
     return out;
 }
@@ -735,7 +797,7 @@ static char *serialize_image_list_json_str(const mcode_image_list *list) {
     if (!doc) return NULL;
     yyjson_mut_val *arr = serialize_image_list_json(doc, list);
     yyjson_mut_doc_set_root(doc, arr);
-    char *out = yyjson_mut_write(doc, 0, NULL);
+    char *out = write_mut_doc_json(doc, "prompt_images");
     yyjson_mut_doc_free(doc);
     return out;
 }
@@ -750,25 +812,25 @@ static char *serialize_blocks_json_str(const mcode_turn *tr) {
         const mcode_block *b = &tr->blocks[bi];
         yyjson_mut_val *bo = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_int(doc, bo, "kind", (int)b->kind);
-        yyjson_mut_obj_add_str(doc, bo, "text", mcode_str_cstr(&b->text));
+        json_obj_add_utf8(doc, bo, "text", mcode_str_cstr(&b->text));
         if (b->kind == MCODE_BLOCK_TOOL) {
-            yyjson_mut_obj_add_str(doc, bo, "tool_id", b->tool_id);
-            yyjson_mut_obj_add_str(doc, bo, "tool_name", b->tool_name);
-            yyjson_mut_obj_add_str(doc, bo, "tool_detail", b->tool_detail);
-            yyjson_mut_obj_add_str(doc, bo, "input", mcode_str_cstr(&b->input));
-            yyjson_mut_obj_add_str(doc, bo, "output", mcode_str_cstr(&b->output));
+            json_obj_add_utf8(doc, bo, "tool_id", b->tool_id);
+            json_obj_add_utf8(doc, bo, "tool_name", b->tool_name);
+            json_obj_add_utf8(doc, bo, "tool_detail", b->tool_detail);
+            json_obj_add_utf8(doc, bo, "input", mcode_str_cstr(&b->input));
+            json_obj_add_utf8(doc, bo, "output", mcode_str_cstr(&b->output));
             yyjson_mut_obj_add_int(doc, bo, "status", (int)b->status);
         } else if (b->kind == MCODE_BLOCK_IMAGE && b->image_path[0]) {
-            yyjson_mut_obj_add_str(doc, bo, "image_path", b->image_path);
+            json_obj_add_utf8(doc, bo, "image_path", b->image_path);
         } else if (b->kind == MCODE_BLOCK_STEER && b->images.count > 0) {
             yyjson_mut_obj_add_val(doc, bo, "images", serialize_image_list_json(doc, &b->images));
         } else if (b->kind == MCODE_BLOCK_NOTICE) {
             yyjson_mut_obj_add_str(doc, bo, "notice_tone", tone_to_str(b->notice_tone));
         }
-        yyjson_mut_obj_add_real(doc, bo, "duration_sec", b->duration_sec);
+        json_obj_add_finite_real(doc, bo, "duration_sec", b->duration_sec);
         yyjson_mut_arr_append(blocks, bo);
     }
-    char *out = yyjson_mut_write(doc, 0, NULL);
+    char *out = write_mut_doc_json(doc, "turn_blocks");
     yyjson_mut_doc_free(doc);
     return out;
 }
@@ -781,14 +843,14 @@ static char *serialize_plan_steps_json_str(const mcode_turn *tr) {
     yyjson_mut_doc_set_root(doc, parr);
     for (int pi = 0; pi < tr->plan_step_count; ++pi) {
         yyjson_mut_val *po = yyjson_mut_obj(doc);
-        yyjson_mut_obj_add_str(doc, po, "title", tr->plan_steps[pi].title);
+        json_obj_add_utf8(doc, po, "title", tr->plan_steps[pi].title);
         if (tr->plan_steps[pi].detail[0]) {
-            yyjson_mut_obj_add_str(doc, po, "detail", tr->plan_steps[pi].detail);
+            json_obj_add_utf8(doc, po, "detail", tr->plan_steps[pi].detail);
         }
         yyjson_mut_obj_add_int(doc, po, "status", (int)tr->plan_steps[pi].status);
         yyjson_mut_arr_append(parr, po);
     }
-    char *out = yyjson_mut_write(doc, 0, NULL);
+    char *out = write_mut_doc_json(doc, "plan_steps");
     yyjson_mut_doc_free(doc);
     return out;
 }
@@ -1042,17 +1104,27 @@ static bool write_thread_fts_row(sqlite3 *db, const char *thread_id, const char 
             "INSERT INTO thread_fts (thread_id, title, branch, project_name, body)"
             " VALUES (?1, ?2, ?3, ?4, ?5);",
             -1, &st_ins, NULL) != SQLITE_OK) {
+        app_log_error("SQLite prepare thread_fts for %s failed: %s",
+                      thread_id ? thread_id : "", sqlite3_errmsg(db));
         goto cleanup;
     }
     sqlite3_bind_text(st_del, 1, thread_id, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st_del) != SQLITE_DONE) goto cleanup;
+    if (sqlite3_step(st_del) != SQLITE_DONE) {
+        app_log_error("SQLite delete thread_fts for %s failed: %s",
+                      thread_id ? thread_id : "", sqlite3_errmsg(db));
+        goto cleanup;
+    }
 
     sqlite3_bind_text(st_ins, 1, thread_id, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st_ins, 2, title ? title : "", -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st_ins, 3, branch ? branch : "", -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st_ins, 4, project_name ? project_name : "", -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st_ins, 5, body ? body : "", -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st_ins) != SQLITE_DONE) goto cleanup;
+    if (sqlite3_step(st_ins) != SQLITE_DONE) {
+        app_log_error("SQLite insert thread_fts for %s failed: %s",
+                      thread_id ? thread_id : "", sqlite3_errmsg(db));
+        goto cleanup;
+    }
     ok = true;
 
 cleanup:
@@ -1221,7 +1293,79 @@ static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out
 
 #define SIDEBAR_THREADS " (comparison_id = '' OR comparison_id = id)"
 
-static void unpack_thread_header_stmt(sqlite3_stmt *st, mcode_thread *t) {
+static void fnv1a_bytes(uint64_t *h, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    uint64_t v = *h;
+    for (size_t i = 0; i < len; ++i) {
+        v ^= (uint64_t)p[i];
+        v *= 1099511628211ULL;
+    }
+    *h = v;
+}
+
+static void fnv1a_cstr(uint64_t *h, const char *s) {
+    if (s) fnv1a_bytes(h, s, strlen(s));
+    unsigned char sep = 0xffu;
+    fnv1a_bytes(h, &sep, 1);
+}
+
+static void fnv1a_i64(uint64_t *h, int64_t val) {
+    fnv1a_bytes(h, &val, sizeof val);
+}
+
+/* Hash all persisted thread header columns + project name so save skips untouched
+ * threads and avoids clobbering concurrent instances sharing mcode.db. */
+static uint64_t thread_header_hash(const mcode_store *store, const mcode_thread *t) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!t) return h;
+    const mcode_project *p = find_project_const(store, t->project_id);
+    fnv1a_cstr(&h, t->id);
+    fnv1a_i64(&h, t->position);
+    fnv1a_cstr(&h, t->project_id);
+    fnv1a_cstr(&h, p ? p->name : "");
+    fnv1a_cstr(&h, t->title);
+    fnv1a_i64(&h, (int64_t)t->agent);
+    fnv1a_cstr(&h, t->model);
+    fnv1a_cstr(&h, t->reasoning_effort);
+    fnv1a_i64(&h, (int64_t)t->speed_mode);
+    fnv1a_i64(&h, (int64_t)t->perm_mode);
+    fnv1a_cstr(&h, t->workdir);
+    fnv1a_cstr(&h, t->branch);
+    fnv1a_i64(&h, t->is_worktree ? 1 : 0);
+    fnv1a_cstr(&h, t->is_worktree ? t->worktree_base : "");
+    fnv1a_cstr(&h, t->session_id);
+    fnv1a_i64(&h, t->session_fork_pending ? 1 : 0);
+    fnv1a_cstr(&h, t->fork_last_turn_id);
+    fnv1a_cstr(&h, t->revert_before_turn_id);
+    fnv1a_cstr(&h, t->comparison_id);
+    fnv1a_i64(&h, (int64_t)t->state);
+    fnv1a_i64(&h, t->created_at);
+    fnv1a_i64(&h, t->updated_at);
+    if (t->has_scroll_y && isfinite(t->scroll_y) && t->scroll_y >= 0.0f) {
+        uint32_t sy_bits = 0;
+        float sy = t->scroll_y;
+        memcpy(&sy_bits, &sy, sizeof sy_bits);
+        fnv1a_i64(&h, 1);
+        fnv1a_i64(&h, (int64_t)sy_bits);
+        fnv1a_i64(&h, t->scroll_at_bottom ? 1 : 0);
+    } else {
+        fnv1a_i64(&h, 0);
+    }
+    fnv1a_i64(&h, t->queued_count);
+    for (int i = 0; i < t->queued_count; ++i) {
+        const mcode_queued_msg *qm = &t->queued_msgs[i];
+        fnv1a_cstr(&h, qm->id);
+        fnv1a_cstr(&h, mcode_str_cstr(&qm->text));
+        fnv1a_i64(&h, qm->created_at);
+        fnv1a_i64(&h, qm->images.count);
+        for (int ii = 0; ii < qm->images.count; ++ii) {
+            fnv1a_cstr(&h, qm->images.items[ii]);
+        }
+    }
+    return h;
+}
+
+static void unpack_thread_header_stmt(const mcode_store *store, sqlite3_stmt *st, mcode_thread *t) {
     memset(t, 0, sizeof *t);
     snprintf(t->id, sizeof t->id, "%s", col_text_or(st, 0, ""));
     if (!t->id[0]) mcode_gen_id(t->id, sizeof t->id, "thr");
@@ -1270,6 +1414,7 @@ static void unpack_thread_header_stmt(sqlite3_stmt *st, mcode_thread *t) {
     t->in_db = true;
     t->turns_loaded = false;
     t->turns_dirty = false;
+    t->saved_header_hash = thread_header_hash(store, t);
 }
 
 static mcode_thread *insert_thread_sorted(mcode_store *store, const mcode_thread *row) {
@@ -1284,8 +1429,13 @@ static mcode_thread *insert_thread_sorted(mcode_store *store, const mcode_thread
     int lo = 0, hi = store->thread_count;
     while (lo < hi) {
         int mid = lo + (hi - lo) / 2;
-        if (store->threads[mid].position <= row->position) lo = mid + 1;
-        else hi = mid;
+        if (store->threads[mid].position < row->position ||
+            (store->threads[mid].position == row->position &&
+             strcmp(store->threads[mid].id, row->id) <= 0)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
     if (lo < store->thread_count) {
         memmove(&store->threads[lo + 1], &store->threads[lo],
@@ -1312,7 +1462,7 @@ bool mcode_store_load_comparison_runs(mcode_store *store, const char *comparison
         if (mcode_store_find_thread(store, id) ||
             id_list_contains(store->deleted_thread_ids, store->deleted_thread_count, id)) continue;
         mcode_thread row;
-        unpack_thread_header_stmt(st, &row);
+        unpack_thread_header_stmt(store, st, &row);
         if (!insert_thread_sorted(store, &row)) {
             mcode_thread_free(&row);
             break;
@@ -1508,7 +1658,7 @@ mcode_thread *mcode_store_find_or_load_thread(mcode_store *store, const char *id
     mcode_thread *inserted = NULL;
     if (sqlite3_step(st) == SQLITE_ROW) {
         mcode_thread row;
-        unpack_thread_header_stmt(st, &row);
+        unpack_thread_header_stmt(store, st, &row);
         if (id_list_contains(store->deleted_project_ids, store->deleted_project_count, row.project_id)) {
             mcode_thread_free(&row);
         } else {
@@ -1557,8 +1707,9 @@ int mcode_store_load_more_project_threads(mcode_store *store, const char *projec
     if (sqlite3_prepare_v2(
             store->db,
             THREAD_HEADER_SELECT_COLS
-            " WHERE project_id = ?1 AND state != 2 AND position < ?2 AND" SIDEBAR_THREADS
-            " ORDER BY position DESC LIMIT ?3;",
+            " WHERE project_id = ?1 AND state != 2"
+            " AND (position < ?2 OR (position = ?2 AND id < ?3)) AND" SIDEBAR_THREADS
+            " ORDER BY position DESC, id DESC LIMIT ?4;",
             -1, &st, NULL) != SQLITE_OK) {
         return 0;
     }
@@ -1571,20 +1722,26 @@ int mcode_store_load_more_project_threads(mcode_store *store, const char *projec
         sqlite3_clear_bindings(st);
         sqlite3_bind_text(st, 1, project_id, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(st, 2, (sqlite3_int64)p->open_cursor_pos);
-        sqlite3_bind_int(st, 3, batch_limit);
+        sqlite3_bind_text(st, 3, p->open_cursor_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st, 4, batch_limit);
 
         int fetched = 0;
         while (sqlite3_step(st) == SQLITE_ROW) {
             ++fetched;
             int64_t pos = (int64_t)sqlite3_column_int64(st, 1);
-            if (pos < p->open_cursor_pos) p->open_cursor_pos = pos;
             const char *tid = col_text_or(st, 0, "");
+            if (pos < p->open_cursor_pos ||
+                (pos == p->open_cursor_pos &&
+                 (!p->open_cursor_id[0] || strcmp(tid, p->open_cursor_id) < 0))) {
+                p->open_cursor_pos = pos;
+                snprintf(p->open_cursor_id, sizeof p->open_cursor_id, "%s", tid);
+            }
             if (!tid[0] || mcode_store_find_thread(store, tid) ||
                 id_list_contains(store->deleted_thread_ids, store->deleted_thread_count, tid)) {
                 continue;
             }
             mcode_thread row;
-            unpack_thread_header_stmt(st, &row);
+            unpack_thread_header_stmt(store, st, &row);
             if (insert_thread_sorted(store, &row)) {
                 ++added;
             } else {
@@ -1608,8 +1765,9 @@ int mcode_store_load_more_settled_threads(mcode_store *store, int page_size) {
     if (sqlite3_prepare_v2(
             store->db,
             THREAD_HEADER_SELECT_COLS
-            " WHERE state = 2 AND position < ?1 AND" SIDEBAR_THREADS
-            " ORDER BY position DESC LIMIT ?2;",
+            " WHERE state = 2"
+            " AND (position < ?1 OR (position = ?1 AND id < ?2)) AND" SIDEBAR_THREADS
+            " ORDER BY position DESC, id DESC LIMIT ?3;",
             -1, &st, NULL) != SQLITE_OK) {
         return 0;
     }
@@ -1621,14 +1779,20 @@ int mcode_store_load_more_settled_threads(mcode_store *store, int page_size) {
         sqlite3_reset(st);
         sqlite3_clear_bindings(st);
         sqlite3_bind_int64(st, 1, (sqlite3_int64)store->settled_cursor_pos);
-        sqlite3_bind_int(st, 2, batch_limit);
+        sqlite3_bind_text(st, 2, store->settled_cursor_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st, 3, batch_limit);
 
         int fetched = 0;
         while (sqlite3_step(st) == SQLITE_ROW) {
             ++fetched;
             int64_t pos = (int64_t)sqlite3_column_int64(st, 1);
-            if (pos < store->settled_cursor_pos) store->settled_cursor_pos = pos;
             const char *tid = col_text_or(st, 0, "");
+            if (pos < store->settled_cursor_pos ||
+                (pos == store->settled_cursor_pos &&
+                 (!store->settled_cursor_id[0] || strcmp(tid, store->settled_cursor_id) < 0))) {
+                store->settled_cursor_pos = pos;
+                snprintf(store->settled_cursor_id, sizeof store->settled_cursor_id, "%s", tid);
+            }
             const char *pid = col_text_or(st, 2, "");
             if (!tid[0] || mcode_store_find_thread(store, tid) ||
                 id_list_contains(store->deleted_thread_ids, store->deleted_thread_count, tid) ||
@@ -1636,7 +1800,7 @@ int mcode_store_load_more_settled_threads(mcode_store *store, int page_size) {
                 continue;
             }
             mcode_thread row;
-            unpack_thread_header_stmt(st, &row);
+            unpack_thread_header_stmt(store, st, &row);
             if (insert_thread_sorted(store, &row)) {
                 ++added;
             } else {
@@ -2059,7 +2223,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
             db,
             THREAD_HEADER_SELECT_COLS
             " WHERE project_id = ?1 AND state != 2 AND" SIDEBAR_THREADS
-            " ORDER BY position DESC LIMIT ?2;",
+            " ORDER BY position DESC, id DESC LIMIT ?2;",
             -1, &st_proj_thr, NULL) != SQLITE_OK) {
         goto cleanup;
     }
@@ -2071,11 +2235,16 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
         sqlite3_bind_int(st_proj_thr, 2, MCODE_THREADS_PAGE_SIZE);
         int fetched = 0;
         int64_t oldest_pos = INT64_MAX;
+        char oldest_id[MCODE_ID_MAX] = "";
         while ((rc = sqlite3_step(st_proj_thr)) == SQLITE_ROW) {
             ++fetched;
             mcode_thread row;
-            unpack_thread_header_stmt(st_proj_thr, &row);
-            if (row.position < oldest_pos) oldest_pos = row.position;
+            unpack_thread_header_stmt(&tmp, st_proj_thr, &row);
+            if (row.position < oldest_pos ||
+                (row.position == oldest_pos && (!oldest_id[0] || strcmp(row.id, oldest_id) < 0))) {
+                oldest_pos = row.position;
+                snprintf(oldest_id, sizeof oldest_id, "%s", row.id);
+            }
             if (!mcode_store_find_thread(&tmp, row.id)) {
                 if (!insert_thread_sorted(&tmp, &row)) {
                     mcode_thread_free(&row);
@@ -2087,6 +2256,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
         }
         if (rc != SQLITE_DONE) goto cleanup;
         p->open_cursor_pos = oldest_pos;
+        snprintf(p->open_cursor_id, sizeof p->open_cursor_id, "%s", oldest_id);
         p->open_cursor_exhausted = (fetched < MCODE_THREADS_PAGE_SIZE);
     }
 
@@ -2094,7 +2264,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
     if (sqlite3_prepare_v2(
             db,
             THREAD_HEADER_SELECT_COLS
-            " WHERE state = 2 AND" SIDEBAR_THREADS " ORDER BY position DESC LIMIT ?1;",
+            " WHERE state = 2 AND" SIDEBAR_THREADS " ORDER BY position DESC, id DESC LIMIT ?1;",
             -1, &st_settled, NULL) != SQLITE_OK) {
         goto cleanup;
     }
@@ -2102,11 +2272,16 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
     {
         int fetched = 0;
         int64_t oldest_pos = INT64_MAX;
+        char oldest_id[MCODE_ID_MAX] = "";
         while ((rc = sqlite3_step(st_settled)) == SQLITE_ROW) {
             ++fetched;
             mcode_thread row;
-            unpack_thread_header_stmt(st_settled, &row);
-            if (row.position < oldest_pos) oldest_pos = row.position;
+            unpack_thread_header_stmt(&tmp, st_settled, &row);
+            if (row.position < oldest_pos ||
+                (row.position == oldest_pos && (!oldest_id[0] || strcmp(row.id, oldest_id) < 0))) {
+                oldest_pos = row.position;
+                snprintf(oldest_id, sizeof oldest_id, "%s", row.id);
+            }
             if (!mcode_store_find_thread(&tmp, row.id)) {
                 if (!insert_thread_sorted(&tmp, &row)) {
                     mcode_thread_free(&row);
@@ -2118,6 +2293,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
         }
         if (rc != SQLITE_DONE) goto cleanup;
         tmp.settled_cursor_pos = oldest_pos;
+        snprintf(tmp.settled_cursor_id, sizeof tmp.settled_cursor_id, "%s", oldest_id);
         tmp.settled_cursor_exhausted = (fetched < MCODE_THREADS_PAGE_SIZE);
     }
 
@@ -2126,14 +2302,14 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
             db,
             THREAD_HEADER_SELECT_COLS
             " WHERE state != 2 AND project_id NOT IN (SELECT id FROM projects) AND" SIDEBAR_THREADS
-            " ORDER BY position DESC LIMIT ?1;",
+            " ORDER BY position DESC, id DESC LIMIT ?1;",
             -1, &st_orphan, NULL) != SQLITE_OK) {
         goto cleanup;
     }
     sqlite3_bind_int(st_orphan, 1, MCODE_THREADS_PAGE_SIZE);
     while ((rc = sqlite3_step(st_orphan)) == SQLITE_ROW) {
         mcode_thread row;
-        unpack_thread_header_stmt(st_orphan, &row);
+        unpack_thread_header_stmt(&tmp, st_orphan, &row);
         if (!mcode_store_find_thread(&tmp, row.id)) {
             if (!insert_thread_sorted(&tmp, &row)) {
                 mcode_thread_free(&row);
@@ -2154,7 +2330,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
         sqlite3_bind_text(st_sel, 1, tmp.selected_thread_id, -1, SQLITE_TRANSIENT);
         if (sqlite3_step(st_sel) == SQLITE_ROW) {
             mcode_thread row;
-            unpack_thread_header_stmt(st_sel, &row);
+            unpack_thread_header_stmt(&tmp, st_sel, &row);
             if (!insert_thread_sorted(&tmp, &row)) {
                 mcode_thread_free(&row);
                 goto cleanup;
@@ -2230,9 +2406,11 @@ bool mcode_store_save(mcode_store *store, const char *path) {
     if (!store || !path || !path[0]) return false;
 
     sqlite3 *db = NULL;
+    bool force_write_all = false;
     if (store->db && strcmp(store->db_path, path) == 0) {
         db = store->db;
     } else {
+        force_write_all = true;
         if (store->db) {
             if (!load_visible_comparison_runs(store)) return false;
             /* Switching to a different DB file: hydrate any unloaded threads from the old DB
@@ -2284,16 +2462,32 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         }
     }
 
+    typedef struct {
+        int64_t pos;
+        bool saved;
+        bool wrote_turns;
+    } save_thread_plan;
+    save_thread_plan *plan = NULL;
+    if (store->thread_count > 0) {
+        plan = calloc((size_t)store->thread_count, sizeof *plan);
+        if (!plan) {
+            app_log_error("Out of memory preparing Mcode save plan");
+            return false;
+        }
+    }
+
     sqlite3_stmt *st_app = NULL;
     sqlite3_stmt *st_del_proj = NULL;
     sqlite3_stmt *st_proj = NULL;
     sqlite3_stmt *st_rem_col = NULL;
     sqlite3_stmt *st_del_proj_thr = NULL;
     sqlite3_stmt *st_del_thr = NULL;
+    sqlite3_stmt *st_max_pos = NULL;
     sqlite3_stmt *st_exists = NULL;
     sqlite3_stmt *st_thr = NULL;
     sqlite3_stmt *st_del_turns = NULL;
     sqlite3_stmt *st_ins_turn = NULL;
+    int64_t db_max_pos = -1;
     bool in_tx = false;
     bool ok = false;
 
@@ -2354,24 +2548,37 @@ bool mcode_store_save(mcode_store *store, const char *path) {
                            -1, &st_del_proj_thr, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(db, "DELETE FROM threads WHERE id = ?1;",
                            -1, &st_del_thr, NULL) != SQLITE_OK) {
+        app_log_error("SQLite prepare tombstones failed: %s", sqlite3_errmsg(db));
         goto cleanup;
     }
     for (int i = 0; i < store->deleted_project_count; ++i) {
         sqlite3_reset(st_del_proj);
         sqlite3_clear_bindings(st_del_proj);
         sqlite3_bind_text(st_del_proj, 1, store->deleted_project_ids[i], -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(st_del_proj) != SQLITE_DONE) goto cleanup;
+        if (sqlite3_step(st_del_proj) != SQLITE_DONE) {
+            app_log_error("SQLite delete project %s failed: %s",
+                          store->deleted_project_ids[i], sqlite3_errmsg(db));
+            goto cleanup;
+        }
 
         sqlite3_reset(st_del_proj_thr);
         sqlite3_clear_bindings(st_del_proj_thr);
         sqlite3_bind_text(st_del_proj_thr, 1, store->deleted_project_ids[i], -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(st_del_proj_thr) != SQLITE_DONE) goto cleanup;
+        if (sqlite3_step(st_del_proj_thr) != SQLITE_DONE) {
+            app_log_error("SQLite delete project threads %s failed: %s",
+                          store->deleted_project_ids[i], sqlite3_errmsg(db));
+            goto cleanup;
+        }
     }
     for (int i = 0; i < store->deleted_thread_count; ++i) {
         sqlite3_reset(st_del_thr);
         sqlite3_clear_bindings(st_del_thr);
         sqlite3_bind_text(st_del_thr, 1, store->deleted_thread_ids[i], -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(st_del_thr) != SQLITE_DONE) goto cleanup;
+        if (sqlite3_step(st_del_thr) != SQLITE_DONE) {
+            app_log_error("SQLite delete thread %s failed: %s",
+                          store->deleted_thread_ids[i], sqlite3_errmsg(db));
+            goto cleanup;
+        }
     }
 
     if (sqlite3_prepare_v2(
@@ -2401,7 +2608,10 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         const mcode_project *p = &store->projects[i];
         if (mcode_project_is_remote(p)) continue;
         char *actions_json = serialize_actions_json_str(p);
-        if (!actions_json) goto cleanup;
+        if (!actions_json) {
+            app_log_error("Could not serialize quick actions for project %s", p->id);
+            goto cleanup;
+        }
 
         sqlite3_reset(st_proj);
         sqlite3_clear_bindings(st_proj);
@@ -2462,6 +2672,15 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         }
     }
 
+    if (sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(position), -1) FROM threads;",
+                           -1, &st_max_pos, NULL) != SQLITE_OK) {
+        app_log_error("SQLite prepare max thread position failed: %s", sqlite3_errmsg(db));
+        goto cleanup;
+    }
+    if (sqlite3_step(st_max_pos) == SQLITE_ROW) {
+        db_max_pos = (int64_t)sqlite3_column_int64(st_max_pos, 0);
+    }
+
     if (sqlite3_prepare_v2(db, "SELECT 1 FROM threads WHERE id = ?1;",
                            -1, &st_exists, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(
@@ -2497,8 +2716,8 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             "  scroll_y=excluded.scroll_y,"
             "  scroll_at_bottom=excluded.scroll_at_bottom,"
             "  queued_messages_json=excluded.queued_messages_json,"
-            "  turn_count=excluded.turn_count,"
-            "  last_turn_failed=excluded.last_turn_failed,"
+            "  turn_count=CASE WHEN ?28 THEN excluded.turn_count ELSE threads.turn_count END,"
+            "  last_turn_failed=CASE WHEN ?28 THEN excluded.last_turn_failed ELSE threads.last_turn_failed END,"
             "  session_fork_pending=excluded.session_fork_pending,"
             "  fork_last_turn_id=excluded.fork_last_turn_id,"
             "  revert_before_turn_id=excluded.revert_before_turn_id,"
@@ -2533,11 +2752,36 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         sqlite3_clear_bindings(st_exists);
         sqlite3_bind_text(st_exists, 1, t->id, -1, SQLITE_TRANSIENT);
         int ex_rc = sqlite3_step(st_exists);
-        if (ex_rc != SQLITE_ROW && ex_rc != SQLITE_DONE) goto cleanup;
+        if (ex_rc != SQLITE_ROW && ex_rc != SQLITE_DONE) {
+            app_log_error("SQLite check thread %s failed: %s", t->id, sqlite3_errmsg(db));
+            goto cleanup;
+        }
         bool existed = (ex_rc == SQLITE_ROW);
 
+        bool write_turns = t->turns_loaded &&
+                           (t->turns_dirty || (!existed && t->turn_count > 0) || force_write_all);
+        uint64_t cur_hash = thread_header_hash(store, t);
+        bool header_changed = force_write_all || !t->in_db || (cur_hash != t->saved_header_hash);
+
+        /* Never resurrect a thread deleted by another instance without loaded dirty turns,
+         * and never overwrite untouched threads that another instance may have updated. */
+        if (!force_write_all && t->in_db) {
+            if (!existed && !write_turns) continue;
+            if (existed && !header_changed && !write_turns) continue;
+        }
+
+        int64_t save_pos = t->position;
+        if (!t->in_db && !existed && save_pos <= db_max_pos) {
+            save_pos = ++db_max_pos;
+        } else if (save_pos > db_max_pos) {
+            db_max_pos = save_pos;
+        }
+
         char *queued_json = serialize_queued_msgs_json_str(t);
-        if (!queued_json) goto cleanup;
+        if (!queued_json) {
+            app_log_error("Could not serialize queued messages for thread %s", t->id);
+            goto cleanup;
+        }
 
         int save_turn_count = mcode_thread_turn_count(t);
         int save_last_failed = mcode_thread_last_failed(t) ? 1 : 0;
@@ -2545,7 +2789,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         sqlite3_reset(st_thr);
         sqlite3_clear_bindings(st_thr);
         sqlite3_bind_text(st_thr, 1, t->id, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int64(st_thr, 2, (sqlite3_int64)t->position);
+        sqlite3_bind_int64(st_thr, 2, (sqlite3_int64)save_pos);
         sqlite3_bind_text(st_thr, 3, t->project_id, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st_thr, 4, t->title, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(st_thr, 5, (int)t->agent);
@@ -2576,6 +2820,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         sqlite3_bind_text(st_thr, 25, t->fork_last_turn_id, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st_thr, 26, t->revert_before_turn_id, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st_thr, 27, t->comparison_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(st_thr, 28, write_turns ? 1 : 0);
         free(queued_json);
 
         if (sqlite3_step(st_thr) != SQLITE_DONE) {
@@ -2583,12 +2828,15 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             goto cleanup;
         }
 
-        bool write_turns = t->turns_loaded && (t->turns_dirty || (!existed && t->turn_count > 0));
         if (write_turns) {
             sqlite3_reset(st_del_turns);
             sqlite3_clear_bindings(st_del_turns);
             sqlite3_bind_text(st_del_turns, 1, t->id, -1, SQLITE_TRANSIENT);
-            if (sqlite3_step(st_del_turns) != SQLITE_DONE) goto cleanup;
+            if (sqlite3_step(st_del_turns) != SQLITE_DONE) {
+                app_log_error("SQLite clear turns for thread %s failed: %s",
+                              t->id, sqlite3_errmsg(db));
+                goto cleanup;
+            }
 
             for (int ti = 0; ti < t->turn_count; ++ti) {
                 const mcode_turn *tr = &t->turns[ti];
@@ -2596,6 +2844,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
                 char *psteps_json = serialize_plan_steps_json_str(tr);
                 char *blocks_json = serialize_blocks_json_str(tr);
                 if (!pimgs_json || !psteps_json || !blocks_json) {
+                    app_log_error("Could not serialize turn %d for thread %s", ti, t->id);
                     free(pimgs_json);
                     free(psteps_json);
                     free(blocks_json);
@@ -2609,7 +2858,8 @@ bool mcode_store_save(mcode_store *store, const char *path) {
                 sqlite3_bind_text(st_ins_turn, 3, mcode_str_cstr(&tr->prompt), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(st_ins_turn, 4, pimgs_json, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int64(st_ins_turn, 5, (sqlite3_int64)tr->created_at);
-                sqlite3_bind_double(st_ins_turn, 6, (double)tr->duration_sec);
+                sqlite3_bind_double(st_ins_turn, 6,
+                                    isfinite(tr->duration_sec) ? (double)tr->duration_sec : 0.0);
                 sqlite3_bind_int(st_ins_turn, 7, tr->failed ? 1 : 0);
                 sqlite3_bind_int(st_ins_turn, 8, tr->steered ? 1 : 0);
                 sqlite3_bind_int64(st_ins_turn, 9, (sqlite3_int64)tr->input_tokens);
@@ -2617,7 +2867,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
                 sqlite3_bind_int64(st_ins_turn, 11, (sqlite3_int64)tr->cached_tokens);
                 sqlite3_bind_int64(st_ins_turn, 12, (sqlite3_int64)tr->context_tokens);
                 sqlite3_bind_int64(st_ins_turn, 13, (sqlite3_int64)tr->context_window);
-                sqlite3_bind_double(st_ins_turn, 14, tr->cost_usd);
+                sqlite3_bind_double(st_ins_turn, 14, isfinite(tr->cost_usd) ? tr->cost_usd : 0.0);
                 sqlite3_bind_text(st_ins_turn, 15, tr->checkpoint_tree, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(st_ins_turn, 16, tr->plan_title, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(st_ins_turn, 17, psteps_json, -1, SQLITE_TRANSIENT);
@@ -2636,25 +2886,29 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         }
 
         if (!sync_thread_fts(db, store, t, write_turns, existed)) goto cleanup;
+        plan[i].pos = save_pos;
+        plan[i].saved = true;
+        plan[i].wrote_turns = write_turns;
     }
 
     if (!exec_sql(db, "COMMIT;")) goto cleanup;
     in_tx = false;
 
     for (int i = 0; i < store->thread_count; ++i) {
+        if (!plan || !plan[i].saved) continue;
         mcode_thread *t = &store->threads[i];
-        if (t->is_draft || mcode_thread_is_remote(t)) continue;
-        if (id_list_contains(store->deleted_project_ids, store->deleted_project_count,
-                             t->project_id)) {
-            continue;
-        }
+        t->position = plan[i].pos;
         t->in_db = true;
         t->db_state = t->state;
-        if (t->turns_loaded) {
+        if (plan[i].wrote_turns && t->turns_loaded) {
             t->stored_turn_count = t->turn_count;
             t->last_turn_failed = (t->turn_count > 0 && t->turns[t->turn_count - 1].failed);
+            t->turns_dirty = false;
         }
-        t->turns_dirty = false;
+        t->saved_header_hash = thread_header_hash(store, t);
+    }
+    if (db_max_pos + 1 > store->next_thread_pos) {
+        store->next_thread_pos = db_max_pos + 1;
     }
     store->deleted_thread_count = 0;
     store->deleted_project_count = 0;
@@ -2663,12 +2917,14 @@ bool mcode_store_save(mcode_store *store, const char *path) {
     ok = true;
 
 cleanup:
+    free(plan);
     sqlite3_finalize(st_app);
     sqlite3_finalize(st_del_proj);
     sqlite3_finalize(st_proj);
     sqlite3_finalize(st_rem_col);
     sqlite3_finalize(st_del_proj_thr);
     sqlite3_finalize(st_del_thr);
+    sqlite3_finalize(st_max_pos);
     sqlite3_finalize(st_exists);
     sqlite3_finalize(st_thr);
     sqlite3_finalize(st_del_turns);

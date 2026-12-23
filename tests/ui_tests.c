@@ -4691,17 +4691,16 @@ int main(int argc, char **argv) {
         /* Scroll Settings -> General so Background Text Generation is cleanly in view */
         cui_push_id_int(h.ui, (int)set_dlg_id);
         cui_rect page_r = cui_get_rect(h.ui, cui_make_id(h.ui, "settings-page"));
+        cui_rect content_r = cui_get_rect(h.ui, cui_make_id(h.ui, "settings-page-content"));
+        cui_rect tg_init_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tg-model-btn"));
+        if (page_r.h > 80.0f && content_r.h > 0.0f && tg_init_r.h > 0.0f) {
+            float target_y = tg_init_r.y - content_r.y - 60.0f;
+            if (target_y < 0.0f) target_y = 0.0f;
+            cui_scroll_to(h.ui, "settings-page", target_y);
+        }
         cui_pop_id(h.ui);
         CHECK(page_r.w > 200.0f && page_r.h > 200.0f);
-        if (page_r.w > 200.0f && page_r.h > 200.0f) {
-            cui_input_mouse_move(h.ui, page_r.x + page_r.w * 0.5f, page_r.y + page_r.h * 0.5f);
-            step_frame(&h);
-            for (int si = 0; si < 6; ++si) {
-                cui_input_scroll(h.ui, 0.0f, -6.0f);
-                step_frame(&h);
-            }
-            step_frames(&h, 3);
-        }
+        step_frames(&h, 6);
 
         cui_push_id_int(h.ui, (int)set_dlg_id);
         cui_rect tg_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tg-model-btn"));
@@ -13751,13 +13750,19 @@ int main(int argc, char **argv) {
 
     /* Interactive test: Android Emulator Preview right sidebar tab (Files / Search / Android) */
     {
-        char old_adb[1024] = "", old_emu[1024] = "", old_gdir[1024] = "";
+        char old_adb[1024] = "", old_emu[1024] = "", old_gdir[1024] = "", old_avd_home[1024] = "";
         const char *ea = getenv("MCODE_ANDROID_ADB");
         const char *ee = getenv("MCODE_ANDROID_EMULATOR");
         const char *eg = getenv("MCODE_ANDROID_GRPC_DIR");
+        const char *eah = getenv("MCODE_ANDROID_AVD_HOME");
         if (ea) snprintf(old_adb, sizeof old_adb, "%s", ea);
         if (ee) snprintf(old_emu, sizeof old_emu, "%s", ee);
         if (eg) snprintf(old_gdir, sizeof old_gdir, "%s", eg);
+        if (eah) snprintf(old_avd_home, sizeof old_avd_home, "%s", eah);
+        char saved_sdk_setting[APP_CLI_PATH_MAX] = "";
+        snprintf(saved_sdk_setting, sizeof saved_sdk_setting, "%s",
+                 h.chrome.settings.mcode.android_sdk_path);
+        h.chrome.settings.mcode.android_sdk_path[0] = '\0';
 
         float saved_diff_ratio = h.mcode.store.diff_ratio;
         h.chrome.settings_open = false;
@@ -13793,18 +13798,60 @@ int main(int argc, char **argv) {
         CHECK(cui_get_rect(h.ui, cui_make_id(h.ui, "an-no-sdk")).w > 100.0f);
         save_screenshot(&h, "135a_android_no_sdk_dark.png");
 
-        /* 2. Mock Android SDK: AVD quick-launch list -> live emulator preview + touch/keys/controls */
+        /* Clicking "Configure SDK" jumps straight to Settings -> General -> Android SDK */
+        cui_rect cfg_sdk_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###an-btn-sdk-settings"));
+        CHECK(cfg_sdk_r.w > 60.0f && cfg_sdk_r.h > 18.0f);
+        click_rect_center(&h, cfg_sdk_r);
+        step_frames(&h, 8);
+        CHECK(h.chrome.settings_open && h.chrome.settings_section == SETTINGS_SECTION_GENERAL);
+        {
+            cui_id set_dlg_id = cui_make_id(h.ui, "Settings") ^ 0xD1A106u;
+            cui_push_id_int(h.ui, (int)set_dlg_id);
+            cui_rect sdk_inp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "android-sdk-path"));
+            cui_pop_id(h.ui);
+            CHECK(sdk_inp_r.w > 120.0f && sdk_inp_r.h >= 24.0f);
+        }
+        save_screenshot(&h, "135g_android_sdk_settings_dark.png");
+        h.chrome.settings_open = false;
+        step_frames(&h, 3);
+
+        /* 2. Mock Android SDK (with system-images & skins), AVD list, live preview, APK, Logcat, AVD creation */
         char an_dir[MCODE_PATH_MAX];
         make_temp_dir(an_dir, sizeof an_dir, "anui");
         char raw_path[MCODE_PATH_MAX], log_path[MCODE_PATH_MAX], mode_path[MCODE_PATH_MAX];
         char mock_adb[MCODE_PATH_MAX], mock_emu[MCODE_PATH_MAX];
+        char mock_sdk[MCODE_PATH_MAX], mock_avd_home[MCODE_PATH_MAX], mock_apk[MCODE_PATH_MAX];
         snprintf(raw_path, sizeof raw_path, "%s/screen.raw", an_dir);
         snprintf(log_path, sizeof log_path, "%s/adb.log", an_dir);
         snprintf(mode_path, sizeof mode_path, "%s/mode.txt", an_dir);
+        snprintf(mock_sdk, sizeof mock_sdk, "%s/sdk", an_dir);
+        snprintf(mock_avd_home, sizeof mock_avd_home, "%s/avds", an_dir);
+        snprintf(mock_apk, sizeof mock_apk, "%s/demo-app.apk", an_dir);
+        {
+            char d1[MCODE_PATH_MAX], d2[MCODE_PATH_MAX], dsk[MCODE_PATH_MAX];
+            char s1[MCODE_PATH_MAX], s2[MCODE_PATH_MAX], sk[MCODE_PATH_MAX];
+            snprintf(d1, sizeof d1, "%s/system-images/android-35/google_apis_playstore/arm64-v8a", mock_sdk);
+            snprintf(d2, sizeof d2, "%s/system-images/android-34/google_apis/x86_64", mock_sdk);
+            snprintf(dsk, sizeof dsk, "%s/skins/pixel_9", mock_sdk);
+            CHECK(mcode_mkdir_p(d1));
+            CHECK(mcode_mkdir_p(d2));
+            CHECK(mcode_mkdir_p(dsk));
+            snprintf(s1, sizeof s1, "%s/system.img", d1);
+            snprintf(s2, sizeof s2, "%s/source.properties", d2);
+            snprintf(sk, sizeof sk, "%s/layout", dsk);
+            write_text_file(s1, "img");
+            write_text_file(s2, "Pkg.Revision=1\n");
+            write_text_file(sk, "corner_radius 132\n");
+            write_text_file(mock_apk, "PK\x03\x04");
+        }
+        snprintf(h.chrome.settings.mcode.android_sdk_path,
+                 sizeof h.chrome.settings.mcode.android_sdk_path, "%s", mock_sdk);
 #ifdef _WIN32
+        _putenv_s("MCODE_ANDROID_AVD_HOME", mock_avd_home);
         snprintf(mock_adb, sizeof mock_adb, "%s/adb.cmd", an_dir);
         snprintf(mock_emu, sizeof mock_emu, "%s/emu.cmd", an_dir);
 #else
+        setenv("MCODE_ANDROID_AVD_HOME", mock_avd_home, 1);
         snprintf(mock_adb, sizeof mock_adb, "%s/adb.sh", an_dir);
         snprintf(mock_emu, sizeof mock_emu, "%s/emu.sh", an_dir);
 #endif
@@ -13886,9 +13933,23 @@ int main(int argc, char **argv) {
                         "  powershell -NoProfile -Command \"$b=[IO.File]::ReadAllBytes('%s');[Console]::OpenStandardOutput().Write($b,0,$b.Length)\"\r\n"
                         "  exit /b 0\r\n"
                         ")\r\n"
+                        "if \"%%~3\"==\"install\" (\r\n"
+                        "  echo %%*>> \"%s\"\r\n"
+                        "  echo Performing Streamed Install\r\n"
+                        "  echo Success\r\n"
+                        "  exit /b 0\r\n"
+                        ")\r\n"
+                        "if \"%%~3\"==\"logcat\" (\r\n"
+                        "  echo 12-22 17:15:01.012 I/ActivityTaskManager( 1042): Displayed com.demo/.MainActivity +142ms\r\n"
+                        "  echo 12-22 17:15:01.184 D/OkHttp( 2201): GET https://api.example.dev/v1/feed 200 OK\r\n"
+                        "  echo 12-22 17:15:01.310 W/ComposeUI( 2201): Skipped 3 frames on main thread\r\n"
+                        "  echo 12-22 17:15:01.490 E/AuthRepo( 2201): Token refresh failed: HTTP 401\r\n"
+                        "  echo 12-22 17:15:01.602 I/McodeApp( 2201): Ready for interaction\r\n"
+                        "  exit /b 0\r\n"
+                        ")\r\n"
                         "echo %%*>> \"%s\"\r\n"
                         "exit /b 0\r\n",
-                        mode_path, raw_path, log_path);
+                        mode_path, raw_path, log_path, log_path);
 #else
                 fprintf(af,
                         "#!/bin/sh\n"
@@ -13911,9 +13972,22 @@ int main(int argc, char **argv) {
                         "  cat '%s'\n"
                         "  exit 0\n"
                         "fi\n"
+                        "if [ \"$3\" = \"install\" ]; then\n"
+                        "  echo \"$@\" >> '%s'\n"
+                        "  printf 'Performing Streamed Install\\nSuccess\\n'\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "if [ \"$3\" = \"logcat\" ]; then\n"
+                        "  printf '12-22 17:15:01.012 I/ActivityTaskManager( 1042): Displayed com.demo/.MainActivity +142ms\\n'\n"
+                        "  printf '12-22 17:15:01.184 D/OkHttp( 2201): GET https://api.example.dev/v1/feed 200 OK\\n'\n"
+                        "  printf '12-22 17:15:01.310 W/ComposeUI( 2201): Skipped 3 frames on main thread\\n'\n"
+                        "  printf '12-22 17:15:01.490 E/AuthRepo( 2201): Token refresh failed: HTTP 401\\n'\n"
+                        "  printf '12-22 17:15:01.602 I/McodeApp( 2201): Ready for interaction\\n'\n"
+                        "  exit 0\n"
+                        "fi\n"
                         "echo \"$@\" >> '%s'\n"
                         "exit 0\n",
-                        mode_path, raw_path, log_path);
+                        mode_path, raw_path, log_path, log_path);
 #endif
                 fclose(af);
 #ifndef _WIN32
@@ -14053,6 +14127,9 @@ int main(int argc, char **argv) {
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-pause")));
         step_frames(&h, 3);
         save_screenshot(&h, "135e_android_paused_dark.png");
+        /* Resume live preview before firing toasts that sit over the bottom-right controls */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-pause")));
+        step_frames(&h, 2);
 
         bool saw_cmds = false;
         for (int i = 0; i < 160; ++i) {
@@ -14090,13 +14167,94 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Device picker popover opens and closes cleanly */
+        /* Device picker popover opens -> launch Create AVD modal & create a new AVD */
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-dev-picker")));
         step_frames(&h, 2);
         CHECK(cui_popover_is_open(h.ui, "an-dev-pop"));
         save_screenshot(&h, "135f_android_picker_dark.png");
-        cui_popover_close(h.ui, "an-dev-pop");
+
+        cui_id an_pop_id = cui_make_id(h.ui, "an-dev-pop");
+        cui_push_id_int(h.ui, (int)an_pop_id);
+        cui_rect pop_create_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-pop-create-avd"));
+        cui_pop_id(h.ui);
+        CHECK(pop_create_r.w > 100.0f && pop_create_r.h > 18.0f);
+        click_rect_center(&h, pop_create_r);
+        step_frames(&h, 4);
+        CHECK(mcode_ui_android_has_modal_open(&h.mcode));
+        CHECK(mcode_ui_any_modal_open(&h.mcode));
+
+        type_text(&h, "Pixel Test 35");
         step_frames(&h, 2);
+        save_screenshot(&h, "135j_android_create_avd_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "135k_android_create_avd_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        press_key(&h, CUI_KEY_ENTER, 0);
+        step_frames(&h, 3);
+        CHECK(!mcode_ui_android_has_modal_open(&h.mcode));
+        {
+            char created_ini[MCODE_PATH_MAX], created_cfg[MCODE_PATH_MAX];
+            snprintf(created_ini, sizeof created_ini, "%s/Pixel_Test_35.ini", mock_avd_home);
+            snprintf(created_cfg, sizeof created_cfg, "%s/Pixel_Test_35.avd/config.ini", mock_avd_home);
+            FILE *fi = fopen(created_ini, "rb");
+            FILE *fc = fopen(created_cfg, "rb");
+            CHECK(fi != NULL && fc != NULL);
+            if (fi) fclose(fi);
+            if (fc) fclose(fc);
+        }
+        CHECK(strstr(h.chrome.last_notify_message, "Pixel_Test_35") != NULL);
+
+        /* Live APK installation via helper (mirrors Install APK file dialog callback) */
+        CHECK(mcode_ui_android_install_apk(&h.mcode, h.ui, mock_apk));
+        bool apk_done = false;
+        for (int i = 0; i < 160; ++i) {
+            step_frame(&h);
+            if (strstr(h.chrome.last_notify_message, "Installed demo-app.apk") != NULL) {
+                apk_done = true;
+                break;
+            }
+            ui_sleep_ms(20);
+        }
+        CHECK(apk_done);
+
+        /* Open live Logcat viewer (in top toolbar), wait for streamed entries, filter, copy, clear & close */
+        cui_rect vp_before_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
+        cui_rect lc_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-logcat"));
+        CHECK(lc_btn_r.w >= 20.0f && lc_btn_r.h >= 20.0f);
+        click_rect_center(&h, lc_btn_r);
+        cui_rect lc_pane_r = { 0 };
+        for (int i = 0; i < 120; ++i) {
+            step_frame(&h);
+            lc_pane_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-logcat-pane"));
+            if (lc_pane_r.w > 120.0f && lc_pane_r.h > 100.0f && i >= 12) break;
+            ui_sleep_ms(20);
+        }
+        CHECK(lc_pane_r.w > 120.0f && lc_pane_r.h > 100.0f);
+        cui_rect vp_with_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
+        CHECK(vp_with_lc.h < vp_before_lc.h - 60.0f);
+        save_screenshot(&h, "135h_android_logcat_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "135i_android_logcat_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Exercise Logcat controls: W+ level filter, pause, copy, clear, close */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-lvl-3")));
+        step_frames(&h, 2);
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-pause")));
+        step_frames(&h, 2);
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-copy")));
+        step_frames(&h, 2);
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-clear")));
+        step_frames(&h, 2);
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-close")));
+        step_frames(&h, 3);
+        cui_rect vp_after_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
+        CHECK(vp_after_lc.h > vp_with_lc.h + 60.0f);
 
         /* Close Android tab via its tab X button, then verify Cmd+Shift+M re-opens & toggles closed */
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x")));
@@ -14113,11 +14271,14 @@ int main(int argc, char **argv) {
         h.mcode.project_search_open = false;
         h.mcode.project_search_active = false;
         h.mcode.store.diff_ratio = saved_diff_ratio;
+        snprintf(h.chrome.settings.mcode.android_sdk_path,
+                 sizeof h.chrome.settings.mcode.android_sdk_path, "%s", saved_sdk_setting);
         mcode_ui_android_shutdown(&h.mcode);
 #ifdef _WIN32
         _putenv_s("MCODE_ANDROID_ADB", old_adb);
         _putenv_s("MCODE_ANDROID_EMULATOR", old_emu);
         _putenv_s("MCODE_ANDROID_GRPC_DIR", old_gdir);
+        _putenv_s("MCODE_ANDROID_AVD_HOME", old_avd_home);
 #else
         if (old_adb[0]) setenv("MCODE_ANDROID_ADB", old_adb, 1);
         else unsetenv("MCODE_ANDROID_ADB");
@@ -14125,6 +14286,8 @@ int main(int argc, char **argv) {
         else unsetenv("MCODE_ANDROID_EMULATOR");
         if (old_gdir[0]) setenv("MCODE_ANDROID_GRPC_DIR", old_gdir, 1);
         else unsetenv("MCODE_ANDROID_GRPC_DIR");
+        if (old_avd_home[0]) setenv("MCODE_ANDROID_AVD_HOME", old_avd_home, 1);
+        else unsetenv("MCODE_ANDROID_AVD_HOME");
 #endif
         cui_input_mouse_leave(h.ui);
         step_frames(&h, 16);
@@ -14221,6 +14384,65 @@ int main(int argc, char **argv) {
         for (int i = 0; i < h.mcode.store.project_count; ++i) {
             CHECK(h.mcode.store.projects[i].collapsed);
         }
+    }
+
+    /* TEST 56: Workspace save failure surfaces warning toast, retries with backoff, and recovers */
+    {
+        char saved_state_path[MCODE_PATH_MAX];
+        snprintf(saved_state_path, sizeof saved_state_path, "%s", h.mcode.state_path);
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+
+        /* Expire any earlier toasts so the save-failure toast stands alone in screenshots */
+        if (h.screenshot_dir) step_frames(&h, 270);
+
+        /* Point state_path at an existing directory so mcode_store_save fails reliably on all OSes */
+        snprintf(h.mcode.state_path, sizeof h.mcode.state_path, "%s", settings_dir);
+        h.mcode.state_dirty = true;
+        h.mcode.state_dirty_since = mcode_now_mono() - 2.0;
+        h.mcode.state_save_fail_count = 0;
+        h.mcode.state_save_retry_after = 0.0;
+        uint64_t seq_before = h.chrome.last_notify_seq;
+
+        step_frames(&h, 2);
+        CHECK(h.mcode.state_dirty);
+        CHECK(h.mcode.state_save_fail_count == 1);
+        CHECK(h.mcode.state_save_retry_after > mcode_now_mono());
+        CHECK(h.chrome.last_notify_seq == seq_before + 1);
+        CHECK(h.chrome.last_notify_tone == CUI_TONE_DANGER);
+        CHECK(strstr(h.chrome.last_notify_message, "Could not save workspace state") != NULL);
+
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+        save_screenshot(&h, "140_save_error_toast_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "141_save_error_toast_light.png");
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        step_frames(&h, 2);
+
+        /* Retry failure increments backoff without spamming duplicate danger toasts */
+        uint64_t seq_after_first = h.chrome.last_notify_seq;
+        h.mcode.state_save_retry_after = 0.0;
+        step_frames(&h, 2);
+        CHECK(h.mcode.state_dirty);
+        CHECK(h.mcode.state_save_fail_count == 2);
+        CHECK(h.chrome.last_notify_seq == seq_after_first);
+
+        /* Restore real DB path -> retry succeeds and clears dirty/failure state */
+        snprintf(h.mcode.state_path, sizeof h.mcode.state_path, "%s", saved_state_path);
+        h.mcode.state_save_retry_after = 0.0;
+        step_frames(&h, 2);
+        CHECK(!h.mcode.state_dirty);
+        CHECK(!h.mcode.stream_dirty);
+        CHECK(h.mcode.state_save_fail_count == 0);
+        CHECK(h.mcode.state_save_retry_after == 0.0);
+
+        /* Streaming checkpoint save flushes stream_dirty periodically without state_dirty */
+        h.mcode.stream_dirty = true;
+        h.mcode.last_state_save_mono = mcode_now_mono() - 5.0;
+        step_frames(&h, 2);
+        CHECK(!h.mcode.stream_dirty);
+        CHECK(!h.mcode.state_dirty);
     }
 
     mcode_app_shutdown(&h.mcode);
