@@ -1196,9 +1196,19 @@ bool mcode_file_write(const char *root_path, const char *rel_path,
         return false;
     }
 #ifdef _WIN32
-    bool moved = MoveFileExW(wtmp, wfull, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    bool moved = false;
+    DWORD werr = 0;
+    /* Retry briefly when Defender/git/indexer transiently holds the target file. */
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        if (MoveFileExW(wtmp, wfull, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            moved = true;
+            break;
+        }
+        werr = GetLastError();
+        if (werr != ERROR_ACCESS_DENIED && werr != ERROR_SHARING_VIOLATION) break;
+        Sleep((DWORD)(10 * (attempt + 1)));
+    }
     if (!moved) {
-        DWORD werr = GetLastError();
         (void)_wremove(wtmp);
         if (err && err_cap) snprintf(err, err_cap, "Could not save file (error %lu).", (unsigned long)werr);
         return false;

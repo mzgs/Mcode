@@ -13902,60 +13902,63 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Start in "avds" mode (0 running devices, 2 AVDs) */
-        {
-            FILE *mf = fopen(mode_path, "wb");
-            CHECK(mf != NULL);
-            if (mf) { fputs("avds\n", mf); fclose(mf); }
-        }
+        /* Start in "avds" mode (0 running devices, 2 AVDs); creating mode_path switches to live */
+        (void)remove(mode_path);
         {
             FILE *af = fopen(mock_adb, "wb");
             CHECK(af != NULL);
             if (af) {
 #ifdef _WIN32
+                char mode_win[MCODE_PATH_MAX], raw_win[MCODE_PATH_MAX], log_win[MCODE_PATH_MAX];
+                snprintf(mode_win, sizeof mode_win, "%s", mode_path);
+                snprintf(raw_win, sizeof raw_win, "%s", raw_path);
+                snprintf(log_win, sizeof log_win, "%s", log_path);
+                for (char *p = mode_win; *p; ++p) if (*p == '/') *p = '\\';
+                for (char *p = raw_win; *p; ++p) if (*p == '/') *p = '\\';
+                for (char *p = log_win; *p; ++p) if (*p == '/') *p = '\\';
                 fprintf(af,
                         "@echo off\r\n"
-                        "if \"%%~1\"==\"devices\" (\r\n"
-                        "  echo List of devices attached\r\n"
-                        "  findstr /c:\"live\" \"%s\" >nul && echo emulator-5554\tdevice model:sdk_gphone64_arm64\r\n"
-                        "  exit /b 0\r\n"
-                        ")\r\n"
-                        "if \"%%~3\"==\"emu\" if \"%%~4\"==\"avd\" (\r\n"
-                        "  echo Pixel_10a\r\n"
-                        "  echo OK\r\n"
-                        "  exit /b 0\r\n"
-                        ")\r\n"
-                        "if \"%%~3\"==\"shell\" if \"%%~4\"==\"dumpsys\" (\r\n"
-                        "  echo DisplayDeviceInfo{roundedCorners RoundedCorners{[RoundedCorner{position=TopLeft, radius=36}, RoundedCorner{position=TopRight, radius=36}, RoundedCorner{position=BottomRight, radius=36}, RoundedCorner{position=BottomLeft, radius=36}]}}\r\n"
-                        "  exit /b 0\r\n"
-                        ")\r\n"
-                        "if \"%%~3\"==\"exec-out\" (\r\n"
-                        "  powershell -NoProfile -Command \"$b=[IO.File]::ReadAllBytes('%s');[Console]::OpenStandardOutput().Write($b,0,$b.Length)\"\r\n"
-                        "  exit /b 0\r\n"
-                        ")\r\n"
-                        "if \"%%~3\"==\"install\" (\r\n"
-                        "  echo %%*>> \"%s\"\r\n"
-                        "  echo Performing Streamed Install\r\n"
-                        "  echo Success\r\n"
-                        "  exit /b 0\r\n"
-                        ")\r\n"
-                        "if \"%%~3\"==\"logcat\" (\r\n"
-                        "  echo 12-22 17:15:01.012 I/ActivityTaskManager( 1042): Displayed com.demo/.MainActivity +142ms\r\n"
-                        "  echo 12-22 17:15:01.184 D/OkHttp( 2201): GET https://api.example.dev/v1/feed 200 OK\r\n"
-                        "  echo 12-22 17:15:01.310 W/ComposeUI( 2201): Skipped 3 frames on main thread\r\n"
-                        "  echo 12-22 17:15:01.490 E/AuthRepo( 2201): Token refresh failed: HTTP 401\r\n"
-                        "  echo 12-22 17:15:01.602 I/McodeApp( 2201): Ready for interaction\r\n"
-                        "  exit /b 0\r\n"
-                        ")\r\n"
-                        "echo %%*>> \"%s\"\r\n"
+                        "if \"%%~1\"==\"devices\" goto :do_devices\r\n"
+                        "if \"%%~3\"==\"emu\" if \"%%~4\"==\"avd\" goto :do_emu_avd\r\n"
+                        "if \"%%~3\"==\"shell\" if \"%%~4\"==\"dumpsys\" goto :do_dumpsys\r\n"
+                        "if \"%%~3\"==\"exec-out\" goto :do_screencap\r\n"
+                        "if \"%%~3\"==\"install\" goto :do_install\r\n"
+                        "if \"%%~3\"==\"logcat\" goto :do_logcat\r\n"
+                        ">> \"%s\" echo %%~1 %%~2 %%~3 %%~4 %%~5 %%~6 %%~7 %%~8 %%~9\r\n"
+                        "exit /b 0\r\n"
+                        ":do_devices\r\n"
+                        "echo List of devices attached\r\n"
+                        "if exist \"%s\" echo emulator-5554\tdevice model:sdk_gphone64_arm64\r\n"
+                        "exit /b 0\r\n"
+                        ":do_emu_avd\r\n"
+                        "echo Pixel_10a\r\n"
+                        "echo OK\r\n"
+                        "exit /b 0\r\n"
+                        ":do_dumpsys\r\n"
+                        "echo DisplayDeviceInfo{roundedCorners RoundedCorners{[RoundedCorner{position=TopLeft, radius=36}, RoundedCorner{position=TopRight, radius=36}, RoundedCorner{position=BottomRight, radius=36}, RoundedCorner{position=BottomLeft, radius=36}]}}\r\n"
+                        "exit /b 0\r\n"
+                        ":do_screencap\r\n"
+                        "type \"%s\"\r\n"
+                        "exit /b 0\r\n"
+                        ":do_install\r\n"
+                        ">> \"%s\" echo %%~1 %%~2 %%~3 %%~4 %%~5\r\n"
+                        "echo Performing Streamed Install\r\n"
+                        "echo Success\r\n"
+                        "exit /b 0\r\n"
+                        ":do_logcat\r\n"
+                        "echo 12-22 17:15:01.012 I/ActivityTaskManager( 1042): Displayed com.demo/.MainActivity +142ms\r\n"
+                        "echo 12-22 17:15:01.184 D/OkHttp( 2201): GET https://api.example.dev/v1/feed 200 OK\r\n"
+                        "echo 12-22 17:15:01.310 W/ComposeUI( 2201): Skipped 3 frames on main thread\r\n"
+                        "echo 12-22 17:15:01.490 E/AuthRepo( 2201): Token refresh failed: HTTP 401\r\n"
+                        "echo 12-22 17:15:01.602 I/McodeApp( 2201): Ready for interaction\r\n"
                         "exit /b 0\r\n",
-                        mode_path, raw_path, log_path, log_path);
+                        log_win, mode_win, raw_win, log_win);
 #else
                 fprintf(af,
                         "#!/bin/sh\n"
                         "if [ \"$1\" = \"devices\" ]; then\n"
                         "  printf 'List of devices attached\\n'\n"
-                        "  if grep -q live '%s' 2>/dev/null; then\n"
+                        "  if [ -f '%s' ]; then\n"
                         "    printf 'emulator-5554\\tdevice model:sdk_gphone64_arm64\\n'\n"
                         "  fi\n"
                         "  exit 0\n"
@@ -14048,9 +14051,12 @@ int main(int argc, char **argv) {
             CHECK(mf != NULL);
             if (mf) { fputs("live\n", mf); fclose(mf); }
         }
+        /* Re-query refresh button rect because an-btn-quick-start shifted it left once AVDs loaded */
+        an_ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-refresh"));
+        CHECK(an_ref_r.w >= 22.0f && an_ref_r.h >= 22.0f);
         click_rect_center(&h, an_ref_r);
         cui_rect vp_r = { 0 };
-        for (int i = 0; i < 160; ++i) {
+        for (int i = 0; i < 240; ++i) {
             step_frame(&h);
             vp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
             if (mcode_ui_android_is_connected(&h.mcode) && vp_r.w > 120.0f && vp_r.h > 200.0f) break;
@@ -14115,8 +14121,17 @@ int main(int argc, char **argv) {
         cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
         step_frames(&h, 2);
 
-        /* Keyboard typing & Enter while viewport is focused */
-        type_text(&h, "Hi 1");
+        /* Keyboard typing & Enter while viewport is focused.
+         * On Windows, .cmd mocks reject '%' in win32_append_cmd_arg (real adb.exe is not a batch file);
+         * space->%s escaping is covered directly on all platforms by mcode_tests. */
+#ifdef _WIN32
+        const char *an_typed_txt = "Hi1";
+        const char *an_want_txt = "input text Hi1";
+#else
+        const char *an_typed_txt = "Hi 1";
+        const char *an_want_txt = "input text Hi%s1";
+#endif
+        type_text(&h, an_typed_txt);
         press_key(&h, CUI_KEY_ENTER, 0);
 
         /* Bottom control bar buttons: Back, Home, Recents, Rotate, Pause */
@@ -14132,7 +14147,7 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
 
         bool saw_cmds = false;
-        for (int i = 0; i < 160; ++i) {
+        for (int i = 0; i < 320; ++i) {
             FILE *lf = fopen(log_path, "rb");
             if (lf) {
                 char lbuf[4096] = "";
@@ -14141,7 +14156,7 @@ int main(int argc, char **argv) {
                 fclose(lf);
                 if (strstr(lbuf, "input tap ") &&
                     strstr(lbuf, "input swipe ") &&
-                    strstr(lbuf, "input text Hi%s1") &&
+                    strstr(lbuf, an_want_txt) &&
                     strstr(lbuf, "input keyevent 66") &&
                     strstr(lbuf, "input keyevent 4") &&
                     strstr(lbuf, "input keyevent 3") &&
