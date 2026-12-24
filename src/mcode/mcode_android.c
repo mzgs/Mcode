@@ -33,6 +33,7 @@ enum {
     ANDROID_ADB_TIMEOUT_MS = 5000,
     ANDROID_SCREENCAP_TIMEOUT_MS = 4000,
     ANDROID_APK_TIMEOUT_MS = 120000,
+    ANDROID_MEDIA_MAX_BATCH = 64,
 };
 
 typedef enum {
@@ -141,12 +142,15 @@ struct mcode_android_mgr {
     mcode_android_grpc_conn *active_grpc_stream;
     mcode_android_grpc_conn *active_grpc_input;
 
-    /* Async APK installation worker */
+    /* Async APK installation / media copy worker */
     mcode_thread_handle apk_thread;
     bool apk_thread_valid;
     bool apk_thread_done;
     bool apk_installing;
+    bool apk_is_media;
     char apk_pending_path[1024];
+    char **apk_pending_media;
+    int apk_pending_media_count;
     char apk_pending_serial[MCODE_ANDROID_SERIAL_MAX];
     char apk_pending_adb[1024];
     char apk_status[MCODE_ANDROID_ERR_MAX];
@@ -2534,6 +2538,45 @@ bool mcode_android_is_package_path(const char *path) {
     return path_has_ext_icase(path, "apk") || path_has_ext_icase(path, "xapk");
 }
 
+mcode_android_media_kind mcode_android_media_kind_for_path(const char *path) {
+    if (!path || !path[0]) return MCODE_ANDROID_MEDIA_NONE;
+    static const char *const k_img_exts[] = {
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif",
+        "avif", "svg", "dng", "tif", "tiff"
+    };
+    static const char *const k_vid_exts[] = {
+        "mp4", "mov", "mkv", "webm", "avi", "3gp", "m4v", "ts", "flv", "wmv"
+    };
+    static const char *const k_aud_exts[] = {
+        "mp3", "wav", "m4a", "aac", "ogg", "opus", "flac", "amr", "mid", "midi", "wma"
+    };
+    for (size_t i = 0; i < sizeof k_img_exts / sizeof k_img_exts[0]; ++i) {
+        if (path_has_ext_icase(path, k_img_exts[i])) return MCODE_ANDROID_MEDIA_IMAGE;
+    }
+    for (size_t i = 0; i < sizeof k_vid_exts / sizeof k_vid_exts[0]; ++i) {
+        if (path_has_ext_icase(path, k_vid_exts[i])) return MCODE_ANDROID_MEDIA_VIDEO;
+    }
+    for (size_t i = 0; i < sizeof k_aud_exts / sizeof k_aud_exts[0]; ++i) {
+        if (path_has_ext_icase(path, k_aud_exts[i])) return MCODE_ANDROID_MEDIA_AUDIO;
+    }
+    return MCODE_ANDROID_MEDIA_NONE;
+}
+
+const char *mcode_android_media_target_dir(mcode_android_media_kind kind) {
+    switch (kind) {
+        case MCODE_ANDROID_MEDIA_IMAGE: return "/sdcard/Pictures";
+        case MCODE_ANDROID_MEDIA_VIDEO: return "/sdcard/Movies";
+        case MCODE_ANDROID_MEDIA_AUDIO: return "/sdcard/Music";
+        default: return NULL;
+    }
+}
+
+static void free_media_list(char **paths, int count) {
+    if (!paths) return;
+    for (int i = 0; i < count; ++i) free(paths[i]);
+    free(paths);
+}
+
 enum {
     XAPK_MAX_APKS = 64,
     XAPK_MAX_OBBS = 16,
@@ -3102,45 +3145,237 @@ static bool install_xapk_file(mcode_android_mgr *mgr, const char *adb_path,
     return ok;
 }
 
+static bool push_media_files(mcode_android_mgr *mgr, const char *adb_path,
+                             const char *serial, char **paths, int count,
+                             char *status, size_t status_cap) {
+    if (!paths || count <= 0) {
+        snprintf(status, status_cap, "No media files to copy.");
+        return false;
+    }
+
+    bool dir_prepared[4] = { false, false, false, false };
+    int copied = 0;
+    int failed = 0;
+    bool cancelled = false;
+    const char *single_folder = NULL;
+    char single_base[192] = "";
+    char first_err[192] = "";
+
+    for (int i = 0; i < count; ++i) {
+        mcode_mutex_lock(&mgr->mu);
+        bool quitting = mgr->shutdown;
+        mcode_mutex_unlock(&mgr->mu);
+        if (quitting) {
+            cancelled = true;
+            break;
+        }
+
+        const char *local_path = paths[i];
+        mcode_android_media_kind kind = mcode_android_media_kind_for_path(local_path);
+        const char *remote_dir = mcode_android_media_target_dir(kind);
+        const char *base = path_basename(local_path);
+        if (!remote_dir || !base || !base[0] ||
+            strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+            failed++;
+            if (!first_err[0]) snprintf(first_err, sizeof first_err, "Unsupported media file.");
+            continue;
+        }
+        if (!path_exists(local_path) || path_is_dir(local_path)) {
+            failed++;
+            if (!first_err[0]) snprintf(first_err, sizeof first_err, "File not found: %.140s", base);
+            continue;
+        }
+
+        /* remote_dir is a hardcoded constant path; safe for adb shell mkdir -p */
+        if (!dir_prepared[kind]) {
+            const char *mk_argv[] = {
+                adb_path, "-s", serial, "shell", "mkdir", "-p", remote_dir, NULL
+            };
+            int mk_ec = -1;
+            char *mk_buf = NULL;
+            size_t mk_len = 0;
+            bool mk_ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, mk_argv, true, 8192,
+                                                    ANDROID_ADB_TIMEOUT_MS, &mk_ec, &mk_buf, &mk_len);
+            free(mk_buf);
+            if (!mk_ran || mk_ec != 0) {
+                failed++;
+                if (!first_err[0]) {
+                    snprintf(first_err, sizeof first_err,
+                             mk_ran ? "Could not prepare %s" : "Transfer timed out or was cancelled",
+                             remote_dir);
+                }
+                if (!mk_ran) {
+                    cancelled = true;
+                    break;
+                }
+                continue;
+            }
+            dir_prepared[kind] = true;
+        }
+
+        char remote_full[1024];
+        int rn = snprintf(remote_full, sizeof remote_full, "%s/%s", remote_dir, base);
+        if (rn <= 0 || (size_t)rn >= sizeof remote_full) {
+            failed++;
+            if (!first_err[0]) snprintf(first_err, sizeof first_err, "Filename too long: %.120s", base);
+            continue;
+        }
+
+        /* adb push uses ADB sync directly (no remote shell), so spaces/quotes in base are safe */
+        const char *push_argv[] = {
+            adb_path, "-s", serial, "push", local_path, remote_full, NULL
+        };
+        int p_ec = -1;
+        char *p_buf = NULL;
+        size_t p_len = 0;
+        bool p_ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, push_argv, true, 32 * 1024,
+                                               ANDROID_APK_TIMEOUT_MS, &p_ec, &p_buf, &p_len);
+        if (p_ran && p_ec == 0) {
+            copied++;
+            if (copied == 1) {
+                single_folder = path_basename(remote_dir);
+                snprintf(single_base, sizeof single_base, "%s", base);
+            }
+        } else {
+            failed++;
+            if (!first_err[0]) {
+                if (!p_ran) {
+                    snprintf(first_err, sizeof first_err, "Transfer timed out or was cancelled");
+                } else if (p_buf && p_buf[0]) {
+                    const char *s = p_buf;
+                    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+                    const char *eol = strpbrk(s, "\r\n");
+                    size_t flen = eol ? (size_t)(eol - s) : strlen(s);
+                    if (flen > 150) flen = 150;
+                    snprintf(first_err, sizeof first_err, "%.*s", (int)flen, s);
+                } else {
+                    snprintf(first_err, sizeof first_err, "adb push failed (exit code %d)", p_ec);
+                }
+            }
+            if (!p_ran) {
+                free(p_buf);
+                cancelled = true;
+                break;
+            }
+        }
+        free(p_buf);
+    }
+
+    /* Ask Android MediaStore to index newly copied files (best-effort, no untrusted args) */
+    if (copied > 0 && !cancelled) {
+        const char *scan_argv[] = {
+            adb_path, "-s", serial, "shell", "content", "call",
+            "--uri", "content://media", "--method", "scan_volume",
+            "--arg", "external_primary", NULL
+        };
+        int s_ec = -1;
+        char *s_buf = NULL;
+        size_t s_len = 0;
+        bool s_ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, scan_argv, true, 8192,
+                                               ANDROID_ADB_TIMEOUT_MS, &s_ec, &s_buf, &s_len);
+        bool scan_ok = s_ran && s_ec == 0 && !(s_buf && strstr(s_buf, "Unsupported"));
+        free(s_buf);
+        if (!scan_ok) {
+            /* Legacy Android (<10) fallback on constant touched media folders */
+            static const char *const k_scan_uris[4] = {
+                NULL,
+                "file:///sdcard/Pictures",
+                "file:///sdcard/Movies",
+                "file:///sdcard/Music",
+            };
+            for (int k = 1; k <= 3; ++k) {
+                if (!dir_prepared[k]) continue;
+                const char *bc_argv[] = {
+                    adb_path, "-s", serial, "shell", "am", "broadcast",
+                    "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+                    "-d", k_scan_uris[k], NULL
+                };
+                int b_ec = -1;
+                (void)run_proc_cancellable_slot(mgr, PROC_SLOT_APK, bc_argv, true, 4096,
+                                                ANDROID_ADB_TIMEOUT_MS, &b_ec, NULL, NULL);
+            }
+        }
+    }
+
+    if (copied > 0 && failed == 0 && !cancelled) {
+        int folders_used = (dir_prepared[MCODE_ANDROID_MEDIA_IMAGE] ? 1 : 0) +
+                           (dir_prepared[MCODE_ANDROID_MEDIA_VIDEO] ? 1 : 0) +
+                           (dir_prepared[MCODE_ANDROID_MEDIA_AUDIO] ? 1 : 0);
+        if (copied == 1) {
+            snprintf(status, status_cap, "Copied %.160s to %s.",
+                     single_base, single_folder ? single_folder : "Android storage");
+        } else if (folders_used == 1 && single_folder) {
+            snprintf(status, status_cap, "Copied %d files to %s.", copied, single_folder);
+        } else {
+            snprintf(status, status_cap, "Copied %d files to Android storage.", copied);
+        }
+        return true;
+    }
+
+    if (copied > 0) {
+        snprintf(status, status_cap, "Copied %d of %d files (%s).",
+                 copied, count, first_err[0] ? first_err : "some transfers failed");
+    } else {
+        snprintf(status, status_cap, "Media copy failed: %s.",
+                 first_err[0] ? first_err : "unknown error");
+    }
+    return false;
+}
+
 static void *apk_thread_main(void *arg) {
     mcode_android_mgr *mgr = (mcode_android_mgr *)arg;
     char adb_path[1024] = "";
     char serial[MCODE_ANDROID_SERIAL_MAX] = "";
     char apk_path[1024] = "";
+    bool is_media = false;
+    char **media_paths = NULL;
+    int media_count = 0;
 
     mcode_mutex_lock(&mgr->mu);
     snprintf(adb_path, sizeof adb_path, "%s", mgr->apk_pending_adb);
     snprintf(serial, sizeof serial, "%s", mgr->apk_pending_serial);
     snprintf(apk_path, sizeof apk_path, "%s", mgr->apk_pending_path);
+    is_media = mgr->apk_is_media;
+    media_paths = mgr->apk_pending_media;
+    media_count = mgr->apk_pending_media_count;
+    mgr->apk_pending_media = NULL;
+    mgr->apk_pending_media_count = 0;
     mcode_mutex_unlock(&mgr->mu);
 
-    const char *base = path_basename(apk_path);
     char status[MCODE_ANDROID_ERR_MAX] = "";
     bool ok = false;
 
-    if (!path_exists(apk_path) || path_is_dir(apk_path)) {
-        snprintf(status, sizeof status, "APK file not found: %.160s", base);
-    } else if (path_has_ext_icase(apk_path, "xapk")) {
-        ok = install_xapk_file(mgr, adb_path, serial, apk_path, base, status, sizeof status);
+    if (is_media) {
+        ok = push_media_files(mgr, adb_path, serial, media_paths, media_count,
+                              status, sizeof status);
+        free_media_list(media_paths, media_count);
     } else {
-        const char *argv[] = { adb_path, "-s", serial, "install", "-r", apk_path, NULL };
-        int ec = -1;
-        char *buf = NULL;
-        size_t len = 0;
-        bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 64 * 1024,
-                                             ANDROID_APK_TIMEOUT_MS, &ec, &buf, &len);
-        const char *fail_tok = buf ? strstr(buf, "Failure [") : NULL;
-        if (ran && ec == 0 && !fail_tok) {
-            ok = true;
-            snprintf(status, sizeof status, "Installed %.180s.", base);
+        const char *base = path_basename(apk_path);
+        if (!path_exists(apk_path) || path_is_dir(apk_path)) {
+            snprintf(status, sizeof status, "APK file not found: %.160s", base);
+        } else if (path_has_ext_icase(apk_path, "xapk")) {
+            ok = install_xapk_file(mgr, adb_path, serial, apk_path, base, status, sizeof status);
         } else {
-            format_adb_install_err(ran, ec, buf, status, sizeof status);
+            const char *argv[] = { adb_path, "-s", serial, "install", "-r", apk_path, NULL };
+            int ec = -1;
+            char *buf = NULL;
+            size_t len = 0;
+            bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 64 * 1024,
+                                                 ANDROID_APK_TIMEOUT_MS, &ec, &buf, &len);
+            const char *fail_tok = buf ? strstr(buf, "Failure [") : NULL;
+            if (ran && ec == 0 && !fail_tok) {
+                ok = true;
+                snprintf(status, sizeof status, "Installed %.180s.", base);
+            } else {
+                format_adb_install_err(ran, ec, buf, status, sizeof status);
+            }
+            free(buf);
         }
-        free(buf);
     }
 
     mcode_mutex_lock(&mgr->mu);
     mgr->apk_installing = false;
+    mgr->apk_is_media = false;
     mgr->apk_thread_done = true;
     mgr->apk_status_ok = ok;
     snprintf(mgr->apk_status, sizeof mgr->apk_status, "%s", status);
@@ -3214,6 +3449,9 @@ void mcode_android_destroy(mcode_android_mgr *mgr) {
         mcode_thread_join(mgr->apk_thread);
         mgr->apk_thread_valid = false;
     }
+    free_media_list(mgr->apk_pending_media, mgr->apk_pending_media_count);
+    mgr->apk_pending_media = NULL;
+    mgr->apk_pending_media_count = 0;
     if (mgr->logcat_proc) {
         mcode_proc *lp = mgr->logcat_proc;
         mgr->logcat_proc = NULL;
@@ -3522,39 +3760,17 @@ void mcode_android_clear_error(mcode_android_mgr *mgr) {
     mcode_mutex_unlock(&mgr->mu);
 }
 
-bool mcode_android_install_apk(mcode_android_mgr *mgr, const char *apk_path) {
-    if (!mgr || !apk_path || !apk_path[0]) return false;
-
-    mcode_thread_handle old_th;
-    bool join_old = false;
-
-    mcode_mutex_lock(&mgr->mu);
-    if (mgr->shutdown || mgr->apk_installing || !mgr->has_adb ||
-        !mgr->connected || !mgr->selected_serial[0]) {
-        mcode_mutex_unlock(&mgr->mu);
-        return false;
-    }
-    if (mgr->apk_thread_valid && mgr->apk_thread_done) {
-        old_th = mgr->apk_thread;
-        mgr->apk_thread_valid = false;
-        mgr->apk_thread_done = false;
-        join_old = true;
-    }
-    mcode_mutex_unlock(&mgr->mu);
-
-    if (join_old) {
-        mcode_thread_join(old_th);
-    }
-
-    mcode_mutex_lock(&mgr->mu);
-    if (mgr->shutdown || mgr->apk_installing || !mgr->has_adb ||
-        !mgr->connected || !mgr->selected_serial[0]) {
-        mcode_mutex_unlock(&mgr->mu);
-        return false;
-    }
+static bool start_apk_worker_locked(mcode_android_mgr *mgr, bool is_media,
+                                    const char *apk_path, char **media_paths, int media_count) {
     mgr->apk_installing = true;
+    mgr->apk_is_media = is_media;
     mgr->apk_thread_done = false;
-    snprintf(mgr->apk_pending_path, sizeof mgr->apk_pending_path, "%s", apk_path);
+    mgr->apk_pending_path[0] = '\0';
+    if (apk_path && apk_path[0]) {
+        snprintf(mgr->apk_pending_path, sizeof mgr->apk_pending_path, "%s", apk_path);
+    }
+    mgr->apk_pending_media = media_paths;
+    mgr->apk_pending_media_count = media_count;
     snprintf(mgr->apk_pending_serial, sizeof mgr->apk_pending_serial, "%s", mgr->selected_serial);
     snprintf(mgr->apk_pending_adb, sizeof mgr->apk_pending_adb, "%s", mgr->adb_path);
     bool spawned = mcode_thread_create(&mgr->apk_thread, apk_thread_main, mgr);
@@ -3562,11 +3778,85 @@ bool mcode_android_install_apk(mcode_android_mgr *mgr, const char *apk_path) {
         mgr->apk_thread_valid = true;
     } else {
         mgr->apk_installing = false;
+        mgr->apk_is_media = false;
+        mgr->apk_pending_media = NULL;
+        mgr->apk_pending_media_count = 0;
         mgr->apk_status_ok = false;
-        snprintf(mgr->apk_status, sizeof mgr->apk_status, "Failed to start APK install thread.");
+        snprintf(mgr->apk_status, sizeof mgr->apk_status,
+                 is_media ? "Failed to start media transfer thread."
+                          : "Failed to start APK install thread.");
         mgr->apk_status_seq++;
     }
+    return spawned;
+}
+
+static void reap_finished_apk_thread(mcode_android_mgr *mgr) {
+    mcode_thread_handle old_th;
+    bool join_old = false;
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->apk_thread_valid && mgr->apk_thread_done) {
+        old_th = mgr->apk_thread;
+        mgr->apk_thread_valid = false;
+        mgr->apk_thread_done = false;
+        join_old = true;
+    }
     mcode_mutex_unlock(&mgr->mu);
+    if (join_old) mcode_thread_join(old_th);
+}
+
+bool mcode_android_install_apk(mcode_android_mgr *mgr, const char *apk_path) {
+    if (!mgr || !apk_path || !apk_path[0]) return false;
+
+    reap_finished_apk_thread(mgr);
+
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown || mgr->apk_installing || !mgr->has_adb ||
+        !mgr->connected || !mgr->selected_serial[0]) {
+        mcode_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    bool spawned = start_apk_worker_locked(mgr, false, apk_path, NULL, 0);
+    mcode_mutex_unlock(&mgr->mu);
+    wake_ui(mgr);
+    return spawned;
+}
+
+bool mcode_android_push_media(mcode_android_mgr *mgr, const char *const *paths, int count) {
+    if (!mgr || !paths || count <= 0) return false;
+
+    int cap = count < ANDROID_MEDIA_MAX_BATCH ? count : ANDROID_MEDIA_MAX_BATCH;
+    char **copies = (char **)calloc((size_t)cap, sizeof *copies);
+    if (!copies) return false;
+    int valid = 0;
+    for (int i = 0; i < count && valid < cap; ++i) {
+        if (!paths[i] || !paths[i][0]) continue;
+        if (mcode_android_media_kind_for_path(paths[i]) == MCODE_ANDROID_MEDIA_NONE) continue;
+        char *dup = strdup(paths[i]);
+        if (!dup) {
+            free_media_list(copies, valid);
+            return false;
+        }
+        copies[valid++] = dup;
+    }
+    if (valid == 0) {
+        free(copies);
+        return false;
+    }
+
+    reap_finished_apk_thread(mgr);
+
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown || mgr->apk_installing || !mgr->has_adb ||
+        !mgr->connected || !mgr->selected_serial[0]) {
+        mcode_mutex_unlock(&mgr->mu);
+        free_media_list(copies, valid);
+        return false;
+    }
+    bool spawned = start_apk_worker_locked(mgr, true, NULL, copies, valid);
+    mcode_mutex_unlock(&mgr->mu);
+    if (!spawned) {
+        free_media_list(copies, valid);
+    }
     wake_ui(mgr);
     return spawned;
 }
@@ -3715,7 +4005,8 @@ void mcode_android_get_snapshot(mcode_android_mgr *mgr, mcode_android_snapshot *
     out->fps = mgr->fps;
     out->rotation = mgr->rotation;
     snprintf(out->error, sizeof out->error, "%s", mgr->error);
-    out->apk_installing = mgr->apk_installing;
+    out->apk_installing = mgr->apk_installing && !mgr->apk_is_media;
+    out->media_copying = mgr->apk_installing && mgr->apk_is_media;
     snprintf(out->apk_status, sizeof out->apk_status, "%s", mgr->apk_status);
     out->apk_status_ok = mgr->apk_status_ok;
     out->apk_status_seq = mgr->apk_status_seq;

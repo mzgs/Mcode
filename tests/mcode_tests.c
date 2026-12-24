@@ -8078,6 +8078,32 @@ static void test_android_emulator(void) {
     CHECK(!mcode_android_is_package_path("notes.txt"));
     CHECK(!mcode_android_is_package_path(""));
     CHECK(!mcode_android_is_package_path(NULL));
+
+    /* 0b. Media path classification & Android shared storage folder mapping */
+    CHECK(mcode_android_media_kind_for_path("photo.png") == MCODE_ANDROID_MEDIA_IMAGE);
+    CHECK(mcode_android_media_kind_for_path("/Users/dev/My Pic.JPEG") == MCODE_ANDROID_MEDIA_IMAGE);
+    CHECK(mcode_android_media_kind_for_path("C:\\Media\\anim.webp") == MCODE_ANDROID_MEDIA_IMAGE);
+    CHECK(mcode_android_media_kind_for_path("shot.HEIC") == MCODE_ANDROID_MEDIA_IMAGE);
+    CHECK(mcode_android_media_kind_for_path("demo.mp4") == MCODE_ANDROID_MEDIA_VIDEO);
+    CHECK(mcode_android_media_kind_for_path("/Movies/Test.MOV") == MCODE_ANDROID_MEDIA_VIDEO);
+    CHECK(mcode_android_media_kind_for_path("C:\\vid\\clip.mkv") == MCODE_ANDROID_MEDIA_VIDEO);
+    CHECK(mcode_android_media_kind_for_path("track.mp3") == MCODE_ANDROID_MEDIA_AUDIO);
+    CHECK(mcode_android_media_kind_for_path("/Music/Voice.M4A") == MCODE_ANDROID_MEDIA_AUDIO);
+    CHECK(mcode_android_media_kind_for_path("C:\\snd\\song.FLAC") == MCODE_ANDROID_MEDIA_AUDIO);
+    CHECK(mcode_android_media_kind_for_path("clip.opus") == MCODE_ANDROID_MEDIA_AUDIO);
+    CHECK(mcode_android_media_kind_for_path(".png") == MCODE_ANDROID_MEDIA_NONE);
+    CHECK(mcode_android_media_kind_for_path(".mp4") == MCODE_ANDROID_MEDIA_NONE);
+    CHECK(mcode_android_media_kind_for_path(".mp3") == MCODE_ANDROID_MEDIA_NONE);
+    CHECK(mcode_android_media_kind_for_path("app.apk") == MCODE_ANDROID_MEDIA_NONE);
+    CHECK(mcode_android_media_kind_for_path("bundle.xapk") == MCODE_ANDROID_MEDIA_NONE);
+    CHECK(mcode_android_media_kind_for_path("notes.txt") == MCODE_ANDROID_MEDIA_NONE);
+    CHECK(mcode_android_media_kind_for_path("photo.png.bak") == MCODE_ANDROID_MEDIA_NONE);
+    CHECK(mcode_android_media_kind_for_path("") == MCODE_ANDROID_MEDIA_NONE);
+    CHECK(mcode_android_media_kind_for_path(NULL) == MCODE_ANDROID_MEDIA_NONE);
+    CHECK_STR(mcode_android_media_target_dir(MCODE_ANDROID_MEDIA_IMAGE), "/sdcard/Pictures");
+    CHECK_STR(mcode_android_media_target_dir(MCODE_ANDROID_MEDIA_VIDEO), "/sdcard/Movies");
+    CHECK_STR(mcode_android_media_target_dir(MCODE_ANDROID_MEDIA_AUDIO), "/sdcard/Music");
+    CHECK(mcode_android_media_target_dir(MCODE_ANDROID_MEDIA_NONE) == NULL);
     /* 1. Device list parser (CRLF + daemon banner + states + models) */
     const char *dev_txt =
         "* daemon not running; starting now at tcp:5037\r\n"
@@ -8385,6 +8411,8 @@ static void test_android_emulator(void) {
         char ok_apk[MCODE_PATH_MAX], bad_apk[MCODE_PATH_MAX];
         char multi_xapk[MCODE_PATH_MAX], single_xapk[MCODE_PATH_MAX];
         char empty_xapk[MCODE_PATH_MAX], evil_xapk[MCODE_PATH_MAX];
+        char media_img[MCODE_PATH_MAX], media_vid[MCODE_PATH_MAX];
+        char media_aud[MCODE_PATH_MAX], media_fail[MCODE_PATH_MAX], media_missing[MCODE_PATH_MAX];
         snprintf(raw_path, sizeof raw_path, "%s/frame.raw", tdir);
         snprintf(log_path, sizeof log_path, "%s/adb.log", tdir);
         snprintf(adb_path, sizeof adb_path, "%s/mock_adb.sh", tdir);
@@ -8395,8 +8423,17 @@ static void test_android_emulator(void) {
         snprintf(single_xapk, sizeof single_xapk, "%s/simple-app.xapk", tdir);
         snprintf(empty_xapk, sizeof empty_xapk, "%s/empty.xapk", tdir);
         snprintf(evil_xapk, sizeof evil_xapk, "%s/evil.xapk", tdir);
+        snprintf(media_img, sizeof media_img, "%s/sample photo.png", tdir);
+        snprintf(media_vid, sizeof media_vid, "%s/clip.mp4", tdir);
+        snprintf(media_aud, sizeof media_aud, "%s/song.mp3", tdir);
+        snprintf(media_fail, sizeof media_fail, "%s/fail-push.png", tdir);
+        snprintf(media_missing, sizeof media_missing, "%s/missing.mp4", tdir);
         android_test_write_file(tdir, "app-debug.apk", "PK\x03\x04");
         android_test_write_file(tdir, "bad-app.apk", "PK\x03\x04");
+        android_test_write_file(tdir, "sample photo.png", "PNGDATA");
+        android_test_write_file(tdir, "clip.mp4", "MP4DATA");
+        android_test_write_file(tdir, "song.mp3", "MP3DATA");
+        android_test_write_file(tdir, "fail-push.png", "BADPNG");
         {
             const char *mjson =
                 "{\"xapk_version\":2,\"package_name\":\"com.demo.game\","
@@ -8486,6 +8523,13 @@ static void test_android_emulator(void) {
                     "  printf 'Performing Streamed Install\\nSuccess\\n'\n"
                     "  exit 0\n"
                     "fi\n"
+                    "if [ \"$3\" = \"push\" ]; then\n"
+                    "  echo \"$@\" >> '%s'\n"
+                    "  case \"$4\" in\n"
+                    "    *fail-push.png) printf 'adb: error: failed to copy file\\n'; exit 1 ;;\n"
+                    "    *) printf '1 file pushed\\n'; exit 0 ;;\n"
+                    "  esac\n"
+                    "fi\n"
                     "if [ \"$3\" = \"logcat\" ]; then\n"
                     "  printf '12-22 17:10:00.100 I/McodeApp(  42): Booted cleanly\\n'\n"
                     "  printf '12-22 17:10:00.200 W/OkHttp(  42): Retrying request\\n'\n"
@@ -8494,7 +8538,7 @@ static void test_android_emulator(void) {
                     "fi\n"
                     "echo \"$@\" >> '%s'\n"
                     "exit 0\n",
-                    raw_path, log_path, log_path, log_path);
+                    raw_path, log_path, log_path, log_path, log_path);
             fclose(af);
             chmod(adb_path, 0755);
         }
@@ -8688,6 +8732,98 @@ static void test_android_emulator(void) {
                         remote_test_sleep_ms(20);
                     }
                     CHECK(done_evil && !asnap->apk_status_ok);
+
+                    /* Async media push: single image with spaces, multi-type batch, push failure, missing file */
+                    {
+                        const char *bad_list[1] = { "notes.txt" };
+                        CHECK(!mcode_android_push_media(mgr, bad_list, 1));
+                    }
+
+                    uint64_t seq6 = asnap->apk_status_seq;
+                    {
+                        const char *one_img[1] = { media_img };
+                        CHECK(mcode_android_push_media(mgr, one_img, 1));
+                    }
+                    bool done_img = false;
+                    for (int i = 0; i < 200; ++i) {
+                        mcode_android_get_snapshot(mgr, asnap);
+                        if (asnap->apk_status_seq > seq6 && !asnap->media_copying) {
+                            done_img = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(20);
+                    }
+                    CHECK(done_img && asnap->apk_status_ok);
+                    CHECK_STR(asnap->apk_status, "Copied sample photo.png to Pictures.");
+
+                    uint64_t seq7 = asnap->apk_status_seq;
+                    {
+                        const char *batch[3] = { media_img, media_vid, media_aud };
+                        CHECK(mcode_android_push_media(mgr, batch, 3));
+                    }
+                    bool done_batch = false;
+                    for (int i = 0; i < 200; ++i) {
+                        mcode_android_get_snapshot(mgr, asnap);
+                        if (asnap->apk_status_seq > seq7 && !asnap->media_copying) {
+                            done_batch = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(20);
+                    }
+                    CHECK(done_batch && asnap->apk_status_ok);
+                    CHECK_STR(asnap->apk_status, "Copied 3 files to Android storage.");
+                    {
+                        FILE *lf = fopen(log_path, "rb");
+                        CHECK(lf != NULL);
+                        if (lf) {
+                            char lbuf[16384] = "";
+                            size_t n = fread(lbuf, 1, sizeof(lbuf) - 1, lf);
+                            lbuf[n] = '\0';
+                            fclose(lf);
+                            CHECK(strstr(lbuf, "mkdir -p /sdcard/Pictures") != NULL);
+                            CHECK(strstr(lbuf, "mkdir -p /sdcard/Movies") != NULL);
+                            CHECK(strstr(lbuf, "mkdir -p /sdcard/Music") != NULL);
+                            CHECK(strstr(lbuf, "/sdcard/Pictures/sample photo.png") != NULL);
+                            CHECK(strstr(lbuf, "/sdcard/Movies/clip.mp4") != NULL);
+                            CHECK(strstr(lbuf, "/sdcard/Music/song.mp3") != NULL);
+                            CHECK(strstr(lbuf, "scan_volume --arg external_primary") != NULL);
+                        }
+                    }
+
+                    uint64_t seq8 = asnap->apk_status_seq;
+                    {
+                        const char *fail_list[1] = { media_fail };
+                        CHECK(mcode_android_push_media(mgr, fail_list, 1));
+                    }
+                    bool done_mfail = false;
+                    for (int i = 0; i < 200; ++i) {
+                        mcode_android_get_snapshot(mgr, asnap);
+                        if (asnap->apk_status_seq > seq8 && !asnap->media_copying) {
+                            done_mfail = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(20);
+                    }
+                    CHECK(done_mfail && !asnap->apk_status_ok);
+                    CHECK(strstr(asnap->apk_status, "failed to copy") != NULL);
+
+                    uint64_t seq9 = asnap->apk_status_seq;
+                    {
+                        const char *miss_list[1] = { media_missing };
+                        CHECK(mcode_android_push_media(mgr, miss_list, 1));
+                    }
+                    bool done_mmiss = false;
+                    for (int i = 0; i < 200; ++i) {
+                        mcode_android_get_snapshot(mgr, asnap);
+                        if (asnap->apk_status_seq > seq9 && !asnap->media_copying) {
+                            done_mmiss = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(20);
+                    }
+                    CHECK(done_mmiss && !asnap->apk_status_ok);
+                    CHECK(strstr(asnap->apk_status, "File not found") != NULL);
+
                     free(asnap);
                 }
             }

@@ -292,6 +292,7 @@ typedef struct {
     bool focused;
     bool paused;
     bool apk_installing;
+    bool media_copying;
     bool file_drag_over;
     bool using_grpc;
     bool dragging;
@@ -410,9 +411,9 @@ static void paint_android_viewport(cui_ctx *ui, cui_rect rect, void *user) {
                       (cui_color){ 245, 247, 250, 255 }, "Paused", 6);
     }
 
-    /* Subtle "Installing..." pill during drag-dropped APK / XAPK install */
-    if (p->apk_installing && !p->file_drag_over) {
-        const char *ilbl = "Installing...";
+    /* Subtle status pill during drag-dropped APK install or media copy */
+    if ((p->apk_installing || p->media_copying) && !p->file_drag_over) {
+        const char *ilbl = p->media_copying ? "Copying..." : "Installing...";
         cui_text_metrics im = cui_measure_text(ui, CUI_FONT_MEDIUM, 11.0f, ilbl, -1);
         float pw = im.width + 24.0f;
         float max_pw = screen_r.w - 16.0f;
@@ -431,11 +432,11 @@ static void paint_android_viewport(cui_ctx *ui, cui_rect rect, void *user) {
                       (cui_color){ 245, 247, 250, 255 }, ilbl, -1);
     }
 
-    /* Drag-and-drop overlay when hovering an APK / XAPK over the emulator */
+    /* Drag-and-drop overlay when hovering files over the emulator */
     if (p->file_drag_over) {
         cui_draw_rect(ui, screen_r, screen_c,
                       (cui_color){ 8, 12, 20, dark ? 156 : 132 });
-        const char *dlbl = (screen_r.w >= 196.0f) ? "Drop APK / XAPK to install" : "Drop APK / XAPK";
+        const char *dlbl = (screen_r.w >= 200.0f) ? "Drop APK, XAPK, or media" : "Drop APK / media";
         cui_text_metrics dm = cui_measure_text(ui, CUI_FONT_MEDIUM, 11.5f, dlbl, -1);
         float pw = dm.width + 26.0f;
         float max_pw = screen_r.w - 16.0f;
@@ -940,6 +941,7 @@ static void draw_android_viewport_body(mcode_android_ui *au, cui_ctx *ui, bool h
         .focused = vp_focused,
         .paused = snap->paused,
         .apk_installing = snap->apk_installing,
+        .media_copying = snap->media_copying,
         .file_drag_over = au->file_drag_over,
         .using_grpc = snap->using_grpc,
         .dragging = au->dragging,
@@ -1614,11 +1616,44 @@ bool mcode_ui_android_install_apk(mcode_app *app, cui_ctx *ui, const char *apk_p
             char msg[224];
             snprintf(msg, sizeof msg, "Installing %.180s...", base);
             app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
-        } else if (au->snap.apk_installing) {
-            app_chrome_notify(app->chrome, ui, "An installation is already in progress.",
+        } else if (au->snap.apk_installing || au->snap.media_copying) {
+            app_chrome_notify(app->chrome, ui, "A transfer or installation is already in progress.",
                               CUI_TONE_INFO);
         } else {
             app_chrome_notify(app->chrome, ui, "Connect an Android device to install packages.",
+                              CUI_TONE_WARNING);
+        }
+    }
+    return started;
+}
+
+static bool push_android_media_files(mcode_app *app, cui_ctx *ui,
+                                     const char *const *paths, int count) {
+    if (!app || !paths || count <= 0) return false;
+    mcode_android_ui *au = ensure_android_ui(app);
+    if (!au || !au->mgr) return false;
+    bool started = mcode_android_push_media(au->mgr, paths, count);
+    if (started) {
+        mcode_android_get_snapshot(au->mgr, &au->snap);
+    }
+    if (ui && app->chrome) {
+        if (started) {
+            char msg[224];
+            if (count == 1) {
+                const char *s1 = strrchr(paths[0], '/');
+                const char *s2 = strrchr(paths[0], '\\');
+                const char *s = (s2 && (!s1 || s2 > s1)) ? s2 : s1;
+                const char *base = s ? (s + 1) : paths[0];
+                snprintf(msg, sizeof msg, "Copying %.170s to Android...", base);
+            } else {
+                snprintf(msg, sizeof msg, "Copying %d files to Android...", count);
+            }
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+        } else if (au->snap.apk_installing || au->snap.media_copying) {
+            app_chrome_notify(app->chrome, ui, "A transfer or installation is already in progress.",
+                              CUI_TONE_INFO);
+        } else {
+            app_chrome_notify(app->chrome, ui, "Connect an Android device to copy media.",
                               CUI_TONE_WARNING);
         }
     }
@@ -1744,8 +1779,8 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
         mcode_android_set_active(au->mgr, visible);
         mcode_android_get_snapshot(au->mgr, &au->snap);
 
-        /* Auto-install .apk / .xapk files dropped onto the visible emulator panel
-         * before chat's catch-all drop handler claims them. */
+        /* Auto-install .apk/.xapk or copy image/video/audio files dropped onto the
+         * visible emulator panel before chat's catch-all drop handler claims them. */
         int ndrop = cui_dropped_file_count(ui);
         if (visible && ndrop > 0 &&
             !mcode_ui_any_modal_open(app) && !app->file_ctx_open) {
@@ -1753,19 +1788,26 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             if (pt_in_rect(panel_r, cui_mouse_pos(ui))) {
                 cui_popover_close(ui, "an-dev-pop");
                 const char *pkg_path = NULL;
+                const char *media_paths[64];
+                int media_count = 0;
                 for (int di = 0; di < ndrop; ++di) {
                     const char *dp = cui_dropped_file(ui, di);
-                    if (dp && mcode_android_is_package_path(dp)) {
+                    if (!dp) continue;
+                    if (!pkg_path && mcode_android_is_package_path(dp)) {
                         pkg_path = dp;
-                        break;
+                    } else if (media_count < 64 &&
+                               mcode_android_media_kind_for_path(dp) != MCODE_ANDROID_MEDIA_NONE) {
+                        media_paths[media_count++] = dp;
                     }
                 }
                 cui_dropped_files_claim(ui);
                 if (pkg_path) {
                     (void)mcode_ui_android_install_apk(app, ui, pkg_path);
+                } else if (media_count > 0) {
+                    (void)push_android_media_files(app, ui, media_paths, media_count);
                 } else if (app->chrome) {
                     app_chrome_notify(app->chrome, ui,
-                                      "Drop an .apk or .xapk file to install on the emulator.",
+                                      "Drop an .apk, .xapk, image, video, or audio file on the emulator.",
                                       CUI_TONE_WARNING);
                 }
                 cui_request_redraw(ui);
@@ -1837,7 +1879,8 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
         }
 
         if (visible) {
-            if (au->snap.launching || au->snap.refreshing || au->snap.apk_installing) {
+            if (au->snap.launching || au->snap.refreshing ||
+                au->snap.apk_installing || au->snap.media_copying) {
                 cui_request_wakeup(ui, 0.12f);
             } else if (au->snap.connected && (!au->snap.paused || au->logcat_open)) {
                 const char *be = cui_app_ui(NULL) ? cui_app_backend(NULL) : NULL;
@@ -2002,7 +2045,7 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
             }
         }
 
-        if (!has_live_viewport && (file_drag_over || snap->apk_installing)) {
+        if (!has_live_viewport && (file_drag_over || snap->apk_installing || snap->media_copying)) {
             cui_box(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8, .pad_bottom = 6) {
                 cui_row(ui, .id = "an-drop-banner", .width = CUI_FILL, .pad_x = 8, .pad_y = 6,
                         .gap = 6, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
@@ -2011,13 +2054,14 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                     if (file_drag_over) {
                         cui_icon(ui, CUI_ICON_PACKAGE, 13.0f, CUI_COLOR_ACCENT);
                         cui_text(ui, snap->connected
-                                     ? "Drop .apk or .xapk to install on device"
-                                     : "Connect a device or start an AVD to install .apk / .xapk",
+                                     ? "Drop APK, XAPK, or media (image/video/audio)"
+                                     : "Connect a device or start an AVD to install or copy files",
                                  .size = 11.5f, .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL);
                     } else {
                         cui_spinner(ui, 12.0f);
-                        cui_text(ui, "Installing package...", .size = 11.5f,
-                                 .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL);
+                        cui_text(ui, snap->media_copying ? "Copying media to Android..."
+                                                         : "Installing package...",
+                                 .size = 11.5f, .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL);
                     }
                 }
             }

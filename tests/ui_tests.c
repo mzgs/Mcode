@@ -13889,6 +13889,7 @@ int main(int argc, char **argv) {
         char mock_adb[MCODE_PATH_MAX], mock_emu[MCODE_PATH_MAX];
         char mock_sdk[MCODE_PATH_MAX], mock_avd_home[MCODE_PATH_MAX];
         char mock_apk[MCODE_PATH_MAX], mock_xapk[MCODE_PATH_MAX], mock_txt[MCODE_PATH_MAX];
+        char mock_img[MCODE_PATH_MAX], mock_vid[MCODE_PATH_MAX], mock_aud[MCODE_PATH_MAX];
         snprintf(raw_path, sizeof raw_path, "%s/screen.raw", an_dir);
         snprintf(log_path, sizeof log_path, "%s/adb.log", an_dir);
         snprintf(mode_path, sizeof mode_path, "%s/mode.txt", an_dir);
@@ -13897,6 +13898,9 @@ int main(int argc, char **argv) {
         snprintf(mock_apk, sizeof mock_apk, "%s/demo-app.apk", an_dir);
         snprintf(mock_xapk, sizeof mock_xapk, "%s/demo-bundle.xapk", an_dir);
         snprintf(mock_txt, sizeof mock_txt, "%s/drop-note.txt", an_dir);
+        snprintf(mock_img, sizeof mock_img, "%s/sample.png", an_dir);
+        snprintf(mock_vid, sizeof mock_vid, "%s/clip.mp4", an_dir);
+        snprintf(mock_aud, sizeof mock_aud, "%s/sound.mp3", an_dir);
         {
             char d1[MCODE_PATH_MAX], d2[MCODE_PATH_MAX], dsk[MCODE_PATH_MAX];
             char s1[MCODE_PATH_MAX], s2[MCODE_PATH_MAX], sk[MCODE_PATH_MAX];
@@ -13915,6 +13919,13 @@ int main(int argc, char **argv) {
             write_text_file(mock_apk, "PK\x03\x04");
             CHECK(write_ui_test_xapk(mock_xapk));
             write_text_file(mock_txt, "hello drop\n");
+            unsigned char px2[2 * 2 * 4] = {
+                255, 0, 0, 255,   0, 255, 0, 255,
+                0, 0, 255, 255,   255, 255, 255, 255,
+            };
+            CHECK(cui_write_png(mock_img, px2, 2, 2, 8));
+            write_text_file(mock_vid, "MP4DATA");
+            write_text_file(mock_aud, "MP3DATA");
         }
         snprintf(h.chrome.settings.mcode.android_sdk_path,
                  sizeof h.chrome.settings.mcode.android_sdk_path, "%s", mock_sdk);
@@ -14385,16 +14396,73 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Dropping a non-APK file onto emulator warns and does not leak into chat */
+        /* Drag-and-drop image onto emulator copies to /sdcard/Pictures without attaching to chat */
+        int imgs_before_drop = an_t ? an_t->composer_images.count : 0;
+        {
+            const char *paths[1] = { mock_img };
+            cui_input_file_drop(h.ui, paths, 1, drop_x, drop_y);
+            step_frame(&h);
+        }
+        bool img_drop_done = false;
+        for (int i = 0; i < 160; ++i) {
+            step_frame(&h);
+            if (strstr(h.chrome.last_notify_message, "Copied sample.png to Pictures") != NULL) {
+                img_drop_done = true;
+                break;
+            }
+            ui_sleep_ms(20);
+        }
+        CHECK(img_drop_done);
+        if (an_t) {
+            CHECK(an_t->composer_images.count == imgs_before_drop);
+            CHECK(an_t->composer_draft.len == draft_len_before);
+        }
+
+        /* Drag-and-drop video + audio together copies to /sdcard/Movies & /sdcard/Music */
+        {
+            const char *paths[2] = { mock_vid, mock_aud };
+            cui_input_file_drop(h.ui, paths, 2, drop_x, drop_y);
+            step_frame(&h);
+        }
+        bool media_batch_done = false;
+        for (int i = 0; i < 200; ++i) {
+            step_frame(&h);
+            if (strstr(h.chrome.last_notify_message, "Copied 2 files to Android storage") != NULL) {
+                media_batch_done = true;
+                break;
+            }
+            ui_sleep_ms(20);
+        }
+        CHECK(media_batch_done);
+        if (an_t) {
+            CHECK(an_t->composer_images.count == imgs_before_drop);
+            CHECK(an_t->composer_draft.len == draft_len_before);
+        }
+        {
+            FILE *lf = fopen(log_path, "rb");
+            CHECK(lf != NULL);
+            if (lf) {
+                char lbuf[16384] = "";
+                size_t n = fread(lbuf, 1, sizeof(lbuf) - 1, lf);
+                lbuf[n] = '\0';
+                fclose(lf);
+                CHECK(strstr(lbuf, "/sdcard/Pictures/sample.png") != NULL);
+                CHECK(strstr(lbuf, "/sdcard/Movies/clip.mp4") != NULL);
+                CHECK(strstr(lbuf, "/sdcard/Music/sound.mp3") != NULL);
+                CHECK(strstr(lbuf, "scan_volume") != NULL);
+            }
+        }
+
+        /* Dropping a non-APK/non-media file onto emulator warns and does not leak into chat */
         {
             const char *paths[1] = { mock_txt };
             cui_input_file_drop(h.ui, paths, 1, drop_x, drop_y);
             step_frames(&h, 2);
         }
-        CHECK(strstr(h.chrome.last_notify_message, ".apk or .xapk") != NULL);
+        CHECK(strstr(h.chrome.last_notify_message, "image, video, or audio") != NULL);
         if (an_t) CHECK(an_t->composer_draft.len == draft_len_before);
 
-        /* Dropping a file onto chat (outside emulator) still attaches to chat composer */
+        /* Dropping files (text & image) onto chat (outside emulator) still attaches to chat composer */
         if (an_t) {
             char saved_draft[256] = "";
             snprintf(saved_draft, sizeof saved_draft, "%s", mcode_str_cstr(&an_t->composer_draft));
@@ -14406,6 +14474,14 @@ int main(int argc, char **argv) {
             step_frames(&h, 2);
             CHECK(strstr(mcode_str_cstr(&an_t->composer_draft), "drop-note.txt") != NULL);
             mcode_thread_set_composer_draft(an_t, saved_draft);
+
+            const char *img_paths[1] = { mock_img };
+            cui_input_file_drop(h.ui, img_paths, 1, chat_drop_x, chat_drop_y);
+            step_frames(&h, 2);
+            CHECK(an_t->composer_images.count == imgs_before_drop + 1);
+            if (an_t->composer_images.count > imgs_before_drop) {
+                (void)mcode_image_list_remove(&an_t->composer_images, an_t->composer_images.count - 1);
+            }
         }
 
         /* Let prior drop toast expire so bottom controls bar is unobstructed */

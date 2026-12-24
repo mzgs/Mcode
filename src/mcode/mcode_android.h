@@ -93,8 +93,9 @@ typedef struct {
     int rotation; /* 0..3 user_rotation tracked locally */
     char error[MCODE_ANDROID_ERR_MAX];
 
-    /* Async APK installation status */
+    /* Async APK installation / media copy status */
     bool apk_installing;
+    bool media_copying;
     char apk_status[MCODE_ANDROID_ERR_MAX];
     bool apk_status_ok;
     uint64_t apk_status_seq;
@@ -124,8 +125,17 @@ bool mcode_android_decode_screencap(const unsigned char *data, size_t len,
                                     unsigned char **out_rgba,
                                     int *out_frame_w, int *out_frame_h,
                                     int *out_device_w, int *out_device_h);
+typedef enum {
+    MCODE_ANDROID_MEDIA_NONE = 0,
+    MCODE_ANDROID_MEDIA_IMAGE,
+    MCODE_ANDROID_MEDIA_VIDEO,
+    MCODE_ANDROID_MEDIA_AUDIO,
+} mcode_android_media_kind;
+
 bool mcode_android_escape_input_text(const char *utf8, char *out, size_t cap);
 bool mcode_android_is_package_path(const char *path);
+mcode_android_media_kind mcode_android_media_kind_for_path(const char *path);
+const char *mcode_android_media_target_dir(mcode_android_media_kind kind);
 
 /* AVD discovery & creation (works without avdmanager / Java) */
 const mcode_android_device_preset *mcode_android_device_presets(int *out_count);
@@ -153,8 +163,9 @@ void mcode_android_launch_avd(mcode_android_mgr *mgr, const char *avd_name);
 void mcode_android_stop_emulator(mcode_android_mgr *mgr, const char *serial);
 void mcode_android_clear_error(mcode_android_mgr *mgr);
 
-/* Async APK / XAPK installation (non-blocking; progress & result reported in snapshot) */
+/* Async APK / XAPK installation & media copy (non-blocking; result reported in snapshot) */
 bool mcode_android_install_apk(mcode_android_mgr *mgr, const char *apk_path);
+bool mcode_android_push_media(mcode_android_mgr *mgr, const char *const *paths, int count);
 
 /* Live Logcat streaming */
 void mcode_android_set_logcat_enabled(mcode_android_mgr *mgr, bool enabled);
