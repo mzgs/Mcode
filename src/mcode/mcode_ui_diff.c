@@ -2327,6 +2327,7 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
             if (close_emu) {
                 app->emulator_open = false;
                 app->emulator_active = false;
+                app->emulator_auto_opened = false;
             }
         }
     }

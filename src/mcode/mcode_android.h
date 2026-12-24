@@ -94,9 +94,10 @@ typedef struct {
     int rotation; /* 0..3 user_rotation tracked locally */
     char error[MCODE_ANDROID_ERR_MAX];
 
-    /* Async APK installation / media copy status */
+    /* Async APK installation / media copy / ADB tool status */
     bool apk_installing;
     bool media_copying;
+    bool adb_tool_busy;
     char apk_status[MCODE_ANDROID_ERR_MAX];
     bool apk_status_ok;
     uint64_t apk_status_seq;
@@ -173,6 +174,22 @@ bool mcode_android_build_run_cmd(const char *root, mcode_android_project_kind ki
                                  const char *serial, const char *adb_path,
                                  const char *sdk_root, mcode_android_shell_kind shell,
                                  char *out, size_t cap);
+bool mcode_android_build_aab_cmd(const char *root, mcode_android_project_kind kind,
+                                 const char *sdk_root, const char *java_home,
+                                 mcode_android_shell_kind shell,
+                                 char *out, size_t cap);
+bool mcode_android_find_release_aab(const char *project_root,
+                                    char *aab_out, size_t aab_cap);
+typedef enum {
+    MCODE_ANDROID_TOOL_FORCE_STOP = 0,
+    MCODE_ANDROID_TOOL_CLEAR_DATA,
+    MCODE_ANDROID_TOOL_UNINSTALL,
+    MCODE_ANDROID_TOOL_APP_INFO,
+    MCODE_ANDROID_TOOL_TOGGLE_DARK_MODE,
+    MCODE_ANDROID_TOOL_RESTART_ADB,
+} mcode_android_adb_tool;
+
+int mcode_android_parse_night_mode(const char *output);
 bool mcode_android_is_package_path(const char *path);
 mcode_android_media_kind mcode_android_media_kind_for_path(const char *path);
 const char *mcode_android_media_target_dir(mcode_android_media_kind kind);
@@ -203,9 +220,11 @@ void mcode_android_launch_avd(mcode_android_mgr *mgr, const char *avd_name);
 void mcode_android_stop_emulator(mcode_android_mgr *mgr, const char *serial);
 void mcode_android_clear_error(mcode_android_mgr *mgr);
 
-/* Async APK / XAPK installation, media copy & Gradle debug run (non-blocking) */
+/* Async APK / XAPK installation, media copy, ADB tools & Gradle debug run (non-blocking) */
 bool mcode_android_install_apk(mcode_android_mgr *mgr, const char *apk_path);
 bool mcode_android_push_media(mcode_android_mgr *mgr, const char *const *paths, int count);
+bool mcode_android_run_adb_tool(mcode_android_mgr *mgr, mcode_android_adb_tool tool,
+                                const char *app_id);
 bool mcode_android_run_debug(mcode_android_mgr *mgr, const char *project_root);
 void mcode_android_cancel_run(mcode_android_mgr *mgr);
 

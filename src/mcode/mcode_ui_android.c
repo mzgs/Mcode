@@ -94,6 +94,9 @@ struct mcode_android_ui {
     char pending_run_workdir[MCODE_PATH_MAX];
     double pending_run_started_at;
     uint64_t pending_run_wait_gen;
+
+    /* Cached project package ID refreshed when opening the emulator 3-dot tools menu */
+    char menu_app_id[256];
 };
 
 static bool pt_in_rect(cui_rect r, cui_vec2 p) {
@@ -523,10 +526,18 @@ static const mcode_android_device *find_selected_device(const mcode_android_snap
     return NULL;
 }
 
-static bool draw_popover_action_row(cui_ctx *ui, const char *id, const char *icon,
-                                    const char *label, bool disabled, cui_vec2 mp) {
+static bool draw_popover_action_row_ex(cui_ctx *ui, const char *id, const char *icon,
+                                       const char *label, bool disabled, bool danger,
+                                       cui_vec2 mp) {
+    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_id rid = cui_make_id(ui, id);
     bool hov = !disabled && pt_in_rect(cui_get_rect(ui, rid), mp);
+    cui_color bg = CUI_RGBA(0x00000001u);
+    if (hov) {
+        bg = danger
+            ? cui_alpha(cui_color_of(ui, CUI_COLOR_DANGER), dark ? 0.16f : 0.10f)
+            : cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), 0.07f);
+    }
     bool clk = cui_card_begin(ui, &(cui_card_opts){
         .id = id,
         .dir = CUI_ROW,
@@ -538,19 +549,198 @@ static bool draw_popover_action_row(cui_ctx *ui, const char *id, const char *ico
         .hoverable = !disabled,
         .border = -1.0f,
         .radius = 6.0f,
-        .bg = hov ? cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), 0.07f)
-                  : CUI_RGBA(0x00000001u),
+        .bg = bg,
     });
     cui_color fg = disabled
         ? cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), 0.35f)
-        : cui_color_of(ui, CUI_COLOR_FOREGROUND);
+        : (danger ? cui_color_of(ui, CUI_COLOR_DANGER)
+                  : cui_color_of(ui, CUI_COLOR_FOREGROUND));
     cui_color ic = disabled
         ? cui_alpha(cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY), 0.35f)
-        : cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY);
+        : (danger ? cui_color_of(ui, CUI_COLOR_DANGER)
+                  : cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY));
     cui_icon(ui, icon, 12.0f, ic);
     cui_text(ui, label, .size = 12.0f, .color = fg, .width = CUI_FILL, .nowrap = true);
     cui_card_end(ui);
     return !disabled && clk;
+}
+
+static bool draw_popover_action_row(cui_ctx *ui, const char *id, const char *icon,
+                                    const char *label, bool disabled, cui_vec2 mp) {
+    return draw_popover_action_row_ex(ui, id, icon, label, disabled, false, mp);
+}
+
+static void refresh_android_more_menu_context(mcode_app *app, mcode_android_ui *au) {
+    if (!app || !au) return;
+    au->menu_app_id[0] = '\0';
+    app->android_release_aab_path[0] = '\0';
+    if (mcode_ui_active_android_project_kind(app) == MCODE_ANDROID_PROJ_NONE) return;
+    char workdir[MCODE_PATH_MAX] = "";
+    mcode_remote_ws_ref rem;
+    memset(&rem, 0, sizeof rem);
+    mcode_project *proj = NULL;
+    if (mcode_ui_active_workspace(app, workdir, sizeof workdir, NULL, &rem, &proj, NULL) &&
+        proj && workdir[0] && !mcode_remote_ws_is_set(&rem) && !mcode_project_is_remote(proj)) {
+        (void)mcode_android_find_release_aab(workdir, app->android_release_aab_path,
+                                             sizeof app->android_release_aab_path);
+        (void)mcode_android_detect_app_id(workdir, au->menu_app_id, sizeof au->menu_app_id);
+    }
+}
+
+static void trigger_android_adb_tool(mcode_app *app, cui_ctx *ui, mcode_android_ui *au,
+                                     mcode_android_adb_tool tool, const char *app_id) {
+    if (!app || !au || !au->mgr) return;
+    if (mcode_android_run_adb_tool(au->mgr, tool, app_id)) {
+        mcode_android_get_snapshot(au->mgr, &au->snap);
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+    if (ui && app->chrome) {
+        if (au->snap.apk_installing || au->snap.media_copying || au->snap.adb_tool_busy) {
+            app_chrome_notify(app->chrome, ui, "Another ADB operation is already running.",
+                              CUI_TONE_INFO);
+        } else if (tool == MCODE_ANDROID_TOOL_RESTART_ADB) {
+            app_chrome_notify(app->chrome, ui, "Android SDK (adb) was not found.",
+                              CUI_TONE_WARNING);
+        } else {
+            app_chrome_notify(app->chrome, ui, "Connect an Android device first.",
+                              CUI_TONE_WARNING);
+        }
+    }
+}
+
+static void draw_android_more_popover(mcode_app *app, cui_ctx *ui, mcode_android_ui *au) {
+    const mcode_android_snapshot *snap = &au->snap;
+    cui_vec2 mp = cui_mouse_pos(ui);
+    bool is_android_proj = (mcode_ui_active_android_project_kind(app) != MCODE_ANDROID_PROJ_NONE);
+    bool run_busy = mcode_ui_android_is_starting_run(app);
+    bool worker_busy = snap->apk_installing || snap->media_copying || snap->adb_tool_busy;
+    bool dev_ready = snap->connected && !worker_busy;
+    bool has_app_id = is_android_proj && au->menu_app_id[0] != '\0';
+    bool close_pop = false;
+
+    cui_popover(ui, "an-more-pop", .placement = CUI_PLACE_BOTTOM_END,
+                .width = 236, .pad = 6, .gap = 2) {
+        cui_column(ui, .width = CUI_FILL, .gap = 2) {
+            if (is_android_proj) {
+                if (draw_popover_action_row(ui, "an-more-run",
+                                            run_busy ? CUI_ICON_SQUARE : CUI_ICON_PLAY,
+                                            run_busy ? "Cancel Android Run" : "Run Debug App",
+                                            false, mp)) {
+                    mcode_ui_run_android_debug(app, ui);
+                    close_pop = true;
+                }
+                if (draw_popover_action_row(ui, "an-more-aab", CUI_ICON_PACKAGE,
+                                            "Build Release AAB", false, mp)) {
+                    mcode_ui_build_android_aab(app, ui);
+                    close_pop = true;
+                }
+                if (app->android_release_aab_path[0]) {
+                    const char *p = app->android_release_aab_path;
+                    const char *s1 = strrchr(p, '/');
+                    const char *s2 = strrchr(p, '\\');
+                    const char *sep = (s2 && (!s1 || s2 > s1)) ? s2 : s1;
+                    const char *base = sep ? (sep + 1) : p;
+                    cui_id rid = cui_make_id(ui, "an-more-reveal-aab");
+                    bool rhov = pt_in_rect(cui_get_rect(ui, rid), mp);
+                    bool rclk = cui_card_begin(ui, &(cui_card_opts){
+                        .id = "an-more-reveal-aab",
+                        .dir = CUI_ROW,
+                        .align = CUI_ALIGN_CENTER,
+                        .width = CUI_FILL,
+                        .pad_x = 8,
+                        .pad_y = 6,
+                        .gap = 7,
+                        .hoverable = true,
+                        .border = -1.0f,
+                        .radius = 6.0f,
+                        .bg = rhov ? cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), 0.07f)
+                                   : CUI_RGBA(0x00000001u),
+                    });
+                    cui_icon(ui, CUI_ICON_FOLDER_OPEN, 12.0f, CUI_COLOR_TEXT_SECONDARY);
+                    cui_column(ui, .width = CUI_FILL, .gap = 1) {
+                        cui_text(ui, app_reveal_in_file_manager_label(), .size = 12.0f,
+                                 .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+                        cui_text(ui, base, .size = 10.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                 .nowrap = true);
+                    }
+                    cui_card_end(ui);
+                    cui_tooltip(ui, app->android_release_aab_path);
+                    if (rclk) {
+                        if (!app_reveal_in_file_manager(app->android_release_aab_path) && app->chrome) {
+                            app_chrome_notify(app->chrome, ui,
+                                              "Could not open release AAB location.",
+                                              CUI_TONE_WARNING);
+                        }
+                        close_pop = true;
+                    }
+                }
+                cui_separator(ui);
+            }
+
+            if (has_app_id) {
+                cui_box(ui, .width = CUI_FILL, .pad_x = 8, .pad_top = 3, .pad_bottom = 2) {
+                    cui_text(ui, au->menu_app_id, .font = CUI_FONT_MEDIUM, .size = 10.5f,
+                             .color = CUI_COLOR_TEXT_MUTED, .width = CUI_FILL, .nowrap = true);
+                }
+                if (draw_popover_action_row(ui, "an-more-force-stop", CUI_ICON_CIRCLE_X,
+                                            "Force Stop App", !dev_ready, mp)) {
+                    trigger_android_adb_tool(app, ui, au, MCODE_ANDROID_TOOL_FORCE_STOP,
+                                             au->menu_app_id);
+                    close_pop = true;
+                }
+                if (draw_popover_action_row(ui, "an-more-clear-data", CUI_ICON_ROTATE_CCW,
+                                            "Clear App Data", !dev_ready, mp)) {
+                    trigger_android_adb_tool(app, ui, au, MCODE_ANDROID_TOOL_CLEAR_DATA,
+                                             au->menu_app_id);
+                    close_pop = true;
+                }
+                if (draw_popover_action_row(ui, "an-more-app-info", CUI_ICON_INFO,
+                                            "Open App Info", !dev_ready, mp)) {
+                    trigger_android_adb_tool(app, ui, au, MCODE_ANDROID_TOOL_APP_INFO,
+                                             au->menu_app_id);
+                    close_pop = true;
+                }
+                if (draw_popover_action_row_ex(ui, "an-more-uninstall", CUI_ICON_TRASH_2,
+                                               "Uninstall App", !dev_ready, true, mp)) {
+                    trigger_android_adb_tool(app, ui, au, MCODE_ANDROID_TOOL_UNINSTALL,
+                                             au->menu_app_id);
+                    close_pop = true;
+                }
+                cui_separator(ui);
+            }
+
+            cui_box(ui, .width = CUI_FILL, .pad_x = 8, .pad_top = 3, .pad_bottom = 2) {
+                cui_text(ui, "Device & ADB", .font = CUI_FONT_MEDIUM, .size = 10.5f,
+                         .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+            }
+            if (draw_popover_action_row(ui, "an-more-install-apk", CUI_ICON_UPLOAD,
+                                        "Install APK / XAPK…", !dev_ready, mp)) {
+                cui_popover_close(ui, "an-more-pop");
+                char pkg_path[MCODE_PATH_MAX] = "";
+                if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+                        .kind = CUI_FILE_OPEN,
+                        .title = "Install APK / XAPK",
+                        .filter_name = "Android Packages",
+                        .filter = "apk;xapk",
+                    }, pkg_path, sizeof pkg_path) && pkg_path[0]) {
+                    (void)mcode_ui_android_install_apk(app, ui, pkg_path);
+                }
+                close_pop = true;
+            }
+            if (draw_popover_action_row(ui, "an-more-dark-mode", CUI_ICON_MOON,
+                                        "Toggle Dark Mode", !dev_ready, mp)) {
+                trigger_android_adb_tool(app, ui, au, MCODE_ANDROID_TOOL_TOGGLE_DARK_MODE, NULL);
+                close_pop = true;
+            }
+            if (draw_popover_action_row(ui, "an-more-restart-adb", CUI_ICON_REFRESH_CW,
+                                        "Restart ADB Server", !snap->has_adb || worker_busy, mp)) {
+                trigger_android_adb_tool(app, ui, au, MCODE_ANDROID_TOOL_RESTART_ADB, NULL);
+                close_pop = true;
+            }
+        }
+    }
+    if (close_pop) cui_popover_close(ui, "an-more-pop");
 }
 
 static void draw_device_picker_popover(mcode_app *app, cui_ctx *ui, mcode_android_ui *au) {
@@ -1575,6 +1765,7 @@ void mcode_ui_open_android_emulator(mcode_app *app, cui_ctx *ui) {
     }
     app->emulator_open = true;
     app->emulator_active = true;
+    app->emulator_auto_opened = false;
     app->project_search_active = false;
     app->project_search_restore_focus = 0;
     if (au && au->mgr) {
@@ -1590,6 +1781,7 @@ void mcode_ui_toggle_android_emulator(mcode_app *app, cui_ctx *ui) {
     if (app->store.show_diff_panel && app->emulator_open && app->emulator_active) {
         app->emulator_open = false;
         app->emulator_active = false;
+        app->emulator_auto_opened = false;
         if (app->android_ui && app->android_ui->mgr) {
             mcode_android_set_active(app->android_ui->mgr, false);
         }
@@ -1609,19 +1801,48 @@ int mcode_ui_active_android_project_kind(mcode_app *app) {
                                             NULL, &rem, &proj, NULL);
     if (!has_ws || !proj || !workdir[0] || mcode_remote_ws_is_set(&rem) ||
         mcode_project_is_remote(proj)) {
+        if (app->android_tab_synced_path[0] != '\0') {
+            app->android_tab_synced_path[0] = '\0';
+            if (app->emulator_auto_opened && !app->emulator_active &&
+                !mcode_ui_android_is_connected(app) && !mcode_ui_android_is_starting_run(app)) {
+                app->emulator_open = false;
+                app->emulator_auto_opened = false;
+            }
+        }
         app->android_project_checked_path[0] = '\0';
         app->android_project_kind = MCODE_ANDROID_PROJ_NONE;
+        app->android_release_aab_path[0] = '\0';
         return MCODE_ANDROID_PROJ_NONE;
     }
+    int prev_kind = app->android_project_kind;
     if (strcmp(app->android_project_checked_path, workdir) != 0) {
         snprintf(app->android_project_checked_path,
                  sizeof app->android_project_checked_path, "%s", workdir);
+        app->android_release_aab_path[0] = '\0';
         mcode_android_project_kind kind = mcode_android_detect_project(workdir);
         if (kind == MCODE_ANDROID_PROJ_NONE && proj->path[0] &&
             strcmp(proj->path, workdir) != 0) {
             kind = mcode_android_detect_project(proj->path);
         }
         app->android_project_kind = (int)kind;
+    }
+    bool path_changed = (strcmp(app->android_tab_synced_path, workdir) != 0);
+    bool became_android = (!path_changed && prev_kind == MCODE_ANDROID_PROJ_NONE &&
+                           app->android_project_kind != MCODE_ANDROID_PROJ_NONE);
+    if (path_changed) {
+        snprintf(app->android_tab_synced_path, sizeof app->android_tab_synced_path, "%s", workdir);
+    }
+    if ((path_changed || became_android) && app->android_project_kind != MCODE_ANDROID_PROJ_NONE) {
+        if (!app->emulator_open) {
+            app->emulator_open = true;
+            app->emulator_auto_opened = true;
+        }
+    } else if (path_changed && app->android_project_kind == MCODE_ANDROID_PROJ_NONE) {
+        if (app->emulator_auto_opened && !app->emulator_active &&
+            !mcode_ui_android_is_connected(app) && !mcode_ui_android_is_starting_run(app)) {
+            app->emulator_open = false;
+            app->emulator_auto_opened = false;
+        }
     }
     return app->android_project_kind;
 }
@@ -1724,6 +1945,68 @@ void mcode_ui_run_android_debug(mcode_app *app, cui_ctx *ui) {
         mcode_android_refresh(au->mgr);
     }
     if (ui) cui_request_redraw(ui);
+}
+
+void mcode_ui_build_android_aab(mcode_app *app, cui_ctx *ui) {
+    if (!app) return;
+    char workdir[MCODE_PATH_MAX] = "";
+    mcode_remote_ws_ref rem;
+    memset(&rem, 0, sizeof rem);
+    mcode_project *proj = NULL;
+    bool has_ws = mcode_ui_active_workspace(app, workdir, sizeof workdir,
+                                            NULL, &rem, &proj, NULL);
+    mcode_android_project_kind kind =
+        (mcode_android_project_kind)mcode_ui_active_android_project_kind(app);
+    if (!has_ws || !proj || !workdir[0] || kind == MCODE_ANDROID_PROJ_NONE) {
+        if (ui && app->chrome) {
+            app_chrome_notify(app->chrome, ui, "Active project is not an Android project.",
+                              CUI_TONE_WARNING);
+        }
+        return;
+    }
+
+    char sdk_root[1024] = "";
+    if (app->android_ui && app->android_ui->snap.sdk_root[0]) {
+        snprintf(sdk_root, sizeof sdk_root, "%s", app->android_ui->snap.sdk_root);
+    } else {
+        const char *custom_sdk = app->chrome
+            ? app->chrome->settings.mcode.android_sdk_path : "";
+        (void)mcode_android_resolve_tools_ex(custom_sdk, NULL, 0, NULL, 0,
+                                             sdk_root, sizeof sdk_root);
+    }
+    if (!sdk_root[0]) {
+        if (!mcode_android_read_local_sdk_dir(workdir, sdk_root, sizeof sdk_root)) {
+            char sub[MCODE_PATH_MAX];
+            int n = snprintf(sub, sizeof sub, "%s/android", workdir);
+            if (n > 0 && (size_t)n < sizeof sub) {
+                (void)mcode_android_read_local_sdk_dir(sub, sdk_root, sizeof sdk_root);
+            }
+        }
+    }
+
+    char java_home[1024] = "";
+    const char *env_jh = getenv("JAVA_HOME");
+    if (!env_jh || !env_jh[0]) {
+        (void)mcode_android_resolve_java_home(java_home, sizeof java_home);
+    }
+
+    mcode_android_shell_kind shell = MCODE_ANDROID_SHELL_POSIX;
+#ifdef _WIN32
+    shell = mcode_default_terminal_shell(NULL, 0)
+        ? MCODE_ANDROID_SHELL_POWERSHELL
+        : MCODE_ANDROID_SHELL_CMD;
+#endif
+    char cmd[2048] = "";
+    if (!mcode_android_build_aab_cmd(workdir, kind, sdk_root, java_home,
+                                     shell, cmd, sizeof cmd)) {
+        if (ui && app->chrome) {
+            app_chrome_notify(app->chrome, ui,
+                              "Could not build Android release AAB command.",
+                              CUI_TONE_DANGER);
+        }
+        return;
+    }
+    mcode_ui_run_terminal_cmd(app, ui, cmd, workdir);
 }
 
 bool mcode_ui_android_is_connected(const mcode_app *app) {
@@ -1897,7 +2180,9 @@ void mcode_ui_android_draw_dialogs(mcode_app *app, cui_ctx *ui) {
 }
 
 void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
-    if (!app || !ui || !app->android_ui) return;
+    if (!app || !ui) return;
+    (void)mcode_ui_active_android_project_kind(app);
+    if (!app->android_ui) return;
     mcode_android_ui *au = app->android_ui;
 
     if (au->retired_tex && cui_frame_count(ui) != au->retired_frame) {
@@ -1915,6 +2200,10 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
     sync_android_sdk_setting(app, au);
 
     bool visible = app->store.show_diff_panel && app->emulator_open && app->emulator_active;
+    if (!visible) {
+        if (cui_popover_is_open(ui, "an-dev-pop")) cui_popover_close(ui, "an-dev-pop");
+        if (cui_popover_is_open(ui, "an-more-pop")) cui_popover_close(ui, "an-more-pop");
+    }
     if (au->mgr) {
         if (!au->wakeup_bound && cui_app_ui(NULL)) {
             mcode_android_set_wakeup(au->mgr, cui_app_native_window(NULL), cui_app_backend(NULL));
@@ -1989,6 +2278,7 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             cui_rect panel_r = cui_get_rect(ui, cui_make_id(ui, "rs-android-panel"));
             if (pt_in_rect(panel_r, cui_mouse_pos(ui))) {
                 cui_popover_close(ui, "an-dev-pop");
+                cui_popover_close(ui, "an-more-pop");
                 const char *pkg_path = NULL;
                 const char *media_paths[64];
                 int media_count = 0;
@@ -2097,12 +2387,13 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             }
         }
 
-        if (au->snap.app_running) {
+        if (au->snap.app_running || au->snap.adb_tool_busy) {
             cui_request_wakeup(ui, 0.12f);
         }
         if (visible) {
             if (au->snap.launching || au->snap.refreshing ||
-                au->snap.apk_installing || au->snap.media_copying) {
+                au->snap.apk_installing || au->snap.media_copying ||
+                au->snap.adb_tool_busy) {
                 cui_request_wakeup(ui, 0.12f);
             } else if (au->snap.connected && (!au->snap.paused || au->logcat_open)) {
                 const char *be = cui_app_ui(NULL) ? cui_app_backend(NULL) : NULL;
@@ -2156,6 +2447,7 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
     cui_rect panel_r = cui_get_rect(ui, cui_make_id(ui, "rs-android-panel"));
     bool file_drag_over = cui_file_drag_active(ui) && !hover_blocked &&
                           !cui_popover_is_open(ui, "an-dev-pop") &&
+                          !cui_popover_is_open(ui, "an-more-pop") &&
                           pt_in_rect(panel_r, mp);
     au->file_drag_over = file_drag_over;
     bool has_live_viewport = snap->connected && au->tex && au->tex_w > 0 && au->tex_h > 0;
@@ -2230,6 +2522,9 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                 cui_tooltip(ui, tip);
             }
             if (dev_clk && !hover_blocked) {
+                if (cui_popover_is_open(ui, "an-more-pop")) {
+                    cui_popover_close(ui, "an-more-pop");
+                }
                 cui_popover_toggle(ui, "an-dev-pop");
             }
 
@@ -2248,6 +2543,20 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                     mcode_android_launch_avd(au->mgr, snap->avds[0].name);
                 }
             }
+
+            bool more_open = cui_popover_is_open(ui, "an-more-pop");
+            if (draw_ctrl_icon_btn(ui, "an-btn-more", CUI_ICON_ELLIPSIS_VERTICAL, 24.0f, 12.0f,
+                                   more_open, false, false, hover_blocked,
+                                   more_open ? NULL : "Android & ADB Tools")) {
+                if (cui_popover_is_open(ui, "an-dev-pop")) {
+                    cui_popover_close(ui, "an-dev-pop");
+                }
+                if (!more_open) {
+                    refresh_android_more_menu_context(app, au);
+                }
+                cui_popover_toggle(ui, "an-more-pop");
+            }
+            draw_android_more_popover(app, ui, au);
         }
 
         if (snap->error[0]) {

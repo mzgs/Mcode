@@ -366,6 +366,14 @@ static cui_id get_indexed_id(cui_ctx *ui, int idx, const char *name, cui_rect *o
     return id;
 }
 
+static cui_rect get_popover_rect(cui_ctx *ui, const char *pop_id, const char *name) {
+    cui_id pid = cui_make_id(ui, pop_id);
+    cui_push_id_int(ui, (int)pid);
+    cui_rect r = cui_get_rect(ui, cui_make_id(ui, name));
+    cui_pop_id(ui);
+    return r;
+}
+
 static cui_rect get_popover_indexed_rect(cui_ctx *ui, const char *pop_id, int idx, const char *name) {
     cui_id pid = cui_make_id(ui, pop_id);
     cui_push_id_int(ui, (int)pid);
@@ -13841,7 +13849,7 @@ int main(int argc, char **argv) {
         h.mcode.emulator_open = false;
         h.mcode.emulator_active = false;
 
-        /* 1. Missing SDK state via topbar phone button */
+        /* 1. Missing SDK state via Cmd/Ctrl+Shift+M (no topbar phone icon) */
 #ifdef _WIN32
         _putenv_s("MCODE_ANDROID_ADB", "__disabled__");
         _putenv_s("MCODE_ANDROID_EMULATOR", "__disabled__");
@@ -13852,9 +13860,14 @@ int main(int argc, char **argv) {
         setenv("MCODE_ANDROID_GRPC_DIR", "__disabled__", 1);
 #endif
         step_frames(&h, 2);
-        cui_rect tb_an_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android"));
-        CHECK(tb_an_r.w >= 24.0f && tb_an_r.h >= 24.0f);
-        click_rect_center(&h, tb_an_r);
+        {
+            /* Verify topbar Android phone icon is removed: Actions sits directly left of Terminal */
+            cui_rect act_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-actions"));
+            cui_rect term_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-terminal"));
+            CHECK(act_r.w >= 24.0f && term_r.w >= 24.0f);
+            CHECK(term_r.x - (act_r.x + act_r.w) < 12.0f);
+        }
+        press_key(&h, CUI_KEY_M, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
         for (int i = 0; i < 40; ++i) {
             step_frame(&h);
             cui_rect ns_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-no-sdk"));
@@ -15000,6 +15013,8 @@ int main(int argc, char **argv) {
         h.mcode.project_search_active = false;
         h.mcode.emulator_open = false;
         h.mcode.emulator_active = false;
+        h.mcode.emulator_auto_opened = false;
+        h.mcode.android_tab_synced_path[0] = '\0';
 
         char plain_dir[MCODE_PATH_MAX];
         char android_dir[MCODE_PATH_MAX];
@@ -15030,6 +15045,12 @@ int main(int argc, char **argv) {
                 fprintf(gf,
                         "@echo off\r\n"
                         ">> \"%s\" echo %%*\r\n"
+                        "echo %%* | findstr /i \"bundleRelease\" >nul\r\n"
+                        "if not errorlevel 1 (\r\n"
+                        "  if not exist \"app\\build\\outputs\\bundle\\release\" mkdir \"app\\build\\outputs\\bundle\\release\"\r\n"
+                        "  > \"app\\build\\outputs\\bundle\\release\\app-release.aab\" echo mockaab\r\n"
+                        "  exit /b 0\r\n"
+                        ")\r\n"
                         "if not exist \"app\\build\\outputs\\apk\\debug\" mkdir \"app\\build\\outputs\\apk\\debug\"\r\n"
                         "> \"app\\build\\outputs\\apk\\debug\\app-debug.apk\" echo mockapk\r\n"
                         "> \"app\\build\\outputs\\apk\\debug\\output-metadata.json\" echo {\"variantName\":\"debug\",\"applicationId\":\"com.example.demo\",\"elements\":[{\"outputFile\":\"app-debug.apk\"}]}\r\n"
@@ -15047,6 +15068,13 @@ int main(int argc, char **argv) {
                 fprintf(gf,
                         "#!/bin/sh\n"
                         "echo \"$@\" >> '%s'\n"
+                        "case \"$*\" in\n"
+                        "  *bundleRelease*)\n"
+                        "    mkdir -p app/build/outputs/bundle/release\n"
+                        "    printf 'mockaab' > app/build/outputs/bundle/release/app-release.aab\n"
+                        "    exit 0\n"
+                        "    ;;\n"
+                        "esac\n"
                         "mkdir -p app/build/outputs/apk/debug\n"
                         "printf 'mockapk' > app/build/outputs/apk/debug/app-debug.apk\n"
                         "printf '{\"variantName\":\"debug\",\"applicationId\":\"com.example.demo\",\"elements\":[{\"outputFile\":\"app-debug.apk\"}]}' > app/build/outputs/apk/debug/output-metadata.json\n"
@@ -15067,23 +15095,63 @@ int main(int argc, char **argv) {
         CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
         CHECK(mcode_ui_active_android_project_kind(&h.mcode) == 0);
 
-        /* 2. Opening an Android project does NOT auto-open emulator tab, and shows topbar Run button */
+        /* 2. Opening an Android project shows the Android tab WITHOUT activating it, keeping Files active */
         mcode_project *ap = mcode_ui_add_project_and_open(&h.mcode, h.ui, android_dir, "DroidApp");
         CHECK(ap != NULL);
         char android_pid[MCODE_ID_MAX] = "";
         if (ap) snprintf(android_pid, sizeof android_pid, "%s", ap->id);
         step_frames(&h, 3);
-        CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+        CHECK(h.mcode.emulator_open && !h.mcode.emulator_active);
+        CHECK(!h.mcode.project_search_active);
         CHECK(mcode_ui_active_android_project_kind(&h.mcode) != 0);
+        CHECK(cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android")).w > 50.0f);
         cui_rect run_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android-run"));
         cui_rect act_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-actions"));
+        cui_rect term_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-terminal"));
         CHECK(run_btn_r.w > 40.0f && run_btn_r.h >= 22.0f);
         CHECK(run_btn_r.x + run_btn_r.w <= act_btn_r.x + 1.0f);
+        CHECK(term_btn_r.x - (act_btn_r.x + act_btn_r.w) < 12.0f);
         save_screenshot(&h, "174_android_run_btn_dark.png");
         h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
         step_frames(&h, 3);
         save_screenshot(&h, "175_android_run_btn_light.png");
         h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Selecting an Android project while Search tab is active keeps Search active (does not switch to Android) */
+        char droid_tid[MCODE_ID_MAX] = "";
+        {
+            mcode_thread *dt = mcode_store_selected_thread(&h.mcode.store);
+            if (dt) {
+                dt->is_draft = false;
+                snprintf(droid_tid, sizeof droid_tid, "%s", dt->id);
+            }
+        }
+        pp = mcode_store_find_project(&h.mcode.store, plain_pid);
+        mcode_thread *pt0 = pp ? mcode_store_add_thread(&h.mcode.store, pp, "Plain Search Thread",
+                                                        APP_AGENT_CLAUDE, "", false, plain_dir, "") : NULL;
+        CHECK(pt0 != NULL);
+        char pt0_id[MCODE_ID_MAX] = "";
+        if (pt0) { pt0->is_draft = false; snprintf(pt0_id, sizeof pt0_id, "%s", pt0->id); }
+        mcode_ui_select_thread(&h.mcode, pt0_id);
+        step_frames(&h, 3);
+        /* Switching away from an unused auto-opened Android tab hides it on non-Android projects */
+        CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+        mcode_ui_open_project_search(&h.mcode, h.ui);
+        step_frames(&h, 3);
+        CHECK(h.mcode.project_search_open && h.mcode.project_search_active);
+        mcode_ui_select_thread(&h.mcode, droid_tid);
+        step_frames(&h, 3);
+        CHECK(h.mcode.emulator_open && !h.mcode.emulator_active);
+        CHECK(h.mcode.project_search_open && h.mcode.project_search_active);
+        /* Closing the Android tab manually keeps it closed on the same project */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x")));
+        step_frames(&h, 3);
+        CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+        CHECK(h.mcode.project_search_open && h.mcode.project_search_active);
+        h.mcode.project_search_open = false;
+        h.mcode.project_search_active = false;
+        if (pt0_id[0]) mcode_store_remove_thread(&h.mcode.store, pt0_id);
         step_frames(&h, 2);
 
         /* Narrow right sidebar (~250px) keeps Run button + topbar controls inside bounds without overlap */
@@ -15151,10 +15219,13 @@ int main(int argc, char **argv) {
                         "if \"%%~3\"==\"emu\" goto :avd\r\n"
                         "if \"%%~3\"==\"exec-out\" goto :cap\r\n"
                         "if \"%%~3\"==\"install\" goto :inst\r\n"
+                        "if \"%%~3\"==\"uninstall\" goto :inst\r\n"
                         "if \"%%~4\"==\"getprop\" if \"%%~5\"==\"sys.boot_completed\" ( echo 1 & exit /b 0 )\r\n"
                         "if \"%%~4\"==\"getprop\" if \"%%~5\"==\"ro.product.cpu.abi\" ( echo arm64-v8a & exit /b 0 )\r\n"
                         "if \"%%~4\"==\"pm\" if \"%%~5\"==\"path\" ( echo package:/system/framework/framework-res.apk & exit /b 0 )\r\n"
+                        "if \"%%~4\"==\"pm\" if \"%%~5\"==\"clear\" goto :inst\r\n"
                         "if \"%%~4\"==\"cmd\" if \"%%~5\"==\"package\" ( echo priority=0 & echo com.example.demo/.MainActivity & exit /b 0 )\r\n"
+                        "if \"%%~4\"==\"cmd\" if \"%%~5\"==\"uimode\" goto :uimode\r\n"
                         "if \"%%~4\"==\"am\" if \"%%~5\"==\"start\" goto :start\r\n"
                         ">> \"%s\" echo %%*\r\n"
                         "exit /b 0\r\n"
@@ -15174,12 +15245,17 @@ int main(int argc, char **argv) {
                         "echo Performing Streamed Install\r\n"
                         "echo Success\r\n"
                         "exit /b 0\r\n"
+                        ":uimode\r\n"
+                        "if \"%%~7\"==\"\" ( echo Night mode: no & exit /b 0 )\r\n"
+                        ">> \"%s\" echo %%*\r\n"
+                        "echo Night mode: %%~7\r\n"
+                        "exit /b 0\r\n"
                         ":start\r\n"
                         ">> \"%s\" echo %%*\r\n"
                         "echo Starting: Intent { cmp=com.example.demo/.MainActivity }\r\n"
                         "echo Status: ok\r\n"
                         "exit /b 0\r\n",
-                        log_win, mode_win, raw_win, log_win, log_win);
+                        log_win, mode_win, raw_win, log_win, log_win, log_win);
                 fclose(af);
             }
             FILE *ef = fopen(mock_emu, "wb");
@@ -15216,14 +15292,20 @@ int main(int argc, char **argv) {
                         "if [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ]; then printf 'Pixel_10a\\nOK\\n'; exit 0; fi\n"
                         "if [ \"$3\" = \"exec-out\" ] && [ \"$4\" = \"screencap\" ]; then cat '%s'; exit 0; fi\n"
                         "if [ \"$3\" = \"install\" ]; then echo \"$@\" >> '%s'; printf 'Performing Streamed Install\\nSuccess\\n'; exit 0; fi\n"
+                        "if [ \"$3\" = \"uninstall\" ]; then echo \"$@\" >> '%s'; printf 'Success\\n'; exit 0; fi\n"
                         "if [ \"$4\" = \"getprop\" ] && [ \"$5\" = \"sys.boot_completed\" ]; then printf '1\\n'; exit 0; fi\n"
                         "if [ \"$4\" = \"getprop\" ] && [ \"$5\" = \"ro.product.cpu.abi\" ]; then printf 'arm64-v8a\\n'; exit 0; fi\n"
                         "if [ \"$4\" = \"pm\" ] && [ \"$5\" = \"path\" ]; then printf 'package:/system/framework/framework-res.apk\\n'; exit 0; fi\n"
+                        "if [ \"$4\" = \"pm\" ] && [ \"$5\" = \"clear\" ]; then echo \"$@\" >> '%s'; printf 'Success\\n'; exit 0; fi\n"
                         "if [ \"$4\" = \"cmd\" ] && [ \"$5\" = \"package\" ]; then printf 'priority=0\\ncom.example.demo/.MainActivity\\n'; exit 0; fi\n"
+                        "if [ \"$4\" = \"cmd\" ] && [ \"$5\" = \"uimode\" ]; then\n"
+                        "  if [ -z \"$7\" ]; then printf 'Night mode: no\\n'; else echo \"$@\" >> '%s'; printf 'Night mode: %%s\\n' \"$7\"; fi\n"
+                        "  exit 0\n"
+                        "fi\n"
                         "if [ \"$4\" = \"am\" ] && [ \"$5\" = \"start\" ]; then echo \"$@\" >> '%s'; printf 'Starting: Intent\\nStatus: ok\\n'; exit 0; fi\n"
                         "echo \"$@\" >> '%s'\n"
                         "exit 0\n",
-                        mode_file, raw_frame, adb_log, adb_log, adb_log);
+                        mode_file, raw_frame, adb_log, adb_log, adb_log, adb_log, adb_log, adb_log);
                 fclose(af);
                 chmod(mock_adb, 0755);
             }
@@ -15314,6 +15396,155 @@ int main(int argc, char **argv) {
         }
         CHECK(saw_second_run);
 
+        /* 5b. Emulator toolbar vertical 3-dot menu next to Stop Emulator: Build Release AAB + ADB tools */
+        remove(run_log);
+        cui_rect stop_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-stop"));
+        cui_rect more_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more"));
+        CHECK(stop_r.w >= 20.0f && more_r.w >= 20.0f);
+        CHECK(stop_r.x + stop_r.w <= more_r.x + 1.0f);
+        CHECK(more_r.x + more_r.w <= 1280.0f + 1.0f);
+
+        click_rect_center(&h, more_r);
+        step_frames(&h, 4);
+        CHECK(cui_popover_is_open(h.ui, "an-more-pop"));
+        CHECK(h.mcode.android_release_aab_path[0] == '\0');
+        cui_rect aab_item_r = get_popover_rect(h.ui, "an-more-pop", "an-more-aab");
+        CHECK(aab_item_r.w > 120.0f && aab_item_r.h >= 24.0f);
+
+        click_rect_center(&h, aab_item_r);
+        step_frames(&h, 3);
+        CHECK(!cui_popover_is_open(h.ui, "an-more-pop"));
+        CHECK(h.mcode.store.show_terminal_panel);
+        char built_aab[MCODE_PATH_MAX];
+        snprintf(built_aab, sizeof built_aab,
+                 "%s/app/build/outputs/bundle/release/app-release.aab", android_dir);
+        bool saw_aab_build = false;
+        for (int i = 0; i < 400; ++i) {
+            step_frame(&h);
+            FILE *af = fopen(built_aab, "rb");
+            if (af) {
+                fclose(af);
+                FILE *rf = fopen(run_log, "rb");
+                if (rf) {
+                    char rbuf[512] = "";
+                    size_t rn = fread(rbuf, 1, sizeof rbuf - 1, rf);
+                    rbuf[rn] = '\0';
+                    fclose(rf);
+                    if (strstr(rbuf, ":app:bundleRelease") != NULL) {
+                        saw_aab_build = true;
+                        break;
+                    }
+                }
+            }
+            ui_sleep_ms(25);
+        }
+        CHECK(saw_aab_build);
+
+        /* Re-opening 3-dot menu now surfaces Reveal Release AAB alongside ADB app & device tools */
+        h.mcode.store.show_terminal_panel = false;
+        step_frames(&h, 3);
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more")));
+        step_frames(&h, 4);
+        CHECK(cui_popover_is_open(h.ui, "an-more-pop"));
+        CHECK(strstr(h.mcode.android_release_aab_path, "app-release.aab") != NULL);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-run").w > 120.0f);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-aab").w > 120.0f);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-reveal-aab").w > 120.0f);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-force-stop").w > 120.0f);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-clear-data").w > 120.0f);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-app-info").w > 120.0f);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-uninstall").w > 120.0f);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-install-apk").w > 120.0f);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-dark-mode").w > 120.0f);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-restart-adb").w > 120.0f);
+        save_screenshot(&h, "180_android_more_menu_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "181_android_more_menu_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Trigger Clear App Data -> verify pm clear + success toast */
+        remove(adb_log);
+        h.chrome.last_notify_message[0] = '\0';
+        click_rect_center(&h, get_popover_rect(h.ui, "an-more-pop", "an-more-clear-data"));
+        bool saw_clear_data = false;
+        for (int i = 0; i < 120; ++i) {
+            step_frame(&h);
+            if (strstr(h.chrome.last_notify_message, "Cleared app data for com.example.demo") != NULL) {
+                saw_clear_data = true;
+                break;
+            }
+            ui_sleep_ms(15);
+        }
+        CHECK(!cui_popover_is_open(h.ui, "an-more-pop"));
+        CHECK(saw_clear_data);
+
+        /* Trigger Uninstall App -> verify adb uninstall + success toast */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more")));
+        step_frames(&h, 4);
+        CHECK(cui_popover_is_open(h.ui, "an-more-pop"));
+        h.chrome.last_notify_message[0] = '\0';
+        click_rect_center(&h, get_popover_rect(h.ui, "an-more-pop", "an-more-uninstall"));
+        bool saw_uninstall = false;
+        for (int i = 0; i < 120; ++i) {
+            step_frame(&h);
+            if (strstr(h.chrome.last_notify_message, "Uninstalled com.example.demo") != NULL) {
+                saw_uninstall = true;
+                break;
+            }
+            ui_sleep_ms(15);
+        }
+        CHECK(saw_uninstall);
+
+        /* Trigger Toggle Dark Mode -> verify cmd uimode night yes + success toast */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more")));
+        step_frames(&h, 4);
+        h.chrome.last_notify_message[0] = '\0';
+        click_rect_center(&h, get_popover_rect(h.ui, "an-more-pop", "an-more-dark-mode"));
+        bool saw_dark = false;
+        for (int i = 0; i < 120; ++i) {
+            step_frame(&h);
+            if (strstr(h.chrome.last_notify_message, "Switched Android to Dark mode") != NULL) {
+                saw_dark = true;
+                break;
+            }
+            ui_sleep_ms(15);
+        }
+        CHECK(saw_dark);
+
+        /* Trigger Restart ADB Server -> verify kill-server + start-server + toast */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more")));
+        step_frames(&h, 4);
+        h.chrome.last_notify_message[0] = '\0';
+        click_rect_center(&h, get_popover_rect(h.ui, "an-more-pop", "an-more-restart-adb"));
+        bool saw_restart_adb = false;
+        for (int i = 0; i < 120; ++i) {
+            step_frame(&h);
+            if (strstr(h.chrome.last_notify_message, "Restarted ADB server") != NULL) {
+                saw_restart_adb = true;
+                break;
+            }
+            ui_sleep_ms(15);
+        }
+        CHECK(saw_restart_adb);
+
+        {
+            FILE *lf = fopen(adb_log, "rb");
+            CHECK(lf != NULL);
+            if (lf) {
+                char lbuf[2048] = "";
+                size_t ln = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                lbuf[ln] = '\0';
+                fclose(lf);
+                CHECK(strstr(lbuf, "pm clear com.example.demo") != NULL);
+                CHECK(strstr(lbuf, "uninstall com.example.demo") != NULL);
+                CHECK(strstr(lbuf, "cmd uimode night yes") != NULL);
+                CHECK(strstr(lbuf, "kill-server") != NULL);
+                CHECK(strstr(lbuf, "start-server") != NULL);
+            }
+        }
+
         /* 6. Switching to PlainApp hides Run button; remote Android project also hides Run button */
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x")));
         step_frames(&h, 2);
@@ -15363,8 +15594,12 @@ int main(int argc, char **argv) {
         if (plain_pid[0]) mcode_ui_remove_project(&h.mcode, h.ui, plain_pid);
         h.mcode.emulator_open = false;
         h.mcode.emulator_active = false;
+        h.mcode.emulator_auto_opened = false;
         h.mcode.android_project_checked_path[0] = '\0';
+        h.mcode.android_tab_synced_path[0] = '\0';
         h.mcode.android_project_kind = 0;
+        h.mcode.android_release_aab_path[0] = '\0';
+        cui_popover_close(h.ui, "an-more-pop");
         mcode_ui_android_shutdown(&h.mcode);
         snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
                  "%s", saved_sel_pid);

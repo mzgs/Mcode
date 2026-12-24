@@ -449,8 +449,11 @@ typedef struct {
     bool project_search_active;
     bool emulator_open;
     bool emulator_active;
+    bool emulator_auto_opened;
     char android_project_checked_path[MCODE_PATH_MAX];
+    char android_tab_synced_path[MCODE_PATH_MAX];
     int android_project_kind; /* mcode_android_project_kind */
+    char android_release_aab_path[MCODE_PATH_MAX];
     mcode_android_ui *android_ui;
     bool project_search_want_focus;
     bool project_search_show_replace;

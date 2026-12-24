@@ -55,6 +55,12 @@ typedef enum {
     ANDROID_CMD_STOP_EMU,
 } android_cmd_kind;
 
+typedef enum {
+    APK_WORK_INSTALL = 0,
+    APK_WORK_MEDIA,
+    APK_WORK_TOOL,
+} apk_work_kind;
+
 typedef struct {
     android_cmd_kind kind;
     char serial[MCODE_ANDROID_SERIAL_MAX];
@@ -145,12 +151,14 @@ struct mcode_android_mgr {
     mcode_android_grpc_conn *active_grpc_stream;
     mcode_android_grpc_conn *active_grpc_input;
 
-    /* Async APK installation / media copy worker */
+    /* Async APK installation / media copy / ADB tool worker */
     mcode_thread_handle apk_thread;
     bool apk_thread_valid;
     bool apk_thread_done;
     bool apk_installing;
-    bool apk_is_media;
+    apk_work_kind apk_work_kind;
+    mcode_android_adb_tool apk_pending_tool;
+    char apk_pending_app_id[256];
     char apk_pending_path[1024];
     char **apk_pending_media;
     int apk_pending_media_count;
@@ -3727,6 +3735,391 @@ bool mcode_android_build_run_cmd(const char *root, mcode_android_project_kind ki
     return ok;
 }
 
+static void detect_gradle_module_in(const char *gradle_root,
+                                    char *module_out, size_t mod_cap) {
+    if (!module_out || mod_cap == 0) return;
+    module_out[0] = '\0';
+    if (!gradle_root || !gradle_root[0]) return;
+
+    size_t glen = trim_root_len(gradle_root);
+    char probe[2048];
+    static const char *const k_common_mods[] = { "app", "androidApp", "composeApp" };
+    for (size_t i = 0; i < sizeof k_common_mods / sizeof k_common_mods[0]; ++i) {
+        const char *m = k_common_mods[i];
+        int n1 = snprintf(probe, sizeof probe, "%.*s/%s/build.gradle.kts", (int)glen, gradle_root, m);
+        if (n1 > 0 && (size_t)n1 < sizeof probe && path_is_file(probe)) {
+            snprintf(module_out, mod_cap, "%s", m);
+            return;
+        }
+        int n2 = snprintf(probe, sizeof probe, "%.*s/%s/build.gradle", (int)glen, gradle_root, m);
+        if (n2 > 0 && (size_t)n2 < sizeof probe && path_is_file(probe)) {
+            snprintf(module_out, mod_cap, "%s", m);
+            return;
+        }
+    }
+    /* Custom single app module subdir (e.g. mobile/src/main/AndroidManifest.xml) */
+    char subdirs[64][64];
+    int nsub = list_subdirs(gradle_root, subdirs, 64);
+    for (int i = 0; i < nsub; ++i) {
+        const char *sd = subdirs[i];
+        if (strcmp(sd, "build") == 0 || strcmp(sd, "gradle") == 0 ||
+            strcmp(sd, "src") == 0 || strcmp(sd, "node_modules") == 0) {
+            continue;
+        }
+        int n1 = snprintf(probe, sizeof probe, "%.*s/%s/src/main/AndroidManifest.xml",
+                          (int)glen, gradle_root, sd);
+        if (n1 > 0 && (size_t)n1 < sizeof probe && path_is_file(probe)) {
+            snprintf(module_out, mod_cap, "%s", sd);
+            return;
+        }
+        int n2 = snprintf(probe, sizeof probe, "%.*s/%s/src/androidMain/AndroidManifest.xml",
+                          (int)glen, gradle_root, sd);
+        if (n2 > 0 && (size_t)n2 < sizeof probe && path_is_file(probe)) {
+            snprintf(module_out, mod_cap, "%s", sd);
+            return;
+        }
+    }
+}
+
+static void detect_gradle_root_and_module(const char *project_root,
+                                          char *gradle_root_out, size_t gr_cap,
+                                          char *module_out, size_t mod_cap) {
+    gradle_root_out[0] = '\0';
+    module_out[0] = '\0';
+    size_t plen = trim_root_len(project_root);
+    char probe[2048];
+
+    static const char *const k_root_markers[] = {
+        "gradlew", "gradlew.bat", "build.gradle", "build.gradle.kts",
+        "settings.gradle", "settings.gradle.kts"
+    };
+    bool root_is_gradle = false;
+    for (size_t i = 0; i < sizeof k_root_markers / sizeof k_root_markers[0]; ++i) {
+        if (join_root_rel(project_root, plen, k_root_markers[i], probe, sizeof probe) &&
+            path_is_file(probe)) {
+            root_is_gradle = true;
+            break;
+        }
+    }
+    if (!root_is_gradle &&
+        join_root_rel(project_root, plen, "android", probe, sizeof probe) &&
+        path_is_dir(probe)) {
+        snprintf(gradle_root_out, gr_cap, "%s", probe);
+    } else {
+        snprintf(gradle_root_out, gr_cap, "%.*s", (int)plen, project_root);
+    }
+
+    detect_gradle_module_in(gradle_root_out, module_out, mod_cap);
+}
+
+static void append_gradle_release_aab_cmd(mcode_str *cmd, const char *gradle_dir,
+                                          bool in_android_subdir, const char *module,
+                                          const char *sdk_root, const char *java_home,
+                                          mcode_android_shell_kind shell,
+                                          bool env_already_emitted) {
+    char task[192];
+    if (module && module[0]) {
+        snprintf(task, sizeof task, ":%s:bundleRelease", module);
+    } else {
+        snprintf(task, sizeof task, "bundleRelease");
+    }
+
+    bool win_shell = (shell != MCODE_ANDROID_SHELL_POSIX);
+    char probe[2048];
+    size_t glen = trim_root_len(gradle_dir);
+    bool has_wrap = join_root_rel(gradle_dir, glen,
+                                  win_shell ? "gradlew.bat" : "gradlew",
+                                  probe, sizeof probe) &&
+                    path_is_file(probe);
+    const char *inv = has_wrap
+        ? (shell == MCODE_ANDROID_SHELL_POWERSHELL
+               ? ".\\gradlew.bat "
+               : (shell == MCODE_ANDROID_SHELL_CMD
+                      ? "gradlew.bat "
+                      : "sh ./gradlew "))
+        : "gradle ";
+
+    if (!in_android_subdir) {
+        if (!env_already_emitted) {
+            append_env_prefix(cmd, "ANDROID_HOME", sdk_root, shell);
+            append_env_prefix(cmd, "ANDROID_SDK_ROOT", sdk_root, shell);
+            append_env_prefix(cmd, "JAVA_HOME", java_home, shell);
+        }
+        mcode_str_append_cstr(cmd, inv);
+        mcode_str_append_cstr(cmd, task);
+        return;
+    }
+
+    if (shell == MCODE_ANDROID_SHELL_POWERSHELL) {
+        if (!env_already_emitted) {
+            append_env_prefix(cmd, "ANDROID_HOME", sdk_root, shell);
+            append_env_prefix(cmd, "ANDROID_SDK_ROOT", sdk_root, shell);
+            append_env_prefix(cmd, "JAVA_HOME", java_home, shell);
+        }
+        mcode_str_append_cstr(cmd, "Push-Location android; try { ");
+        mcode_str_append_cstr(cmd, inv);
+        mcode_str_append_cstr(cmd, task);
+        mcode_str_append_cstr(cmd, " } finally { Pop-Location }");
+    } else if (shell == MCODE_ANDROID_SHELL_CMD) {
+        if (!env_already_emitted) {
+            append_env_prefix(cmd, "ANDROID_HOME", sdk_root, shell);
+            append_env_prefix(cmd, "ANDROID_SDK_ROOT", sdk_root, shell);
+            append_env_prefix(cmd, "JAVA_HOME", java_home, shell);
+        }
+        mcode_str_append_cstr(cmd, "cmd /c \"cd /d android && ");
+        mcode_str_append_cstr(cmd, inv);
+        mcode_str_append_cstr(cmd, task);
+        mcode_str_append_cstr(cmd, "\"");
+    } else {
+        /* Subshell keeps interactive shell cwd unchanged and places env prefix on the inner command. */
+        mcode_str_append_cstr(cmd, "(cd android && ");
+        append_env_prefix(cmd, "ANDROID_HOME", sdk_root, shell);
+        append_env_prefix(cmd, "ANDROID_SDK_ROOT", sdk_root, shell);
+        append_env_prefix(cmd, "JAVA_HOME", java_home, shell);
+        mcode_str_append_cstr(cmd, inv);
+        mcode_str_append_cstr(cmd, task);
+        mcode_str_append_cstr(cmd, ")");
+    }
+}
+
+bool mcode_android_build_aab_cmd(const char *root, mcode_android_project_kind kind,
+                                 const char *sdk_root, const char *java_home,
+                                 mcode_android_shell_kind shell,
+                                 char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!root || !root[0] || kind == MCODE_ANDROID_PROJ_NONE || !out || cap < 32) return false;
+
+    size_t root_len = trim_root_len(root);
+    char android_dir[2048];
+    bool has_android_dir = join_root_rel(root, root_len, "android",
+                                         android_dir, sizeof android_dir) &&
+                           path_is_dir(android_dir);
+
+    mcode_str cmd;
+    mcode_str_init(&cmd);
+
+    if (kind == MCODE_ANDROID_PROJ_FLUTTER) {
+        append_env_prefix(&cmd, "ANDROID_HOME", sdk_root, shell);
+        append_env_prefix(&cmd, "ANDROID_SDK_ROOT", sdk_root, shell);
+        append_env_prefix(&cmd, "JAVA_HOME", java_home, shell);
+        mcode_str_append_cstr(&cmd, "flutter build appbundle --release");
+    } else if (kind == MCODE_ANDROID_PROJ_REACT_NATIVE) {
+        if (has_android_dir) {
+            char module[128] = "";
+            detect_gradle_module_in(android_dir, module, sizeof module);
+            append_gradle_release_aab_cmd(&cmd, android_dir, true, module,
+                                          sdk_root, java_home, shell, false);
+        } else {
+            append_env_prefix(&cmd, "ANDROID_HOME", sdk_root, shell);
+            append_env_prefix(&cmd, "ANDROID_SDK_ROOT", sdk_root, shell);
+            append_env_prefix(&cmd, "JAVA_HOME", java_home, shell);
+            mcode_str_append_cstr(&cmd, "npx react-native build-android --mode=release");
+        }
+    } else if (kind == MCODE_ANDROID_PROJ_EXPO) {
+        if (has_android_dir) {
+            char module[128] = "";
+            detect_gradle_module_in(android_dir, module, sizeof module);
+            append_gradle_release_aab_cmd(&cmd, android_dir, true, module,
+                                          sdk_root, java_home, shell, false);
+        } else {
+            append_env_prefix(&cmd, "ANDROID_HOME", sdk_root, shell);
+            append_env_prefix(&cmd, "ANDROID_SDK_ROOT", sdk_root, shell);
+            append_env_prefix(&cmd, "JAVA_HOME", java_home, shell);
+            mcode_str_append_cstr(&cmd, "npx eas build --platform android");
+        }
+    } else if (kind == MCODE_ANDROID_PROJ_CAPACITOR) {
+        char module[128] = "";
+        if (has_android_dir) {
+            detect_gradle_module_in(android_dir, module, sizeof module);
+        }
+        if (shell == MCODE_ANDROID_SHELL_POWERSHELL) {
+            append_env_prefix(&cmd, "ANDROID_HOME", sdk_root, shell);
+            append_env_prefix(&cmd, "ANDROID_SDK_ROOT", sdk_root, shell);
+            append_env_prefix(&cmd, "JAVA_HOME", java_home, shell);
+            mcode_str_append_cstr(&cmd, "npx cap sync android; if ($LASTEXITCODE -eq 0) { ");
+            append_gradle_release_aab_cmd(&cmd, android_dir, true, module,
+                                          sdk_root, java_home, shell, true);
+            mcode_str_append_cstr(&cmd, " }");
+        } else if (shell == MCODE_ANDROID_SHELL_CMD) {
+            append_env_prefix(&cmd, "ANDROID_HOME", sdk_root, shell);
+            append_env_prefix(&cmd, "ANDROID_SDK_ROOT", sdk_root, shell);
+            append_env_prefix(&cmd, "JAVA_HOME", java_home, shell);
+            mcode_str_append_cstr(&cmd, "npx cap sync android && ");
+            append_gradle_release_aab_cmd(&cmd, android_dir, true, module,
+                                          sdk_root, java_home, shell, true);
+        } else {
+            mcode_str_append_cstr(&cmd, "npx cap sync android && ");
+            append_gradle_release_aab_cmd(&cmd, android_dir, true, module,
+                                          sdk_root, java_home, shell, false);
+        }
+    } else {
+        char gradle_root[2048] = "";
+        char module[128] = "";
+        detect_gradle_root_and_module(root, gradle_root, sizeof gradle_root,
+                                      module, sizeof module);
+        bool in_sub = (strlen(gradle_root) > root_len);
+        append_gradle_release_aab_cmd(&cmd, gradle_root, in_sub, module,
+                                      sdk_root, java_home, shell, false);
+    }
+
+    bool ok = cmd.len > 0 && cmd.len < cap;
+    if (ok) {
+        memcpy(out, cmd.data, cmd.len + 1);
+    }
+    mcode_str_free(&cmd);
+    return ok;
+}
+
+typedef struct {
+    int best_tier;
+    int64_t best_mtime;
+    char best_aab[2048];
+} aab_search_state;
+
+static void walk_aab_dir(const char *dir, const char *parent_name, int depth,
+                         aab_search_state *st) {
+    if (!dir || !dir[0] || depth > 4 || !path_is_dir(dir)) return;
+
+#ifdef _WIN32
+    char pattern[2048];
+    int pn = snprintf(pattern, sizeof pattern, "%s\\*", dir);
+    if (pn <= 0 || (size_t)pn >= sizeof pattern) return;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const char *name = fd.cFileName;
+        if (name[0] == '.') continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (ascii_eq_icase(name, "androidTest") ||
+                ascii_eq_icase(name, "debug") ||
+                ascii_ends_with_icase(name, "debug")) {
+                continue;
+            }
+            char *sub = (char *)malloc(2048);
+            if (sub) {
+                int sn = snprintf(sub, 2048, "%s/%s", dir, name);
+                if (sn > 0 && sn < 2048) walk_aab_dir(sub, name, depth + 1, st);
+                free(sub);
+            }
+        } else if (ascii_ends_with_icase(name, ".aab") &&
+                   !str_contains_icase(name, "debug")) {
+            int tier = 1;
+            if (parent_name && ascii_eq_icase(parent_name, "release")) tier = 3;
+            else if ((parent_name && str_contains_icase(parent_name, "release")) ||
+                     str_contains_icase(name, "release")) tier = 2;
+            int64_t mt = ((int64_t)fd.ftLastWriteTime.dwHighDateTime << 32) |
+                         (int64_t)fd.ftLastWriteTime.dwLowDateTime;
+            if (tier > st->best_tier || (tier == st->best_tier && mt > st->best_mtime)) {
+                int fn = snprintf(st->best_aab, sizeof st->best_aab, "%s/%s", dir, name);
+                if (fn > 0 && (size_t)fn < sizeof st->best_aab) {
+                    st->best_tier = tier;
+                    st->best_mtime = mt;
+                }
+            }
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        if (name[0] == '.') continue;
+        char *full = (char *)malloc(2048);
+        if (!full) continue;
+        int sn = snprintf(full, 2048, "%s/%s", dir, name);
+        if (sn > 0 && sn < 2048) {
+            struct stat sbuf;
+            if (stat(full, &sbuf) == 0) {
+                if (S_ISDIR(sbuf.st_mode)) {
+                    if (!ascii_eq_icase(name, "androidTest") &&
+                        !ascii_eq_icase(name, "debug") &&
+                        !ascii_ends_with_icase(name, "debug")) {
+                        walk_aab_dir(full, name, depth + 1, st);
+                    }
+                } else if (S_ISREG(sbuf.st_mode) &&
+                           ascii_ends_with_icase(name, ".aab") &&
+                           !str_contains_icase(name, "debug")) {
+                    int tier = 1;
+                    if (parent_name && ascii_eq_icase(parent_name, "release")) tier = 3;
+                    else if ((parent_name && str_contains_icase(parent_name, "release")) ||
+                             str_contains_icase(name, "release")) tier = 2;
+#ifdef __APPLE__
+                    int64_t mt = (int64_t)sbuf.st_mtimespec.tv_sec * 1000000000LL +
+                                 (int64_t)sbuf.st_mtimespec.tv_nsec;
+#else
+                    int64_t mt = (int64_t)sbuf.st_mtim.tv_sec * 1000000000LL +
+                                 (int64_t)sbuf.st_mtim.tv_nsec;
+#endif
+                    if (tier > st->best_tier || (tier == st->best_tier && mt > st->best_mtime)) {
+                        snprintf(st->best_aab, sizeof st->best_aab, "%s", full);
+                        st->best_tier = tier;
+                        st->best_mtime = mt;
+                    }
+                }
+            }
+        }
+        free(full);
+    }
+    closedir(d);
+#endif
+}
+
+bool mcode_android_find_release_aab(const char *project_root,
+                                    char *aab_out, size_t aab_cap) {
+    if (aab_out && aab_cap > 0) aab_out[0] = '\0';
+    if (!project_root || !project_root[0] || !aab_out || aab_cap < 8 ||
+        !path_is_dir(project_root)) {
+        return false;
+    }
+
+    aab_search_state *st = (aab_search_state *)calloc(1, sizeof *st);
+    if (!st) return false;
+
+    size_t root_len = trim_root_len(project_root);
+    char bundle_dir[2048];
+    /* Flutter release bundle output location */
+    if (join_root_rel(project_root, root_len, "build/app/outputs/bundle",
+                      bundle_dir, sizeof bundle_dir)) {
+        walk_aab_dir(bundle_dir, "", 0, st);
+    }
+
+    /* Native Gradle / RN / Expo / Capacitor bundle output locations */
+    char gradle_root[2048] = "";
+    char module[128] = "";
+    detect_gradle_root_and_module(project_root, gradle_root, sizeof gradle_root,
+                                  module, sizeof module);
+    size_t glen = trim_root_len(gradle_root);
+    if (module[0]) {
+        int n = snprintf(bundle_dir, sizeof bundle_dir, "%.*s/%s/build/outputs/bundle",
+                         (int)glen, gradle_root, module);
+        if (n > 0 && (size_t)n < sizeof bundle_dir) {
+            walk_aab_dir(bundle_dir, "", 0, st);
+        }
+    }
+    static const char *const k_mod_bundle_dirs[] = {
+        "app/build/outputs/bundle",
+        "androidApp/build/outputs/bundle",
+        "composeApp/build/outputs/bundle",
+        "build/outputs/bundle",
+    };
+    for (size_t i = 0; i < sizeof k_mod_bundle_dirs / sizeof k_mod_bundle_dirs[0]; ++i) {
+        if (join_root_rel(gradle_root, glen, k_mod_bundle_dirs[i],
+                          bundle_dir, sizeof bundle_dir)) {
+            walk_aab_dir(bundle_dir, "", 0, st);
+        }
+    }
+
+    bool found = (st->best_tier > 0 && st->best_aab[0] != '\0');
+    if (found) {
+        snprintf(aab_out, aab_cap, "%s", st->best_aab);
+    }
+    free(st);
+    return found;
+}
+
 bool mcode_android_is_package_path(const char *path) {
     return path_has_ext_icase(path, "apk") || path_has_ext_icase(path, "xapk");
 }
@@ -4515,12 +4908,172 @@ static bool push_media_files(mcode_android_mgr *mgr, const char *adb_path,
     return false;
 }
 
+int mcode_android_parse_night_mode(const char *output) {
+    if (!output || !output[0]) return -1;
+    if (str_contains_icase(output, "night mode: yes")) return 1;
+    if (str_contains_icase(output, "night mode: no")) return 0;
+    return -1;
+}
+
+static void summarize_failure_output(const char *output, const char *fallback,
+                                     char *out, size_t cap);
+
+static bool run_adb_tool_work(mcode_android_mgr *mgr, const char *adb_path,
+                              const char *serial, mcode_android_adb_tool tool,
+                              const char *app_id, char *status, size_t status_cap) {
+    if (status && status_cap > 0) status[0] = '\0';
+    if (!mgr || !adb_path || !adb_path[0]) {
+        snprintf(status, status_cap, "Android SDK (adb) not found.");
+        return false;
+    }
+
+    int ec = -1;
+    char *buf = NULL;
+    size_t len = 0;
+
+    if (tool == MCODE_ANDROID_TOOL_RESTART_ADB) {
+        const char *kargv[] = { adb_path, "kill-server", NULL };
+        (void)run_proc_cancellable_slot(mgr, PROC_SLOT_APK, kargv, true, 16384,
+                                        10000, &ec, NULL, NULL);
+        const char *sargv[] = { adb_path, "start-server", NULL };
+        bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, sargv, true, 16384,
+                                             15000, &ec, &buf, &len);
+        bool ok = ran && ec == 0;
+        if (ok) {
+            snprintf(status, status_cap, "Restarted ADB server.");
+        } else {
+            char summary[192];
+            summarize_failure_output(buf, "Could not restart ADB server.", summary, sizeof summary);
+            snprintf(status, status_cap, "ADB restart failed: %s", summary);
+        }
+        free(buf);
+        mcode_mutex_lock(&mgr->mu);
+        if (mgr->active_grpc_stream) mcode_android_grpc_abort(mgr->active_grpc_stream);
+        mgr->refresh_requested = true;
+        mcode_cond_broadcast(&mgr->cond);
+        mcode_mutex_unlock(&mgr->mu);
+        return ok;
+    }
+
+    if (!serial || !serial[0]) {
+        snprintf(status, status_cap, "Connect an Android device first.");
+        return false;
+    }
+
+    bool ok = false;
+    if (tool == MCODE_ANDROID_TOOL_TOGGLE_DARK_MODE) {
+        const char *qargv[] = { adb_path, "-s", serial, "shell", "cmd", "uimode", "night", NULL };
+        bool qran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, qargv, true, 8192,
+                                              10000, &ec, &buf, &len);
+        int cur = (qran && ec == 0) ? mcode_android_parse_night_mode(buf) : -1;
+        free(buf);
+        buf = NULL;
+        bool want_dark = (cur != 1);
+        const char *sargv[] = { adb_path, "-s", serial, "shell", "cmd", "uimode", "night",
+                                want_dark ? "yes" : "no", NULL };
+        bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, sargv, true, 8192,
+                                             10000, &ec, &buf, &len);
+        if (ran && ec == 0 && !(buf && str_contains_icase(buf, "error"))) {
+            ok = true;
+            snprintf(status, status_cap,
+                     want_dark ? "Switched Android to Dark mode."
+                               : "Switched Android to Light mode.");
+        } else {
+            char summary[192];
+            summarize_failure_output(buf, "Could not toggle Dark mode.", summary, sizeof summary);
+            snprintf(status, status_cap, "Dark mode failed: %s", summary);
+        }
+        free(buf);
+    } else {
+        if (!is_valid_android_app_id(app_id)) {
+            snprintf(status, status_cap, "Could not detect a valid Android package ID.");
+            return false;
+        }
+        if (tool == MCODE_ANDROID_TOOL_FORCE_STOP) {
+            const char *argv[] = { adb_path, "-s", serial, "shell", "am", "force-stop",
+                                   app_id, NULL };
+            bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 8192,
+                                                 15000, &ec, &buf, &len);
+            if (ran && ec == 0 && !(buf && str_contains_icase(buf, "error"))) {
+                ok = true;
+                snprintf(status, status_cap, "Force stopped %.180s.", app_id);
+            } else {
+                char summary[192];
+                summarize_failure_output(buf, "Could not force stop app.", summary, sizeof summary);
+                snprintf(status, status_cap, "Force stop failed: %s", summary);
+            }
+            free(buf);
+        } else if (tool == MCODE_ANDROID_TOOL_CLEAR_DATA) {
+            const char *argv[] = { adb_path, "-s", serial, "shell", "pm", "clear",
+                                   app_id, NULL };
+            bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 8192,
+                                                 15000, &ec, &buf, &len);
+            if (ran && ec == 0 && mcode_android_install_output_ok(buf)) {
+                ok = true;
+                snprintf(status, status_cap, "Cleared app data for %.170s.", app_id);
+            } else if (buf && str_contains_icase(buf, "failed")) {
+                snprintf(status, status_cap,
+                         "Could not clear data for %.150s (is it installed?).", app_id);
+            } else {
+                char summary[192];
+                summarize_failure_output(buf, "Could not clear app data.", summary, sizeof summary);
+                snprintf(status, status_cap, "Clear data failed: %s", summary);
+            }
+            free(buf);
+        } else if (tool == MCODE_ANDROID_TOOL_UNINSTALL) {
+            const char *argv[] = { adb_path, "-s", serial, "uninstall", app_id, NULL };
+            bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 16384,
+                                                 30000, &ec, &buf, &len);
+            if (ran && ec == 0 && mcode_android_install_output_ok(buf)) {
+                ok = true;
+                snprintf(status, status_cap, "Uninstalled %.180s.", app_id);
+            } else if (buf && (strstr(buf, "DELETE_FAILED_INTERNAL_ERROR") != NULL ||
+                               str_contains_icase(buf, "Unknown package"))) {
+                snprintf(status, status_cap,
+                         "%.170s is not installed on this device.", app_id);
+            } else {
+                char summary[192];
+                summarize_failure_output(buf, "Could not uninstall app.", summary, sizeof summary);
+                snprintf(status, status_cap, "Uninstall failed: %s", summary);
+            }
+            free(buf);
+        } else if (tool == MCODE_ANDROID_TOOL_APP_INFO) {
+            char pkg_uri[300];
+            snprintf(pkg_uri, sizeof pkg_uri, "package:%s", app_id);
+            const char *argv[] = { adb_path, "-s", serial, "shell", "am", "start",
+                                   "-a", "android.settings.APPLICATION_DETAILS_SETTINGS",
+                                   "-d", pkg_uri, NULL };
+            bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 16384,
+                                                 15000, &ec, &buf, &len);
+            if (ran && ec == 0 && mcode_android_launch_output_ok(buf)) {
+                ok = true;
+                snprintf(status, status_cap, "Opened App Info for %.170s.", app_id);
+            } else {
+                char summary[192];
+                summarize_failure_output(buf, "Could not open App Info.", summary, sizeof summary);
+                snprintf(status, status_cap, "App Info failed: %s", summary);
+            }
+            free(buf);
+        }
+    }
+
+    if (ok) {
+        mcode_mutex_lock(&mgr->mu);
+        mgr->boost_until = mcode_now_mono() + 2.5;
+        mcode_cond_broadcast(&mgr->cond);
+        mcode_mutex_unlock(&mgr->mu);
+    }
+    return ok;
+}
+
 static void *apk_thread_main(void *arg) {
     mcode_android_mgr *mgr = (mcode_android_mgr *)arg;
     char adb_path[1024] = "";
     char serial[MCODE_ANDROID_SERIAL_MAX] = "";
     char apk_path[1024] = "";
-    bool is_media = false;
+    char app_id[256] = "";
+    apk_work_kind work_kind = APK_WORK_INSTALL;
+    mcode_android_adb_tool tool = MCODE_ANDROID_TOOL_FORCE_STOP;
     char **media_paths = NULL;
     int media_count = 0;
 
@@ -4528,7 +5081,9 @@ static void *apk_thread_main(void *arg) {
     snprintf(adb_path, sizeof adb_path, "%s", mgr->apk_pending_adb);
     snprintf(serial, sizeof serial, "%s", mgr->apk_pending_serial);
     snprintf(apk_path, sizeof apk_path, "%s", mgr->apk_pending_path);
-    is_media = mgr->apk_is_media;
+    snprintf(app_id, sizeof app_id, "%s", mgr->apk_pending_app_id);
+    work_kind = mgr->apk_work_kind;
+    tool = mgr->apk_pending_tool;
     media_paths = mgr->apk_pending_media;
     media_count = mgr->apk_pending_media_count;
     mgr->apk_pending_media = NULL;
@@ -4538,10 +5093,12 @@ static void *apk_thread_main(void *arg) {
     char status[MCODE_ANDROID_ERR_MAX] = "";
     bool ok = false;
 
-    if (is_media) {
+    if (work_kind == APK_WORK_MEDIA) {
         ok = push_media_files(mgr, adb_path, serial, media_paths, media_count,
                               status, sizeof status);
         free_media_list(media_paths, media_count);
+    } else if (work_kind == APK_WORK_TOOL) {
+        ok = run_adb_tool_work(mgr, adb_path, serial, tool, app_id, status, sizeof status);
     } else {
         const char *base = path_basename(apk_path);
         if (!path_exists(apk_path) || path_is_dir(apk_path)) {
@@ -4568,7 +5125,7 @@ static void *apk_thread_main(void *arg) {
 
     mcode_mutex_lock(&mgr->mu);
     mgr->apk_installing = false;
-    mgr->apk_is_media = false;
+    mgr->apk_work_kind = APK_WORK_INSTALL;
     mgr->apk_thread_done = true;
     mgr->apk_status_ok = ok;
     snprintf(mgr->apk_status, sizeof mgr->apk_status, "%s", status);
@@ -4959,14 +5516,20 @@ void mcode_android_clear_error(mcode_android_mgr *mgr) {
     mcode_mutex_unlock(&mgr->mu);
 }
 
-static bool start_apk_worker_locked(mcode_android_mgr *mgr, bool is_media,
-                                    const char *apk_path, char **media_paths, int media_count) {
+static bool start_apk_worker_locked(mcode_android_mgr *mgr, apk_work_kind work_kind,
+                                    const char *apk_path, char **media_paths, int media_count,
+                                    mcode_android_adb_tool tool, const char *app_id) {
     mgr->apk_installing = true;
-    mgr->apk_is_media = is_media;
+    mgr->apk_work_kind = work_kind;
+    mgr->apk_pending_tool = tool;
     mgr->apk_thread_done = false;
     mgr->apk_pending_path[0] = '\0';
     if (apk_path && apk_path[0]) {
         snprintf(mgr->apk_pending_path, sizeof mgr->apk_pending_path, "%s", apk_path);
+    }
+    mgr->apk_pending_app_id[0] = '\0';
+    if (app_id && app_id[0]) {
+        snprintf(mgr->apk_pending_app_id, sizeof mgr->apk_pending_app_id, "%s", app_id);
     }
     mgr->apk_pending_media = media_paths;
     mgr->apk_pending_media_count = media_count;
@@ -4977,13 +5540,14 @@ static bool start_apk_worker_locked(mcode_android_mgr *mgr, bool is_media,
         mgr->apk_thread_valid = true;
     } else {
         mgr->apk_installing = false;
-        mgr->apk_is_media = false;
+        mgr->apk_work_kind = APK_WORK_INSTALL;
         mgr->apk_pending_media = NULL;
         mgr->apk_pending_media_count = 0;
         mgr->apk_status_ok = false;
         snprintf(mgr->apk_status, sizeof mgr->apk_status,
-                 is_media ? "Failed to start media transfer thread."
-                          : "Failed to start APK install thread.");
+                 work_kind == APK_WORK_MEDIA ? "Failed to start media transfer thread."
+                 : (work_kind == APK_WORK_TOOL ? "Failed to start ADB command thread."
+                                               : "Failed to start APK install thread."));
         mgr->apk_status_seq++;
     }
     return spawned;
@@ -5014,7 +5578,8 @@ bool mcode_android_install_apk(mcode_android_mgr *mgr, const char *apk_path) {
         mcode_mutex_unlock(&mgr->mu);
         return false;
     }
-    bool spawned = start_apk_worker_locked(mgr, false, apk_path, NULL, 0);
+    bool spawned = start_apk_worker_locked(mgr, APK_WORK_INSTALL, apk_path, NULL, 0,
+                                           MCODE_ANDROID_TOOL_FORCE_STOP, NULL);
     mcode_mutex_unlock(&mgr->mu);
     wake_ui(mgr);
     return spawned;
@@ -5051,11 +5616,36 @@ bool mcode_android_push_media(mcode_android_mgr *mgr, const char *const *paths, 
         free_media_list(copies, valid);
         return false;
     }
-    bool spawned = start_apk_worker_locked(mgr, true, NULL, copies, valid);
+    bool spawned = start_apk_worker_locked(mgr, APK_WORK_MEDIA, NULL, copies, valid,
+                                           MCODE_ANDROID_TOOL_FORCE_STOP, NULL);
     mcode_mutex_unlock(&mgr->mu);
     if (!spawned) {
         free_media_list(copies, valid);
     }
+    wake_ui(mgr);
+    return spawned;
+}
+
+bool mcode_android_run_adb_tool(mcode_android_mgr *mgr, mcode_android_adb_tool tool,
+                                const char *app_id) {
+    if (!mgr) return false;
+    bool needs_app_id = (tool == MCODE_ANDROID_TOOL_FORCE_STOP ||
+                         tool == MCODE_ANDROID_TOOL_CLEAR_DATA ||
+                         tool == MCODE_ANDROID_TOOL_UNINSTALL ||
+                         tool == MCODE_ANDROID_TOOL_APP_INFO);
+    if (needs_app_id && !is_valid_android_app_id(app_id)) return false;
+
+    reap_finished_apk_thread(mgr);
+
+    mcode_mutex_lock(&mgr->mu);
+    bool needs_device = (tool != MCODE_ANDROID_TOOL_RESTART_ADB);
+    if (mgr->shutdown || mgr->apk_installing || !mgr->has_adb ||
+        (needs_device && (!mgr->connected || !mgr->selected_serial[0]))) {
+        mcode_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    bool spawned = start_apk_worker_locked(mgr, APK_WORK_TOOL, NULL, NULL, 0, tool, app_id);
+    mcode_mutex_unlock(&mgr->mu);
     wake_ui(mgr);
     return spawned;
 }
@@ -5196,70 +5786,6 @@ static bool extract_aapt_package_id(mcode_android_mgr *mgr, const char *sdk_root
         return false;
     }
     return false;
-}
-
-static void detect_gradle_root_and_module(const char *project_root,
-                                          char *gradle_root_out, size_t gr_cap,
-                                          char *module_out, size_t mod_cap) {
-    gradle_root_out[0] = '\0';
-    module_out[0] = '\0';
-    size_t plen = trim_root_len(project_root);
-    char probe[2048];
-
-    static const char *const k_root_markers[] = {
-        "gradlew", "gradlew.bat", "build.gradle", "build.gradle.kts",
-        "settings.gradle", "settings.gradle.kts"
-    };
-    bool root_is_gradle = false;
-    for (size_t i = 0; i < sizeof k_root_markers / sizeof k_root_markers[0]; ++i) {
-        if (join_root_rel(project_root, plen, k_root_markers[i], probe, sizeof probe) &&
-            path_is_file(probe)) {
-            root_is_gradle = true;
-            break;
-        }
-    }
-    if (!root_is_gradle &&
-        join_root_rel(project_root, plen, "android", probe, sizeof probe) &&
-        path_is_dir(probe)) {
-        snprintf(gradle_root_out, gr_cap, "%s", probe);
-    } else {
-        snprintf(gradle_root_out, gr_cap, "%.*s", (int)plen, project_root);
-    }
-
-    size_t glen = trim_root_len(gradle_root_out);
-    static const char *const k_common_mods[] = { "app", "androidApp", "composeApp" };
-    for (size_t i = 0; i < sizeof k_common_mods / sizeof k_common_mods[0]; ++i) {
-        const char *m = k_common_mods[i];
-        int n1 = snprintf(probe, sizeof probe, "%.*s/%s/build.gradle.kts", (int)glen, gradle_root_out, m);
-        if (n1 > 0 && (size_t)n1 < sizeof probe && path_is_file(probe)) {
-            snprintf(module_out, mod_cap, "%s", m);
-            return;
-        }
-        int n2 = snprintf(probe, sizeof probe, "%.*s/%s/build.gradle", (int)glen, gradle_root_out, m);
-        if (n2 > 0 && (size_t)n2 < sizeof probe && path_is_file(probe)) {
-            snprintf(module_out, mod_cap, "%s", m);
-            return;
-        }
-    }
-    /* Custom single app module subdir (e.g. mobile/src/main/AndroidManifest.xml) */
-    char subdirs[64][64];
-    int nsub = list_subdirs(gradle_root_out, subdirs, 64);
-    for (int i = 0; i < nsub; ++i) {
-        const char *sd = subdirs[i];
-        if (strcmp(sd, "build") == 0 || strcmp(sd, "gradle") == 0 ||
-            strcmp(sd, "src") == 0 || strcmp(sd, "node_modules") == 0) {
-            continue;
-        }
-        int n1 = snprintf(probe, sizeof probe, "%.*s/%s/src/main/AndroidManifest.xml",
-                          (int)glen, gradle_root_out, sd);
-        int n2 = snprintf(probe, sizeof probe, "%.*s/%s/src/androidMain/AndroidManifest.xml",
-                          (int)glen, gradle_root_out, sd);
-        if ((n1 > 0 && (size_t)n1 < sizeof probe && path_is_file(probe)) ||
-            (n2 > 0 && (size_t)n2 < sizeof probe && path_is_file(probe))) {
-            snprintf(module_out, mod_cap, "%s", sd);
-            return;
-        }
-    }
 }
 
 static void run_finish(mcode_android_mgr *mgr, bool ok, const char *status, bool set_error) {
@@ -5963,8 +6489,9 @@ void mcode_android_get_snapshot(mcode_android_mgr *mgr, mcode_android_snapshot *
     out->fps = mgr->fps;
     out->rotation = mgr->rotation;
     snprintf(out->error, sizeof out->error, "%s", mgr->error);
-    out->apk_installing = mgr->apk_installing && !mgr->apk_is_media;
-    out->media_copying = mgr->apk_installing && mgr->apk_is_media;
+    out->apk_installing = mgr->apk_installing && mgr->apk_work_kind == APK_WORK_INSTALL;
+    out->media_copying = mgr->apk_installing && mgr->apk_work_kind == APK_WORK_MEDIA;
+    out->adb_tool_busy = mgr->apk_installing && mgr->apk_work_kind == APK_WORK_TOOL;
     snprintf(out->apk_status, sizeof out->apk_status, "%s", mgr->apk_status);
     out->apk_status_ok = mgr->apk_status_ok;
     out->apk_status_seq = mgr->apk_status_seq;

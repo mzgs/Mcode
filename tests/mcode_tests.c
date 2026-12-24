@@ -8367,6 +8367,153 @@ static void test_android_emulator(void) {
             CHECK(!mcode_android_launch_output_ok("Status: timeout\n"));
             CHECK(!mcode_android_launch_output_ok("java.lang.SecurityException: Permission Denial\n"));
         }
+
+        /* 0e. Release AAB build command generation and .aab output discovery */
+        {
+            char aab_cmd[2048] = "";
+            char aab_found[2048] = "";
+
+            CHECK(!mcode_android_build_aab_cmd(NULL, MCODE_ANDROID_PROJ_GRADLE, NULL, NULL,
+                                               MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK(!mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_NONE, NULL, NULL,
+                                               MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK(!mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_GRADLE, NULL, NULL,
+                                               MCODE_ANDROID_SHELL_POSIX, aab_cmd, 8));
+
+            /* Classic Gradle app module + wrapper across POSIX / PowerShell / CMD */
+            snprintf(d, sizeof d, "%s/classic", root);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_GRADLE,
+                                              "/opt/my sdk", "/opt/Android Studio/jbr",
+                                              MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK(strstr(aab_cmd, "ANDROID_HOME='/opt/my sdk'") != NULL);
+            CHECK(strstr(aab_cmd, "JAVA_HOME='/opt/Android Studio/jbr'") != NULL);
+            CHECK(strstr(aab_cmd, "sh ./gradlew :app:bundleRelease") != NULL);
+
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_GRADLE,
+                                              "C:\\Android Sdk", "C:\\Program Files\\jbr",
+                                              MCODE_ANDROID_SHELL_POWERSHELL, aab_cmd, sizeof aab_cmd));
+            CHECK(strstr(aab_cmd, "$env:ANDROID_HOME='C:\\Android Sdk';") != NULL);
+            CHECK(strstr(aab_cmd, "$env:JAVA_HOME='C:\\Program Files\\jbr';") != NULL);
+            CHECK(strstr(aab_cmd, ".\\gradlew.bat :app:bundleRelease") != NULL);
+
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_GRADLE,
+                                              "C:\\Android Sdk", NULL,
+                                              MCODE_ANDROID_SHELL_CMD, aab_cmd, sizeof aab_cmd));
+            CHECK(strstr(aab_cmd, "set \"ANDROID_HOME=C:\\Android Sdk\" && ") != NULL);
+            CHECK(strstr(aab_cmd, "gradlew.bat :app:bundleRelease") != NULL);
+
+            /* Single-module root Gradle without wrapper */
+            snprintf(d, sizeof d, "%s/single", root);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_GRADLE, NULL, NULL,
+                                              MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK_STR(aab_cmd, "gradle bundleRelease");
+
+            /* Multi-module custom app module */
+            snprintf(d, sizeof d, "%s/multi", root);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_GRADLE, NULL, NULL,
+                                              MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK_STR(aab_cmd, "gradle :mobile:bundleRelease");
+
+            /* Sub-gradle inside android/ */
+            snprintf(d, sizeof d, "%s/subgradle/", root);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_GRADLE, "/opt/sdk", NULL,
+                                              MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK(strstr(aab_cmd, "(cd android && ANDROID_HOME=/opt/sdk ANDROID_SDK_ROOT=/opt/sdk sh ./gradlew bundleRelease)") != NULL);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_GRADLE, NULL, NULL,
+                                              MCODE_ANDROID_SHELL_POWERSHELL, aab_cmd, sizeof aab_cmd));
+            CHECK(strstr(aab_cmd, "Push-Location android; try { gradle bundleRelease } finally { Pop-Location }") != NULL);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_GRADLE, NULL, NULL,
+                                              MCODE_ANDROID_SHELL_CMD, aab_cmd, sizeof aab_cmd));
+            CHECK(strstr(aab_cmd, "cmd /c \"cd /d android && gradle bundleRelease\"") != NULL);
+
+            /* Flutter */
+            snprintf(d, sizeof d, "%s/flutter", root);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_FLUTTER, "/opt/sdk", NULL,
+                                              MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK(strstr(aab_cmd, "ANDROID_HOME=/opt/sdk ANDROID_SDK_ROOT=/opt/sdk flutter build appbundle --release") != NULL);
+
+            /* React Native: without android/ -> CLI fallback; with android/ -> Gradle bundleRelease */
+            snprintf(d, sizeof d, "%s/rn", root);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_REACT_NATIVE, NULL, NULL,
+                                              MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK_STR(aab_cmd, "npx react-native build-android --mode=release");
+            snprintf(d, sizeof d, "%s/rn/android/app", root);
+            android_test_write_file(d, "build.gradle", "android {}\n");
+            snprintf(d, sizeof d, "%s/rn/android", root);
+            android_test_write_file(d, "gradlew", "#!/bin/sh\n");
+            snprintf(d, sizeof d, "%s/rn", root);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_REACT_NATIVE, "/opt/sdk", NULL,
+                                              MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK(strstr(aab_cmd, "(cd android && ANDROID_HOME=/opt/sdk ANDROID_SDK_ROOT=/opt/sdk sh ./gradlew :app:bundleRelease)") != NULL);
+
+            /* Expo: prebuilt (has android/) -> Gradle bundleRelease; managed (no android/) -> EAS */
+            snprintf(d, sizeof d, "%s/expo", root);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_EXPO, NULL, NULL,
+                                              MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK_STR(aab_cmd, "(cd android && gradle bundleRelease)");
+            snprintf(d, sizeof d, "%s/expo_managed", root);
+            android_test_write_file(d, "package.json", "{\"dependencies\":{\"expo\":\"^52.0.0\"}}");
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_EXPO, NULL, NULL,
+                                              MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK_STR(aab_cmd, "npx eas build --platform android");
+
+            /* Capacitor: cap sync android + Gradle bundleRelease */
+            snprintf(d, sizeof d, "%s/cap/android", root);
+            android_test_write_file(d, "gradlew", "#!/bin/sh\n");
+            android_test_write_file(d, "gradlew.bat", "@echo off\r\n");
+            snprintf(d, sizeof d, "%s/cap/android/app", root);
+            android_test_write_file(d, "build.gradle", "android {}\n");
+            snprintf(d, sizeof d, "%s/cap", root);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_CAPACITOR, "/opt/sdk", NULL,
+                                              MCODE_ANDROID_SHELL_POSIX, aab_cmd, sizeof aab_cmd));
+            CHECK(strstr(aab_cmd, "npx cap sync android && (cd android && ANDROID_HOME=/opt/sdk ANDROID_SDK_ROOT=/opt/sdk sh ./gradlew :app:bundleRelease)") != NULL);
+            CHECK(mcode_android_build_aab_cmd(d, MCODE_ANDROID_PROJ_CAPACITOR, NULL, NULL,
+                                              MCODE_ANDROID_SHELL_POWERSHELL, aab_cmd, sizeof aab_cmd));
+            CHECK(strstr(aab_cmd, "npx cap sync android; if ($LASTEXITCODE -eq 0) { Push-Location android; try { .\\gradlew.bat :app:bundleRelease } finally { Pop-Location } }") != NULL);
+
+            /* Release .aab discovery: ignores debug, prefers release, finds Flutter & RN paths */
+            snprintf(d, sizeof d, "%s/classic", root);
+            CHECK(!mcode_android_find_release_aab(d, aab_found, sizeof aab_found));
+            snprintf(d, sizeof d, "%s/classic/app/build/outputs/bundle/debug", root);
+            android_test_write_file(d, "app-debug.aab", "dbg");
+            snprintf(d, sizeof d, "%s/classic", root);
+            CHECK(!mcode_android_find_release_aab(d, aab_found, sizeof aab_found));
+            snprintf(d, sizeof d, "%s/classic/app/build/outputs/bundle/staging", root);
+            android_test_write_file(d, "app-staging.aab", "stg");
+            snprintf(d, sizeof d, "%s/classic/app/build/outputs/bundle/release", root);
+            android_test_write_file(d, "app-release.aab", "rel");
+            snprintf(d, sizeof d, "%s/classic", root);
+            CHECK(mcode_android_find_release_aab(d, aab_found, sizeof aab_found));
+            CHECK(strstr(aab_found, "app-release.aab") != NULL);
+
+            snprintf(d, sizeof d, "%s/flutter/build/app/outputs/bundle/release", root);
+            android_test_write_file(d, "app-release.aab", "flrel");
+            snprintf(d, sizeof d, "%s/flutter", root);
+            CHECK(mcode_android_find_release_aab(d, aab_found, sizeof aab_found));
+            CHECK(strstr(aab_found, "build/app/outputs/bundle/release/app-release.aab") != NULL);
+
+            snprintf(d, sizeof d, "%s/rn/android/app/build/outputs/bundle/prodRelease", root);
+            android_test_write_file(d, "app-prod-release.aab", "rnrel");
+            snprintf(d, sizeof d, "%s/rn", root);
+            CHECK(mcode_android_find_release_aab(d, aab_found, sizeof aab_found));
+            CHECK(strstr(aab_found, "app-prod-release.aab") != NULL);
+
+            /* Night mode parser & ADB tool validation */
+            CHECK(mcode_android_parse_night_mode("Night mode: yes\n") == 1);
+            CHECK(mcode_android_parse_night_mode("Night mode: no\r\n") == 0);
+            CHECK(mcode_android_parse_night_mode("Night mode: auto\n") == -1);
+            CHECK(mcode_android_parse_night_mode(NULL) == -1);
+            CHECK(!mcode_android_run_adb_tool(NULL, MCODE_ANDROID_TOOL_CLEAR_DATA, "com.example.demo"));
+            mcode_android_mgr *vmgr = mcode_android_create();
+            CHECK(vmgr != NULL);
+            if (vmgr) {
+                CHECK(!mcode_android_run_adb_tool(vmgr, MCODE_ANDROID_TOOL_UNINSTALL, NULL));
+                CHECK(!mcode_android_run_adb_tool(vmgr, MCODE_ANDROID_TOOL_UNINSTALL, "com.bad;rm -rf /"));
+                CHECK(!mcode_android_run_adb_tool(vmgr, MCODE_ANDROID_TOOL_CLEAR_DATA, "nodot"));
+                CHECK(!mcode_android_run_adb_tool(vmgr, MCODE_ANDROID_TOOL_FORCE_STOP, ""));
+                mcode_android_destroy(vmgr);
+            }
+        }
     }
     /* 1. Device list parser (CRLF + daemon banner + states + models) */
     const char *dev_txt =

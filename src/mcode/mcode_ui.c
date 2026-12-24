@@ -380,6 +380,7 @@ void mcode_ui_toggle_file_tree_node(mcode_app *app, int node_idx) {
 void mcode_ui_refresh_workspace_git(mcode_app *app) {
     if (!app) return;
     app->android_project_checked_path[0] = '\0';
+    app->android_release_aab_path[0] = '\0';
     char norm_root[MCODE_PATH_MAX] = "";
     bool is_git = false;
     mcode_remote_ws_ref ws_rem;
@@ -5286,7 +5287,6 @@ enum {
     TOPBAR_ICON_SIDEBAR_OPEN = 0,
     TOPBAR_ICON_SIDEBAR_CLOSED,
     TOPBAR_ICON_ACTIONS,
-    TOPBAR_ICON_ANDROID,
     TOPBAR_ICON_BOTTOM_PANEL,
     TOPBAR_ICON_RIGHT_PANEL,
 };
@@ -5328,16 +5328,6 @@ static void paint_topbar_icon_btn(cui_ctx *ui, cui_rect r, void *user) {
         cui_draw_line(ui, (cui_vec2){ x + 3.4f, y + 4.2f }, (cui_vec2){ x + w - 3.4f, y + 4.2f }, t, stroke);
         cui_draw_line(ui, (cui_vec2){ x + 3.4f, y + 7.0f }, (cui_vec2){ x + w - 3.4f, y + 7.0f }, t, stroke);
         cui_draw_line(ui, (cui_vec2){ x + 3.4f, y + 9.8f }, (cui_vec2){ x + w - 3.4f, y + 9.8f }, t, stroke);
-        return;
-    }
-
-    if (p->kind == TOPBAR_ICON_ANDROID) {
-        float w = 10.0f, h = 15.0f;
-        float x = floorf(r.x + (r.w - w) * 0.5f) + 0.5f;
-        float y = floorf(r.y + (r.h - h) * 0.5f) + 0.5f;
-        cui_draw_rect_border(ui, (cui_rect){ x, y, w, h }, CUI_CORNERS(2.4f), clear, stroke, t);
-        cui_draw_line(ui, (cui_vec2){ x + 3.2f, y + h - 2.6f },
-                      (cui_vec2){ x + w - 3.2f, y + h - 2.6f }, t, stroke);
         return;
     }
 
@@ -5797,12 +5787,6 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
         }
         if (close_actions) {
             cui_popover_close(ui, "topbar-actions-pop");
-        }
-
-        if (draw_topbar_icon_btn(ui, "tb-android", TOPBAR_ICON_ANDROID,
-                                 app->store.show_diff_panel && app->emulator_open && app->emulator_active,
-                                 "Android Emulator Preview", MCODE_MOD_STR " Shift M")) {
-            mcode_app_action_toggle_android(ui, app);
         }
 
         if (draw_topbar_icon_btn(ui, "tb-terminal", TOPBAR_ICON_BOTTOM_PANEL,
@@ -8393,9 +8377,36 @@ static void on_palette_collapse_all_projects(cui_ctx *ui, void *user) {
     if (ui) cui_request_redraw(ui);
 }
 
+static void on_palette_android_run(cui_ctx *ui, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (app) mcode_ui_run_android_debug(app, ui);
+}
+
+static void on_palette_android_build_aab(cui_ctx *ui, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (app) mcode_ui_build_android_aab(app, ui);
+}
+
 void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
+
+    if (mcode_ui_active_android_project_kind(app) != MCODE_ANDROID_PROJ_NONE) {
+        app_palette_add(builder, &(app_palette_command){
+            .title = "Android: Run Debug App",
+            .icon = CUI_ICON_PLAY,
+            .group = "Android",
+            .on_trigger = on_palette_android_run,
+            .user = app,
+        });
+        app_palette_add(builder, &(app_palette_command){
+            .title = "Android: Build Release AAB",
+            .icon = CUI_ICON_PACKAGE,
+            .group = "Android",
+            .on_trigger = on_palette_android_build_aab,
+            .user = app,
+        });
+    }
 
     if (app->store.project_count > 0) {
         app_palette_add(builder, &(app_palette_command){
