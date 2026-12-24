@@ -14956,6 +14956,447 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
     }
 
+    /* Interactive test: Android projects show topbar Run button (no auto-open) that opens/switches emulator tab and runs debug app */
+    {
+        char old_adb[512] = "", old_emu[512] = "", old_gdir[512] = "";
+        const char *ea = getenv("MCODE_ANDROID_ADB");
+        const char *ee = getenv("MCODE_ANDROID_EMULATOR");
+        const char *eg = getenv("MCODE_ANDROID_GRPC_DIR");
+        if (ea) snprintf(old_adb, sizeof old_adb, "%s", ea);
+        if (ee) snprintf(old_emu, sizeof old_emu, "%s", ee);
+        if (eg) snprintf(old_gdir, sizeof old_gdir, "%s", eg);
+#ifdef _WIN32
+        _putenv_s("MCODE_ANDROID_ADB", "__disabled__");
+        _putenv_s("MCODE_ANDROID_EMULATOR", "__disabled__");
+        _putenv_s("MCODE_ANDROID_GRPC_DIR", "__disabled__");
+#else
+        setenv("MCODE_ANDROID_ADB", "__disabled__", 1);
+        setenv("MCODE_ANDROID_EMULATOR", "__disabled__", 1);
+        setenv("MCODE_ANDROID_GRPC_DIR", "__disabled__", 1);
+#endif
+        char saved_sdk_setting[APP_CLI_PATH_MAX] = "";
+        snprintf(saved_sdk_setting, sizeof saved_sdk_setting, "%s",
+                 h.chrome.settings.mcode.android_sdk_path);
+        h.chrome.settings.mcode.android_sdk_path[0] = '\0';
+
+        char saved_sel_tid[MCODE_ID_MAX] = "";
+        char saved_sel_pid[MCODE_ID_MAX] = "";
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        float saved_diff_ratio = h.mcode.store.diff_ratio;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+
+        h.chrome.settings_open = false;
+        h.chrome.palette_open = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        h.mcode.store.show_sidebar = true;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.show_terminal_panel = false;
+        h.mcode.thread_search[0] = '\0';
+        h.mcode.project_search_open = false;
+        h.mcode.project_search_active = false;
+        h.mcode.emulator_open = false;
+        h.mcode.emulator_active = false;
+
+        char plain_dir[MCODE_PATH_MAX];
+        char android_dir[MCODE_PATH_MAX];
+        char sdk_dir[MCODE_PATH_MAX];
+        make_temp_dir(plain_dir, sizeof plain_dir, "plain-proj");
+        make_temp_dir(android_dir, sizeof android_dir, "an-run");
+        make_temp_dir(sdk_dir, sizeof sdk_dir, "an-run-sdk");
+        CHECK(mcode_file_write(plain_dir, "README.md", "# Plain\n", 8, NULL, 0));
+        CHECK(mcode_file_write(android_dir, "app/src/main/AndroidManifest.xml",
+                               "<manifest/>\n", 12, NULL, 0));
+        CHECK(mcode_file_write(android_dir, "app/build.gradle.kts",
+                               "android { defaultConfig { applicationId = \"com.example.demo\" } }\n",
+                               65, NULL, 0));
+
+        char run_log[MCODE_PATH_MAX];
+        snprintf(run_log, sizeof run_log, "%s/run.log", android_dir);
+        /* Mock gradlew creates app/build/outputs/apk/debug/{app-debug.apk,output-metadata.json} on assembleDebug */
+        {
+#ifdef _WIN32
+            char gw_path[MCODE_PATH_MAX];
+            snprintf(gw_path, sizeof gw_path, "%s/gradlew.bat", android_dir);
+            char rl_win[MCODE_PATH_MAX];
+            snprintf(rl_win, sizeof rl_win, "%s", run_log);
+            for (char *p = rl_win; *p; ++p) if (*p == '/') *p = '\\';
+            FILE *gf = fopen(gw_path, "wb");
+            CHECK(gf != NULL);
+            if (gf) {
+                fprintf(gf,
+                        "@echo off\r\n"
+                        ">> \"%s\" echo %%*\r\n"
+                        "if not exist \"app\\build\\outputs\\apk\\debug\" mkdir \"app\\build\\outputs\\apk\\debug\"\r\n"
+                        "> \"app\\build\\outputs\\apk\\debug\\app-debug.apk\" echo mockapk\r\n"
+                        "> \"app\\build\\outputs\\apk\\debug\\output-metadata.json\" echo {\"variantName\":\"debug\",\"applicationId\":\"com.example.demo\",\"elements\":[{\"outputFile\":\"app-debug.apk\"}]}\r\n"
+                        "exit /b 0\r\n",
+                        rl_win);
+                fclose(gf);
+            }
+#else
+            char gw_path[MCODE_PATH_MAX];
+            snprintf(gw_path, sizeof gw_path, "%s/gradlew", android_dir);
+            FILE *gf = fopen(gw_path, "wb");
+            CHECK(gf != NULL);
+            if (gf) {
+                /* Intentionally leave gradlew non-executable (0644) to verify /bin/sh wrapper invocation */
+                fprintf(gf,
+                        "#!/bin/sh\n"
+                        "echo \"$@\" >> '%s'\n"
+                        "mkdir -p app/build/outputs/apk/debug\n"
+                        "printf 'mockapk' > app/build/outputs/apk/debug/app-debug.apk\n"
+                        "printf '{\"variantName\":\"debug\",\"applicationId\":\"com.example.demo\",\"elements\":[{\"outputFile\":\"app-debug.apk\"}]}' > app/build/outputs/apk/debug/output-metadata.json\n"
+                        "exit 0\n",
+                        run_log);
+                fclose(gf);
+                chmod(gw_path, 0644);
+            }
+#endif
+        }
+
+        /* 1. Opening a non-Android project: no emulator tab, no Run button */
+        mcode_project *pp = mcode_ui_add_project_and_open(&h.mcode, h.ui, plain_dir, "PlainApp");
+        CHECK(pp != NULL);
+        char plain_pid[MCODE_ID_MAX] = "";
+        if (pp) snprintf(plain_pid, sizeof plain_pid, "%s", pp->id);
+        step_frames(&h, 3);
+        CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+        CHECK(mcode_ui_active_android_project_kind(&h.mcode) == 0);
+
+        /* 2. Opening an Android project does NOT auto-open emulator tab, and shows topbar Run button */
+        mcode_project *ap = mcode_ui_add_project_and_open(&h.mcode, h.ui, android_dir, "DroidApp");
+        CHECK(ap != NULL);
+        char android_pid[MCODE_ID_MAX] = "";
+        if (ap) snprintf(android_pid, sizeof android_pid, "%s", ap->id);
+        step_frames(&h, 3);
+        CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+        CHECK(mcode_ui_active_android_project_kind(&h.mcode) != 0);
+        cui_rect run_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android-run"));
+        cui_rect act_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-actions"));
+        CHECK(run_btn_r.w > 40.0f && run_btn_r.h >= 22.0f);
+        CHECK(run_btn_r.x + run_btn_r.w <= act_btn_r.x + 1.0f);
+        save_screenshot(&h, "174_android_run_btn_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "175_android_run_btn_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Narrow right sidebar (~250px) keeps Run button + topbar controls inside bounds without overlap */
+        h.mcode.store.diff_ratio = 0.80f;
+        step_frames(&h, 3);
+        cui_rect nr_run = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android-run"));
+        cui_rect nr_act = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-actions"));
+        cui_rect nr_diff = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-diff"));
+        CHECK(nr_run.w > 40.0f && nr_run.x + nr_run.w <= nr_act.x + 1.0f);
+        CHECK(nr_diff.x + nr_diff.w <= 1280.0f + 1.0f);
+        h.mcode.store.diff_ratio = saved_diff_ratio;
+        step_frames(&h, 2);
+
+        /* 3. Clicking Run without SDK opens emulator tab and notifies cleanly */
+        h.chrome.last_notify_message[0] = '\0';
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android-run")));
+        for (int i = 0; i < 60; ++i) {
+            step_frame(&h);
+            if (!mcode_ui_android_is_starting_run(&h.mcode) &&
+                cui_get_rect(h.ui, cui_make_id(h.ui, "an-no-sdk")).w > 100.0f) break;
+            ui_sleep_ms(15);
+        }
+        CHECK(h.mcode.emulator_open && h.mcode.emulator_active);
+        CHECK(!mcode_ui_android_is_starting_run(&h.mcode));
+        CHECK(strstr(h.chrome.last_notify_message, "Android SDK not found") != NULL);
+        CHECK(!h.mcode.store.show_terminal_panel);
+
+        /* 4. Configure mock SDK (1 AVD, initially offline -> mock emulator boots -> connects -> runs debug app!) */
+        char mock_adb[MCODE_PATH_MAX], mock_emu[MCODE_PATH_MAX];
+        char mode_file[MCODE_PATH_MAX], adb_log[MCODE_PATH_MAX], raw_frame[MCODE_PATH_MAX];
+        snprintf(mode_file, sizeof mode_file, "%s/online", sdk_dir);
+        snprintf(adb_log, sizeof adb_log, "%s/adb.log", sdk_dir);
+        snprintf(raw_frame, sizeof raw_frame, "%s/frame.raw", sdk_dir);
+        {
+            unsigned char frame[16 + 4 * 8 * 4];
+            memset(frame, 0, sizeof frame);
+            frame[0] = 4; frame[4] = 8; frame[8] = 1; /* 4x8 RGBA8888 */
+            for (int i = 0; i < 32; ++i) {
+                frame[16 + i * 4 + 0] = 48;
+                frame[16 + i * 4 + 1] = 128;
+                frame[16 + i * 4 + 2] = 220;
+                frame[16 + i * 4 + 3] = 255;
+            }
+            FILE *ff = fopen(raw_frame, "wb");
+            CHECK(ff != NULL);
+            if (ff) { (void)fwrite(frame, 1, sizeof frame, ff); fclose(ff); }
+        }
+#ifdef _WIN32
+        snprintf(mock_adb, sizeof mock_adb, "%s/adb.cmd", sdk_dir);
+        snprintf(mock_emu, sizeof mock_emu, "%s/emulator.cmd", sdk_dir);
+        {
+            char mode_win[MCODE_PATH_MAX], raw_win[MCODE_PATH_MAX], log_win[MCODE_PATH_MAX];
+            snprintf(mode_win, sizeof mode_win, "%s", mode_file);
+            snprintf(raw_win, sizeof raw_win, "%s", raw_frame);
+            snprintf(log_win, sizeof log_win, "%s", adb_log);
+            for (char *p = mode_win; *p; ++p) if (*p == '/') *p = '\\';
+            for (char *p = raw_win; *p; ++p) if (*p == '/') *p = '\\';
+            for (char *p = log_win; *p; ++p) if (*p == '/') *p = '\\';
+            FILE *af = fopen(mock_adb, "wb");
+            CHECK(af != NULL);
+            if (af) {
+                fprintf(af,
+                        "@echo off\r\n"
+                        "if \"%%~1\"==\"devices\" goto :dev\r\n"
+                        "if \"%%~3\"==\"emu\" goto :avd\r\n"
+                        "if \"%%~3\"==\"exec-out\" goto :cap\r\n"
+                        "if \"%%~3\"==\"install\" goto :inst\r\n"
+                        "if \"%%~4\"==\"getprop\" if \"%%~5\"==\"sys.boot_completed\" ( echo 1 & exit /b 0 )\r\n"
+                        "if \"%%~4\"==\"getprop\" if \"%%~5\"==\"ro.product.cpu.abi\" ( echo arm64-v8a & exit /b 0 )\r\n"
+                        "if \"%%~4\"==\"pm\" if \"%%~5\"==\"path\" ( echo package:/system/framework/framework-res.apk & exit /b 0 )\r\n"
+                        "if \"%%~4\"==\"cmd\" if \"%%~5\"==\"package\" ( echo priority=0 & echo com.example.demo/.MainActivity & exit /b 0 )\r\n"
+                        "if \"%%~4\"==\"am\" if \"%%~5\"==\"start\" goto :start\r\n"
+                        ">> \"%s\" echo %%*\r\n"
+                        "exit /b 0\r\n"
+                        ":dev\r\n"
+                        "echo List of devices attached\r\n"
+                        "if exist \"%s\" echo emulator-5554\tdevice model:sdk_gphone64_arm64\r\n"
+                        "exit /b 0\r\n"
+                        ":avd\r\n"
+                        "echo Pixel_10a\r\n"
+                        "echo OK\r\n"
+                        "exit /b 0\r\n"
+                        ":cap\r\n"
+                        "type \"%s\"\r\n"
+                        "exit /b 0\r\n"
+                        ":inst\r\n"
+                        ">> \"%s\" echo %%*\r\n"
+                        "echo Performing Streamed Install\r\n"
+                        "echo Success\r\n"
+                        "exit /b 0\r\n"
+                        ":start\r\n"
+                        ">> \"%s\" echo %%*\r\n"
+                        "echo Starting: Intent { cmp=com.example.demo/.MainActivity }\r\n"
+                        "echo Status: ok\r\n"
+                        "exit /b 0\r\n",
+                        log_win, mode_win, raw_win, log_win, log_win);
+                fclose(af);
+            }
+            FILE *ef = fopen(mock_emu, "wb");
+            CHECK(ef != NULL);
+            if (ef) {
+                fprintf(ef,
+                        "@echo off\r\n"
+                        "if \"%%~1\"==\"-list-avds\" (\r\n"
+                        "  echo Pixel_10a\r\n"
+                        "  exit /b 0\r\n"
+                        ")\r\n"
+                        "> \"%s\" echo online\r\n"
+                        "exit /b 0\r\n",
+                        mode_win);
+                fclose(ef);
+            }
+        }
+        _putenv_s("MCODE_ANDROID_ADB", mock_adb);
+        _putenv_s("MCODE_ANDROID_EMULATOR", mock_emu);
+#else
+        snprintf(mock_adb, sizeof mock_adb, "%s/adb", sdk_dir);
+        snprintf(mock_emu, sizeof mock_emu, "%s/emulator", sdk_dir);
+        {
+            FILE *af = fopen(mock_adb, "wb");
+            CHECK(af != NULL);
+            if (af) {
+                fprintf(af,
+                        "#!/bin/sh\n"
+                        "if [ \"$1\" = \"devices\" ]; then\n"
+                        "  printf 'List of devices attached\\n'\n"
+                        "  if [ -f '%s' ]; then printf 'emulator-5554\\tdevice model:sdk_gphone64_arm64\\n'; fi\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "if [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ]; then printf 'Pixel_10a\\nOK\\n'; exit 0; fi\n"
+                        "if [ \"$3\" = \"exec-out\" ] && [ \"$4\" = \"screencap\" ]; then cat '%s'; exit 0; fi\n"
+                        "if [ \"$3\" = \"install\" ]; then echo \"$@\" >> '%s'; printf 'Performing Streamed Install\\nSuccess\\n'; exit 0; fi\n"
+                        "if [ \"$4\" = \"getprop\" ] && [ \"$5\" = \"sys.boot_completed\" ]; then printf '1\\n'; exit 0; fi\n"
+                        "if [ \"$4\" = \"getprop\" ] && [ \"$5\" = \"ro.product.cpu.abi\" ]; then printf 'arm64-v8a\\n'; exit 0; fi\n"
+                        "if [ \"$4\" = \"pm\" ] && [ \"$5\" = \"path\" ]; then printf 'package:/system/framework/framework-res.apk\\n'; exit 0; fi\n"
+                        "if [ \"$4\" = \"cmd\" ] && [ \"$5\" = \"package\" ]; then printf 'priority=0\\ncom.example.demo/.MainActivity\\n'; exit 0; fi\n"
+                        "if [ \"$4\" = \"am\" ] && [ \"$5\" = \"start\" ]; then echo \"$@\" >> '%s'; printf 'Starting: Intent\\nStatus: ok\\n'; exit 0; fi\n"
+                        "echo \"$@\" >> '%s'\n"
+                        "exit 0\n",
+                        mode_file, raw_frame, adb_log, adb_log, adb_log);
+                fclose(af);
+                chmod(mock_adb, 0755);
+            }
+            FILE *ef = fopen(mock_emu, "wb");
+            CHECK(ef != NULL);
+            if (ef) {
+                fprintf(ef,
+                        "#!/bin/sh\n"
+                        "if [ \"$1\" = \"-list-avds\" ]; then printf 'Pixel_10a\\n'; exit 0; fi\n"
+                        "touch '%s'\n"
+                        "exit 0\n",
+                        mode_file);
+                fclose(ef);
+                chmod(mock_emu, 0755);
+            }
+        }
+        setenv("MCODE_ANDROID_ADB", mock_adb, 1);
+        setenv("MCODE_ANDROID_EMULATOR", mock_emu, 1);
+#endif
+        /* Reset android_ui so it picks up the mock SDK fresh, and close emulator tab first */
+        mcode_ui_android_shutdown(&h.mcode);
+        h.mcode.emulator_open = false;
+        h.mcode.emulator_active = false;
+        step_frames(&h, 2);
+
+        /* Click Run while emulator tab is closed -> opens tab, boots AVD, builds :app:assembleDebug, installs -r -t, force-stops & launches am start -W */
+        h.chrome.last_notify_message[0] = '\0';
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android-run")));
+        bool saw_first_run = false;
+        for (int i = 0; i < 300; ++i) {
+            step_frame(&h);
+            if (!mcode_ui_android_is_starting_run(&h.mcode) &&
+                strstr(h.chrome.last_notify_message, "Launched com.example.demo on emulator-5554") != NULL) {
+                saw_first_run = true;
+                break;
+            }
+            ui_sleep_ms(20);
+        }
+        CHECK(h.mcode.emulator_open && h.mcode.emulator_active);
+        CHECK(!h.mcode.store.show_terminal_panel);
+        CHECK(saw_first_run);
+        {
+            FILE *rf = fopen(run_log, "rb");
+            CHECK(rf != NULL);
+            if (rf) {
+                char buf[512] = "";
+                size_t n = fread(buf, 1, sizeof buf - 1, rf);
+                buf[n] = '\0';
+                fclose(rf);
+                CHECK(strstr(buf, ":app:assembleDebug") != NULL);
+                CHECK(strstr(buf, "--console=plain") != NULL);
+            }
+            FILE *lf = fopen(adb_log, "rb");
+            CHECK(lf != NULL);
+            if (lf) {
+                char buf[2048] = "";
+                size_t n = fread(buf, 1, sizeof buf - 1, lf);
+                buf[n] = '\0';
+                fclose(lf);
+                CHECK(strstr(buf, "install -r -t") != NULL);
+                CHECK(strstr(buf, "app-debug.apk") != NULL);
+                CHECK(strstr(buf, "am force-stop com.example.demo") != NULL);
+                CHECK(strstr(buf, "am start -W -n com.example.demo/.MainActivity") != NULL);
+            }
+        }
+        save_screenshot(&h, "176_android_run_active_dark.png");
+
+        /* 5. Switch to Files tab (emulator tab still exists in background), clear logs, click Run -> switches back & runs again */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-files")));
+        step_frames(&h, 3);
+        CHECK(h.mcode.emulator_open && !h.mcode.emulator_active);
+        remove(run_log);
+        remove(adb_log);
+        h.chrome.last_notify_message[0] = '\0';
+
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android-run")));
+        step_frames(&h, 2);
+        CHECK(h.mcode.emulator_open && h.mcode.emulator_active);
+        bool saw_second_run = false;
+        for (int i = 0; i < 240; ++i) {
+            step_frame(&h);
+            if (!mcode_ui_android_is_starting_run(&h.mcode) &&
+                strstr(h.chrome.last_notify_message, "Launched com.example.demo on emulator-5554") != NULL) {
+                saw_second_run = true;
+                break;
+            }
+            ui_sleep_ms(20);
+        }
+        CHECK(saw_second_run);
+
+        /* 6. Switching to PlainApp hides Run button; remote Android project also hides Run button */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x")));
+        step_frames(&h, 2);
+        pp = mcode_store_find_project(&h.mcode.store, plain_pid);
+        mcode_thread *pt1 = pp ? mcode_store_add_thread(&h.mcode.store, pp, "Plain Thread 1",
+                                                        APP_AGENT_CLAUDE, "", false, plain_dir, "") : NULL;
+        CHECK(pt1 != NULL);
+        char pt1_id[MCODE_ID_MAX] = "";
+        if (pt1) { pt1->is_draft = false; snprintf(pt1_id, sizeof pt1_id, "%s", pt1->id); }
+        mcode_ui_select_thread(&h.mcode, pt1_id);
+        step_frames(&h, 3);
+        CHECK(mcode_ui_active_android_project_kind(&h.mcode) == 0);
+        /* Clicking stale cached Run rect must have no effect on a non-Android project */
+        click_rect_center(&h, run_btn_r);
+        step_frames(&h, 2);
+        CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+
+        char fake_rem_path[MCODE_PATH_MAX];
+        snprintf(fake_rem_path, sizeof fake_rem_path, "%s/rem-slot", plain_dir);
+        mcode_project *rp = mcode_store_add_project(&h.mcode.store, fake_rem_path, "RemoteDroid");
+        CHECK(rp != NULL);
+        char remote_pid[MCODE_ID_MAX] = "";
+        char rt_id[MCODE_ID_MAX] = "";
+        if (rp) {
+            snprintf(remote_pid, sizeof remote_pid, "%s", rp->id);
+            snprintf(rp->path, sizeof rp->path, "%s", android_dir);
+            snprintf(rp->remote_worker_id, sizeof rp->remote_worker_id, "wrk-test-android");
+            snprintf(rp->remote_project_id, sizeof rp->remote_project_id, "rproj-android");
+            mcode_thread *rt = mcode_store_add_thread(&h.mcode.store, rp, "Remote Droid Thread",
+                                                      APP_AGENT_CLAUDE, "", false, android_dir, "");
+            CHECK(rt != NULL);
+            if (rt) {
+                rt->is_draft = false;
+                snprintf(rt->remote_worker_id, sizeof rt->remote_worker_id, "wrk-test-android");
+                snprintf(rt->remote_thread_id, sizeof rt->remote_thread_id, "rthr-android");
+                snprintf(rt_id, sizeof rt_id, "%s", rt->id);
+                mcode_ui_select_thread(&h.mcode, rt_id);
+            }
+        }
+        step_frames(&h, 3);
+        CHECK(mcode_ui_active_android_project_kind(&h.mcode) == 0);
+
+        /* Clean up all temporary projects, threads, terminals, emulator state, and env vars */
+        if (rt_id[0]) mcode_store_remove_thread(&h.mcode.store, rt_id);
+        if (remote_pid[0]) mcode_store_remove_project(&h.mcode.store, remote_pid);
+        if (android_pid[0]) mcode_ui_remove_project(&h.mcode, h.ui, android_pid);
+        if (plain_pid[0]) mcode_ui_remove_project(&h.mcode, h.ui, plain_pid);
+        h.mcode.emulator_open = false;
+        h.mcode.emulator_active = false;
+        h.mcode.android_project_checked_path[0] = '\0';
+        h.mcode.android_project_kind = 0;
+        mcode_ui_android_shutdown(&h.mcode);
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        } else {
+            snprintf(h.mcode.store.selected_thread_id, sizeof h.mcode.store.selected_thread_id,
+                     "%s", saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.mcode.store.diff_ratio = saved_diff_ratio;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        snprintf(h.chrome.settings.mcode.android_sdk_path,
+                 sizeof h.chrome.settings.mcode.android_sdk_path, "%s", saved_sdk_setting);
+#ifdef _WIN32
+        _putenv_s("MCODE_ANDROID_ADB", old_adb);
+        _putenv_s("MCODE_ANDROID_EMULATOR", old_emu);
+        _putenv_s("MCODE_ANDROID_GRPC_DIR", old_gdir);
+#else
+        if (old_adb[0]) setenv("MCODE_ANDROID_ADB", old_adb, 1);
+        else unsetenv("MCODE_ANDROID_ADB");
+        if (old_emu[0]) setenv("MCODE_ANDROID_EMULATOR", old_emu, 1);
+        else unsetenv("MCODE_ANDROID_EMULATOR");
+        if (old_gdir[0]) setenv("MCODE_ANDROID_GRPC_DIR", old_gdir, 1);
+        else unsetenv("MCODE_ANDROID_GRPC_DIR");
+#endif
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

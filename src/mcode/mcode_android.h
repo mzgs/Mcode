@@ -89,6 +89,7 @@ typedef struct {
     int screen_rotation; /* 0=portrait, 1=landscape, 2=rev-portrait, 3=rev-landscape */
     int corner_radii[4]; /* TL, TR, BR, BL in natural display pixels (0 = square) */
     uint64_t frame_gen;
+    uint64_t discover_gen;
     float fps;
     int rotation; /* 0..3 user_rotation tracked locally */
     char error[MCODE_ANDROID_ERR_MAX];
@@ -99,6 +100,13 @@ typedef struct {
     char apk_status[MCODE_ANDROID_ERR_MAX];
     bool apk_status_ok;
     uint64_t apk_status_seq;
+
+    /* Async debug app build/install/launch run status */
+    bool app_running;
+    char app_run_stage[128];
+    char app_run_status[MCODE_ANDROID_ERR_MAX];
+    bool app_run_status_ok;
+    uint64_t app_run_status_seq;
 
     /* Live logcat stream status */
     bool logcat_enabled;
@@ -132,7 +140,39 @@ typedef enum {
     MCODE_ANDROID_MEDIA_AUDIO,
 } mcode_android_media_kind;
 
+typedef enum {
+    MCODE_ANDROID_PROJ_NONE = 0,
+    MCODE_ANDROID_PROJ_GRADLE,
+    MCODE_ANDROID_PROJ_FLUTTER,
+    MCODE_ANDROID_PROJ_REACT_NATIVE,
+    MCODE_ANDROID_PROJ_EXPO,
+    MCODE_ANDROID_PROJ_CAPACITOR,
+} mcode_android_project_kind;
+
+typedef enum {
+    MCODE_ANDROID_SHELL_POSIX = 0,
+    MCODE_ANDROID_SHELL_POWERSHELL,
+    MCODE_ANDROID_SHELL_CMD,
+} mcode_android_shell_kind;
+
 bool mcode_android_escape_input_text(const char *utf8, char *out, size_t cap);
+mcode_android_project_kind mcode_android_detect_project(const char *root);
+bool mcode_android_is_project_dir(const char *root);
+bool mcode_android_read_local_sdk_dir(const char *gradle_root, char *out, size_t cap);
+bool mcode_android_resolve_java_home(char *out, size_t cap);
+bool mcode_android_find_debug_apk(const char *gradle_root, const char *module,
+                                  const char *preferred_abi,
+                                  char *apk_out, size_t apk_cap,
+                                  char *app_id_out, size_t app_id_cap);
+bool mcode_android_parse_resolved_activity(const char *output, const char *app_id,
+                                           char *out, size_t cap);
+bool mcode_android_install_output_ok(const char *output);
+bool mcode_android_launch_output_ok(const char *output);
+bool mcode_android_detect_app_id(const char *root, char *out, size_t cap);
+bool mcode_android_build_run_cmd(const char *root, mcode_android_project_kind kind,
+                                 const char *serial, const char *adb_path,
+                                 const char *sdk_root, mcode_android_shell_kind shell,
+                                 char *out, size_t cap);
 bool mcode_android_is_package_path(const char *path);
 mcode_android_media_kind mcode_android_media_kind_for_path(const char *path);
 const char *mcode_android_media_target_dir(mcode_android_media_kind kind);
@@ -163,9 +203,11 @@ void mcode_android_launch_avd(mcode_android_mgr *mgr, const char *avd_name);
 void mcode_android_stop_emulator(mcode_android_mgr *mgr, const char *serial);
 void mcode_android_clear_error(mcode_android_mgr *mgr);
 
-/* Async APK / XAPK installation & media copy (non-blocking; result reported in snapshot) */
+/* Async APK / XAPK installation, media copy & Gradle debug run (non-blocking) */
 bool mcode_android_install_apk(mcode_android_mgr *mgr, const char *apk_path);
 bool mcode_android_push_media(mcode_android_mgr *mgr, const char *const *paths, int count);
+bool mcode_android_run_debug(mcode_android_mgr *mgr, const char *project_root);
+void mcode_android_cancel_run(mcode_android_mgr *mgr);
 
 /* Live Logcat streaming */
 void mcode_android_set_logcat_enabled(mcode_android_mgr *mgr, bool enabled);

@@ -3,6 +3,7 @@
 #endif
 
 #include "mcode_ui_internal.h"
+#include "mcode_android.h"
 #include "mcode_remote_proto.h"
 #include "mcode_git.h"
 #include "mcode_provider_icons.h"
@@ -378,6 +379,7 @@ void mcode_ui_toggle_file_tree_node(mcode_app *app, int node_idx) {
 
 void mcode_ui_refresh_workspace_git(mcode_app *app) {
     if (!app) return;
+    app->android_project_checked_path[0] = '\0';
     char norm_root[MCODE_PATH_MAX] = "";
     bool is_git = false;
     mcode_remote_ws_ref ws_rem;
@@ -5552,6 +5554,56 @@ static bool draw_actions_pop_item(cui_ctx *ui, const char *id, const char *icon,
     return !disabled && clicked;
 }
 
+static void draw_topbar_android_run_btn(mcode_app *app, cui_ctx *ui) {
+    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    bool busy = mcode_ui_android_is_starting_run(app);
+    bool hover_blocked = mcode_ui_any_modal_open(app) || app->file_ctx_open;
+    cui_id cid = cui_make_id(ui, "tb-android-run");
+    cui_rect r = cui_get_rect(ui, cid);
+    cui_vec2 mp = cui_mouse_pos(ui);
+    bool hov = !hover_blocked && r.w > 0.0f &&
+               mp.x >= r.x && mp.x <= r.x + r.w &&
+               mp.y >= r.y && mp.y <= r.y + r.h;
+    cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
+    cui_color ok = cui_color_of(ui, CUI_COLOR_SUCCESS);
+    cui_color bg = busy
+        ? cui_alpha(ok, dark ? 0.16f : 0.12f)
+        : (hov ? cui_alpha(ok, dark ? 0.20f : 0.14f)
+               : cui_alpha(ok, dark ? 0.12f : 0.08f));
+    cui_color bdr = cui_alpha(ok, hov ? (dark ? 0.45f : 0.38f) : (dark ? 0.28f : 0.24f));
+
+    bool clk = cui_card_begin(ui, &(cui_card_opts){
+        .id = "tb-android-run",
+        .dir = CUI_ROW,
+        .align = CUI_ALIGN_CENTER,
+        .height = CUI_PX(26),
+        .pad_x = 8,
+        .pad_y = 0,
+        .gap = 5,
+        .hoverable = true,
+        .radius = 6.0f,
+        .border = 1.0f,
+        .border_color = bdr,
+        .bg = bg,
+    });
+    if (busy) {
+        cui_spinner(ui, 11.5f);
+    } else {
+        cui_icon(ui, CUI_ICON_PLAY, 11.5f, ok);
+    }
+    cui_text(ui, "Run", .font = CUI_FONT_MEDIUM, .size = 12.0f,
+             .color = fg, .nowrap = true);
+    cui_card_end(ui);
+    if (!hover_blocked) {
+        bool emu_visible = app->store.show_diff_panel && app->emulator_open && app->emulator_active;
+        cui_tooltip(ui, busy ? (emu_visible ? "Cancel Android Run" : "Show Android Run Progress")
+                             : "Run Debug App on Android Emulator");
+    }
+    if (clk && !hover_blocked) {
+        mcode_ui_run_android_debug(app, ui);
+    }
+}
+
 static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                        bool fill_width) {
     mcode_project *proj = thread ? mcode_store_find_project(&app->store, thread->project_id) : NULL;
@@ -5565,6 +5617,10 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
             .gap = 4, .align = CUI_ALIGN_CENTER) {
         if (fill_width) {
             handle_topbar_drag_zone(app, ui, "tb-drag-right", CUI_FILL);
+        }
+
+        if (mcode_ui_active_android_project_kind(app) != MCODE_ANDROID_PROJ_NONE) {
+            draw_topbar_android_run_btn(app, ui);
         }
 
         bool actions_open = cui_popover_is_open(ui, "topbar-actions-pop");

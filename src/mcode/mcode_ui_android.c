@@ -1,5 +1,6 @@
 #include "mcode_ui_internal.h"
 #include "mcode_android.h"
+#include "mcode_proc.h"
 #include "platform.h"
 
 #include <ctype.h>
@@ -21,6 +22,7 @@ struct mcode_android_ui {
     mcode_android_snapshot snap;
     char synced_sdk_path[APP_CLI_PATH_MAX];
     uint64_t seen_apk_seq;
+    uint64_t seen_run_seq;
 
     cui_texture tex;
     cui_texture retired_tex;
@@ -84,6 +86,14 @@ struct mcode_android_ui {
     char create_avd_err[256];
     mcode_android_sysimg sysimgs[MCODE_ANDROID_MAX_SYSIMGS];
     int sysimg_count;
+
+    /* Pending debug run waiting for device discovery / AVD boot */
+    bool pending_run;
+    bool pending_run_avd_launched;
+    int pending_run_kind;
+    char pending_run_workdir[MCODE_PATH_MAX];
+    double pending_run_started_at;
+    uint64_t pending_run_wait_gen;
 };
 
 static bool pt_in_rect(cui_rect r, cui_vec2 p) {
@@ -1589,6 +1599,133 @@ void mcode_ui_toggle_android_emulator(mcode_app *app, cui_ctx *ui) {
     mcode_ui_open_android_emulator(app, ui);
 }
 
+int mcode_ui_active_android_project_kind(mcode_app *app) {
+    if (!app) return MCODE_ANDROID_PROJ_NONE;
+    char workdir[MCODE_PATH_MAX] = "";
+    mcode_remote_ws_ref rem;
+    memset(&rem, 0, sizeof rem);
+    mcode_project *proj = NULL;
+    bool has_ws = mcode_ui_active_workspace(app, workdir, sizeof workdir,
+                                            NULL, &rem, &proj, NULL);
+    if (!has_ws || !proj || !workdir[0] || mcode_remote_ws_is_set(&rem) ||
+        mcode_project_is_remote(proj)) {
+        app->android_project_checked_path[0] = '\0';
+        app->android_project_kind = MCODE_ANDROID_PROJ_NONE;
+        return MCODE_ANDROID_PROJ_NONE;
+    }
+    if (strcmp(app->android_project_checked_path, workdir) != 0) {
+        snprintf(app->android_project_checked_path,
+                 sizeof app->android_project_checked_path, "%s", workdir);
+        mcode_android_project_kind kind = mcode_android_detect_project(workdir);
+        if (kind == MCODE_ANDROID_PROJ_NONE && proj->path[0] &&
+            strcmp(proj->path, workdir) != 0) {
+            kind = mcode_android_detect_project(proj->path);
+        }
+        app->android_project_kind = (int)kind;
+    }
+    return app->android_project_kind;
+}
+
+bool mcode_ui_android_is_starting_run(const mcode_app *app) {
+    return app && app->android_ui &&
+           (app->android_ui->pending_run || app->android_ui->snap.app_running);
+}
+
+static void dispatch_android_debug_run(mcode_app *app, cui_ctx *ui, mcode_android_ui *au,
+                                       const char *workdir, mcode_android_project_kind kind) {
+    if (!app || !au || !workdir || !workdir[0]) return;
+    mcode_android_shell_kind shell = MCODE_ANDROID_SHELL_POSIX;
+#ifdef _WIN32
+    shell = mcode_default_terminal_shell(NULL, 0)
+        ? MCODE_ANDROID_SHELL_POWERSHELL
+        : MCODE_ANDROID_SHELL_CMD;
+#endif
+    char cmd[2048] = "";
+    if (!mcode_android_build_run_cmd(workdir, kind,
+                                     au->snap.selected_serial,
+                                     au->snap.adb_path,
+                                     au->snap.sdk_root,
+                                     shell, cmd, sizeof cmd)) {
+        if (ui && app->chrome) {
+            app_chrome_notify(app->chrome, ui,
+                              "Could not build Android debug run command.",
+                              CUI_TONE_DANGER);
+        }
+        return;
+    }
+    mcode_ui_run_terminal_cmd(app, ui, cmd, workdir);
+}
+
+void mcode_ui_run_android_debug(mcode_app *app, cui_ctx *ui) {
+    if (!app) return;
+    char workdir[MCODE_PATH_MAX] = "";
+    mcode_remote_ws_ref rem;
+    memset(&rem, 0, sizeof rem);
+    mcode_project *proj = NULL;
+    bool has_ws = mcode_ui_active_workspace(app, workdir, sizeof workdir,
+                                            NULL, &rem, &proj, NULL);
+    mcode_android_project_kind kind = (mcode_android_project_kind)mcode_ui_active_android_project_kind(app);
+    if (!has_ws || !proj || !workdir[0] || kind == MCODE_ANDROID_PROJ_NONE) {
+        if (ui && app->chrome) {
+            app_chrome_notify(app->chrome, ui, "Active project is not an Android project.",
+                              CUI_TONE_WARNING);
+        }
+        return;
+    }
+
+    bool already_active = app->store.show_diff_panel && app->emulator_open && app->emulator_active;
+    mcode_android_ui *au = ensure_android_ui(app);
+    if (!au || !au->mgr) return;
+
+    mcode_android_get_snapshot(au->mgr, &au->snap);
+    bool was_running = au->snap.app_running || au->pending_run;
+
+    if (!already_active) {
+        /* Open the emulator tab, or switch to it if it already exists */
+        mcode_ui_open_android_emulator(app, ui);
+        if (was_running) return;
+    } else {
+        if (was_running) {
+            au->pending_run = false;
+            if (au->snap.app_running) mcode_android_cancel_run(au->mgr);
+            if (ui) cui_request_redraw(ui);
+            return;
+        }
+        sync_android_sdk_setting(app, au);
+        mcode_android_set_active(au->mgr, true);
+    }
+
+    /* Native Gradle Android projects run via the dedicated build/install/launch worker
+     * (boot_completed + pm path + assembleDebug + output-metadata.json + adb install -r -t + am start -W). */
+    if (kind == MCODE_ANDROID_PROJ_GRADLE) {
+        au->pending_run = false;
+        if (mcode_android_run_debug(au->mgr, workdir)) {
+            mcode_android_get_snapshot(au->mgr, &au->snap);
+        }
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+
+    /* Framework CLIs (Flutter / React Native / Expo / Capacitor) run interactively in the terminal. */
+    mcode_android_get_snapshot(au->mgr, &au->snap);
+    if (au->snap.connected && au->snap.selected_serial[0]) {
+        au->pending_run = false;
+        dispatch_android_debug_run(app, ui, au, workdir, kind);
+        return;
+    }
+
+    au->pending_run = true;
+    au->pending_run_kind = (int)kind;
+    snprintf(au->pending_run_workdir, sizeof au->pending_run_workdir, "%s", workdir);
+    au->pending_run_started_at = mcode_now_mono();
+    au->pending_run_avd_launched = au->snap.launching;
+    au->pending_run_wait_gen = au->snap.discover_gen;
+    if (already_active && !au->snap.refreshing && !au->snap.launching) {
+        mcode_android_refresh(au->mgr);
+    }
+    if (ui) cui_request_redraw(ui);
+}
+
 bool mcode_ui_android_is_connected(const mcode_app *app) {
     if (!app || !app->android_ui) return false;
     return app->android_ui->snap.connected;
@@ -1768,6 +1905,13 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
         au->retired_tex = 0;
     }
 
+    if (!app->emulator_open) {
+        au->pending_run = false;
+        if (au->snap.app_running && au->mgr) {
+            mcode_android_cancel_run(au->mgr);
+        }
+    }
+
     sync_android_sdk_setting(app, au);
 
     bool visible = app->store.show_diff_panel && app->emulator_open && app->emulator_active;
@@ -1776,8 +1920,66 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             mcode_android_set_wakeup(au->mgr, cui_app_native_window(NULL), cui_app_backend(NULL));
             au->wakeup_bound = true;
         }
-        mcode_android_set_active(au->mgr, visible);
+        mcode_android_set_active(au->mgr, visible || au->pending_run || au->snap.app_running);
         mcode_android_get_snapshot(au->mgr, &au->snap);
+
+        /* Drive pending debug run once emulator/device is discovered or finishes booting */
+        if (au->pending_run) {
+            if (au->snap.connected && au->snap.selected_serial[0]) {
+                char run_dir[MCODE_PATH_MAX];
+                snprintf(run_dir, sizeof run_dir, "%s", au->pending_run_workdir);
+                mcode_android_project_kind run_kind = (mcode_android_project_kind)au->pending_run_kind;
+                au->pending_run = false;
+                dispatch_android_debug_run(app, ui, au, run_dir, run_kind);
+                cui_request_redraw(ui);
+            } else if ((mcode_now_mono() - au->pending_run_started_at) > 120.0) {
+                au->pending_run = false;
+                if (app->chrome) {
+                    app_chrome_notify(app->chrome, ui,
+                                      "Timed out waiting for Android emulator to start.",
+                                      CUI_TONE_WARNING);
+                }
+                cui_request_redraw(ui);
+            } else if (au->snap.discover_gen > au->pending_run_wait_gen && !au->snap.refreshing) {
+                if (!au->snap.has_adb) {
+                    au->pending_run = false;
+                    if (app->chrome) {
+                        app_chrome_notify(app->chrome, ui,
+                                          "Android SDK not found. Configure SDK path in Settings.",
+                                          CUI_TONE_WARNING);
+                    }
+                    cui_request_redraw(ui);
+                } else if (!au->snap.launching) {
+                    if (!au->pending_run_avd_launched && au->snap.avd_count > 0) {
+                        au->pending_run_avd_launched = true;
+                        mcode_android_launch_avd(au->mgr, au->snap.avds[0].name);
+                        if (app->chrome) {
+                            const char *label = au->snap.avds[0].display_name[0]
+                                ? au->snap.avds[0].display_name
+                                : au->snap.avds[0].name;
+                            char msg[192];
+                            snprintf(msg, sizeof msg, "Starting %.120s and running debug app...", label);
+                            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+                        }
+                        cui_request_redraw(ui);
+                    } else if (au->pending_run_avd_launched) {
+                        au->pending_run = false;
+                        cui_request_redraw(ui);
+                    } else {
+                        au->pending_run = false;
+                        if (app->chrome) {
+                            app_chrome_notify(app->chrome, ui,
+                                              "No Android device or AVD found. Create an AVD or connect a device.",
+                                              CUI_TONE_WARNING);
+                        }
+                        cui_request_redraw(ui);
+                    }
+                }
+            }
+            if (au->pending_run) {
+                cui_request_wakeup(ui, 0.12f);
+            }
+        }
 
         /* Auto-install .apk/.xapk or copy image/video/audio files dropped onto the
          * visible emulator panel before chat's catch-all drop handler claims them. */
@@ -1820,6 +2022,23 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             if (au->snap.apk_status[0] && app->chrome) {
                 app_chrome_notify(app->chrome, ui, au->snap.apk_status,
                                   au->snap.apk_status_ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
+            }
+            cui_request_redraw(ui);
+        }
+
+        /* Surface async native Gradle debug run completion toast */
+        if (au->snap.app_run_status_seq != au->seen_run_seq) {
+            au->seen_run_seq = au->snap.app_run_status_seq;
+            if (au->snap.app_run_status[0] && app->chrome) {
+                cui_tone tone = au->snap.app_run_status_ok
+                    ? CUI_TONE_SUCCESS
+                    : (strcmp(au->snap.app_run_status, "Run cancelled.") == 0
+                           ? CUI_TONE_INFO
+                           : (strstr(au->snap.app_run_status, "not found") != NULL ||
+                              strstr(au->snap.app_run_status, "No Android device") != NULL
+                                  ? CUI_TONE_WARNING
+                                  : CUI_TONE_DANGER));
+                app_chrome_notify(app->chrome, ui, au->snap.app_run_status, tone);
             }
             cui_request_redraw(ui);
         }
@@ -1878,6 +2097,9 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             }
         }
 
+        if (au->snap.app_running) {
+            cui_request_wakeup(ui, 0.12f);
+        }
         if (visible) {
             if (au->snap.launching || au->snap.refreshing ||
                 au->snap.apk_installing || au->snap.media_copying) {
@@ -2040,6 +2262,23 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                     if (draw_ctrl_icon_btn(ui, "an-err-close", CUI_ICON_X, 18.0f, 10.5f,
                                            false, false, false, hover_blocked, "Dismiss")) {
                         mcode_android_clear_error(au->mgr);
+                    }
+                }
+            }
+        }
+
+        if (snap->app_running) {
+            cui_box(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8, .pad_bottom = 6) {
+                cui_row(ui, .id = "an-run-banner", .width = CUI_FILL, .pad_x = 8, .pad_y = 6,
+                        .gap = 6, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
+                        .border = 1.0f, .border_color = CUI_COLOR_ACCENT,
+                        .align = CUI_ALIGN_CENTER) {
+                    cui_spinner(ui, 12.0f);
+                    cui_text(ui, snap->app_run_stage[0] ? snap->app_run_stage : "Running Android debug app...",
+                             .size = 11.5f, .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL);
+                    if (draw_ctrl_icon_btn(ui, "an-run-cancel", CUI_ICON_X, 18.0f, 10.5f,
+                                           false, false, true, hover_blocked, "Cancel Run")) {
+                        mcode_android_cancel_run(au->mgr);
                     }
                 }
             }

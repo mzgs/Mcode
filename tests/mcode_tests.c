@@ -8104,6 +8104,270 @@ static void test_android_emulator(void) {
     CHECK_STR(mcode_android_media_target_dir(MCODE_ANDROID_MEDIA_VIDEO), "/sdcard/Movies");
     CHECK_STR(mcode_android_media_target_dir(MCODE_ANDROID_MEDIA_AUDIO), "/sdcard/Music");
     CHECK(mcode_android_media_target_dir(MCODE_ANDROID_MEDIA_NONE) == NULL);
+
+    /* 0c. Android project kind detection, app ID extraction, and debug run command builder */
+    {
+        char root[MCODE_PATH_MAX];
+        make_temp_dir(root, sizeof root, "anproj");
+        char d[MCODE_PATH_MAX];
+        char app_id[256];
+        char cmd[2048];
+
+        CHECK(!mcode_android_is_project_dir(NULL));
+        CHECK(!mcode_android_is_project_dir(""));
+        CHECK(mcode_android_detect_project(NULL) == MCODE_ANDROID_PROJ_NONE);
+        snprintf(d, sizeof d, "%s/missing", root);
+        CHECK(!mcode_android_is_project_dir(d));
+
+        /* Empty dir -> NONE */
+        snprintf(d, sizeof d, "%s/empty", root);
+        CHECK(mcode_mkdir_p(d));
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_NONE);
+
+        /* Directory named AndroidManifest.xml (not a file) -> NONE */
+        snprintf(d, sizeof d, "%s/dirmanifest/AndroidManifest.xml", root);
+        CHECK(mcode_mkdir_p(d));
+        snprintf(d, sizeof d, "%s/dirmanifest", root);
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_NONE);
+
+        /* Classic Android Studio app (+ Kotlin DSL applicationId + debug suffix + wrapper) */
+        snprintf(d, sizeof d, "%s/classic/app/src/main", root);
+        android_test_write_file(d, "AndroidManifest.xml", "<manifest/>");
+        snprintf(d, sizeof d, "%s/classic/app", root);
+        android_test_write_file(d, "build.gradle.kts",
+                                "// applicationId = \"com.wrong.commented\"\n"
+                                "android {\n"
+                                "  defaultConfig {\n"
+                                "    testApplicationId = \"com.wrong.test\"\n"
+                                "    applicationId = \"com.example.classic\"\n"
+                                "  }\n"
+                                "  buildTypes {\n"
+                                "    debug { applicationIdSuffix = \".debug\" }\n"
+                                "  }\n"
+                                "}\n");
+        snprintf(d, sizeof d, "%s/classic", root);
+        android_test_write_file(d, "gradlew", "#!/bin/sh\n");
+        android_test_write_file(d, "gradlew.bat", "@echo off\r\n");
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_GRADLE);
+        CHECK(mcode_android_is_project_dir(d));
+        CHECK(mcode_android_detect_app_id(d, app_id, sizeof app_id));
+        CHECK_STR(app_id, "com.example.classic.debug");
+        CHECK(mcode_android_build_run_cmd(d, MCODE_ANDROID_PROJ_GRADLE, "emulator-5554",
+                                          "/opt/my sdk/platform-tools/adb", "/opt/my sdk",
+                                          MCODE_ANDROID_SHELL_POSIX, cmd, sizeof cmd));
+        CHECK(strstr(cmd, "ANDROID_HOME='/opt/my sdk'") != NULL);
+        CHECK(strstr(cmd, "ANDROID_SERIAL=emulator-5554 ./gradlew installDebug && '/opt/my sdk/platform-tools/adb' -s emulator-5554 shell monkey -p com.example.classic.debug -c android.intent.category.LAUNCHER 1") != NULL);
+        CHECK(mcode_android_build_run_cmd(d, MCODE_ANDROID_PROJ_GRADLE, "emulator-5554",
+                                          "C:\\Android Sdk\\adb.exe", "C:\\Android Sdk",
+                                          MCODE_ANDROID_SHELL_POWERSHELL, cmd, sizeof cmd));
+        CHECK(strstr(cmd, "$env:ANDROID_SERIAL='emulator-5554'; .\\gradlew.bat installDebug; if ($LASTEXITCODE -eq 0) { & 'C:\\Android Sdk\\adb.exe' -s emulator-5554 shell monkey -p com.example.classic.debug") != NULL);
+        CHECK(mcode_android_build_run_cmd(d, MCODE_ANDROID_PROJ_GRADLE, "emulator-5554",
+                                          "C:\\Android Sdk\\adb.exe", "C:\\Android Sdk",
+                                          MCODE_ANDROID_SHELL_CMD, cmd, sizeof cmd));
+        CHECK(strstr(cmd, "set \"ANDROID_SERIAL=emulator-5554\" && gradlew.bat installDebug && \"C:\\Android Sdk\\adb.exe\" -s emulator-5554 shell monkey -p com.example.classic.debug") != NULL);
+
+        /* output-metadata.json takes precedence over build.gradle.kts */
+        snprintf(d, sizeof d, "%s/classic/app/build/outputs/apk/debug", root);
+        android_test_write_file(d, "output-metadata.json",
+                                "{\"version\":3,\"applicationId\":\"com.example.classic.flavorDebug\"}");
+        snprintf(d, sizeof d, "%s/classic/", root);
+        CHECK(mcode_android_is_project_dir(d));
+        CHECK(mcode_android_detect_app_id(d, app_id, sizeof app_id));
+        CHECK_STR(app_id, "com.example.classic.flavorDebug");
+
+        /* Single-module root manifest package fallback + Groovy DSL namespace / unsafe id rejection */
+        snprintf(d, sizeof d, "%s/single/src/main", root);
+        android_test_write_file(d, "AndroidManifest.xml",
+                                "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"com.example.legacy\"/>");
+        snprintf(d, sizeof d, "%s/single", root);
+        android_test_write_file(d, "build.gradle", "applicationId \"${dynamicId}\"\n");
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_GRADLE);
+        CHECK(mcode_android_detect_app_id(d, app_id, sizeof app_id));
+        CHECK_STR(app_id, "com.example.legacy");
+        /* No wrapper -> falls back to plain gradle */
+        CHECK(mcode_android_build_run_cmd(d, MCODE_ANDROID_PROJ_GRADLE, "emulator-5554",
+                                          NULL, NULL, MCODE_ANDROID_SHELL_POSIX, cmd, sizeof cmd));
+        CHECK(strstr(cmd, "gradle installDebug && adb -s emulator-5554 shell monkey -p com.example.legacy") != NULL);
+
+        /* Root AndroidManifest.xml with unsafe package rejected */
+        snprintf(d, sizeof d, "%s/rootman", root);
+        android_test_write_file(d, "AndroidManifest.xml", "<manifest package=\"com.bad;rm -rf /\"/>");
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_GRADLE);
+        CHECK(!mcode_android_detect_app_id(d, app_id, sizeof app_id));
+
+        /* Manifest-less AGP 8+ library via build.gradle.kts namespace */
+        snprintf(d, sizeof d, "%s/agp_lib", root);
+        android_test_write_file(d, "build.gradle.kts",
+                                "plugins { id(\"com.android.library\") version \"8.5.0\" }\n"
+                                "android {\n"
+                                "  namespace = \"com.example.lib\"\n"
+                                "  buildTypes { getByName(\"debug\") { applicationIdSuffix = \".dev\" } }\n"
+                                "}\n");
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_GRADLE);
+        CHECK(mcode_android_detect_app_id(d, app_id, sizeof app_id));
+        CHECK_STR(app_id, "com.example.lib.dev");
+
+        /* Version catalog gradle/libs.versions.toml with com.android.application */
+        snprintf(d, sizeof d, "%s/catalog/gradle", root);
+        android_test_write_file(d, "libs.versions.toml",
+                                "[plugins]\nandroid-app = { id = \"com.android.application\", version = \"8.6.0\" }\n");
+        snprintf(d, sizeof d, "%s/catalog", root);
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_GRADLE);
+
+        /* Multi-module Gradle with custom module name (mobile/src/main/AndroidManifest.xml) */
+        snprintf(d, sizeof d, "%s/multi", root);
+        android_test_write_file(d, "settings.gradle.kts", "include(\":mobile\")\n");
+        snprintf(d, sizeof d, "%s/multi/mobile/src/main", root);
+        android_test_write_file(d, "AndroidManifest.xml", "<manifest/>");
+        snprintf(d, sizeof d, "%s/multi", root);
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_GRADLE);
+
+        /* Compose Multiplatform / KMP composeApp/src/androidMain/AndroidManifest.xml */
+        snprintf(d, sizeof d, "%s/kmp/composeApp/src/androidMain", root);
+        android_test_write_file(d, "AndroidManifest.xml", "<manifest/>");
+        snprintf(d, sizeof d, "%s/kmp", root);
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_GRADLE);
+
+        /* Gradle inside android/ subdir without Flutter/RN */
+        snprintf(d, sizeof d, "%s/subgradle/android", root);
+        android_test_write_file(d, "build.gradle.kts", "allprojects {}\n");
+        android_test_write_file(d, "gradlew", "#!/bin/sh\n");
+        snprintf(d, sizeof d, "%s/subgradle", root);
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_GRADLE);
+        CHECK(mcode_android_build_run_cmd(d, MCODE_ANDROID_PROJ_GRADLE, "emulator-5554",
+                                          NULL, NULL, MCODE_ANDROID_SHELL_POSIX, cmd, sizeof cmd));
+        CHECK(strstr(cmd, "./android/gradlew -p android installDebug") != NULL);
+
+        /* Flutter project (pubspec.yaml + android/) */
+        snprintf(d, sizeof d, "%s/flutter", root);
+        android_test_write_file(d, "pubspec.yaml", "name: demo\n");
+        snprintf(d, sizeof d, "%s/flutter/android", root);
+        android_test_write_file(d, "build.gradle.kts", "allprojects {}\n");
+        snprintf(d, sizeof d, "%s/flutter", root);
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_FLUTTER);
+        CHECK(mcode_android_build_run_cmd(d, MCODE_ANDROID_PROJ_FLUTTER, "emulator-5554",
+                                          NULL, NULL, MCODE_ANDROID_SHELL_POSIX, cmd, sizeof cmd));
+        CHECK(strstr(cmd, "flutter run -d emulator-5554") != NULL);
+
+        /* Managed Expo project (no android/ dir) -> expo start --android */
+        snprintf(d, sizeof d, "%s/expo", root);
+        android_test_write_file(d, "package.json",
+                                "{\"name\":\"demo\",\"dependencies\":{\"expo\":\"^52.0.0\",\"react-native\":\"0.76.0\"}}");
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_EXPO);
+        CHECK(mcode_android_build_run_cmd(d, MCODE_ANDROID_PROJ_EXPO, "emulator-5554",
+                                          NULL, NULL, MCODE_ANDROID_SHELL_POSIX, cmd, sizeof cmd));
+        CHECK(strstr(cmd, "npx expo start --android") != NULL);
+
+        /* Prebuilt Expo project (has android/ dir) -> expo run:android */
+        snprintf(d, sizeof d, "%s/expo/android", root);
+        CHECK(mcode_mkdir_p(d));
+        snprintf(d, sizeof d, "%s/expo", root);
+        CHECK(mcode_android_build_run_cmd(d, MCODE_ANDROID_PROJ_EXPO, "emulator-5554",
+                                          NULL, NULL, MCODE_ANDROID_SHELL_POSIX, cmd, sizeof cmd));
+        CHECK(strstr(cmd, "npx expo run:android") != NULL);
+
+        /* React Native CLI via package.json */
+        snprintf(d, sizeof d, "%s/rn", root);
+        android_test_write_file(d, "package.json",
+                                "{\"name\":\"demo\",\"dependencies\":{\"react-native\":\"0.76.0\"}}");
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_REACT_NATIVE);
+        CHECK(mcode_android_build_run_cmd(d, MCODE_ANDROID_PROJ_REACT_NATIVE, "emulator-5554",
+                                          NULL, NULL, MCODE_ANDROID_SHELL_POSIX, cmd, sizeof cmd));
+        CHECK(strstr(cmd, "npx react-native run-android") != NULL);
+
+        /* Capacitor Android via package.json */
+        snprintf(d, sizeof d, "%s/cap", root);
+        android_test_write_file(d, "package.json",
+                                "{\"name\":\"demo\",\"devDependencies\":{\"@capacitor/android\":\"^6.0.0\"}}");
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_CAPACITOR);
+        CHECK(mcode_android_build_run_cmd(d, MCODE_ANDROID_PROJ_CAPACITOR, "emulator-5554",
+                                          NULL, NULL, MCODE_ANDROID_SHELL_POSIX, cmd, sizeof cmd));
+        CHECK(strstr(cmd, "npx cap run android") != NULL);
+
+        /* Negative: plain Spring Boot / Java Gradle project */
+        snprintf(d, sizeof d, "%s/spring", root);
+        android_test_write_file(d, "settings.gradle.kts", "rootProject.name = \"api\"\n");
+        android_test_write_file(d, "build.gradle.kts",
+                                "plugins { id(\"org.springframework.boot\") version \"3.3.0\" }\n");
+        snprintf(d, sizeof d, "%s/spring/src/main/java", root);
+        android_test_write_file(d, "App.java", "class App {}\n");
+        snprintf(d, sizeof d, "%s/spring", root);
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_NONE);
+
+        /* Negative: plain Node/web project with deceptive package names */
+        snprintf(d, sizeof d, "%s/web", root);
+        android_test_write_file(d, "package.json",
+                                "{\"name\":\"web\",\"dependencies\":{\"react\":\"^18.0.0\",\"exponential-backoff\":\"^3.0.0\"}}");
+        CHECK(mcode_android_detect_project(d) == MCODE_ANDROID_PROJ_NONE);
+
+        /* 0d. local.properties sdk.dir unescaping, APK metadata/ABI selection, and adb parsers */
+        {
+            char lp_sdk[512] = "";
+            snprintf(d, sizeof d, "%s/localprops", root);
+            android_test_write_file(d, "local.properties",
+                                    "# Android Studio generated\n"
+                                    "sdk.dir=C\\:\\\\Users\\\\Dev\\u0020One\\\\Android\\\\Sdk\n");
+            CHECK(mcode_android_read_local_sdk_dir(d, lp_sdk, sizeof lp_sdk));
+            CHECK_STR(lp_sdk, "C:\\Users\\Dev One\\Android\\Sdk");
+
+            /* APK discovery: exact debug variant + preferred ABI beats mismatched ABI & release */
+            char apk_found[2048] = "";
+            char aid_found[256] = "";
+            snprintf(d, sizeof d, "%s/apkproj/app/build/outputs/apk/release", root);
+            android_test_write_file(d, "app-release.apk", "rel");
+            android_test_write_file(d, "output-metadata.json",
+                                    "{\"variantName\":\"release\",\"applicationId\":\"com.example.rel\","
+                                    "\"elements\":[{\"outputFile\":\"app-release.apk\"}]}");
+            snprintf(d, sizeof d, "%s/apkproj/app/build/outputs/apk/demo/debug", root);
+            android_test_write_file(d, "app-demo-debug.apk", "demo");
+            android_test_write_file(d, "output-metadata.json",
+                                    "{\"variantName\":\"demoDebug\",\"applicationId\":\"com.example.demo\","
+                                    "\"elements\":[{\"outputFile\":\"app-demo-debug.apk\"}]}");
+            snprintf(d, sizeof d, "%s/apkproj/app/build/outputs/apk/debug", root);
+            android_test_write_file(d, "app-x86_64-debug.apk", "x86");
+            android_test_write_file(d, "app-arm64-v8a-debug.apk", "arm");
+            android_test_write_file(d, "output-metadata.json",
+                                    "{\"variantName\":\"debug\",\"applicationId\":\"com.example.app.debug\","
+                                    "\"elements\":["
+                                    "{\"outputFile\":\"app-x86_64-debug.apk\",\"filters\":[{\"filterType\":\"ABI\",\"value\":\"x86_64\"}]},"
+                                    "{\"outputFile\":\"app-arm64-v8a-debug.apk\",\"filters\":[{\"filterType\":\"ABI\",\"value\":\"arm64-v8a\"}]}"
+                                    "]}");
+            snprintf(d, sizeof d, "%s/apkproj", root);
+            CHECK(mcode_android_find_debug_apk(d, "app", "arm64-v8a",
+                                               apk_found, sizeof apk_found,
+                                               aid_found, sizeof aid_found));
+            CHECK(strstr(apk_found, "app-arm64-v8a-debug.apk") != NULL);
+            CHECK_STR(aid_found, "com.example.app.debug");
+            CHECK(mcode_android_find_debug_apk(d, ":app", "x86_64",
+                                               apk_found, sizeof apk_found,
+                                               aid_found, sizeof aid_found));
+            CHECK(strstr(apk_found, "app-x86_64-debug.apk") != NULL);
+
+            /* resolve-activity parser */
+            char comp[256] = "";
+            CHECK(mcode_android_parse_resolved_activity(
+                "priority=0 preferredOrder=0 match=0x108000\n"
+                "com.example.app.debug/com.example.app.MainActivity\n",
+                "com.example.app.debug", comp, sizeof comp));
+            CHECK_STR(comp, "com.example.app.debug/com.example.app.MainActivity");
+            CHECK(!mcode_android_parse_resolved_activity(
+                "com.other.app/.MainActivity\n",
+                "com.example.app.debug", comp, sizeof comp));
+            CHECK(!mcode_android_parse_resolved_activity(
+                "No activity found\n",
+                "com.example.app.debug", comp, sizeof comp));
+
+            /* install & launch output checks */
+            CHECK(mcode_android_install_output_ok("Performing Streamed Install\nSuccess\n"));
+            CHECK(!mcode_android_install_output_ok("Failure [INSTALL_FAILED_TEST_ONLY]\n"));
+            CHECK(!mcode_android_install_output_ok("Success\nFailure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\n"));
+            CHECK(!mcode_android_install_output_ok("Unsuccessful\n"));
+            CHECK(mcode_android_launch_output_ok("Starting: Intent { cmp=com.a/.Main }\nStatus: ok\nLaunchState: COLD\n"));
+            CHECK(!mcode_android_launch_output_ok("Error type 3\nError: Activity class does not exist.\n"));
+            CHECK(!mcode_android_launch_output_ok("Status: timeout\n"));
+            CHECK(!mcode_android_launch_output_ok("java.lang.SecurityException: Permission Denial\n"));
+        }
+    }
     /* 1. Device list parser (CRLF + daemon banner + states + models) */
     const char *dev_txt =
         "* daemon not running; starting now at tcp:5037\r\n"

@@ -2310,10 +2310,8 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
                          .color = emu_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
                          .nowrap = true);
                 cui_card_end(ui);
-                if (et_clk && !hover_blocked) {
-                    app->emulator_active = true;
-                    app->project_search_active = false;
-                    app->project_search_restore_focus = 0;
+                if (et_clk && !hover_blocked && !app->emulator_active) {
+                    mcode_ui_open_android_emulator(app, ui);
                 }
                 if (draw_mini_icon_btn(ui, "rs-tab-android-x", CUI_ICON_X, 20.0f, 11.0f, 4.0f,
                                        ex_hov, right_hover_bg(ui, dark ? 0.14f : 0.10f),
