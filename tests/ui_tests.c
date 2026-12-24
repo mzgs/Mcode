@@ -14423,6 +14423,86 @@ int main(int argc, char **argv) {
         h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
         step_frames(&h, 2);
 
+        /* Exercise Logcat text selection (drag across lines, Cmd+C, copy button, Cmd+A, Escape, double-click) */
+        cui_rect lc_cv_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+        CHECK(lc_cv_r.w > 120.0f && lc_cv_r.h > 80.0f);
+        {
+            /* Drag from row 0 ("I ActivityTaskManager: ...") down into row 2 ("W ComposeUI: ...") */
+            float x0 = lc_cv_r.x + 14.0f;
+            float y0 = lc_cv_r.y + 5.0f + 8.0f;
+            float x1 = lc_cv_r.x + 110.0f;
+            float y1 = lc_cv_r.y + 5.0f + 2.0f * 17.0f + 8.0f;
+            cui_input_mouse_move(h.ui, x0, y0);
+            step_frame(&h);
+            cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+            step_frame(&h);
+            cui_input_mouse_move(h.ui, x1, y1);
+            step_frames(&h, 2);
+            cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+            step_frames(&h, 2);
+
+            save_screenshot(&h, "135n_android_logcat_sel_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "135o_android_logcat_sel_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Cmd/Ctrl+C copies the selected multi-line substring */
+            s_fake_clip_set_buf[0] = '\0';
+            press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            CHECK(strstr(s_fake_clip_set_buf, "ActivityTaskManager") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "OkHttp") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "ComposeUI") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "McodeApp") == NULL);
+
+            /* Toolbar Copy button copies active selection silently */
+            s_fake_clip_set_buf[0] = '\0';
+            h.chrome.last_notify_message[0] = '\0';
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-copy")));
+            step_frames(&h, 2);
+            CHECK(h.chrome.last_notify_message[0] == '\0');
+            CHECK(strstr(s_fake_clip_set_buf, "OkHttp") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "McodeApp") == NULL);
+
+            /* Double-click on "OkHttp" (row 1) selects that single word and Cmd/Ctrl+C copies it */
+            float wx = lc_cv_r.x + 36.0f;
+            float wy = lc_cv_r.y + 5.0f + 17.0f + 8.0f;
+            cui_input_mouse_move(h.ui, wx, wy);
+            step_frame(&h);
+            cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+            step_frame(&h);
+            cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+            step_frame(&h);
+            cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+            step_frame(&h);
+            cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+            step_frames(&h, 2);
+            s_fake_clip_set_buf[0] = '\0';
+            press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            CHECK_STR(s_fake_clip_set_buf, "OkHttp");
+
+            /* Cmd/Ctrl+A selects all visible rows -> Cmd/Ctrl+C copies all */
+            press_key(&h, CUI_KEY_A, CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            s_fake_clip_set_buf[0] = '\0';
+            press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            CHECK(strstr(s_fake_clip_set_buf, "ActivityTaskManager") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "McodeApp: Ready for interaction") != NULL);
+
+            /* Escape clears selection so toolbar Copy copies full logcat output */
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 2);
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-copy")));
+            step_frames(&h, 2);
+            CHECK(strstr(h.chrome.last_notify_message, "Copied logcat output") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "McodeApp: Ready for interaction") != NULL);
+        }
+
         /* Exercise Logcat controls: W+ level filter, pause, copy, clear, close */
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-lvl-3")));
         step_frames(&h, 2);

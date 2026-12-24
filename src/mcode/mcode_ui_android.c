@@ -2,6 +2,7 @@
 #include "mcode_android.h"
 #include "platform.h"
 
+#include <ctype.h>
 #include <cui/cui_app.h>
 #include <cui/cui_render.h>
 #include <math.h>
@@ -59,6 +60,19 @@ struct mcode_android_ui {
     mcode_android_log_entry *logcat_cache;
     int logcat_cache_count;
     uint64_t logcat_cache_gen;
+    int *logcat_vis_idx;
+    int logcat_vis_count;
+    uint64_t logcat_vis_gen;
+    int logcat_vis_min_level;
+    char logcat_vis_filter[128];
+    float logcat_max_line_w;
+    bool logcat_has_sel;
+    bool logcat_selecting;
+    int logcat_sel_mode; /* 1=char, 2=word, 3=line */
+    uint64_t logcat_sel_anchor_seq;
+    int logcat_sel_anchor_col;
+    uint64_t logcat_sel_focus_seq;
+    int logcat_sel_focus_col;
 
     /* Create AVD modal state */
     bool create_avd_open;
@@ -143,6 +157,7 @@ static mcode_android_ui *ensure_android_ui(mcode_app *app) {
         if (!au) return NULL;
         au->logcat_split_ratio = 0.58f;
         au->logcat_follow = true;
+        au->logcat_vis_gen = (uint64_t)-1;
         au->mgr = mcode_android_create();
         if (!au->mgr) {
             free(au);
@@ -948,6 +963,264 @@ static void draw_android_viewport_body(mcode_android_ui *au, cui_ctx *ui, bool h
     }
 }
 
+#define LC_FONT_SIZE 10.5f
+#define LC_ROW_H     17.0f
+#define LC_PAD_X     8.0f
+#define LC_PAD_Y     5.0f
+
+static int format_logcat_row(const mcode_android_log_entry *e, char *out, size_t cap) {
+    if (!e || !out || cap == 0) return 0;
+    int n = e->tag[0]
+        ? snprintf(out, cap, "%c %s: %s", e->level, e->tag, e->msg)
+        : snprintf(out, cap, "%c %s", e->level, e->msg);
+    if (n < 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    return (size_t)n >= cap ? (int)cap - 1 : n;
+}
+
+static bool lc_is_word_byte(unsigned char c) {
+    return c >= 128 || isalnum(c) || c == '_';
+}
+
+static int lc_byte_for_x(cui_ctx *ui, const char *s, int len, float rel_x) {
+    if (!s || len <= 0 || rel_x <= 0.0f) return 0;
+    float tw = cui_measure_text(ui, CUI_FONT_MONO, LC_FONT_SIZE, s, len).width;
+    if (rel_x >= tw) return len;
+
+    int cp[340];
+    int ncp = 0;
+    for (int i = 0; i < len && ncp < 338; ++i) {
+        if (((unsigned char)s[i] & 0xC0u) != 0x80u) cp[ncp++] = i;
+    }
+    cp[ncp] = len;
+    if (ncp <= 0) return 0;
+
+    int lo = 0, hi = ncp;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) / 2;
+        float w = cui_measure_text(ui, CUI_FONT_MONO, LC_FONT_SIZE, s, cp[mid]).width;
+        if (w <= rel_x) lo = mid;
+        else hi = mid;
+    }
+    float w0 = cui_measure_text(ui, CUI_FONT_MONO, LC_FONT_SIZE, s, cp[lo]).width;
+    float w1 = cui_measure_text(ui, CUI_FONT_MONO, LC_FONT_SIZE, s, cp[lo + 1]).width;
+    return (rel_x - w0 <= w1 - rel_x) ? cp[lo] : cp[lo + 1];
+}
+
+static void lc_rebuild_visible(mcode_android_ui *au, cui_ctx *ui) {
+    if (!au) return;
+    bool dirty = (au->logcat_vis_gen != au->logcat_cache_gen) ||
+                 (au->logcat_vis_min_level != au->logcat_min_level) ||
+                 (strcmp(au->logcat_vis_filter, au->logcat_filter) != 0);
+    if (!dirty) return;
+
+    if (!au->logcat_vis_idx && au->logcat_cache_count > 0) {
+        au->logcat_vis_idx = (int *)calloc(MCODE_ANDROID_LOGCAT_CAP, sizeof *au->logcat_vis_idx);
+    }
+    int count = 0;
+    float max_w = 0.0f;
+    if (au->logcat_vis_idx && au->logcat_cache) {
+        for (int i = 0; i < au->logcat_cache_count; ++i) {
+            const mcode_android_log_entry *e = &au->logcat_cache[i];
+            if (!logcat_entry_matches(au, e)) continue;
+            au->logcat_vis_idx[count++] = i;
+            char line[336];
+            int len = format_logcat_row(e, line, sizeof line);
+            float w = cui_measure_text(ui, CUI_FONT_MONO, LC_FONT_SIZE, line, len).width;
+            if (w > max_w) max_w = w;
+        }
+    }
+    au->logcat_vis_count = count;
+    au->logcat_max_line_w = max_w;
+    au->logcat_vis_gen = au->logcat_cache_gen;
+    au->logcat_vis_min_level = au->logcat_min_level;
+    snprintf(au->logcat_vis_filter, sizeof au->logcat_vis_filter, "%s", au->logcat_filter);
+}
+
+static int lc_find_row_for_seq(const mcode_android_ui *au, uint64_t seq, int *out_clamp) {
+    /* Entries in vis_idx are in strictly increasing seq order */
+    if (!au || !au->logcat_cache || !au->logcat_vis_idx || au->logcat_vis_count <= 0) {
+        if (out_clamp) *out_clamp = 0;
+        return -1;
+    }
+    uint64_t first_seq = au->logcat_cache[au->logcat_vis_idx[0]].seq;
+    uint64_t last_seq = au->logcat_cache[au->logcat_vis_idx[au->logcat_vis_count - 1]].seq;
+    if (seq < first_seq) {
+        if (out_clamp) *out_clamp = -1;
+        return 0;
+    }
+    if (seq > last_seq) {
+        if (out_clamp) *out_clamp = 1;
+        return au->logcat_vis_count - 1;
+    }
+    int lo = 0, hi = au->logcat_vis_count - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        uint64_t ms = au->logcat_cache[au->logcat_vis_idx[mid]].seq;
+        if (ms == seq) {
+            if (out_clamp) *out_clamp = 0;
+            return mid;
+        }
+        if (ms < seq) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    if (out_clamp) *out_clamp = 0;
+    return lo < au->logcat_vis_count ? lo : (au->logcat_vis_count - 1);
+}
+
+static bool lc_resolve_selection(const mcode_android_ui *au,
+                                 int *out_sr, int *out_sc,
+                                 int *out_er, int *out_ec) {
+    if (!au || !au->logcat_has_sel || au->logcat_vis_count <= 0 ||
+        !au->logcat_cache || !au->logcat_vis_idx) {
+        return false;
+    }
+    int ca = 0, cf = 0;
+    int ar = lc_find_row_for_seq(au, au->logcat_sel_anchor_seq, &ca);
+    int fr = lc_find_row_for_seq(au, au->logcat_sel_focus_seq, &cf);
+    if (ar < 0 || fr < 0) return false;
+    if ((ca < 0 && cf < 0) || (ca > 0 && cf > 0)) return false;
+
+    char line_a[336], line_f[336];
+    int len_a = format_logcat_row(&au->logcat_cache[au->logcat_vis_idx[ar]], line_a, sizeof line_a);
+    int len_f = format_logcat_row(&au->logcat_cache[au->logcat_vis_idx[fr]], line_f, sizeof line_f);
+    int ac = ca < 0 ? 0 : (ca > 0 ? len_a : au->logcat_sel_anchor_col);
+    int fc = cf < 0 ? 0 : (cf > 0 ? len_f : au->logcat_sel_focus_col);
+    if (ac < 0) ac = 0;
+    if (ac > len_a) ac = len_a;
+    if (fc < 0) fc = 0;
+    if (fc > len_f) fc = len_f;
+
+    int sr = ar, sc = ac, er = fr, ec = fc;
+    if (er < sr || (er == sr && ec < sc)) {
+        sr = fr; sc = fc; er = ar; ec = ac;
+    }
+    if (sr == er && sc == ec) return false;
+    if (out_sr) *out_sr = sr;
+    if (out_sc) *out_sc = sc;
+    if (out_er) *out_er = er;
+    if (out_ec) *out_ec = ec;
+    return true;
+}
+
+static bool lc_copy_selection(cui_ctx *ui, const mcode_android_ui *au,
+                              int sr, int sc, int er, int ec) {
+    if (!ui || !au || !au->logcat_cache || !au->logcat_vis_idx) return false;
+    if (sr < 0 || er >= au->logcat_vis_count || sr > er) return false;
+
+    mcode_str clip;
+    mcode_str_init(&clip);
+    for (int ri = sr; ri <= er; ++ri) {
+        char line[336];
+        int len = format_logcat_row(&au->logcat_cache[au->logcat_vis_idx[ri]], line, sizeof line);
+        int a = (ri == sr) ? sc : 0;
+        int b = (ri == er) ? ec : len;
+        if (a < 0) a = 0;
+        if (b > len) b = len;
+        if (b > a) mcode_str_append(&clip, line + a, (size_t)(b - a));
+        if (ri < er) mcode_str_append(&clip, "\n", 1);
+    }
+    bool copied = false;
+    if (clip.data && clip.len > 0) {
+        cui_clipboard_set(ui, clip.data);
+        copied = true;
+    }
+    mcode_str_free(&clip);
+    return copied;
+}
+
+typedef struct {
+    const mcode_android_log_entry *entries;
+    const int *vis_idx;
+    int vis_count;
+    cui_rect view_r;
+    bool has_sel;
+    bool focused;
+    int sr, sc, er, ec;
+} logcat_paint_data;
+
+static void paint_logcat_canvas(cui_ctx *ui, cui_rect rect, void *user) {
+    const logcat_paint_data *p = (const logcat_paint_data *)user;
+    if (!p || !p->entries || !p->vis_idx || p->vis_count <= 0) return;
+
+    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    float lvl_adv = cui_measure_text(ui, CUI_FONT_MONO, LC_FONT_SIZE, "I ", 2).width;
+    float fh = cui_measure_text(ui, CUI_FONT_MONO, LC_FONT_SIZE, "Mg", 2).height;
+    float text_dy = (LC_ROW_H - fh) * 0.5f;
+    cui_color sel_col = p->focused
+        ? cui_alpha(cui_color_of(ui, CUI_COLOR_ACCENT), dark ? 0.35f : 0.22f)
+        : cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), dark ? 0.14f : 0.10f);
+
+    int first = 0, last = p->vis_count;
+    if (p->view_r.h > 0.0f) {
+        first = (int)floorf((p->view_r.y - rect.y - LC_PAD_Y) / LC_ROW_H) - 1;
+        last = (int)ceilf((p->view_r.y + p->view_r.h - rect.y - LC_PAD_Y) / LC_ROW_H) + 1;
+        if (first < 0) first = 0;
+        if (last > p->vis_count) last = p->vis_count;
+    }
+
+    float x0 = rect.x + LC_PAD_X;
+    for (int ri = first; ri < last; ++ri) {
+        const mcode_android_log_entry *e = &p->entries[p->vis_idx[ri]];
+        char line[336];
+        int len = format_logcat_row(e, line, sizeof line);
+        float ry = rect.y + LC_PAD_Y + (float)ri * LC_ROW_H;
+
+        if (p->has_sel && ri >= p->sr && ri <= p->er) {
+            int a = (ri == p->sr) ? p->sc : 0;
+            int b = (ri == p->er) ? p->ec : len;
+            if (a < 0) a = 0;
+            if (b > len) b = len;
+            float xa = (a > 0) ? cui_measure_text(ui, CUI_FONT_MONO, LC_FONT_SIZE, line, a).width : 0.0f;
+            float xb = (b > 0) ? cui_measure_text(ui, CUI_FONT_MONO, LC_FONT_SIZE, line, b).width : 0.0f;
+            if (ri < p->er) xb += 5.0f;
+            if (xb > xa) {
+                cui_draw_rect(ui, (cui_rect){ x0 + xa, ry, xb - xa, LC_ROW_H },
+                              CUI_CORNERS(2.0f), sel_col);
+            }
+        }
+
+        cui_color lcol = logcat_level_color(ui, e->level);
+        cui_color mcol = (e->level == 'E' || e->level == 'F')
+            ? lcol
+            : (e->level == 'W'
+               ? cui_mix(cui_color_of(ui, CUI_COLOR_FOREGROUND), lcol, 0.45f)
+               : (e->level == 'V'
+                  ? cui_color_of(ui, CUI_COLOR_TEXT_MUTED)
+                  : cui_color_of(ui, CUI_COLOR_FOREGROUND)));
+        float ty = ry + text_dy;
+        if (len >= 1) {
+            cui_draw_text(ui, CUI_FONT_MONO, LC_FONT_SIZE, (cui_vec2){ x0, ty }, lcol, line, 1);
+        }
+        if (len > 2) {
+            cui_draw_text(ui, CUI_FONT_MONO, LC_FONT_SIZE,
+                          (cui_vec2){ x0 + lvl_adv, ty }, mcol, line + 2, len - 2);
+        }
+    }
+}
+
+static void lc_hit_point(cui_ctx *ui, const mcode_android_ui *au, cui_vec2 rel,
+                         int *out_row, int *out_col) {
+    int ri = (int)floorf((rel.y - LC_PAD_Y) / LC_ROW_H);
+    int col = 0;
+    if (ri < 0) {
+        ri = 0;
+        col = 0;
+    } else if (ri >= au->logcat_vis_count) {
+        ri = au->logcat_vis_count - 1;
+        char line[336];
+        col = format_logcat_row(&au->logcat_cache[au->logcat_vis_idx[ri]], line, sizeof line);
+    } else {
+        char line[336];
+        int len = format_logcat_row(&au->logcat_cache[au->logcat_vis_idx[ri]], line, sizeof line);
+        col = lc_byte_for_x(ui, line, len, rel.x - LC_PAD_X);
+    }
+    if (out_row) *out_row = ri;
+    if (out_col) *out_col = col;
+}
+
 static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, bool hover_blocked) {
     const mcode_android_snapshot *snap = &au->snap;
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
@@ -956,10 +1229,10 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
     cui_color bdr = cui_color_of(ui, CUI_COLOR_BORDER);
     cui_vec2 mp = cui_mouse_pos(ui);
 
-    int matched_count = 0;
-    for (int i = 0; i < au->logcat_cache_count; ++i) {
-        if (logcat_entry_matches(au, &au->logcat_cache[i])) matched_count++;
-    }
+    lc_rebuild_visible(au, ui);
+    int matched_count = au->logcat_vis_count;
+    int sel_sr = 0, sel_sc = 0, sel_er = 0, sel_ec = 0;
+    bool has_sel = lc_resolve_selection(au, &sel_sr, &sel_sc, &sel_er, &sel_ec);
 
     cui_column(ui, .id = "an-logcat-pane", .width = CUI_FILL, .height = CUI_FILL,
                .bg = bg, .gap = 0) {
@@ -984,36 +1257,47 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
             }
             if (draw_ctrl_icon_btn(ui, "an-lc-copy", CUI_ICON_COPY,
                                    20.0f, 10.5f, false, matched_count == 0, false, hover_blocked,
-                                   "Copy Visible Logs")) {
-                mcode_str clip;
-                mcode_str_init(&clip);
-                for (int i = 0; i < au->logcat_cache_count; ++i) {
-                    const mcode_android_log_entry *e = &au->logcat_cache[i];
-                    if (!logcat_entry_matches(au, e)) continue;
-                    char row[384];
-                    int rn = snprintf(row, sizeof row, "%s%s%c/%s: %s\n",
-                                      e->time_str, e->time_str[0] ? " " : "",
-                                      e->level, e->tag[0] ? e->tag : "-", e->msg);
-                    if (rn > 0) mcode_str_append(&clip, row, (size_t)rn);
-                }
-                if (clip.data && clip.len > 0) {
-                    cui_clipboard_set(ui, clip.data);
-                    if (app->chrome) {
-                        app_chrome_notify(app->chrome, ui, "Copied logcat output.", CUI_TONE_SUCCESS);
+                                   has_sel ? "Copy Selected Logs" : "Copy Visible Logs")) {
+                if (has_sel) {
+                    (void)lc_copy_selection(ui, au, sel_sr, sel_sc, sel_er, sel_ec);
+                } else {
+                    mcode_str clip;
+                    mcode_str_init(&clip);
+                    for (int ri = 0; ri < au->logcat_vis_count; ++ri) {
+                        const mcode_android_log_entry *e = &au->logcat_cache[au->logcat_vis_idx[ri]];
+                        char row[384];
+                        int rn = snprintf(row, sizeof row, "%s%s%c/%s: %s\n",
+                                          e->time_str, e->time_str[0] ? " " : "",
+                                          e->level, e->tag[0] ? e->tag : "-", e->msg);
+                        if (rn > 0) mcode_str_append(&clip, row, (size_t)rn);
                     }
+                    if (clip.data && clip.len > 0) {
+                        cui_clipboard_set(ui, clip.data);
+                        if (app->chrome) {
+                            app_chrome_notify(app->chrome, ui, "Copied logcat output.", CUI_TONE_SUCCESS);
+                        }
+                    }
+                    mcode_str_free(&clip);
                 }
-                mcode_str_free(&clip);
             }
             if (draw_ctrl_icon_btn(ui, "an-lc-clear", CUI_ICON_TRASH_2,
                                    20.0f, 10.5f, false, au->logcat_cache_count == 0, false, hover_blocked,
                                    "Clear Logcat")) {
                 mcode_android_clear_logcat(au->mgr);
                 au->logcat_cache_count = 0;
+                au->logcat_vis_count = 0;
+                au->logcat_vis_gen = (uint64_t)-1;
+                au->logcat_has_sel = false;
+                au->logcat_selecting = false;
+                matched_count = 0;
+                has_sel = false;
             }
             if (draw_ctrl_icon_btn(ui, "an-lc-close", CUI_ICON_X,
                                    20.0f, 10.5f, false, false, false, hover_blocked,
                                    "Hide Logcat")) {
                 au->logcat_open = false;
+                au->logcat_has_sel = false;
+                au->logcat_selecting = false;
                 mcode_android_set_logcat_enabled(au->mgr, false);
             }
         }
@@ -1078,47 +1362,185 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
 
         cui_separator(ui);
 
-        /* Scrollable log lines (horizontal scroll isolates sidebar width from long unbroken tokens) */
+        /* Scrollable, selectable log lines (horizontal scroll isolates sidebar width) */
+        cui_rect scroll_r = cui_get_rect(ui, cui_make_id(ui, "an-lc-scroll"));
         cui_scroll(ui, .id = "an-lc-scroll", .width = CUI_FILL, .height = CUI_FILL,
                    .horizontal = true, .fade_edges = true, .fade_color = bg) {
-            cui_column(ui, .width = CUI_FILL, .pad_top = 4, .pad_bottom = 6, .gap = 1) {
-                if (matched_count == 0) {
-                    cui_box(ui, .width = CUI_FILL, .pad_x = 10, .pad_y = 14,
-                            .align = CUI_ALIGN_CENTER) {
-                        cui_text(ui, au->logcat_cache_count == 0
-                                     ? "Waiting for logcat output..."
-                                     : "No log entries match the current filter.",
-                                 .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED,
-                                 .align = CUI_TEXT_CENTER);
-                    }
-                } else {
-                    for (int i = 0; i < au->logcat_cache_count; ++i) {
-                        const mcode_android_log_entry *e = &au->logcat_cache[i];
-                        if (!logcat_entry_matches(au, e)) continue;
-                        cui_color lcol = logcat_level_color(ui, e->level);
-                        cui_color mcol = (e->level == 'E' || e->level == 'F')
-                            ? lcol
-                            : (e->level == 'W'
-                               ? cui_mix(cui_color_of(ui, CUI_COLOR_FOREGROUND), lcol, 0.45f)
-                               : (e->level == 'V'
-                                  ? cui_color_of(ui, CUI_COLOR_TEXT_MUTED)
-                                  : cui_color_of(ui, CUI_COLOR_FOREGROUND)));
+            if (matched_count == 0) {
+                cui_box(ui, .width = CUI_FILL, .pad_x = 10, .pad_y = 14,
+                        .align = CUI_ALIGN_CENTER) {
+                    cui_text(ui, au->logcat_cache_count == 0
+                                 ? "Waiting for logcat output..."
+                                 : "No log entries match the current filter.",
+                             .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED,
+                             .align = CUI_TEXT_CENTER);
+                }
+            } else {
+                float content_w = LC_PAD_X * 2.0f + au->logcat_max_line_w + 16.0f;
+                if (scroll_r.w > content_w) content_w = scroll_r.w;
+                float content_h = LC_PAD_Y * 2.0f + (float)matched_count * LC_ROW_H;
+                if (scroll_r.h > content_h) content_h = scroll_r.h;
 
-                        cui_row(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8,
-                                .pad_top = 1.5f, .pad_bottom = 1.5f, .gap = 5,
-                                .align = CUI_ALIGN_CENTER) {
-                            char lv[2] = { e->level, '\0' };
-                            cui_text(ui, lv, .font = CUI_FONT_MONO, .size = 10.5f,
-                                     .color = lcol, .width = CUI_PX(10), .nowrap = true);
-                            char line_txt[320];
-                            if (e->tag[0]) {
-                                snprintf(line_txt, sizeof line_txt, "%s: %s", e->tag, e->msg);
-                            } else {
-                                snprintf(line_txt, sizeof line_txt, "%s", e->msg);
-                            }
-                            cui_text(ui, line_txt, .font = CUI_FONT_MONO, .size = 10.5f,
-                                     .color = mcol, .nowrap = true);
+                cui_id canvas_id = cui_make_id(ui, "an-lc-canvas");
+                bool canvas_focused = cui_is_focused(ui, canvas_id);
+                logcat_paint_data pd = {
+                    .entries = au->logcat_cache,
+                    .vis_idx = au->logcat_vis_idx,
+                    .vis_count = matched_count,
+                    .view_r = scroll_r,
+                    .has_sel = has_sel,
+                    .focused = canvas_focused,
+                    .sr = sel_sr,
+                    .sc = sel_sc,
+                    .er = sel_er,
+                    .ec = sel_ec,
+                };
+                cui_canvas_opts copts = {
+                    .focusable = true,
+                    .text_input = false,
+                    .capture_wheel = false,
+                };
+                cui_canvas_state cs = cui_canvas_ex(ui, "an-lc-canvas",
+                                                    CUI_PX(content_w), CUI_PX(content_h),
+                                                    paint_logcat_canvas, &pd, sizeof pd, &copts);
+                bool interactive = !cs.covered && !hover_blocked;
+                if (interactive && (cs.hovered || au->logcat_selecting)) {
+                    cui_set_cursor(ui, CUI_CURSOR_TEXT);
+                }
+                if (interactive && cs.hovered && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
+                    cui_set_focus(ui, cs.id);
+                    int ri = 0, col = 0;
+                    lc_hit_point(ui, au, cs.mouse, &ri, &col);
+                    const mcode_android_log_entry *ent = &au->logcat_cache[au->logcat_vis_idx[ri]];
+                    char line[336];
+                    int len = format_logcat_row(ent, line, sizeof line);
+                    int clicks = cui_mouse_clicks(ui);
+                    if (clicks >= 3) {
+                        au->logcat_sel_anchor_seq = ent->seq;
+                        au->logcat_sel_anchor_col = 0;
+                        au->logcat_sel_focus_seq = ent->seq;
+                        au->logcat_sel_focus_col = len;
+                        au->logcat_has_sel = (len > 0);
+                        au->logcat_selecting = true;
+                        au->logcat_sel_mode = 3;
+                    } else if (clicks == 2) {
+                        int a = col, b = col;
+                        if (a > 0 && (a == len || !lc_is_word_byte((unsigned char)line[a])) &&
+                            lc_is_word_byte((unsigned char)line[a - 1])) {
+                            a--;
+                            b = a;
                         }
+                        if (a < len && lc_is_word_byte((unsigned char)line[a])) {
+                            while (a > 0 && lc_is_word_byte((unsigned char)line[a - 1])) a--;
+                            while (b < len && lc_is_word_byte((unsigned char)line[b])) b++;
+                        }
+                        au->logcat_sel_anchor_seq = ent->seq;
+                        au->logcat_sel_anchor_col = a;
+                        au->logcat_sel_focus_seq = ent->seq;
+                        au->logcat_sel_focus_col = b;
+                        au->logcat_has_sel = (b > a);
+                        au->logcat_selecting = true;
+                        au->logcat_sel_mode = 2;
+                    } else {
+                        if ((cui_key_mods(ui) & CUI_MOD_SHIFT) && au->logcat_has_sel) {
+                            au->logcat_sel_focus_seq = ent->seq;
+                            au->logcat_sel_focus_col = col;
+                        } else {
+                            au->logcat_sel_anchor_seq = ent->seq;
+                            au->logcat_sel_anchor_col = col;
+                            au->logcat_sel_focus_seq = ent->seq;
+                            au->logcat_sel_focus_col = col;
+                            au->logcat_has_sel = true;
+                        }
+                        au->logcat_selecting = true;
+                        au->logcat_sel_mode = 1;
+                    }
+                    cui_request_redraw(ui);
+                }
+                if (au->logcat_selecting) {
+                    if (interactive && cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
+                        if (au->logcat_sel_mode == 1) {
+                            int ri = 0, col = 0;
+                            lc_hit_point(ui, au, cs.mouse, &ri, &col);
+                            const mcode_android_log_entry *ent =
+                                &au->logcat_cache[au->logcat_vis_idx[ri]];
+                            if (ent->seq != au->logcat_sel_focus_seq ||
+                                col != au->logcat_sel_focus_col) {
+                                au->logcat_sel_focus_seq = ent->seq;
+                                au->logcat_sel_focus_col = col;
+                                cui_request_redraw(ui);
+                            }
+                        } else if (au->logcat_sel_mode == 3) {
+                            int ri = 0, col = 0;
+                            lc_hit_point(ui, au, cs.mouse, &ri, &col);
+                            const mcode_android_log_entry *ent =
+                                &au->logcat_cache[au->logcat_vis_idx[ri]];
+                            char line[336];
+                            int len = format_logcat_row(ent, line, sizeof line);
+                            int fcol = (ent->seq < au->logcat_sel_anchor_seq) ? 0 : len;
+                            int acol = 0;
+                            if (ent->seq < au->logcat_sel_anchor_seq) {
+                                int ar = lc_find_row_for_seq(au, au->logcat_sel_anchor_seq, NULL);
+                                if (ar >= 0) {
+                                    char aline[336];
+                                    acol = format_logcat_row(
+                                        &au->logcat_cache[au->logcat_vis_idx[ar]],
+                                        aline, sizeof aline);
+                                }
+                            }
+                            if (ent->seq != au->logcat_sel_focus_seq ||
+                                fcol != au->logcat_sel_focus_col ||
+                                acol != au->logcat_sel_anchor_col) {
+                                au->logcat_sel_anchor_col = acol;
+                                au->logcat_sel_focus_seq = ent->seq;
+                                au->logcat_sel_focus_col = fcol;
+                                cui_request_redraw(ui);
+                            }
+                        }
+                    } else {
+                        au->logcat_selecting = false;
+                        if (au->logcat_sel_anchor_seq == au->logcat_sel_focus_seq &&
+                            au->logcat_sel_anchor_col == au->logcat_sel_focus_col) {
+                            au->logcat_has_sel = false;
+                        }
+                        cui_request_redraw(ui);
+                    }
+                }
+                if (interactive && cs.focused) {
+                    cui_claim_text_input(ui, cs.id, false, (cui_rect){ 0 });
+                    int mods = cui_key_mods(ui);
+                    bool primary = (mods & CUI_MOD_PRIMARY) != 0;
+                    if (primary && cui_key_pressed(ui, CUI_KEY_A)) {
+                        cui_key_consume(ui, CUI_KEY_A);
+                        const mcode_android_log_entry *first_e =
+                            &au->logcat_cache[au->logcat_vis_idx[0]];
+                        const mcode_android_log_entry *last_e =
+                            &au->logcat_cache[au->logcat_vis_idx[matched_count - 1]];
+                        char last_line[336];
+                        int last_len = format_logcat_row(last_e, last_line, sizeof last_line);
+                        au->logcat_sel_anchor_seq = first_e->seq;
+                        au->logcat_sel_anchor_col = 0;
+                        au->logcat_sel_focus_seq = last_e->seq;
+                        au->logcat_sel_focus_col = last_len;
+                        au->logcat_has_sel = true;
+                        cui_request_redraw(ui);
+                    }
+                    if (primary && cui_key_pressed(ui, CUI_KEY_C)) {
+                        int sr = 0, sc = 0, er = 0, ec = 0;
+                        if (lc_resolve_selection(au, &sr, &sc, &er, &ec)) {
+                            cui_key_consume(ui, CUI_KEY_C);
+                            (void)lc_copy_selection(ui, au, sr, sc, er, ec);
+                        }
+                    }
+                    if (cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
+                        cui_key_consume(ui, CUI_KEY_ESCAPE);
+                        if (au->logcat_has_sel) {
+                            au->logcat_has_sel = false;
+                            au->logcat_selecting = false;
+                        } else {
+                            cui_set_focus(ui, 0);
+                        }
+                        cui_request_redraw(ui);
                     }
                 }
             }
@@ -1360,8 +1782,9 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             cui_request_redraw(ui);
         }
 
-        /* Sync logcat ring buffer into UI cache when open */
-        if (au->logcat_open && au->snap.logcat_gen != au->logcat_cache_gen) {
+        /* Sync logcat ring buffer into UI cache when open (pause sync mid-drag so lines stay still) */
+        if (au->logcat_open && !au->logcat_selecting &&
+            au->snap.logcat_gen != au->logcat_cache_gen) {
             if (!au->logcat_cache) {
                 au->logcat_cache = (mcode_android_log_entry *)calloc(
                     MCODE_ANDROID_LOGCAT_CAP, sizeof *au->logcat_cache);
@@ -1369,7 +1792,7 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             if (au->logcat_cache) {
                 au->logcat_cache_count = mcode_android_copy_logcat(
                     au->mgr, au->logcat_cache, MCODE_ANDROID_LOGCAT_CAP, &au->logcat_cache_gen);
-                if (au->logcat_follow && !au->snap.logcat_paused) {
+                if (au->logcat_follow && !au->snap.logcat_paused && !au->logcat_has_sel) {
                     au->logcat_scroll_frames = 2;
                 }
                 cui_request_redraw(ui);
@@ -1445,6 +1868,8 @@ void mcode_ui_android_shutdown(mcode_app *app) {
     }
     free(au->logcat_cache);
     au->logcat_cache = NULL;
+    free(au->logcat_vis_idx);
+    au->logcat_vis_idx = NULL;
     free(au->last_rgba);
     au->last_rgba = NULL;
     free(au);
@@ -1553,7 +1978,11 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                     mcode_android_set_logcat_enabled(au->mgr, au->logcat_open);
                     if (au->logcat_open) {
                         au->logcat_cache_gen = (uint64_t)-1;
+                        au->logcat_vis_gen = (uint64_t)-1;
                         au->logcat_scroll_frames = 2;
+                    } else {
+                        au->logcat_has_sel = false;
+                        au->logcat_selecting = false;
                     }
                 }
             }
