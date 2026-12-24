@@ -9291,6 +9291,9 @@ static void test_store_multi_instance_races_and_dup_positions(void) {
                         (void)mcode_thread_add_turn(t, "settled turn");
                     }
                 }
+                /* Clear selected_thread_id so load() doesn't eagerly pull a random-ID
+                 * page-2 settled thread into page 1 once all positions tie at 100. */
+                s.selected_thread_id[0] = '\0';
                 CHECK(mcode_store_save(&s, dup_db));
             }
             mcode_store_free(&s);
