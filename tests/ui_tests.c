@@ -234,6 +234,74 @@ static bool file_exists_in(const char *root, const char *rel) {
     return true;
 }
 
+static bool write_ui_test_xapk(const char *path) {
+    static const char k_manifest[] =
+        "{\"xapk_version\":2,\"package_name\":\"com.demo.bundle\","
+        "\"split_apks\":[{\"file\":\"base.apk\",\"id\":\"base\"},"
+        "{\"file\":\"config.arm64_v8a.apk\",\"id\":\"config.arm64_v8a\"}]}";
+    static const struct { const char *name; const char *data; } k_entries[3] = {
+        { "manifest.json", k_manifest },
+        { "base.apk", "PK\x03\x04" "base" },
+        { "config.arm64_v8a.apk", "PK\x03\x04" "arm64" },
+    };
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    uint32_t offs[3] = { 0 }, crcs[3] = { 0 }, pos = 0;
+    for (int i = 0; i < 3; ++i) {
+        size_t nlen = strlen(k_entries[i].name);
+        size_t dlen = strlen(k_entries[i].data);
+        uint32_t crc = 0xFFFFFFFFu;
+        for (size_t k = 0; k < dlen; ++k) {
+            crc ^= (unsigned char)k_entries[i].data[k];
+            for (int b = 0; b < 8; ++b) crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+        crc = ~crc;
+        offs[i] = pos;
+        crcs[i] = crc;
+        unsigned char lh[30];
+        memset(lh, 0, sizeof lh);
+        lh[0] = 0x50; lh[1] = 0x4B; lh[2] = 0x03; lh[3] = 0x04;
+        lh[4] = 20;
+        lh[14] = (unsigned char)(crc & 0xFFu); lh[15] = (unsigned char)((crc >> 8) & 0xFFu);
+        lh[16] = (unsigned char)((crc >> 16) & 0xFFu); lh[17] = (unsigned char)((crc >> 24) & 0xFFu);
+        lh[18] = lh[22] = (unsigned char)(dlen & 0xFFu);
+        lh[19] = lh[23] = (unsigned char)((dlen >> 8) & 0xFFu);
+        lh[26] = (unsigned char)(nlen & 0xFFu);
+        if (fwrite(lh, 1, sizeof lh, f) != sizeof lh ||
+            fwrite(k_entries[i].name, 1, nlen, f) != nlen ||
+            fwrite(k_entries[i].data, 1, dlen, f) != dlen) { fclose(f); return false; }
+        pos += (uint32_t)(sizeof lh + nlen + dlen);
+    }
+    uint32_t cd_off = pos, cd_sz = 0;
+    for (int i = 0; i < 3; ++i) {
+        size_t nlen = strlen(k_entries[i].name);
+        size_t dlen = strlen(k_entries[i].data);
+        unsigned char cd[46];
+        memset(cd, 0, sizeof cd);
+        cd[0] = 0x50; cd[1] = 0x4B; cd[2] = 0x01; cd[3] = 0x02;
+        cd[4] = 20; cd[6] = 20;
+        cd[16] = (unsigned char)(crcs[i] & 0xFFu); cd[17] = (unsigned char)((crcs[i] >> 8) & 0xFFu);
+        cd[18] = (unsigned char)((crcs[i] >> 16) & 0xFFu); cd[19] = (unsigned char)((crcs[i] >> 24) & 0xFFu);
+        cd[20] = cd[24] = (unsigned char)(dlen & 0xFFu);
+        cd[21] = cd[25] = (unsigned char)((dlen >> 8) & 0xFFu);
+        cd[28] = (unsigned char)(nlen & 0xFFu);
+        cd[42] = (unsigned char)(offs[i] & 0xFFu); cd[43] = (unsigned char)((offs[i] >> 8) & 0xFFu);
+        cd[44] = (unsigned char)((offs[i] >> 16) & 0xFFu); cd[45] = (unsigned char)((offs[i] >> 24) & 0xFFu);
+        if (fwrite(cd, 1, sizeof cd, f) != sizeof cd ||
+            fwrite(k_entries[i].name, 1, nlen, f) != nlen) { fclose(f); return false; }
+        cd_sz += (uint32_t)(sizeof cd + nlen);
+    }
+    unsigned char eocd[22];
+    memset(eocd, 0, sizeof eocd);
+    eocd[0] = 0x50; eocd[1] = 0x4B; eocd[2] = 0x05; eocd[3] = 0x06;
+    eocd[8] = 3; eocd[10] = 3;
+    eocd[12] = (unsigned char)(cd_sz & 0xFFu); eocd[13] = (unsigned char)((cd_sz >> 8) & 0xFFu);
+    eocd[16] = (unsigned char)(cd_off & 0xFFu); eocd[17] = (unsigned char)((cd_off >> 8) & 0xFFu);
+    bool ok = (fwrite(eocd, 1, sizeof eocd, f) == sizeof eocd);
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
 static void right_click_point(ui_harness *h, float x, float y) {
     cui_input_mouse_move(h->ui, x, y);
     step_frame(h);
@@ -13819,13 +13887,16 @@ int main(int argc, char **argv) {
         make_temp_dir(an_dir, sizeof an_dir, "anui");
         char raw_path[MCODE_PATH_MAX], log_path[MCODE_PATH_MAX], mode_path[MCODE_PATH_MAX];
         char mock_adb[MCODE_PATH_MAX], mock_emu[MCODE_PATH_MAX];
-        char mock_sdk[MCODE_PATH_MAX], mock_avd_home[MCODE_PATH_MAX], mock_apk[MCODE_PATH_MAX];
+        char mock_sdk[MCODE_PATH_MAX], mock_avd_home[MCODE_PATH_MAX];
+        char mock_apk[MCODE_PATH_MAX], mock_xapk[MCODE_PATH_MAX], mock_txt[MCODE_PATH_MAX];
         snprintf(raw_path, sizeof raw_path, "%s/screen.raw", an_dir);
         snprintf(log_path, sizeof log_path, "%s/adb.log", an_dir);
         snprintf(mode_path, sizeof mode_path, "%s/mode.txt", an_dir);
         snprintf(mock_sdk, sizeof mock_sdk, "%s/sdk", an_dir);
         snprintf(mock_avd_home, sizeof mock_avd_home, "%s/avds", an_dir);
         snprintf(mock_apk, sizeof mock_apk, "%s/demo-app.apk", an_dir);
+        snprintf(mock_xapk, sizeof mock_xapk, "%s/demo-bundle.xapk", an_dir);
+        snprintf(mock_txt, sizeof mock_txt, "%s/drop-note.txt", an_dir);
         {
             char d1[MCODE_PATH_MAX], d2[MCODE_PATH_MAX], dsk[MCODE_PATH_MAX];
             char s1[MCODE_PATH_MAX], s2[MCODE_PATH_MAX], sk[MCODE_PATH_MAX];
@@ -13842,6 +13913,8 @@ int main(int argc, char **argv) {
             write_text_file(s2, "Pkg.Revision=1\n");
             write_text_file(sk, "corner_radius 132\n");
             write_text_file(mock_apk, "PK\x03\x04");
+            CHECK(write_ui_test_xapk(mock_xapk));
+            write_text_file(mock_txt, "hello drop\n");
         }
         snprintf(h.chrome.settings.mcode.android_sdk_path,
                  sizeof h.chrome.settings.mcode.android_sdk_path, "%s", mock_sdk);
@@ -13922,6 +13995,7 @@ int main(int argc, char **argv) {
                         "if \"%%~3\"==\"shell\" if \"%%~4\"==\"dumpsys\" goto :do_dumpsys\r\n"
                         "if \"%%~3\"==\"exec-out\" goto :do_screencap\r\n"
                         "if \"%%~3\"==\"install\" goto :do_install\r\n"
+                        "if \"%%~3\"==\"install-multiple\" goto :do_install\r\n"
                         "if \"%%~3\"==\"logcat\" goto :do_logcat\r\n"
                         ">> \"%s\" echo %%~1 %%~2 %%~3 %%~4 %%~5 %%~6 %%~7 %%~8 %%~9\r\n"
                         "exit /b 0\r\n"
@@ -13940,7 +14014,7 @@ int main(int argc, char **argv) {
                         "type \"%s\"\r\n"
                         "exit /b 0\r\n"
                         ":do_install\r\n"
-                        ">> \"%s\" echo %%~1 %%~2 %%~3 %%~4 %%~5\r\n"
+                        ">> \"%s\" echo %%*\r\n"
                         "echo Performing Streamed Install\r\n"
                         "echo Success\r\n"
                         "exit /b 0\r\n"
@@ -13949,6 +14023,7 @@ int main(int argc, char **argv) {
                         "echo 12-22 17:15:01.184 D/OkHttp( 2201): GET https://api.example.dev/v1/feed 200 OK\r\n"
                         "echo 12-22 17:15:01.310 W/ComposeUI( 2201): Skipped 3 frames on main thread\r\n"
                         "echo 12-22 17:15:01.490 E/AuthRepo( 2201): Token refresh failed: HTTP 401\r\n"
+                        "echo 12-22 17:15:01.550 E/AndroidRuntime( 2201): at com.google.android.gms.internal.measurement.zzkx.run(com.google.android.gms:play-services-measurement-impl@@21.5.0:142)\r\n"
                         "echo 12-22 17:15:01.602 I/McodeApp( 2201): Ready for interaction\r\n"
                         "exit /b 0\r\n",
                         log_win, mode_win, raw_win, log_win);
@@ -13974,7 +14049,7 @@ int main(int argc, char **argv) {
                         "  cat '%s'\n"
                         "  exit 0\n"
                         "fi\n"
-                        "if [ \"$3\" = \"install\" ]; then\n"
+                        "if [ \"$3\" = \"install\" ] || [ \"$3\" = \"install-multiple\" ]; then\n"
                         "  echo \"$@\" >> '%s'\n"
                         "  printf 'Performing Streamed Install\\nSuccess\\n'\n"
                         "  exit 0\n"
@@ -13984,6 +14059,7 @@ int main(int argc, char **argv) {
                         "  printf '12-22 17:15:01.184 D/OkHttp( 2201): GET https://api.example.dev/v1/feed 200 OK\\n'\n"
                         "  printf '12-22 17:15:01.310 W/ComposeUI( 2201): Skipped 3 frames on main thread\\n'\n"
                         "  printf '12-22 17:15:01.490 E/AuthRepo( 2201): Token refresh failed: HTTP 401\\n'\n"
+                        "  printf '12-22 17:15:01.550 E/AndroidRuntime( 2201): at com.google.android.gms.internal.measurement.zzkx.run(com.google.android.gms:play-services-measurement-impl@@21.5.0:142)\\n'\n"
                         "  printf '12-22 17:15:01.602 I/McodeApp( 2201): Ready for interaction\\n'\n"
                         "  exit 0\n"
                         "fi\n"
@@ -14221,8 +14297,37 @@ int main(int argc, char **argv) {
         }
         CHECK(strstr(h.chrome.last_notify_message, "Pixel_Test_35") != NULL);
 
-        /* Live APK installation via helper (mirrors Install APK file dialog callback) */
-        CHECK(mcode_ui_android_install_apk(&h.mcode, h.ui, mock_apk));
+        /* Install APK button & popover row are removed in favor of drag-and-drop install */
+        CHECK(cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-apk")).w == 0.0f);
+        {
+            cui_push_id_int(h.ui, (int)an_pop_id);
+            CHECK(cui_get_rect(h.ui, cui_make_id(h.ui, "an-pop-apk")).w == 0.0f);
+            cui_pop_id(h.ui);
+        }
+
+        /* Drag-hover visual overlay over emulator viewport (dark + light screenshots) */
+        cui_rect drop_vp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
+        CHECK(drop_vp_r.w > 120.0f && drop_vp_r.h > 200.0f);
+        float drop_x = drop_vp_r.x + drop_vp_r.w * 0.5f;
+        float drop_y = drop_vp_r.y + drop_vp_r.h * 0.5f;
+        cui_input_file_hover(h.ui, true, drop_x, drop_y);
+        step_frames(&h, 2);
+        save_screenshot(&h, "135l_android_drop_hover_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "135m_android_drop_hover_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+        cui_input_file_hover(h.ui, false, 0.0f, 0.0f);
+        step_frame(&h);
+
+        /* Drag-and-drop .apk onto emulator auto-installs without attaching to chat */
+        size_t draft_len_before = an_t ? an_t->composer_draft.len : 0;
+        {
+            const char *paths[1] = { mock_apk };
+            cui_input_file_drop(h.ui, paths, 1, drop_x, drop_y);
+            step_frame(&h);
+        }
         bool apk_done = false;
         for (int i = 0; i < 160; ++i) {
             step_frame(&h);
@@ -14233,8 +14338,64 @@ int main(int argc, char **argv) {
             ui_sleep_ms(20);
         }
         CHECK(apk_done);
+        if (an_t) CHECK(an_t->composer_draft.len == draft_len_before);
+
+        /* Drag-and-drop .xapk onto emulator extracts & auto-installs split APKs without attaching to chat */
+        {
+            const char *paths[1] = { mock_xapk };
+            cui_input_file_drop(h.ui, paths, 1, drop_x, drop_y);
+            step_frame(&h);
+        }
+        bool xapk_done = false;
+        for (int i = 0; i < 200; ++i) {
+            step_frame(&h);
+            if (strstr(h.chrome.last_notify_message, "Installed demo-bundle.xapk") != NULL) {
+                xapk_done = true;
+                break;
+            }
+            ui_sleep_ms(20);
+        }
+        CHECK(xapk_done);
+        if (an_t) CHECK(an_t->composer_draft.len == draft_len_before);
+        {
+            FILE *lf = fopen(log_path, "rb");
+            CHECK(lf != NULL);
+            if (lf) {
+                char lbuf[8192] = "";
+                size_t n = fread(lbuf, 1, sizeof(lbuf) - 1, lf);
+                lbuf[n] = '\0';
+                fclose(lf);
+                CHECK(strstr(lbuf, "install-multiple") != NULL);
+                CHECK(strstr(lbuf, "base.apk") != NULL);
+                CHECK(strstr(lbuf, "config.arm64_v8a.apk") != NULL);
+            }
+        }
+
+        /* Dropping a non-APK file onto emulator warns and does not leak into chat */
+        {
+            const char *paths[1] = { mock_txt };
+            cui_input_file_drop(h.ui, paths, 1, drop_x, drop_y);
+            step_frames(&h, 2);
+        }
+        CHECK(strstr(h.chrome.last_notify_message, ".apk or .xapk") != NULL);
+        if (an_t) CHECK(an_t->composer_draft.len == draft_len_before);
+
+        /* Dropping a file onto chat (outside emulator) still attaches to chat composer */
+        if (an_t) {
+            char saved_draft[256] = "";
+            snprintf(saved_draft, sizeof saved_draft, "%s", mcode_str_cstr(&an_t->composer_draft));
+            cui_rect an_panel_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-android-panel"));
+            float chat_drop_x = an_panel_r.x - 120.0f;
+            float chat_drop_y = an_panel_r.y + 120.0f;
+            const char *paths[1] = { mock_txt };
+            cui_input_file_drop(h.ui, paths, 1, chat_drop_x, chat_drop_y);
+            step_frames(&h, 2);
+            CHECK(strstr(mcode_str_cstr(&an_t->composer_draft), "drop-note.txt") != NULL);
+            mcode_thread_set_composer_draft(an_t, saved_draft);
+        }
 
         /* Open live Logcat viewer (in top toolbar), wait for streamed entries, filter, copy, clear & close */
+        cui_rect panel_before_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-android-panel"));
         cui_rect vp_before_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
         cui_rect lc_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-logcat"));
         CHECK(lc_btn_r.w >= 20.0f && lc_btn_r.h >= 20.0f);
@@ -14247,8 +14408,14 @@ int main(int argc, char **argv) {
             ui_sleep_ms(20);
         }
         CHECK(lc_pane_r.w > 120.0f && lc_pane_r.h > 100.0f);
+        cui_rect panel_with_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-android-panel"));
         cui_rect vp_with_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
         CHECK(vp_with_lc.h < vp_before_lc.h - 60.0f);
+        /* Long unbroken logcat lines must never widen or shift the emulator panel horizontally */
+        CHECK(fabsf(panel_with_lc.x - panel_before_lc.x) < 1.0f);
+        CHECK(fabsf(panel_with_lc.w - panel_before_lc.w) < 1.0f);
+        CHECK(fabsf(vp_with_lc.x - vp_before_lc.x) < 1.0f);
+        CHECK(fabsf(vp_with_lc.w - vp_before_lc.w) < 1.0f);
         save_screenshot(&h, "135h_android_logcat_dark.png");
         h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
         step_frames(&h, 2);
@@ -14265,6 +14432,12 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-clear")));
         step_frames(&h, 2);
+        {
+            cui_rect vp_after_clear = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
+            CHECK(fabsf(vp_after_clear.x - vp_before_lc.x) < 1.0f);
+            CHECK(fabsf(vp_after_clear.w - vp_before_lc.w) < 1.0f);
+            CHECK(fabsf(vp_after_clear.h - vp_with_lc.h) < 1.0f);
+        }
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-close")));
         step_frames(&h, 3);
         cui_rect vp_after_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));

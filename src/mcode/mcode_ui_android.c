@@ -47,6 +47,7 @@ struct mcode_android_ui {
     cui_vec2 tap_pt;
     double tap_at;
     bool wakeup_bound;
+    bool file_drag_over;
 
     /* Live Logcat drawer state */
     bool logcat_open;
@@ -275,6 +276,8 @@ typedef struct {
     int corner_radii[4]; /* TL, TR, BR, BL in natural display pixels */
     bool focused;
     bool paused;
+    bool apk_installing;
+    bool file_drag_over;
     bool using_grpc;
     bool dragging;
     cui_vec2 drag_start;
@@ -341,12 +344,13 @@ static void paint_android_viewport(cui_ctx *ui, cui_rect rect, void *user) {
                     (cui_vec2){ 0.0f, 4.0f }, shadow_col);
 
     /* Pure black OLED bezel blends seamlessly with Android's per-device corner mask */
+    cui_color acc = cui_color_of(ui, CUI_COLOR_ACCENT);
     cui_color bezel_fill = (cui_color){ 0, 0, 0, 255 };
-    cui_color bezel_bdr = p->focused
-        ? cui_color_of(ui, CUI_COLOR_ACCENT)
+    cui_color bezel_bdr = (p->file_drag_over || p->focused)
+        ? acc
         : (dark ? (cui_color){ 255, 255, 255, 42 } : (cui_color){ 15, 18, 24, 64 });
-    cui_draw_rect_border(ui, bezel_r, bezel_c, bezel_fill, bezel_bdr,
-                         p->focused ? 1.5f : 1.0f);
+    float bezel_bw = p->file_drag_over ? 2.0f : (p->focused ? 1.5f : 1.0f);
+    cui_draw_rect_border(ui, bezel_r, bezel_c, bezel_fill, bezel_bdr, bezel_bw);
 
     /* Screen background & live texture */
     cui_draw_rect(ui, screen_r, screen_c, (cui_color){ 0, 0, 0, 255 });
@@ -359,8 +363,7 @@ static void paint_android_viewport(cui_ctx *ui, cui_rect rect, void *user) {
     }
 
     /* Visual touch feedback */
-    cui_color acc = cui_color_of(ui, CUI_COLOR_ACCENT);
-    if (p->dragging) {
+    if (!p->file_drag_over && p->dragging) {
         if (!p->using_grpc) {
             float dx = p->drag_cur.x - p->drag_start.x;
             float dy = p->drag_cur.y - p->drag_start.y;
@@ -371,13 +374,13 @@ static void paint_android_viewport(cui_ctx *ui, cui_rect rect, void *user) {
         }
         cui_draw_circle(ui, p->drag_cur, 7.5f, cui_alpha(acc, 0.24f));
         cui_draw_circle(ui, p->drag_cur, 3.5f, cui_alpha(acc, 0.72f));
-    } else if (!p->using_grpc && p->show_tap && p->tap_alpha > 0.02f) {
+    } else if (!p->file_drag_over && !p->using_grpc && p->show_tap && p->tap_alpha > 0.02f) {
         cui_draw_circle(ui, p->tap_pt, 10.0f, cui_alpha(acc, 0.30f * p->tap_alpha));
         cui_draw_circle(ui, p->tap_pt, 4.5f, cui_alpha(acc, 0.75f * p->tap_alpha));
     }
 
     /* Subtle "Paused" pill when stream is paused */
-    if (p->paused) {
+    if (p->paused && !p->file_drag_over) {
         float pw = 66.0f, ph = 22.0f;
         cui_rect pill = {
             screen_r.x + (screen_r.w - pw) * 0.5f,
@@ -390,6 +393,50 @@ static void paint_android_viewport(cui_ctx *ui, cui_rect rect, void *user) {
         cui_draw_text(ui, CUI_FONT_MEDIUM, 11.0f,
                       (cui_vec2){ pill.x + 14.0f, pill.y + 5.0f },
                       (cui_color){ 245, 247, 250, 255 }, "Paused", 6);
+    }
+
+    /* Subtle "Installing..." pill during drag-dropped APK / XAPK install */
+    if (p->apk_installing && !p->file_drag_over) {
+        const char *ilbl = "Installing...";
+        cui_text_metrics im = cui_measure_text(ui, CUI_FONT_MEDIUM, 11.0f, ilbl, -1);
+        float pw = im.width + 24.0f;
+        float max_pw = screen_r.w - 16.0f;
+        if (max_pw > 40.0f && pw > max_pw) pw = max_pw;
+        float ph = 22.0f;
+        cui_rect pill = {
+            screen_r.x + (screen_r.w - pw) * 0.5f,
+            screen_r.y + (p->paused ? 38.0f : 10.0f),
+            pw, ph
+        };
+        cui_draw_rect_border(ui, pill, CUI_CORNERS(11.0f),
+                             (cui_color){ 14, 16, 20, 224 },
+                             cui_alpha(acc, 0.78f), 1.0f);
+        cui_draw_text(ui, CUI_FONT_MEDIUM, 11.0f,
+                      (cui_vec2){ pill.x + (pw - im.width) * 0.5f, pill.y + (ph - im.height) * 0.5f },
+                      (cui_color){ 245, 247, 250, 255 }, ilbl, -1);
+    }
+
+    /* Drag-and-drop overlay when hovering an APK / XAPK over the emulator */
+    if (p->file_drag_over) {
+        cui_draw_rect(ui, screen_r, screen_c,
+                      (cui_color){ 8, 12, 20, dark ? 156 : 132 });
+        const char *dlbl = (screen_r.w >= 196.0f) ? "Drop APK / XAPK to install" : "Drop APK / XAPK";
+        cui_text_metrics dm = cui_measure_text(ui, CUI_FONT_MEDIUM, 11.5f, dlbl, -1);
+        float pw = dm.width + 26.0f;
+        float max_pw = screen_r.w - 16.0f;
+        if (max_pw > 40.0f && pw > max_pw) pw = max_pw;
+        float ph = 30.0f;
+        cui_rect pill = {
+            screen_r.x + (screen_r.w - pw) * 0.5f,
+            screen_r.y + (screen_r.h - ph) * 0.5f,
+            pw, ph
+        };
+        cui_draw_rect_border(ui, pill, CUI_CORNERS(15.0f),
+                             (cui_color){ 14, 16, 22, 236 },
+                             cui_alpha(acc, 0.88f), 1.25f);
+        cui_draw_text(ui, CUI_FONT_MEDIUM, 11.5f,
+                      (cui_vec2){ pill.x + (pw - dm.width) * 0.5f, pill.y + (ph - dm.height) * 0.5f },
+                      (cui_color){ 245, 247, 250, 255 }, dlbl, -1);
     }
 }
 
@@ -448,19 +495,6 @@ static const mcode_android_device *find_selected_device(const mcode_android_snap
         }
     }
     return NULL;
-}
-
-static void pick_and_install_apk(mcode_app *app, cui_ctx *ui, mcode_android_ui *au) {
-    if (!app || !au || !au->mgr || !au->snap.connected || au->snap.apk_installing) return;
-    char path[1024] = "";
-    if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
-            .kind = CUI_FILE_OPEN,
-            .title = "Install Android APK",
-            .filter_name = "Android APK",
-            .filter = "apk",
-        }, path, sizeof path) && path[0]) {
-        (void)mcode_ui_android_install_apk(app, ui, path);
-    }
 }
 
 static bool draw_popover_action_row(cui_ctx *ui, const char *id, const char *icon,
@@ -621,14 +655,6 @@ static void draw_device_picker_popover(mcode_app *app, cui_ctx *ui, mcode_androi
             }
 
             cui_separator(ui);
-            if (snap->connected) {
-                if (draw_popover_action_row(ui, "an-pop-apk", CUI_ICON_PACKAGE,
-                                            snap->apk_installing ? "Installing APK..." : "Install APK…",
-                                            snap->apk_installing, mp)) {
-                    close_pop = true;
-                    pick_and_install_apk(app, ui, au);
-                }
-            }
             if (draw_popover_action_row(ui, "an-pop-create-avd", CUI_ICON_PLUS,
                                         "Create Virtual Device…", false, mp)) {
                 open_create_avd_dialog(app, ui, au);
@@ -654,7 +680,7 @@ static void handle_viewport_input(mcode_android_ui *au, cui_ctx *ui,
                                   bool hover_blocked) {
     if (!au || !au->mgr || !cs) return;
     bool interactive = au->snap.connected && au->dev_w > 0 && au->dev_h > 0 &&
-                       !cs->covered && !hover_blocked;
+                       !cs->covered && !hover_blocked && !au->file_drag_over;
     int rot = au->snap.screen_rotation;
     cui_vec2 mp = cui_mouse_pos(ui);
 
@@ -898,6 +924,8 @@ static void draw_android_viewport_body(mcode_android_ui *au, cui_ctx *ui, bool h
                           snap->corner_radii[2], snap->corner_radii[3] },
         .focused = vp_focused,
         .paused = snap->paused,
+        .apk_installing = snap->apk_installing,
+        .file_drag_over = au->file_drag_over,
         .using_grpc = snap->using_grpc,
         .dragging = au->dragging,
         .drag_start = au->drag_start_pt,
@@ -1050,9 +1078,9 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
 
         cui_separator(ui);
 
-        /* Scrollable log lines */
+        /* Scrollable log lines (horizontal scroll isolates sidebar width from long unbroken tokens) */
         cui_scroll(ui, .id = "an-lc-scroll", .width = CUI_FILL, .height = CUI_FILL,
-                   .fade_edges = true, .fade_color = bg) {
+                   .horizontal = true, .fade_edges = true, .fade_color = bg) {
             cui_column(ui, .width = CUI_FILL, .pad_top = 4, .pad_bottom = 6, .gap = 1) {
                 if (matched_count == 0) {
                     cui_box(ui, .width = CUI_FILL, .pad_x = 10, .pad_y = 14,
@@ -1078,7 +1106,7 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
 
                         cui_row(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8,
                                 .pad_top = 1.5f, .pad_bottom = 1.5f, .gap = 5,
-                                .align = CUI_ALIGN_START) {
+                                .align = CUI_ALIGN_CENTER) {
                             char lv[2] = { e->level, '\0' };
                             cui_text(ui, lv, .font = CUI_FONT_MONO, .size = 10.5f,
                                      .color = lcol, .width = CUI_PX(10), .nowrap = true);
@@ -1089,7 +1117,7 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
                                 snprintf(line_txt, sizeof line_txt, "%s", e->msg);
                             }
                             cui_text(ui, line_txt, .font = CUI_FONT_MONO, .size = 10.5f,
-                                     .color = mcol, .width = CUI_FILL);
+                                     .color = mcol, .nowrap = true);
                         }
                     }
                 }
@@ -1152,11 +1180,23 @@ bool mcode_ui_android_install_apk(mcode_app *app, cui_ctx *ui, const char *apk_p
     mcode_android_ui *au = ensure_android_ui(app);
     if (!au || !au->mgr) return false;
     bool started = mcode_android_install_apk(au->mgr, apk_path);
+    if (started) {
+        mcode_android_get_snapshot(au->mgr, &au->snap);
+    }
     if (ui && app->chrome) {
         if (started) {
-            app_chrome_notify(app->chrome, ui, "Installing APK...", CUI_TONE_INFO);
+            const char *s1 = strrchr(apk_path, '/');
+            const char *s2 = strrchr(apk_path, '\\');
+            const char *s = (s2 && (!s1 || s2 > s1)) ? s2 : s1;
+            const char *base = s ? (s + 1) : apk_path;
+            char msg[224];
+            snprintf(msg, sizeof msg, "Installing %.180s...", base);
+            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+        } else if (au->snap.apk_installing) {
+            app_chrome_notify(app->chrome, ui, "An installation is already in progress.",
+                              CUI_TONE_INFO);
         } else {
-            app_chrome_notify(app->chrome, ui, "Connect an Android device to install an APK.",
+            app_chrome_notify(app->chrome, ui, "Connect an Android device to install packages.",
                               CUI_TONE_WARNING);
         }
     }
@@ -1282,6 +1322,34 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
         mcode_android_set_active(au->mgr, visible);
         mcode_android_get_snapshot(au->mgr, &au->snap);
 
+        /* Auto-install .apk / .xapk files dropped onto the visible emulator panel
+         * before chat's catch-all drop handler claims them. */
+        int ndrop = cui_dropped_file_count(ui);
+        if (visible && ndrop > 0 &&
+            !mcode_ui_any_modal_open(app) && !app->file_ctx_open) {
+            cui_rect panel_r = cui_get_rect(ui, cui_make_id(ui, "rs-android-panel"));
+            if (pt_in_rect(panel_r, cui_mouse_pos(ui))) {
+                cui_popover_close(ui, "an-dev-pop");
+                const char *pkg_path = NULL;
+                for (int di = 0; di < ndrop; ++di) {
+                    const char *dp = cui_dropped_file(ui, di);
+                    if (dp && mcode_android_is_package_path(dp)) {
+                        pkg_path = dp;
+                        break;
+                    }
+                }
+                cui_dropped_files_claim(ui);
+                if (pkg_path) {
+                    (void)mcode_ui_android_install_apk(app, ui, pkg_path);
+                } else if (app->chrome) {
+                    app_chrome_notify(app->chrome, ui,
+                                      "Drop an .apk or .xapk file to install on the emulator.",
+                                      CUI_TONE_WARNING);
+                }
+                cui_request_redraw(ui);
+            }
+        }
+
         /* Surface async APK install completion toast */
         if (au->snap.apk_status_seq != au->seen_apk_seq) {
             au->seen_apk_seq = au->snap.apk_status_seq;
@@ -1395,6 +1463,12 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
     cui_color bg = mcode_ui_chrome_bg(ui);
     cui_color inp_bg = mcode_ui_chrome_input_bg(ui);
     cui_color bdr = cui_color_of(ui, CUI_COLOR_BORDER);
+    cui_rect panel_r = cui_get_rect(ui, cui_make_id(ui, "rs-android-panel"));
+    bool file_drag_over = cui_file_drag_active(ui) && !hover_blocked &&
+                          !cui_popover_is_open(ui, "an-dev-pop") &&
+                          pt_in_rect(panel_r, mp);
+    au->file_drag_over = file_drag_over;
+    bool has_live_viewport = snap->connected && au->tex && au->tex_w > 0 && au->tex_h > 0;
 
     cui_column(ui, .id = "rs-android-panel", .width = CUI_FILL, .height = CUI_FILL,
                .bg = bg, .gap = 0) {
@@ -1472,27 +1546,6 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
             draw_device_picker_popover(app, ui, au);
 
             if (snap->connected) {
-                if (snap->apk_installing) {
-                    cui_card_begin(ui, &(cui_card_opts){
-                        .id = "an-btn-apk",
-                        .width = CUI_PX(24),
-                        .height = CUI_PX(24),
-                        .pad = 1,
-                        .border = -1.0f,
-                        .radius = 6.0f,
-                        .bg = CUI_RGBA(0x00000001u),
-                    });
-                    cui_box(ui, .width = CUI_FILL, .height = CUI_FILL,
-                            .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-                        cui_spinner(ui, 11.5f);
-                    }
-                    cui_card_end(ui);
-                    if (!hover_blocked) cui_tooltip(ui, "Installing APK...");
-                } else if (draw_ctrl_icon_btn(ui, "an-btn-apk", CUI_ICON_PACKAGE, 24.0f, 12.0f,
-                                              false, false, false, hover_blocked,
-                                              "Install APK…")) {
-                    pick_and_install_apk(app, ui, au);
-                }
                 if (draw_ctrl_icon_btn(ui, "an-btn-logcat", CUI_ICON_TERMINAL, 24.0f, 12.0f,
                                        au->logcat_open, false, false, hover_blocked,
                                        au->logcat_open ? "Hide Logcat" : "Show Logcat")) {
@@ -1543,10 +1596,31 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
             }
         }
 
+        if (!has_live_viewport && (file_drag_over || snap->apk_installing)) {
+            cui_box(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8, .pad_bottom = 6) {
+                cui_row(ui, .id = "an-drop-banner", .width = CUI_FILL, .pad_x = 8, .pad_y = 6,
+                        .gap = 6, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
+                        .border = 1.0f, .border_color = CUI_COLOR_ACCENT,
+                        .align = CUI_ALIGN_CENTER) {
+                    if (file_drag_over) {
+                        cui_icon(ui, CUI_ICON_PACKAGE, 13.0f, CUI_COLOR_ACCENT);
+                        cui_text(ui, snap->connected
+                                     ? "Drop .apk or .xapk to install on device"
+                                     : "Connect a device or start an AVD to install .apk / .xapk",
+                                 .size = 11.5f, .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL);
+                    } else {
+                        cui_spinner(ui, 12.0f);
+                        cui_text(ui, "Installing package...", .size = 11.5f,
+                                 .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL);
+                    }
+                }
+            }
+        }
+
         cui_separator(ui);
 
         /* Main viewport body (optionally split vertically with live Logcat pane) */
-        if (snap->connected && au->tex && au->tex_w > 0 && au->tex_h > 0) {
+        if (has_live_viewport) {
             if (au->logcat_open) {
                 cui_split(ui, "an-logcat-split", &au->logcat_split_ratio,
                           .vertical = true, .min_first = 140, .min_second = 120,

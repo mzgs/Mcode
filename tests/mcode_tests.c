@@ -7977,7 +7977,107 @@ static void android_test_write_file(const char *dir, const char *name, const cha
     }
 }
 
+static void write_le16_bytes(unsigned char *p, uint16_t v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+}
+
+static uint32_t test_zip_crc32(const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+typedef struct {
+    const char *name;
+    const void *data;
+    size_t len;
+} test_zip_entry;
+
+static bool write_test_zip(const char *path, const test_zip_entry *entries, int count) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    uint32_t offsets[16];
+    uint32_t crcs[16];
+    if (count > 16) { fclose(f); return false; }
+
+    uint32_t pos = 0;
+    for (int i = 0; i < count; ++i) {
+        size_t nlen = strlen(entries[i].name);
+        size_t dlen = entries[i].len;
+        uint32_t crc = test_zip_crc32(entries[i].data, dlen);
+        offsets[i] = pos;
+        crcs[i] = crc;
+        unsigned char lh[30];
+        memset(lh, 0, sizeof lh);
+        write_le32_bytes(lh + 0, 0x04034b50u);
+        write_le16_bytes(lh + 4, 20u);
+        write_le32_bytes(lh + 14, crc);
+        write_le32_bytes(lh + 18, (uint32_t)dlen);
+        write_le32_bytes(lh + 22, (uint32_t)dlen);
+        write_le16_bytes(lh + 26, (uint16_t)nlen);
+        if (fwrite(lh, 1, sizeof lh, f) != sizeof lh ||
+            fwrite(entries[i].name, 1, nlen, f) != nlen ||
+            (dlen > 0 && fwrite(entries[i].data, 1, dlen, f) != dlen)) {
+            fclose(f);
+            return false;
+        }
+        pos += (uint32_t)(sizeof lh + nlen + dlen);
+    }
+
+    uint32_t cd_off = pos;
+    uint32_t cd_sz = 0;
+    for (int i = 0; i < count; ++i) {
+        size_t nlen = strlen(entries[i].name);
+        size_t dlen = entries[i].len;
+        unsigned char cd[46];
+        memset(cd, 0, sizeof cd);
+        write_le32_bytes(cd + 0, 0x02014b50u);
+        write_le16_bytes(cd + 4, 20u);
+        write_le16_bytes(cd + 6, 20u);
+        write_le32_bytes(cd + 16, crcs[i]);
+        write_le32_bytes(cd + 20, (uint32_t)dlen);
+        write_le32_bytes(cd + 24, (uint32_t)dlen);
+        write_le16_bytes(cd + 28, (uint16_t)nlen);
+        write_le32_bytes(cd + 42, offsets[i]);
+        if (fwrite(cd, 1, sizeof cd, f) != sizeof cd ||
+            fwrite(entries[i].name, 1, nlen, f) != nlen) {
+            fclose(f);
+            return false;
+        }
+        cd_sz += (uint32_t)(sizeof cd + nlen);
+    }
+
+    unsigned char eocd[22];
+    memset(eocd, 0, sizeof eocd);
+    write_le32_bytes(eocd + 0, 0x06054b50u);
+    write_le16_bytes(eocd + 8, (uint16_t)count);
+    write_le16_bytes(eocd + 10, (uint16_t)count);
+    write_le32_bytes(eocd + 12, cd_sz);
+    write_le32_bytes(eocd + 16, cd_off);
+    bool ok = (fwrite(eocd, 1, sizeof eocd, f) == sizeof eocd);
+    if (fclose(f) != 0) ok = false;
+    return ok;
+}
+
 static void test_android_emulator(void) {
+    /* 0. Package path extension helper (.apk / .xapk, case-insensitive) */
+    CHECK(mcode_android_is_package_path("app-debug.apk"));
+    CHECK(mcode_android_is_package_path("/Users/dev/Build/MyApp.APK"));
+    CHECK(mcode_android_is_package_path("C:\\Downloads\\game-bundle.xapk"));
+    CHECK(mcode_android_is_package_path("bundle.XAPK"));
+    CHECK(!mcode_android_is_package_path(".apk"));
+    CHECK(!mcode_android_is_package_path(".xapk"));
+    CHECK(!mcode_android_is_package_path("app.apk.zip"));
+    CHECK(!mcode_android_is_package_path("notes.txt"));
+    CHECK(!mcode_android_is_package_path(""));
+    CHECK(!mcode_android_is_package_path(NULL));
     /* 1. Device list parser (CRLF + daemon banner + states + models) */
     const char *dev_txt =
         "* daemon not running; starting now at tcp:5037\r\n"
@@ -8283,14 +8383,55 @@ static void test_android_emulator(void) {
         char raw_path[MCODE_PATH_MAX], log_path[MCODE_PATH_MAX];
         char adb_path[MCODE_PATH_MAX], emu_path[MCODE_PATH_MAX];
         char ok_apk[MCODE_PATH_MAX], bad_apk[MCODE_PATH_MAX];
+        char multi_xapk[MCODE_PATH_MAX], single_xapk[MCODE_PATH_MAX];
+        char empty_xapk[MCODE_PATH_MAX], evil_xapk[MCODE_PATH_MAX];
         snprintf(raw_path, sizeof raw_path, "%s/frame.raw", tdir);
         snprintf(log_path, sizeof log_path, "%s/adb.log", tdir);
         snprintf(adb_path, sizeof adb_path, "%s/mock_adb.sh", tdir);
         snprintf(emu_path, sizeof emu_path, "%s/mock_emu.sh", tdir);
         snprintf(ok_apk, sizeof ok_apk, "%s/app-debug.apk", tdir);
         snprintf(bad_apk, sizeof bad_apk, "%s/bad-app.apk", tdir);
+        snprintf(multi_xapk, sizeof multi_xapk, "%s/demo-game.xapk", tdir);
+        snprintf(single_xapk, sizeof single_xapk, "%s/simple-app.xapk", tdir);
+        snprintf(empty_xapk, sizeof empty_xapk, "%s/empty.xapk", tdir);
+        snprintf(evil_xapk, sizeof evil_xapk, "%s/evil.xapk", tdir);
         android_test_write_file(tdir, "app-debug.apk", "PK\x03\x04");
         android_test_write_file(tdir, "bad-app.apk", "PK\x03\x04");
+        {
+            const char *mjson =
+                "{\"xapk_version\":2,\"package_name\":\"com.demo.game\","
+                "\"split_apks\":["
+                "{\"file\":\"config.x86_64.apk\",\"id\":\"config.x86_64\"},"
+                "{\"file\":\"config.arm64_v8a.apk\",\"id\":\"config.arm64_v8a\"},"
+                "{\"file\":\"com.demo.game.apk\",\"id\":\"base\"}],"
+                "\"expansions\":[{"
+                "\"file\":\"Android/obb/com.demo.game/main.1.com.demo.game.obb\","
+                "\"install_path\":\"Android/obb/com.demo.game/main.1.com.demo.game.obb\"}]}";
+            const test_zip_entry z1[] = {
+                { "manifest.json", mjson, strlen(mjson) },
+                { "com.demo.game.apk", "PK\x03\x04" "base", 8 },
+                { "config.arm64_v8a.apk", "PK\x03\x04" "arm64", 9 },
+                { "config.x86_64.apk", "PK\x03\x04" "x86", 7 },
+                { "Android/obb/com.demo.game/main.1.com.demo.game.obb", "OBBDATA", 7 },
+            };
+            CHECK(write_test_zip(multi_xapk, z1, (int)(sizeof z1 / sizeof z1[0])));
+
+            const test_zip_entry z2[] = {
+                { "standalone.apk", "PK\x03\x04" "one", 7 },
+            };
+            CHECK(write_test_zip(single_xapk, z2, 1));
+
+            const test_zip_entry z3[] = {
+                { "readme.txt", "no apks here", 12 },
+            };
+            CHECK(write_test_zip(empty_xapk, z3, 1));
+
+            const test_zip_entry z4[] = {
+                { "../escaped.apk", "evil", 4 },
+                { "base.apk", "PK\x03\x04", 4 },
+            };
+            CHECK(write_test_zip(evil_xapk, z4, 2));
+        }
 
         /* Write a valid 64x128 RGBA raw screencap */
         size_t rsz = 16 + 64 * 128 * 4;
@@ -8329,12 +8470,21 @@ static void test_android_emulator(void) {
                     "  cat '%s'\n"
                     "  exit 0\n"
                     "fi\n"
+                    "if [ \"$3\" = \"shell\" ] && [ \"$4\" = \"getprop\" ]; then\n"
+                    "  printf 'arm64-v8a,armeabi-v7a,armeabi\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
                     "if [ \"$3\" = \"install\" ]; then\n"
                     "  echo \"$@\" >> '%s'\n"
                     "  case \"$5\" in\n"
                     "    *bad-app.apk) printf 'Failure [INSTALL_FAILED_VERSION_DOWNGRADE]\\n'; exit 1 ;;\n"
                     "    *) printf 'Performing Streamed Install\\nSuccess\\n'; exit 0 ;;\n"
                     "  esac\n"
+                    "fi\n"
+                    "if [ \"$3\" = \"install-multiple\" ]; then\n"
+                    "  echo \"$@\" >> '%s'\n"
+                    "  printf 'Performing Streamed Install\\nSuccess\\n'\n"
+                    "  exit 0\n"
                     "fi\n"
                     "if [ \"$3\" = \"logcat\" ]; then\n"
                     "  printf '12-22 17:10:00.100 I/McodeApp(  42): Booted cleanly\\n'\n"
@@ -8344,7 +8494,7 @@ static void test_android_emulator(void) {
                     "fi\n"
                     "echo \"$@\" >> '%s'\n"
                     "exit 0\n",
-                    raw_path, log_path, log_path);
+                    raw_path, log_path, log_path, log_path);
             fclose(af);
             chmod(adb_path, 0755);
         }
@@ -8452,6 +8602,92 @@ static void test_android_emulator(void) {
                     }
                     CHECK(done_fail && !asnap->apk_status_ok);
                     CHECK(strstr(asnap->apk_status, "INSTALL_FAILED_VERSION_DOWNGRADE") != NULL);
+
+                    /* XAPK with manifest, multi-ABI split APKs + OBB expansion */
+                    uint64_t seq2 = asnap->apk_status_seq;
+                    CHECK(mcode_android_install_apk(mgr, multi_xapk));
+                    bool done_xapk = false;
+                    for (int i = 0; i < 200; ++i) {
+                        mcode_android_get_snapshot(mgr, asnap);
+                        if (asnap->apk_status_seq > seq2 && !asnap->apk_installing) {
+                            done_xapk = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(20);
+                    }
+                    CHECK(done_xapk && asnap->apk_status_ok);
+                    CHECK(strstr(asnap->apk_status, "demo-game.xapk") != NULL);
+                    {
+                        FILE *lf = fopen(log_path, "rb");
+                        CHECK(lf != NULL);
+                        if (lf) {
+                            char lbuf[8192] = "";
+                            size_t n = fread(lbuf, 1, sizeof(lbuf) - 1, lf);
+                            lbuf[n] = '\0';
+                            fclose(lf);
+                            const char *im = strstr(lbuf, "install-multiple -r ");
+                            CHECK(im != NULL);
+                            if (im) {
+                                const char *eol = strchr(im, '\n');
+                                char line[2048];
+                                size_t ll = eol ? (size_t)(eol - im) : strlen(im);
+                                if (ll >= sizeof line) ll = sizeof(line) - 1;
+                                memcpy(line, im, ll);
+                                line[ll] = '\0';
+                                /* Base APK comes first, arm64 split kept, x86_64 split filtered out */
+                                const char *p_base = strstr(line, "com.demo.game.apk");
+                                const char *p_arm = strstr(line, "config.arm64_v8a.apk");
+                                CHECK(p_base != NULL && p_arm != NULL && p_base < p_arm);
+                                CHECK(strstr(line, "config.x86_64.apk") == NULL);
+                            }
+                            CHECK(strstr(lbuf, "mkdir -p /sdcard/Android/obb/com.demo.game") != NULL);
+                            CHECK(strstr(lbuf, "/sdcard/Android/obb/com.demo.game/main.1.com.demo.game.obb") != NULL);
+                        }
+                    }
+
+                    /* Manifest-less single-APK XAPK falls back to scan + adb install -r */
+                    uint64_t seq3 = asnap->apk_status_seq;
+                    CHECK(mcode_android_install_apk(mgr, single_xapk));
+                    bool done_single = false;
+                    for (int i = 0; i < 200; ++i) {
+                        mcode_android_get_snapshot(mgr, asnap);
+                        if (asnap->apk_status_seq > seq3 && !asnap->apk_installing) {
+                            done_single = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(20);
+                    }
+                    CHECK(done_single && asnap->apk_status_ok);
+                    CHECK(strstr(asnap->apk_status, "simple-app.xapk") != NULL);
+
+                    /* XAPK containing no APK files fails cleanly */
+                    uint64_t seq4 = asnap->apk_status_seq;
+                    CHECK(mcode_android_install_apk(mgr, empty_xapk));
+                    bool done_empty = false;
+                    for (int i = 0; i < 200; ++i) {
+                        mcode_android_get_snapshot(mgr, asnap);
+                        if (asnap->apk_status_seq > seq4 && !asnap->apk_installing) {
+                            done_empty = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(20);
+                    }
+                    CHECK(done_empty && !asnap->apk_status_ok);
+                    CHECK(strstr(asnap->apk_status, "No APK files found") != NULL);
+
+                    /* XAPK with path traversal entry is rejected cleanly */
+                    uint64_t seq5 = asnap->apk_status_seq;
+                    CHECK(mcode_android_install_apk(mgr, evil_xapk));
+                    bool done_evil = false;
+                    for (int i = 0; i < 200; ++i) {
+                        mcode_android_get_snapshot(mgr, asnap);
+                        if (asnap->apk_status_seq > seq5 && !asnap->apk_installing) {
+                            done_evil = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(20);
+                    }
+                    CHECK(done_evil && !asnap->apk_status_ok);
                     free(asnap);
                 }
             }

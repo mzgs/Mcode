@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <yyjson.h>
 
 #ifdef _WIN32
 #include <direct.h>
@@ -2505,7 +2506,7 @@ static void launched_emu_on_exit(int exit_code, bool killed, void *user) {
     mcode_mutex_unlock(&slot->mgr->mu);
 }
 
-/* ---- Async APK Install Worker ---- */
+/* ---- Async APK / XAPK Install Worker ---- */
 
 static const char *path_basename(const char *path) {
     if (!path) return "";
@@ -2513,6 +2514,592 @@ static const char *path_basename(const char *path) {
     const char *s2 = strrchr(path, '\\');
     const char *s = (s2 && (!s1 || s2 > s1)) ? s2 : s1;
     return s ? (s + 1) : path;
+}
+
+static bool path_has_ext_icase(const char *path, const char *ext) {
+    if (!path || !ext) return false;
+    const char *base = path_basename(path);
+    const char *dot = strrchr(base, '.');
+    if (!dot || dot == base) return false;
+    dot++;
+    while (*dot && *ext) {
+        if (tolower((unsigned char)*dot) != tolower((unsigned char)*ext)) return false;
+        dot++;
+        ext++;
+    }
+    return *dot == '\0' && *ext == '\0';
+}
+
+bool mcode_android_is_package_path(const char *path) {
+    return path_has_ext_icase(path, "apk") || path_has_ext_icase(path, "xapk");
+}
+
+enum {
+    XAPK_MAX_APKS = 64,
+    XAPK_MAX_OBBS = 16,
+};
+
+typedef struct {
+    char path[1024];
+    char split_id[128];
+    bool is_base;
+} xapk_apk_entry;
+
+typedef struct {
+    char local_path[1024];
+    char remote_rel[512];
+} xapk_obb_entry;
+
+typedef struct {
+    xapk_apk_entry apks[XAPK_MAX_APKS];
+    int apk_count;
+    xapk_obb_entry obbs[XAPK_MAX_OBBS];
+    int obb_count;
+} xapk_bundle;
+
+static bool xapk_resolve_safe_file(const char *tmp_dir, const char *rel,
+                                   char *out, size_t out_cap) {
+    if (!tmp_dir || !tmp_dir[0] || !mcode_rel_path_is_safe(rel)) return false;
+    char norm[512];
+    size_t rlen = strlen(rel);
+    if (rlen == 0 || rlen >= sizeof norm) return false;
+    for (size_t i = 0; i <= rlen; ++i) {
+        norm[i] = (rel[i] == '\\') ? '/' : rel[i];
+    }
+    int n = snprintf(out, out_cap, "%s/%s", tmp_dir, norm);
+    if (n <= 0 || (size_t)n >= out_cap) return false;
+
+    size_t base_len = strlen(tmp_dir);
+    char probe[1024];
+    if ((size_t)n >= sizeof probe) return false;
+    memcpy(probe, out, (size_t)n + 1);
+    for (size_t i = base_len + 1; ; ++i) {
+        if (probe[i] == '/' || probe[i] == '\0') {
+            char saved = probe[i];
+            probe[i] = '\0';
+            if (mcode_file_is_symlink(probe)) return false;
+            probe[i] = saved;
+            if (saved == '\0') break;
+        }
+    }
+    return path_exists(out) && !path_is_dir(out);
+}
+
+static bool xapk_sanitize_remote_obb_path(const char *raw, char *out, size_t cap) {
+    if (!raw || !out || cap == 0) return false;
+    while (*raw == '/') ++raw;
+    if (!mcode_rel_path_is_safe(raw)) return false;
+    if (strncmp(raw, "Android/obb/", 12) != 0) return false;
+    if (!path_has_ext_icase(raw, "obb")) return false;
+    size_t len = strlen(raw);
+    if (len >= cap) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)raw[i];
+        bool ok = isalnum(c) || c == '.' || c == '_' || c == '-' || c == '/';
+        if (!ok) return false;
+    }
+    memcpy(out, raw, len + 1);
+    return true;
+}
+
+static void xapk_add_apk(xapk_bundle *b, const char *full_path,
+                         const char *split_id, bool is_base) {
+    if (!b || !full_path || !full_path[0] || b->apk_count >= XAPK_MAX_APKS) return;
+    for (int i = 0; i < b->apk_count; ++i) {
+        if (strcmp(b->apks[i].path, full_path) == 0) {
+            if (is_base) b->apks[i].is_base = true;
+            return;
+        }
+    }
+    xapk_apk_entry *e = &b->apks[b->apk_count++];
+    snprintf(e->path, sizeof e->path, "%s", full_path);
+    snprintf(e->split_id, sizeof e->split_id, "%s", split_id ? split_id : "");
+    e->is_base = is_base;
+}
+
+static void xapk_add_obb(xapk_bundle *b, const char *local_path, const char *remote_rel) {
+    if (!b || !local_path || !remote_rel || b->obb_count >= XAPK_MAX_OBBS) return;
+    for (int i = 0; i < b->obb_count; ++i) {
+        if (strcmp(b->obbs[i].local_path, local_path) == 0 ||
+            strcmp(b->obbs[i].remote_rel, remote_rel) == 0) {
+            return;
+        }
+    }
+    xapk_obb_entry *e = &b->obbs[b->obb_count++];
+    snprintf(e->local_path, sizeof e->local_path, "%s", local_path);
+    snprintf(e->remote_rel, sizeof e->remote_rel, "%s", remote_rel);
+}
+
+static void xapk_scan_dir_rec(const char *root, const char *rel_prefix, int depth,
+                              bool collect_apks, bool collect_obbs,
+                              const char *pkg_apk_name, xapk_bundle *b) {
+    if (!root || depth > 4 || !b) return;
+    char dir_path[1024];
+    int dn = (rel_prefix && rel_prefix[0])
+        ? snprintf(dir_path, sizeof dir_path, "%s/%s", root, rel_prefix)
+        : snprintf(dir_path, sizeof dir_path, "%s", root);
+    if (dn <= 0 || (size_t)dn >= sizeof dir_path) return;
+    if (depth > 0 && mcode_file_is_symlink(dir_path)) return;
+
+#ifdef _WIN32
+    char pattern[1050];
+    int pn = snprintf(pattern, sizeof pattern, "%s\\*", dir_path);
+    if (pn <= 0 || (size_t)pn >= sizeof pattern) return;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const char *name = fd.cFileName;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        char child_rel[512];
+        int rn = (rel_prefix && rel_prefix[0])
+            ? snprintf(child_rel, sizeof child_rel, "%s/%s", rel_prefix, name)
+            : snprintf(child_rel, sizeof child_rel, "%s", name);
+        if (rn <= 0 || (size_t)rn >= sizeof child_rel) continue;
+        char full[1024];
+        int fn = snprintf(full, sizeof full, "%s/%s", root, child_rel);
+        if (fn <= 0 || (size_t)fn >= sizeof full) continue;
+        if (mcode_file_is_symlink(full)) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            xapk_scan_dir_rec(root, child_rel, depth + 1, collect_apks, collect_obbs,
+                              pkg_apk_name, b);
+        } else {
+            if (collect_apks && path_has_ext_icase(name, "apk")) {
+                bool is_base = (strcmp(name, "base.apk") == 0) ||
+                               (pkg_apk_name && pkg_apk_name[0] &&
+                                strcmp(name, pkg_apk_name) == 0);
+                xapk_add_apk(b, full, name, is_base);
+            } else if (collect_obbs && path_has_ext_icase(name, "obb")) {
+                char remote_rel[512];
+                if (xapk_sanitize_remote_obb_path(child_rel, remote_rel, sizeof remote_rel)) {
+                    xapk_add_obb(b, full, remote_rel);
+                }
+            }
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        char child_rel[512];
+        int rn = (rel_prefix && rel_prefix[0])
+            ? snprintf(child_rel, sizeof child_rel, "%s/%s", rel_prefix, name)
+            : snprintf(child_rel, sizeof child_rel, "%s", name);
+        if (rn <= 0 || (size_t)rn >= sizeof child_rel) continue;
+        char full[1024];
+        int fn = snprintf(full, sizeof full, "%s/%s", root, child_rel);
+        if (fn <= 0 || (size_t)fn >= sizeof full) continue;
+        if (mcode_file_is_symlink(full)) continue;
+        if (path_is_dir(full)) {
+            xapk_scan_dir_rec(root, child_rel, depth + 1, collect_apks, collect_obbs,
+                              pkg_apk_name, b);
+        } else {
+            if (collect_apks && path_has_ext_icase(name, "apk")) {
+                bool is_base = (strcmp(name, "base.apk") == 0) ||
+                               (pkg_apk_name && pkg_apk_name[0] &&
+                                strcmp(name, pkg_apk_name) == 0);
+                xapk_add_apk(b, full, name, is_base);
+            } else if (collect_obbs && path_has_ext_icase(name, "obb")) {
+                char remote_rel[512];
+                if (xapk_sanitize_remote_obb_path(child_rel, remote_rel, sizeof remote_rel)) {
+                    xapk_add_obb(b, full, remote_rel);
+                }
+            }
+        }
+    }
+    closedir(d);
+#endif
+}
+
+static bool has_abi_token(const char *s, const char *tok) {
+    if (!s || !tok || !tok[0]) return false;
+    size_t tlen = strlen(tok);
+    for (const char *p = s; *p; ++p) {
+        bool left_ok = (p == s || p[-1] == '.' || p[-1] == '_' || p[-1] == '-');
+        if (!left_ok) continue;
+        size_t k = 0;
+        while (k < tlen && p[k] && tolower((unsigned char)p[k]) == tok[k]) ++k;
+        if (k == tlen) {
+            char nxt = p[tlen];
+            if (nxt == '\0' || nxt == '.' || nxt == '_' || nxt == '-') return true;
+        }
+    }
+    return false;
+}
+
+static const char *detect_apk_abi(const xapk_apk_entry *e) {
+    if (!e || e->is_base) return NULL;
+    const char *src = e->split_id[0] ? e->split_id : path_basename(e->path);
+    if (has_abi_token(src, "arm64_v8a") || has_abi_token(src, "arm64-v8a")) return "arm64-v8a";
+    if (has_abi_token(src, "armeabi_v7a") || has_abi_token(src, "armeabi-v7a")) return "armeabi-v7a";
+    if (has_abi_token(src, "x86_64") || has_abi_token(src, "x86-64")) return "x86_64";
+    if (has_abi_token(src, "armeabi")) return "armeabi";
+    if (has_abi_token(src, "x86")) return "x86";
+    return NULL;
+}
+
+static void filter_xapk_abi_splits(mcode_android_mgr *mgr, const char *adb_path,
+                                   const char *serial, xapk_bundle *b) {
+    if (!mgr || !b || b->apk_count <= 1) return;
+    const char *abis[8];
+    int abi_count = 0;
+    for (int i = 0; i < b->apk_count; ++i) {
+        const char *abi = detect_apk_abi(&b->apks[i]);
+        if (!abi) continue;
+        bool seen = false;
+        for (int j = 0; j < abi_count; ++j) {
+            if (strcmp(abis[j], abi) == 0) { seen = true; break; }
+        }
+        if (!seen && abi_count < 8) abis[abi_count++] = abi;
+    }
+    if (abi_count < 2) return;
+
+    const char *argv[] = {
+        adb_path, "-s", serial, "shell", "getprop", "ro.product.cpu.abilist", NULL
+    };
+    int ec = -1;
+    char *buf = NULL;
+    size_t len = 0;
+    bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, false, 4096,
+                                         ANDROID_ADB_TIMEOUT_MS, &ec, &buf, &len);
+    if (!ran || ec != 0 || !buf || !buf[0]) {
+        free(buf);
+        return;
+    }
+
+    const char *chosen = NULL;
+    const char *p = buf;
+    while (*p && !chosen) {
+        while (*p && (*p == ',' || isspace((unsigned char)*p))) ++p;
+        const char *start = p;
+        while (*p && *p != ',' && !isspace((unsigned char)*p)) ++p;
+        size_t tlen = (size_t)(p - start);
+        if (tlen == 0) continue;
+        for (int j = 0; j < abi_count; ++j) {
+            if (strlen(abis[j]) == tlen && strncmp(start, abis[j], tlen) == 0) {
+                chosen = abis[j];
+                break;
+            }
+        }
+    }
+    free(buf);
+    if (!chosen) return;
+
+    int w = 0;
+    for (int i = 0; i < b->apk_count; ++i) {
+        const char *abi = detect_apk_abi(&b->apks[i]);
+        if (!abi || strcmp(abi, chosen) == 0) {
+            if (w != i) b->apks[w] = b->apks[i];
+            w++;
+        }
+    }
+    b->apk_count = w;
+}
+
+static bool extract_xapk_archive(mcode_android_mgr *mgr, const char *xapk_path,
+                                 const char *tmp_dir, char *err, size_t err_cap) {
+    int ec = -1;
+    char *buf = NULL;
+    size_t len = 0;
+    bool ran = false;
+
+#if defined(__APPLE__)
+    const char *argv[] = { "/usr/bin/tar", "-xf", xapk_path, "-C", tmp_dir, NULL };
+    ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 32 * 1024,
+                                    ANDROID_APK_TIMEOUT_MS, &ec, &buf, &len);
+#elif defined(_WIN32)
+    char tool[1024] = "";
+    char sysdir[MAX_PATH] = "";
+    UINT sn = GetSystemDirectoryA(sysdir, (UINT)sizeof sysdir);
+    if (sn > 0 && sn < sizeof sysdir) {
+        char cand[1024];
+        int cn = snprintf(cand, sizeof cand, "%s\\tar.exe", sysdir);
+        if (cn > 0 && (size_t)cn < sizeof cand && path_exists(cand)) {
+            snprintf(tool, sizeof tool, "%s", cand);
+        }
+    }
+    if (!tool[0]) (void)mcode_find_executable("tar.exe", tool, sizeof tool);
+    if (!tool[0]) {
+        snprintf(err, err_cap, "XAPK extraction requires tar.exe.");
+        return false;
+    }
+    const char *argv[] = { tool, "-xf", xapk_path, "-C", tmp_dir, NULL };
+    ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 32 * 1024,
+                                    ANDROID_APK_TIMEOUT_MS, &ec, &buf, &len);
+#else
+    char tool[1024] = "";
+    if (mcode_find_executable("bsdtar", tool, sizeof tool)) {
+        const char *argv[] = { tool, "-xf", xapk_path, "-C", tmp_dir, NULL };
+        ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 32 * 1024,
+                                        ANDROID_APK_TIMEOUT_MS, &ec, &buf, &len);
+    } else if (mcode_find_executable("unzip", tool, sizeof tool)) {
+        const char *argv[] = { tool, "-o", "-q", xapk_path, "-d", tmp_dir, NULL };
+        ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 32 * 1024,
+                                        ANDROID_APK_TIMEOUT_MS, &ec, &buf, &len);
+    } else if (mcode_find_executable("python3", tool, sizeof tool)) {
+        static const char k_py_extract[] =
+            "import os,sys,zipfile\n"
+            "dst=os.path.realpath(sys.argv[2])\n"
+            "with zipfile.ZipFile(sys.argv[1]) as z:\n"
+            "  for info in z.infolist():\n"
+            "    if info.is_dir(): continue\n"
+            "    if ((info.external_attr>>16)&0o170000)==0o120000: continue\n"
+            "    rel=info.filename.replace('\\\\','/')\n"
+            "    if rel.startswith('/') or '..' in rel.split('/'): sys.exit(2)\n"
+            "    out=os.path.realpath(os.path.join(dst,rel))\n"
+            "    if not out.startswith(dst+os.sep): sys.exit(2)\n"
+            "    os.makedirs(os.path.dirname(out),exist_ok=True)\n"
+            "    with z.open(info) as s, open(out,'wb') as d:\n"
+            "      while True:\n"
+            "        b=s.read(65536)\n"
+            "        if not b: break\n"
+            "        d.write(b)\n";
+        const char *argv[] = { tool, "-c", k_py_extract, xapk_path, tmp_dir, NULL };
+        ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 32 * 1024,
+                                        ANDROID_APK_TIMEOUT_MS, &ec, &buf, &len);
+    } else {
+        snprintf(err, err_cap, "XAPK extraction requires unzip, bsdtar, or python3.");
+        return false;
+    }
+#endif
+
+    if (ran && ec == 0) {
+        free(buf);
+        return true;
+    }
+    if (!ran) {
+        snprintf(err, err_cap, "XAPK extraction timed out or was cancelled.");
+    } else if (buf && buf[0]) {
+        const char *s = buf;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+        const char *eol = strpbrk(s, "\r\n");
+        size_t flen = eol ? (size_t)(eol - s) : strlen(s);
+        if (flen > 160) flen = 160;
+        snprintf(err, err_cap, "XAPK extraction failed: %.*s", (int)flen, s);
+    } else {
+        snprintf(err, err_cap, "XAPK extraction failed (exit code %d).", ec);
+    }
+    free(buf);
+    return false;
+}
+
+static void format_adb_install_err(bool ran, int ec, const char *buf,
+                                   char *status, size_t cap) {
+    const char *fail_tok = buf ? strstr(buf, "Failure [") : NULL;
+    if (fail_tok) {
+        const char *eol = strpbrk(fail_tok, "\r\n");
+        size_t flen = eol ? (size_t)(eol - fail_tok) : strlen(fail_tok);
+        if (flen > 180) flen = 180;
+        snprintf(status, cap, "APK install failed: %.*s", (int)flen, fail_tok);
+    } else if (!ran) {
+        snprintf(status, cap, "APK install timed out or was cancelled.");
+    } else if (buf && buf[0]) {
+        const char *s = buf;
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+        const char *eol = strpbrk(s, "\r\n");
+        size_t flen = eol ? (size_t)(eol - s) : strlen(s);
+        if (flen > 180) flen = 180;
+        snprintf(status, cap, "APK install failed: %.*s", (int)flen, s);
+    } else {
+        snprintf(status, cap, "APK install failed (exit code %d).", ec);
+    }
+}
+
+static bool install_xapk_file(mcode_android_mgr *mgr, const char *adb_path,
+                              const char *serial, const char *xapk_path,
+                              const char *base, char *status, size_t status_cap) {
+    char tmp_root[512] = "";
+#ifdef _WIN32
+    DWORD tn = GetTempPathA((DWORD)sizeof tmp_root, tmp_root);
+    if (tn == 0 || tn >= sizeof tmp_root) {
+        snprintf(status, status_cap, "Could not resolve temporary directory for XAPK.");
+        return false;
+    }
+#else
+    const char *env_tmp = getenv("TMPDIR");
+    snprintf(tmp_root, sizeof tmp_root, "%s", (env_tmp && env_tmp[0]) ? env_tmp : "/tmp");
+#endif
+    size_t trlen = strlen(tmp_root);
+    while (trlen > 1 && (tmp_root[trlen - 1] == '/' || tmp_root[trlen - 1] == '\\')) {
+        if (trlen == 3 && tmp_root[1] == ':') break;
+        tmp_root[--trlen] = '\0';
+    }
+
+    char raw_id[MCODE_ID_MAX];
+    mcode_gen_id(raw_id, sizeof raw_id, "xp");
+    char tmp_name[40];
+    snprintf(tmp_name, sizeof tmp_name, "%.24s", raw_id);
+
+    char tmp_dir[640];
+    int dn = snprintf(tmp_dir, sizeof tmp_dir, "%s/%s", tmp_root, tmp_name);
+    if (dn <= 0 || (size_t)dn >= sizeof tmp_dir || !mcode_mkdir_p(tmp_dir)) {
+        snprintf(status, status_cap, "Could not create temporary directory for XAPK.");
+        return false;
+    }
+
+    xapk_bundle *bundle = (xapk_bundle *)calloc(1, sizeof *bundle);
+    if (!bundle) {
+        (void)mcode_file_delete(tmp_root, tmp_name, NULL, 0);
+        snprintf(status, status_cap, "Out of memory while extracting XAPK.");
+        return false;
+    }
+
+    bool ok = false;
+    do {
+        if (!extract_xapk_archive(mgr, xapk_path, tmp_dir, status, status_cap)) break;
+
+        char pkg_apk_name[192] = "";
+        char manifest_path[1024];
+        if (xapk_resolve_safe_file(tmp_dir, "manifest.json", manifest_path, sizeof manifest_path)) {
+            yyjson_doc *doc = yyjson_read_file(manifest_path, 0, NULL, NULL);
+            if (doc) {
+                yyjson_val *root = yyjson_doc_get_root(doc);
+                if (yyjson_is_obj(root)) {
+                    const char *pkg = yyjson_get_str(yyjson_obj_get(root, "package_name"));
+                    if (pkg && pkg[0]) {
+                        snprintf(pkg_apk_name, sizeof pkg_apk_name, "%s.apk", pkg);
+                    }
+                    yyjson_val *splits = yyjson_obj_get(root, "split_apks");
+                    if (yyjson_is_arr(splits)) {
+                        size_t idx, max;
+                        yyjson_val *item;
+                        yyjson_arr_foreach(splits, idx, max, item) {
+                            if (!yyjson_is_obj(item)) continue;
+                            const char *rel = yyjson_get_str(yyjson_obj_get(item, "file"));
+                            const char *sid = yyjson_get_str(yyjson_obj_get(item, "id"));
+                            char full[1024];
+                            if (rel && path_has_ext_icase(rel, "apk") &&
+                                xapk_resolve_safe_file(tmp_dir, rel, full, sizeof full)) {
+                                bool is_base = (sid && strcmp(sid, "base") == 0) ||
+                                               (pkg_apk_name[0] &&
+                                                strcmp(path_basename(full), pkg_apk_name) == 0);
+                                xapk_add_apk(bundle, full, sid ? sid : path_basename(full), is_base);
+                            }
+                        }
+                    }
+                    yyjson_val *exps = yyjson_obj_get(root, "expansions");
+                    if (yyjson_is_arr(exps)) {
+                        size_t idx, max;
+                        yyjson_val *item;
+                        yyjson_arr_foreach(exps, idx, max, item) {
+                            if (!yyjson_is_obj(item)) continue;
+                            const char *rel = yyjson_get_str(yyjson_obj_get(item, "file"));
+                            const char *inst = yyjson_get_str(yyjson_obj_get(item, "install_path"));
+                            char full[1024], remote_rel[512];
+                            if (rel && inst &&
+                                xapk_resolve_safe_file(tmp_dir, rel, full, sizeof full) &&
+                                xapk_sanitize_remote_obb_path(inst, remote_rel, sizeof remote_rel)) {
+                                xapk_add_obb(bundle, full, remote_rel);
+                            }
+                        }
+                    }
+                }
+                yyjson_doc_free(doc);
+            }
+        }
+
+        if (bundle->apk_count == 0 || bundle->obb_count == 0) {
+            xapk_scan_dir_rec(tmp_dir, "", 0, bundle->apk_count == 0,
+                              bundle->obb_count == 0, pkg_apk_name, bundle);
+        }
+
+        if (bundle->apk_count == 0) {
+            snprintf(status, status_cap, "No APK files found in %.160s.", base);
+            break;
+        }
+
+        /* Place base APK first for adb install-multiple */
+        int base_idx = -1;
+        for (int i = 0; i < bundle->apk_count; ++i) {
+            if (bundle->apks[i].is_base) { base_idx = i; break; }
+        }
+        if (base_idx > 0) {
+            xapk_apk_entry tmp = bundle->apks[base_idx];
+            memmove(&bundle->apks[1], &bundle->apks[0], (size_t)base_idx * sizeof tmp);
+            bundle->apks[0] = tmp;
+        }
+
+        filter_xapk_abi_splits(mgr, adb_path, serial, bundle);
+
+        const char *argv[XAPK_MAX_APKS + 8];
+        int argc = 0;
+        argv[argc++] = adb_path;
+        argv[argc++] = "-s";
+        argv[argc++] = serial;
+        argv[argc++] = (bundle->apk_count > 1) ? "install-multiple" : "install";
+        argv[argc++] = "-r";
+        for (int i = 0; i < bundle->apk_count; ++i) {
+            argv[argc++] = bundle->apks[i].path;
+        }
+        argv[argc] = NULL;
+
+        int ec = -1;
+        char *buf = NULL;
+        size_t len = 0;
+        bool ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, argv, true, 64 * 1024,
+                                             ANDROID_APK_TIMEOUT_MS, &ec, &buf, &len);
+        const char *fail_tok = buf ? strstr(buf, "Failure [") : NULL;
+        if (!ran || ec != 0 || fail_tok) {
+            format_adb_install_err(ran, ec, buf, status, status_cap);
+            free(buf);
+            break;
+        }
+        free(buf);
+
+        /* Push any bundled OBB expansion files into /sdcard/Android/obb/... */
+        bool obb_ok = true;
+        for (int i = 0; i < bundle->obb_count; ++i) {
+            char remote_full[540];
+            char remote_dir[540];
+            snprintf(remote_full, sizeof remote_full, "/sdcard/%s", bundle->obbs[i].remote_rel);
+            snprintf(remote_dir, sizeof remote_dir, "%s", remote_full);
+            char *slash = strrchr(remote_dir, '/');
+            if (slash) *slash = '\0';
+
+            const char *mk_argv[] = {
+                adb_path, "-s", serial, "shell", "mkdir", "-p", remote_dir, NULL
+            };
+            int mk_ec = -1;
+            char *mk_buf = NULL;
+            size_t mk_len = 0;
+            bool mk_ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, mk_argv, true, 8192,
+                                                    ANDROID_ADB_TIMEOUT_MS, &mk_ec, &mk_buf, &mk_len);
+            free(mk_buf);
+            if (!mk_ran || mk_ec != 0) {
+                snprintf(status, status_cap, "Installed APK, but failed to prepare OBB directory.");
+                obb_ok = false;
+                break;
+            }
+
+            const char *push_argv[] = {
+                adb_path, "-s", serial, "push", bundle->obbs[i].local_path, remote_full, NULL
+            };
+            int p_ec = -1;
+            char *p_buf = NULL;
+            size_t p_len = 0;
+            bool p_ran = run_proc_cancellable_slot(mgr, PROC_SLOT_APK, push_argv, true, 32 * 1024,
+                                                   ANDROID_APK_TIMEOUT_MS, &p_ec, &p_buf, &p_len);
+            free(p_buf);
+            if (!p_ran || p_ec != 0) {
+                snprintf(status, status_cap, "Installed APK, but failed to push OBB %.120s.",
+                         path_basename(bundle->obbs[i].local_path));
+                obb_ok = false;
+                break;
+            }
+        }
+        if (!obb_ok) break;
+
+        ok = true;
+        snprintf(status, status_cap, "Installed %.180s.", base);
+    } while (0);
+
+    free(bundle);
+    (void)mcode_file_delete(tmp_root, tmp_name, NULL, 0);
+    return ok;
 }
 
 static void *apk_thread_main(void *arg) {
@@ -2531,8 +3118,10 @@ static void *apk_thread_main(void *arg) {
     char status[MCODE_ANDROID_ERR_MAX] = "";
     bool ok = false;
 
-    if (!path_exists(apk_path)) {
+    if (!path_exists(apk_path) || path_is_dir(apk_path)) {
         snprintf(status, sizeof status, "APK file not found: %.160s", base);
+    } else if (path_has_ext_icase(apk_path, "xapk")) {
+        ok = install_xapk_file(mgr, adb_path, serial, apk_path, base, status, sizeof status);
     } else {
         const char *argv[] = { adb_path, "-s", serial, "install", "-r", apk_path, NULL };
         int ec = -1;
@@ -2544,22 +3133,8 @@ static void *apk_thread_main(void *arg) {
         if (ran && ec == 0 && !fail_tok) {
             ok = true;
             snprintf(status, sizeof status, "Installed %.180s.", base);
-        } else if (fail_tok) {
-            const char *eol = strpbrk(fail_tok, "\r\n");
-            size_t flen = eol ? (size_t)(eol - fail_tok) : strlen(fail_tok);
-            if (flen > 180) flen = 180;
-            snprintf(status, sizeof status, "APK install failed: %.*s", (int)flen, fail_tok);
-        } else if (!ran) {
-            snprintf(status, sizeof status, "APK install timed out or was cancelled.");
-        } else if (buf && buf[0]) {
-            const char *s = buf;
-            while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
-            const char *eol = strpbrk(s, "\r\n");
-            size_t flen = eol ? (size_t)(eol - s) : strlen(s);
-            if (flen > 180) flen = 180;
-            snprintf(status, sizeof status, "APK install failed: %.*s", (int)flen, s);
         } else {
-            snprintf(status, sizeof status, "APK install failed (exit code %d).", ec);
+            format_adb_install_err(ran, ec, buf, status, sizeof status);
         }
         free(buf);
     }
