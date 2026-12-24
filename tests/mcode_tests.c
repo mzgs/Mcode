@@ -9320,6 +9320,426 @@ static void test_store_multi_instance_races_and_dup_positions(void) {
     }
 }
 
+static void test_fast_commit_msg_and_warm_pool(void) {
+    /* 1. Fast model selection for automatic one-shot generation */
+    {
+        mcode_model_catalog cat;
+        mcode_model_catalog_init(&cat);
+        char fm[APP_MODEL_NAME_MAX] = "", fe[APP_EFFORT_NAME_MAX] = "";
+
+        /* Unloaded AGY/Claude catalogs must not guess fast models */
+        CHECK(!mcode_agent_resolve_one_shot_fast_model(&cat, APP_AGENT_AGY, "gemini-4-neon-xhigh",
+                                                       fm, sizeof fm, fe, sizeof fe));
+        CHECK(!mcode_agent_resolve_one_shot_fast_model(&cat, APP_AGENT_CLAUDE, "opus",
+                                                       fm, sizeof fm, fe, sizeof fe));
+
+        /* Loaded AGY catalog matches future/renamed fast families dynamically, ignoring high tiers */
+        cat.loaded_agy = true;
+        cat.count[APP_AGENT_AGY] = 0;
+        snprintf(cat.items[APP_AGENT_AGY][0].id, sizeof cat.items[APP_AGENT_AGY][0].id,
+                 "gemini-5-neon-high");
+        snprintf(cat.items[APP_AGENT_AGY][1].id, sizeof cat.items[APP_AGENT_AGY][1].id,
+                 "gemini-5-helium-high");
+        snprintf(cat.items[APP_AGENT_AGY][2].id, sizeof cat.items[APP_AGENT_AGY][2].id,
+                 "gemini-5-helium-low");
+        cat.count[APP_AGENT_AGY] = 3;
+        CHECK(mcode_agent_resolve_one_shot_fast_model(&cat, APP_AGENT_AGY, "gemini-5-neon-xhigh",
+                                                      fm, sizeof fm, fe, sizeof fe));
+        CHECK_STR(fm, "gemini-5-helium-low");
+        CHECK_STR(fe, "");
+        /* Already on a fast tier: keep user's model for low-effort resolution */
+        CHECK(!mcode_agent_resolve_one_shot_fast_model(&cat, APP_AGENT_AGY, "gemini-5-flash-high",
+                                                       fm, sizeof fm, fe, sizeof fe));
+        /* If all fast models are removed from the live catalog, returns false cleanly */
+        cat.count[APP_AGENT_AGY] = 1;
+        CHECK(!mcode_agent_resolve_one_shot_fast_model(&cat, APP_AGENT_AGY, "gemini-5-neon-xhigh",
+                                                       fm, sizeof fm, fe, sizeof fe));
+
+        /* Loaded Claude catalog picks haiku at low effort instead of opus */
+        cat.loaded_claude = true;
+        CHECK(mcode_agent_resolve_one_shot_fast_model(&cat, APP_AGENT_CLAUDE, "opus",
+                                                      fm, sizeof fm, fe, sizeof fe));
+        CHECK_STR(fm, "haiku");
+        CHECK_STR(fe, "low");
+        CHECK(!mcode_agent_resolve_one_shot_fast_model(&cat, APP_AGENT_CLAUDE, "haiku",
+                                                       fm, sizeof fm, fe, sizeof fe));
+
+        /* Live Codex catalog matches version-agnostic mini/spark; unloaded catalog returns false */
+        cat.loaded_codex = false;
+        cat.count[APP_AGENT_CODEX] = 1;
+        memset(&cat.items[APP_AGENT_CODEX][0], 0, sizeof cat.items[APP_AGENT_CODEX][0]);
+        snprintf(cat.items[APP_AGENT_CODEX][0].id, sizeof cat.items[APP_AGENT_CODEX][0].id,
+                 "gpt-6-mini");
+        snprintf(cat.items[APP_AGENT_CODEX][0].efforts[0], 24, "low");
+        cat.items[APP_AGENT_CODEX][0].effort_count = 1;
+        CHECK(!mcode_agent_resolve_one_shot_fast_model(&cat, APP_AGENT_CODEX, "gpt-6.3-astra",
+                                                       fm, sizeof fm, fe, sizeof fe));
+        cat.loaded_codex = true;
+        CHECK(mcode_agent_resolve_one_shot_fast_model(&cat, APP_AGENT_CODEX, "gpt-6.3-astra",
+                                                      fm, sizeof fm, fe, sizeof fe));
+        CHECK_STR(fm, "gpt-6-mini");
+        CHECK_STR(fe, "low");
+
+        mcode_model_catalog_free(&cat);
+    }
+
+    /* 2. Combined stat+patch and untracked-skip git commit context collection */
+    {
+        char repo[MCODE_PATH_MAX], err[256] = "";
+        make_temp_dir(repo, sizeof repo, "cctx");
+        if (mcode_git_init_repo(repo, err, sizeof err)) {
+            int rc = 0;
+            const char *c1[] = { "git", "config", "user.name", "Mcode Test", NULL };
+            const char *c2[] = { "git", "config", "user.email", "test@mcode.local", NULL };
+            (void)mcode_proc_run_capture(c1, repo, true, &rc, NULL, NULL);
+            (void)mcode_proc_run_capture(c2, repo, true, &rc, NULL, NULL);
+
+            CHECK(mcode_file_write(repo, "app.c", "int v = 1;\n", 11, err, sizeof err));
+            CHECK(mcode_git_commit_all(repo, "feat: initial app", err, sizeof err));
+
+            /* Tracked-only change (no untracked files) */
+            CHECK(mcode_file_write(repo, "app.c", "int v = 2;\n", 11, err, sizeof err));
+            char *ctx = NULL;
+            CHECK(mcode_git_collect_commit_context(repo, false, 8192, &ctx) && ctx != NULL);
+            if (ctx) {
+                CHECK(strstr(ctx, "Recent commits:\n") != NULL);
+                CHECK(strstr(ctx, "feat: initial app") != NULL);
+                CHECK(strstr(ctx, "Changed files:\n") != NULL);
+                CHECK(strstr(ctx, "Diff stat:\n") != NULL);
+                CHECK(strstr(ctx, "Diff:\n") != NULL);
+                CHECK(strstr(ctx, "+int v = 2;") != NULL);
+                CHECK(strstr(ctx, "New file ") == NULL);
+                free(ctx);
+                ctx = NULL;
+            }
+
+            /* Stage app.c and add an untracked file; verify staged_only vs all */
+            CHECK(mcode_git_stage_file(repo, "app.c", err, sizeof err));
+            CHECK(mcode_file_write(repo, "extra.txt", "hello extra\n", 12, err, sizeof err));
+            CHECK(mcode_git_collect_commit_context(repo, true, 8192, &ctx) && ctx != NULL);
+            if (ctx) {
+                CHECK(strstr(ctx, "Staged files:\n") != NULL);
+                CHECK(strstr(ctx, "Diff stat:\n") != NULL);
+                CHECK(strstr(ctx, "+int v = 2;") != NULL);
+                CHECK(strstr(ctx, "extra.txt") == NULL);
+                free(ctx);
+                ctx = NULL;
+            }
+            CHECK(mcode_git_collect_commit_context(repo, false, 8192, &ctx) && ctx != NULL);
+            if (ctx) {
+                CHECK(strstr(ctx, "New file extra.txt:\n") != NULL);
+                CHECK(strstr(ctx, "hello extra") != NULL);
+                free(ctx);
+            }
+        }
+    }
+
+#ifndef _WIN32
+    /* 3. Streaming early completion (returns before slow CLI exit teardown) */
+    {
+        char tmp_dir[MCODE_PATH_MAX];
+        make_temp_dir(tmp_dir, sizeof tmp_dir, "fastos");
+
+        char slow_exit_codex[MCODE_PATH_MAX], slow_exit_agy[MCODE_PATH_MAX];
+        snprintf(slow_exit_codex, sizeof slow_exit_codex, "%s/slow-exit-codex.sh", tmp_dir);
+        snprintf(slow_exit_agy, sizeof slow_exit_agy, "%s/slow-exit-agy.sh", tmp_dir);
+
+        FILE *f = fopen(slow_exit_codex, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                "#!/bin/sh\n"
+                "cat >/dev/null\n"
+                "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"fix: return early on codex\"}}\\n'\n"
+                "printf '{\"type\":\"turn.completed\"}\\n'\n"
+                "sleep 5\n");
+            fclose(f);
+            (void)chmod(slow_exit_codex, 0755);
+        }
+
+        f = fopen(slow_exit_agy, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                "#!/bin/sh\n"
+                "printf '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"fix: return early on agy\"}}\\n'\n"
+                "sleep 5\n");
+            fclose(f);
+            (void)chmod(slow_exit_agy, 0755);
+        }
+
+        app_settings s;
+        memset(&s, 0, sizeof s);
+        snprintf(s.mcode.claude_bin, sizeof s.mcode.claude_bin, "/nonexistent/claude");
+        snprintf(s.mcode.codex_bin, sizeof s.mcode.codex_bin, "%s", slow_exit_codex);
+        snprintf(s.mcode.agy_bin, sizeof s.mcode.agy_bin, "%s", slow_exit_agy);
+
+        mcode_model_catalog cat;
+        mcode_model_catalog_init(&cat);
+
+        double t0 = mcode_now_mono();
+        mcode_commit_msg_run *c1 = mcode_agent_start_commit_msg(
+            APP_AGENT_CODEX, "gpt-5.4", "low", true, NULL, tmp_dir, &s, &cat,
+            "diff --git a/a.c b/a.c\n+int a = 1;\n");
+        CHECK(c1 != NULL);
+        if (c1) {
+            char msg[256] = "";
+            bool ok = false, done = false;
+            for (int w = 0; w < 200 && !done; ++w) {
+                usleep(10000);
+                done = mcode_agent_poll_commit_msg(c1, msg, sizeof msg, &ok);
+            }
+            double dt = mcode_now_mono() - t0;
+            CHECK(done && ok);
+            CHECK_STR(msg, "fix: return early on codex");
+            CHECK(dt < 2.5);
+            mcode_agent_commit_msg_destroy(c1);
+        }
+
+        t0 = mcode_now_mono();
+        mcode_commit_msg_run *c2 = mcode_agent_start_commit_msg(
+            APP_AGENT_AGY, "gemini-helium-low", "", true, NULL, tmp_dir, &s, &cat,
+            "diff --git a/a.c b/a.c\n+int b = 2;\n");
+        CHECK(c2 != NULL);
+        if (c2) {
+            char msg[256] = "";
+            bool ok = false, done = false;
+            for (int w = 0; w < 200 && !done; ++w) {
+                usleep(10000);
+                done = mcode_agent_poll_commit_msg(c2, msg, sizeof msg, &ok);
+            }
+            double dt = mcode_now_mono() - t0;
+            CHECK(done && ok);
+            CHECK_STR(msg, "fix: return early on agy");
+            CHECK(dt < 2.5);
+            mcode_agent_commit_msg_destroy(c2);
+        }
+
+        /* 4. Warm persistent one-shot worker pool: reuse, model switch, permission deny, cold fallback */
+        char warm_agy[MCODE_PATH_MAX], warm_codex[MCODE_PATH_MAX], old_agy[MCODE_PATH_MAX];
+        char agy_spawns[MCODE_PATH_MAX], codex_spawns[MCODE_PATH_MAX], old_agy_log[MCODE_PATH_MAX];
+        char agy_perm_log[MCODE_PATH_MAX], codex_log[MCODE_PATH_MAX];
+        snprintf(warm_agy, sizeof warm_agy, "%s/warm-agy.sh", tmp_dir);
+        snprintf(warm_codex, sizeof warm_codex, "%s/warm-codex.sh", tmp_dir);
+        snprintf(old_agy, sizeof old_agy, "%s/old-agy.sh", tmp_dir);
+        snprintf(agy_spawns, sizeof agy_spawns, "%s/agy.spawns", tmp_dir);
+        snprintf(codex_spawns, sizeof codex_spawns, "%s/codex.spawns", tmp_dir);
+        snprintf(old_agy_log, sizeof old_agy_log, "%s/old-agy.log", tmp_dir);
+        snprintf(agy_perm_log, sizeof agy_perm_log, "%s/agy.perm", tmp_dir);
+        snprintf(codex_log, sizeof codex_log, "%s/codex.rpc", tmp_dir);
+
+        f = fopen(warm_agy, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                "#!/bin/sh\n"
+                "printf 'spawn\\n' >> '%s'\n"
+                "sess=0\n"
+                "model='default'\n"
+                "while IFS= read -r line; do\n"
+                "  case \"$line\" in\n"
+                "    *'\"method\":\"initialize\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'\n"
+                "      ;;\n"
+                "    *'\"method\":\"session/new\"'*)\n"
+                "      sess=$((sess + 1))\n"
+                "      rid=$(printf '%%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":%%s,\"result\":{\"sessionId\":\"s%%s\",\"models\":{\"currentModelId\":\"gemini-4-neon-high\"}}}\\n' \"$rid\" \"$sess\"\n"
+                "      ;;\n"
+                "    *'\"method\":\"session/set_model\"'*)\n"
+                "      rid=$(printf '%%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n"
+                "      model=$(printf '%%s' \"$line\" | sed -n 's/.*\"modelId\":\"\\([^\"]*\\)\".*/\\1/p')\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":%%s,\"result\":{}}\\n' \"$rid\"\n"
+                "      ;;\n"
+                "    *'\"method\":\"session/prompt\"'*)\n"
+                "      rid=$(printf '%%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"bash\"}}}\\n'\n"
+                "      IFS= read -r perm_reply\n"
+                "      printf '%%s\\n' \"$perm_reply\" >> '%s'\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s%%s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"feat: warm agy %%s #%%s\"}}}}\\n' \"$sess\" \"$model\" \"$sess\"\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":%%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$rid\"\n"
+                "      ;;\n"
+                "  esac\n"
+                "done\n",
+                agy_spawns, agy_perm_log);
+            fclose(f);
+            (void)chmod(warm_agy, 0755);
+        }
+
+        f = fopen(warm_codex, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                "#!/bin/sh\n"
+                "printf 'spawn\\n' >> '%s'\n"
+                "th=0\n"
+                "while IFS= read -r line; do\n"
+                "  printf '%%s\\n' \"$line\" >> '%s'\n"
+                "  case \"$line\" in\n"
+                "    *'\"method\":\"initialize\"'*)\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"userAgent\":\"mock\"}}\\n'\n"
+                "      ;;\n"
+                "    *'\"method\":\"thread/start\"'*)\n"
+                "      th=$((th + 1))\n"
+                "      rid=$(printf '%%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":%%s,\"result\":{\"thread\":{\"id\":\"t%%s\"}}}\\n' \"$rid\" \"$th\"\n"
+                "      ;;\n"
+                "    *'\"method\":\"turn/start\"'*)\n"
+                "      rid=$(printf '%%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"id\":%%s,\"result\":{}}\\n' \"$rid\"\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"t%%s\",\"delta\":\"chore: warm codex #%%s\"}}\\n' \"$th\" \"$th\"\n"
+                "      printf '{\"jsonrpc\":\"2.0\",\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t%%s\",\"turn\":{\"status\":\"completed\"}}}\\n' \"$th\"\n"
+                "      ;;\n"
+                "  esac\n"
+                "done\n",
+                codex_spawns, codex_log);
+            fclose(f);
+            (void)chmod(warm_codex, 0755);
+        }
+
+        f = fopen(old_agy, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                "#!/bin/sh\n"
+                "printf '%%s\\n' \"$1\" >> '%s'\n"
+                "if [ \"$1\" = \"acp\" ]; then\n"
+                "  echo 'unknown flag --include-default-customizations' >&2\n"
+                "  exit 2\n"
+                "fi\n"
+                "printf '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"fix: cold fallback works\"}}\\n'\n",
+                old_agy_log);
+            fclose(f);
+            (void)chmod(old_agy, 0755);
+        }
+
+        mcode_one_shot_pool *pool = mcode_one_shot_pool_create();
+        CHECK(pool != NULL);
+        snprintf(s.mcode.agy_bin, sizeof s.mcode.agy_bin, "%s", warm_agy);
+        snprintf(s.mcode.codex_bin, sizeof s.mcode.codex_bin, "%s", warm_codex);
+
+        /* Two sequential AGY requests reuse 1 warm ACP process across different models */
+        for (int req = 0; req < 2; ++req) {
+            const char *m = (req == 0) ? "gemini-helium-low" : "gemini-4-neon-low";
+            mcode_commit_msg_run *r = mcode_agent_start_commit_msg_ex(
+                APP_AGENT_AGY, m, "", true, NULL, tmp_dir, &s, &cat, pool,
+                "diff --git a/x.c b/x.c\n+int x = 1;\n");
+            CHECK(r != NULL);
+            if (r) {
+                char msg[256] = "";
+                bool ok = false, done = false;
+                for (int w = 0; w < 300 && !done; ++w) {
+                    usleep(10000);
+                    done = mcode_agent_poll_commit_msg(r, msg, sizeof msg, &ok);
+                }
+                CHECK(done && ok);
+                CHECK_STR(msg, req == 0 ? "feat: warm agy gemini-helium-low #1"
+                                        : "feat: warm agy gemini-4-neon-low #2");
+                mcode_agent_commit_msg_destroy(r);
+            }
+        }
+        {
+            int spawns = 0;
+            FILE *sf = fopen(agy_spawns, "rb");
+            CHECK(sf != NULL);
+            if (sf) {
+                int ch;
+                while ((ch = fgetc(sf)) != EOF) if (ch == '\n') ++spawns;
+                fclose(sf);
+            }
+            CHECK(spawns == 1);
+
+            FILE *pf = fopen(agy_perm_log, "rb");
+            CHECK(pf != NULL);
+            if (pf) {
+                char pbuf[1024] = "";
+                size_t nr = fread(pbuf, 1, sizeof pbuf - 1, pf);
+                pbuf[nr] = '\0';
+                fclose(pf);
+                CHECK(strstr(pbuf, "\"outcome\":\"cancelled\"") != NULL);
+            }
+        }
+
+        /* Two sequential Codex requests reuse 1 warm app-server process with baseInstructions */
+        for (int req = 0; req < 2; ++req) {
+            mcode_commit_msg_run *r = mcode_agent_start_commit_msg_ex(
+                APP_AGENT_CODEX, "gpt-5.4", "low", true, NULL, tmp_dir, &s, &cat, pool,
+                "diff --git a/y.c b/y.c\n+int y = 2;\n");
+            CHECK(r != NULL);
+            if (r) {
+                char msg[256] = "";
+                bool ok = false, done = false;
+                for (int w = 0; w < 300 && !done; ++w) {
+                    usleep(10000);
+                    done = mcode_agent_poll_commit_msg(r, msg, sizeof msg, &ok);
+                }
+                CHECK(done && ok);
+                CHECK_STR(msg, req == 0 ? "chore: warm codex #1" : "chore: warm codex #2");
+                mcode_agent_commit_msg_destroy(r);
+            }
+        }
+        {
+            int spawns = 0;
+            FILE *sf = fopen(codex_spawns, "rb");
+            CHECK(sf != NULL);
+            if (sf) {
+                int ch;
+                while ((ch = fgetc(sf)) != EOF) if (ch == '\n') ++spawns;
+                fclose(sf);
+            }
+            CHECK(spawns == 1);
+
+            FILE *cf = fopen(codex_log, "rb");
+            CHECK(cf != NULL);
+            if (cf) {
+                char cbuf[4096] = "";
+                size_t nr = fread(cbuf, 1, sizeof cbuf - 1, cf);
+                cbuf[nr] = '\0';
+                fclose(cf);
+                CHECK(strstr(cbuf, "\"ephemeral\":true") != NULL);
+                CHECK(strstr(cbuf, "\"baseInstructions\":") != NULL);
+            }
+        }
+
+        /* Older CLI failing ACP handshake transparently falls back to cold -p and caches disable */
+        snprintf(s.mcode.agy_bin, sizeof s.mcode.agy_bin, "%s", old_agy);
+        for (int req = 0; req < 2; ++req) {
+            mcode_commit_msg_run *r = mcode_agent_start_commit_msg_ex(
+                APP_AGENT_AGY, "gemini-helium-low", "", true, NULL, tmp_dir, &s, &cat, pool,
+                "diff --git a/z.c b/z.c\n+int z = 3;\n");
+            CHECK(r != NULL);
+            if (r) {
+                char msg[256] = "";
+                bool ok = false, done = false;
+                for (int w = 0; w < 300 && !done; ++w) {
+                    usleep(10000);
+                    done = mcode_agent_poll_commit_msg(r, msg, sizeof msg, &ok);
+                }
+                CHECK(done && ok);
+                CHECK_STR(msg, "fix: cold fallback works");
+                mcode_agent_commit_msg_destroy(r);
+            }
+        }
+        {
+            FILE *lf = fopen(old_agy_log, "rb");
+            CHECK(lf != NULL);
+            if (lf) {
+                char lbuf[256] = "";
+                size_t nr = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                lbuf[nr] = '\0';
+                fclose(lf);
+                /* 1st request: acp (failed) -> -p (succeeded). 2nd request: straight to -p. */
+                CHECK_STR(lbuf, "acp\n-p\n-p\n");
+            }
+        }
+
+        mcode_one_shot_pool_begin_shutdown(pool);
+        mcode_one_shot_pool_destroy(pool);
+        mcode_model_catalog_free(&cat);
+    }
+#endif
+}
+
 int main(void) {
     test_android_grpc();
     test_android_emulator();
@@ -9335,6 +9755,7 @@ int main(void) {
     test_remote_network_drop_and_auto_reconnect();
     test_agent_parsers();
     test_text_gen_resolution_and_dispatch();
+    test_fast_commit_msg_and_warm_pool();
     test_prior_context_after_fork_and_rewind();
     test_mcp_config_translation();
     test_claude_models_and_usage_parsers();

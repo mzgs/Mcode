@@ -2828,6 +2828,57 @@ static void append_capped_section(mcode_str *dst, const char *header,
     }
 }
 
+static bool status_short_has_untracked(const char *status_out) {
+    if (!status_out) return false;
+    const char *p = status_out;
+    while (*p) {
+        if (p[0] == '?' && p[1] == '?' && p[2] == ' ') return true;
+        const char *nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
+static void append_stat_and_patch(mcode_str *ctx, char *combined,
+                                  const char *stat_hdr, size_t stat_cap,
+                                  const char *patch_hdr, size_t max_bytes,
+                                  bool reserve_untracked, bool *has_changes) {
+    if (!ctx || !combined || !combined[0]) return;
+    trim_trailing(combined);
+    if (!combined[0]) return;
+    if (has_changes) *has_changes = true;
+
+    /* `--stat --patch` emits the stat summary followed by `\ndiff --git `. */
+    char *patch = NULL;
+    if (strncmp(combined, "diff --git ", 11) == 0) {
+        patch = combined;
+    } else {
+        char *hit = strstr(combined, "\ndiff --git ");
+        if (hit) {
+            *hit = '\0';
+            patch = hit + 1;
+        }
+    }
+
+    if (patch != combined) {
+        trim_trailing(combined);
+        if (combined[0]) {
+            append_capped_section(ctx, stat_hdr, combined, stat_cap, max_bytes);
+        }
+    }
+
+    if (patch && patch[0]) {
+        size_t diff_budget = (ctx->len < max_bytes) ? (max_bytes - ctx->len) : 0;
+        if (reserve_untracked && diff_budget > 1536) {
+            diff_budget -= 1024; /* Leave space for new/untracked file previews */
+        }
+        if (diff_budget > 64) {
+            append_capped_section(ctx, patch_hdr, patch, diff_budget, max_bytes);
+        }
+    }
+}
+
 bool mcode_git_collect_commit_context(const char *workdir, bool staged_only,
                                       size_t max_bytes, char **out_context) {
     if (out_context) *out_context = NULL;
@@ -2837,12 +2888,13 @@ bool mcode_git_collect_commit_context(const char *workdir, bool staged_only,
     mcode_str ctx;
     mcode_str_init(&ctx);
     bool has_changes = false;
+    bool has_untracked = false;
 
     int rc = -1;
     char *out = NULL;
 
     /* 1. Recent commit subjects for style consistency (optional, ignored on unborn HEAD). */
-    const char *argv_log[] = { "git", "log", "-n", "5", "--oneline", NULL };
+    const char *argv_log[] = { "git", "--no-optional-locks", "log", "-n", "5", "--oneline", NULL };
     if (mcode_proc_run_capture(argv_log, workdir, false, &rc, &out, NULL) &&
         rc == 0 && out && out[0]) {
         trim_trailing(out);
@@ -2853,9 +2905,11 @@ bool mcode_git_collect_commit_context(const char *workdir, bool staged_only,
     free(out);
     out = NULL;
 
-    /* 2. Changed file status and diff stat. */
+    /* 2. Changed file status, diff stat, and patch hunks (single diff invocation). */
     if (staged_only) {
-        const char *argv_ns[] = { "git", "diff", "--cached", "--name-status", NULL };
+        const char *argv_ns[] = {
+            "git", "--no-optional-locks", "diff", "--cached", "--name-status", NULL
+        };
         if (mcode_proc_run_capture(argv_ns, workdir, false, &rc, &out, NULL) &&
             rc == 0 && out && out[0]) {
             trim_trailing(out);
@@ -2867,14 +2921,14 @@ bool mcode_git_collect_commit_context(const char *workdir, bool staged_only,
         free(out);
         out = NULL;
 
-        const char *argv_stat[] = { "git", "diff", "--cached", "--stat", NULL };
-        if (mcode_proc_run_capture(argv_stat, workdir, false, &rc, &out, NULL) &&
+        const char *argv_diff[] = {
+            "git", "--no-optional-locks", "diff", "--cached", "--no-color",
+            "--no-ext-diff", "--stat", "--patch", "--unified=2", NULL
+        };
+        if (mcode_proc_run_capture(argv_diff, workdir, false, &rc, &out, NULL) &&
             rc == 0 && out && out[0]) {
-            trim_trailing(out);
-            if (out[0]) {
-                has_changes = true;
-                append_capped_section(&ctx, "\nDiff stat:\n", out, 1200, max_bytes);
-            }
+            append_stat_and_patch(&ctx, out, "\nDiff stat:\n", 1200,
+                                  "\nDiff:\n", max_bytes, false, &has_changes);
         }
         free(out);
         out = NULL;
@@ -2885,21 +2939,22 @@ bool mcode_git_collect_commit_context(const char *workdir, bool staged_only,
             trim_trailing(out);
             if (out[0]) {
                 has_changes = true;
+                has_untracked = status_short_has_untracked(out);
                 append_capped_section(&ctx, "\nChanged files:\n", out, 1200, max_bytes);
             }
         }
         free(out);
         out = NULL;
 
-        const char *argv_stat_head[] = { "git", "diff", "HEAD", "--stat", NULL };
-        if (mcode_proc_run_capture(argv_stat_head, workdir, false, &rc, &out, NULL) &&
+        const char *argv_diff_head[] = {
+            "git", "--no-optional-locks", "diff", "HEAD", "--no-color",
+            "--no-ext-diff", "--stat", "--patch", "--unified=2", NULL
+        };
+        if (mcode_proc_run_capture(argv_diff_head, workdir, false, &rc, &out, NULL) &&
             rc == 0) {
             if (out && out[0]) {
-                trim_trailing(out);
-                if (out[0]) {
-                    has_changes = true;
-                    append_capped_section(&ctx, "\nDiff stat:\n", out, 1200, max_bytes);
-                }
+                append_stat_and_patch(&ctx, out, "\nDiff stat:\n", 1200,
+                                      "\nDiff:\n", max_bytes, has_untracked, &has_changes);
             }
             free(out);
             out = NULL;
@@ -2907,105 +2962,36 @@ bool mcode_git_collect_commit_context(const char *workdir, bool staged_only,
             free(out);
             out = NULL;
             /* Unborn HEAD fallback */
-            const char *argv_stat_c[] = { "git", "diff", "--cached", "--stat", NULL };
-            if (mcode_proc_run_capture(argv_stat_c, workdir, false, &rc, &out, NULL) &&
+            const char *argv_diff_c[] = {
+                "git", "--no-optional-locks", "diff", "--cached", "--no-color",
+                "--no-ext-diff", "--stat", "--patch", "--unified=2", NULL
+            };
+            if (mcode_proc_run_capture(argv_diff_c, workdir, false, &rc, &out, NULL) &&
                 rc == 0 && out && out[0]) {
-                trim_trailing(out);
-                if (out[0]) {
-                    has_changes = true;
-                    append_capped_section(&ctx, "\nStaged diff stat:\n", out, 800, max_bytes);
-                }
+                append_stat_and_patch(&ctx, out, "\nStaged diff stat:\n", 800,
+                                      "\nDiff:\n", max_bytes, has_untracked, &has_changes);
             }
             free(out);
             out = NULL;
 
-            const char *argv_stat_u[] = { "git", "diff", "--stat", NULL };
-            if (mcode_proc_run_capture(argv_stat_u, workdir, false, &rc, &out, NULL) &&
+            const char *argv_diff_u[] = {
+                "git", "--no-optional-locks", "diff", "--no-color",
+                "--no-ext-diff", "--stat", "--patch", "--unified=2", NULL
+            };
+            if (mcode_proc_run_capture(argv_diff_u, workdir, false, &rc, &out, NULL) &&
                 rc == 0 && out && out[0]) {
-                trim_trailing(out);
-                if (out[0]) {
-                    has_changes = true;
-                    append_capped_section(&ctx, "\nUnstaged diff stat:\n", out, 800, max_bytes);
-                }
+                append_stat_and_patch(&ctx, out, "\nUnstaged diff stat:\n", 800,
+                                      "\nUnstaged diff:\n", max_bytes, has_untracked, &has_changes);
             }
             free(out);
             out = NULL;
         }
     }
 
-    /* 3. Patch hunks (unified=2 for compact, informative context). */
-    size_t diff_budget = (ctx.len < max_bytes) ? (max_bytes - ctx.len) : 0;
-    if (!staged_only && diff_budget > 1536) {
-        diff_budget -= 1024; /* Leave space for new/untracked file previews */
-    }
-    if (diff_budget > 64) {
-        if (staged_only) {
-            const char *argv_diff[] = {
-                "git", "diff", "--cached", "--no-color", "--no-ext-diff", "--unified=2", NULL
-            };
-            if (mcode_proc_run_capture(argv_diff, workdir, false, &rc, &out, NULL) &&
-                rc == 0 && out && out[0]) {
-                trim_trailing(out);
-                if (out[0]) {
-                    has_changes = true;
-                    append_capped_section(&ctx, "\nDiff:\n", out, diff_budget, max_bytes);
-                }
-            }
-            free(out);
-            out = NULL;
-        } else {
-            const char *argv_diff_head[] = {
-                "git", "diff", "HEAD", "--no-color", "--no-ext-diff", "--unified=2", NULL
-            };
-            if (mcode_proc_run_capture(argv_diff_head, workdir, false, &rc, &out, NULL) &&
-                rc == 0) {
-                if (out && out[0]) {
-                    trim_trailing(out);
-                    if (out[0]) {
-                        has_changes = true;
-                        append_capped_section(&ctx, "\nDiff:\n", out, diff_budget, max_bytes);
-                    }
-                }
-                free(out);
-                out = NULL;
-            } else {
-                free(out);
-                out = NULL;
-                const char *argv_diff_c[] = {
-                    "git", "diff", "--cached", "--no-color", "--no-ext-diff", "--unified=2", NULL
-                };
-                if (mcode_proc_run_capture(argv_diff_c, workdir, false, &rc, &out, NULL) &&
-                    rc == 0 && out && out[0]) {
-                    trim_trailing(out);
-                    if (out[0]) {
-                        has_changes = true;
-                        append_capped_section(&ctx, "\nDiff:\n", out, diff_budget, max_bytes);
-                    }
-                }
-                free(out);
-                out = NULL;
-
-                const char *argv_diff_u[] = {
-                    "git", "diff", "--no-color", "--no-ext-diff", "--unified=2", NULL
-                };
-                if (mcode_proc_run_capture(argv_diff_u, workdir, false, &rc, &out, NULL) &&
-                    rc == 0 && out && out[0]) {
-                    trim_trailing(out);
-                    if (out[0]) {
-                        has_changes = true;
-                        append_capped_section(&ctx, "\nUnstaged diff:\n", out, diff_budget, max_bytes);
-                    }
-                }
-                free(out);
-                out = NULL;
-            }
-        }
-    }
-
-    /* 4. Untracked file snippets when committing all changes. */
-    if (!staged_only && ctx.len + 128 < max_bytes) {
+    /* 3. Untracked file snippets when committing all changes (skipped if status saw none). */
+    if (!staged_only && has_untracked && ctx.len + 128 < max_bytes) {
         const char *argv_untracked[] = {
-            "git", "ls-files", "--others", "--exclude-standard", NULL
+            "git", "--no-optional-locks", "ls-files", "--others", "--exclude-standard", NULL
         };
         if (mcode_proc_run_capture(argv_untracked, workdir, false, &rc, &out, NULL) &&
             rc == 0 && out && out[0]) {

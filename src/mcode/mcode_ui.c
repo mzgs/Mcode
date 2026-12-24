@@ -3170,7 +3170,8 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
             thread->title_run = NULL;
         }
         if (!blank_text) {
-            thread->title_run = mcode_agent_start_title(thread, settings, &app->models, prompt);
+            thread->title_run = mcode_agent_start_title_ex(thread, settings, &app->models,
+                                                           app->one_shot_pool, prompt);
         }
     }
     mcode_ui_promote_project(app, thread->project_id);
@@ -4257,6 +4258,7 @@ void mcode_app_init(mcode_app *app, app_chrome *chrome) {
     app->usage_tab = 0;
     app->usage_scope = 2; /* All */
     if (!(chrome && chrome->env_screenshot_mode)) {
+        app->one_shot_pool = mcode_one_shot_pool_create();
         mcode_usage_tracker_refresh(&app->usage, &app->cli_status);
         app->usage_checked_at = mcode_now_mono();
         mcode_cli_updates_check_all(&app->cli_updates, &app->cli_status, false);
@@ -4339,6 +4341,7 @@ void mcode_app_shutdown(mcode_app *app) {
     if (app->commit_gen_run) {
         mcode_agent_commit_msg_kill(app->commit_gen_run);
     }
+    mcode_one_shot_pool_begin_shutdown(app->one_shot_pool);
     for (int i = 0; i < app->store.thread_count; ++i) {
         mcode_thread *t = &app->store.threads[i];
         if (t->title_run) {
@@ -4418,6 +4421,10 @@ void mcode_app_shutdown(mcode_app *app) {
             mcode_agent_destroy_timeout(app->store.threads[i].active_run, rem > 0 ? rem : 0);
             app->store.threads[i].active_run = NULL;
         }
+    }
+    if (app->one_shot_pool) {
+        mcode_one_shot_pool_destroy(app->one_shot_pool);
+        app->one_shot_pool = NULL;
     }
     mcode_store_free(&app->store);
     free(app->thread_search_hits);
@@ -4506,8 +4513,9 @@ static void start_commit_msg_with_context(mcode_app *app, cui_ctx *ui, const cha
     }
 
     const char *exec_wd = is_remote ? mcode_home_dir() : workdir;
-    mcode_commit_msg_run *run = mcode_agent_start_commit_msg(chosen, model, effort, explicit_model,
-                                                             sel, exec_wd, settings, &app->models, ctx);
+    mcode_commit_msg_run *run = mcode_agent_start_commit_msg_ex(chosen, model, effort, explicit_model,
+                                                                sel, exec_wd, settings, &app->models,
+                                                                app->one_shot_pool, ctx);
     if (!run) {
         if (ui) {
             app_chrome_notify(app->chrome, ui,
@@ -4998,6 +5006,7 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
     bool catalog_updated = mcode_model_catalog_poll(&app->models);
     bool cmds_updated = mcode_command_catalog_poll(&app->commands, &app->cli_status);
     bool usage_updated = mcode_usage_tracker_poll(&app->usage, &app->cli_status);
+    mcode_one_shot_pool_tick(app->one_shot_pool);
     if (!(app->chrome && app->chrome->env_screenshot_mode)) {
         mcode_thread *sel_cmd = mcode_store_selected_thread(&app->store);
         if (sel_cmd && sel_cmd->agent >= 0 && sel_cmd->agent < APP_AGENT_COUNT) {

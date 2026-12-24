@@ -570,6 +570,7 @@ typedef struct {
     char sidebar_commit_msg[512];
     bool sidebar_commit_want_focus;
     mcode_commit_msg_run *commit_gen_run;
+    mcode_one_shot_pool *one_shot_pool;
     mcode_commit_gen_target commit_gen_target;
     char commit_gen_workdir[MCODE_PATH_MAX];
     mcode_commit_gen_target commit_gen_focus_target;

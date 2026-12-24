@@ -20,6 +20,7 @@
 #ifndef _WIN32
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #else
 #include <direct.h>
 #include <sys/stat.h>
@@ -6594,6 +6595,7 @@ static bool load_codex_models_from_cache(mcode_model_catalog *cat) {
     if (cnt <= 0) return false;
     memcpy(cat->items[APP_AGENT_CODEX], parsed, (size_t)cnt * sizeof parsed[0]);
     cat->count[APP_AGENT_CODEX] = cnt;
+    cat->loaded_codex = true;
     return true;
 }
 
@@ -11179,22 +11181,28 @@ void mcode_agent_destroy(mcode_agent_run *run) {
 
 /* ---- Asynchronous thread title & commit message generation ---- */
 
+typedef struct warm_one_shot_worker warm_one_shot_worker;
+
 typedef struct {
     app_agent_kind agent;
     char *bin;
     char *model;
     char *effort;
     char *workdir;
+    char *sys_prompt;
     char *prompt;
     char agy_timeout[16];
 } one_shot_spec;
 
 typedef struct {
     app_agent_kind agent;
+    mcode_one_shot_pool *pool;
+    warm_one_shot_worker *warm_worker;
     mcode_proc *proc;
     mcode_mutex mu;
     mcode_str stdout_buf;
     mcode_str stderr_buf;
+    size_t scanned_stdout_len;
     double started_mono;
     double launch_after_mono;
     double timeout_s;
@@ -11202,8 +11210,12 @@ typedef struct {
     bool user_stopped;
     bool finished;
     bool killed;
+    bool early_completed;
+    bool from_warm;
     int exit_code;
     one_shot_spec pending;
+    bool has_warm_cold_fallback;
+    one_shot_spec warm_cold_fallback;
     bool has_fallback;
     one_shot_spec fallback;
 } one_shot_run;
@@ -11794,15 +11806,143 @@ void mcode_agent_resolve_one_shot_low_effort(const mcode_model_catalog *cat,
     }
 }
 
+static bool str_contains_icase_local(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static bool str_ends_with_icase_local(const char *s, const char *suffix) {
+    if (!s || !suffix) return false;
+    size_t slen = strlen(s);
+    size_t flen = strlen(suffix);
+    if (flen > slen) return false;
+    return str_eq_ci_local(s + (slen - flen), suffix);
+}
+
+static bool model_id_has_token(const char *id, const char *tok) {
+    if (!id || !tok || !tok[0]) return false;
+    size_t tlen = strlen(tok);
+    for (const char *p = id; *p; ++p) {
+        bool left_ok = (p == id || !isalnum((unsigned char)p[-1]));
+        if (!left_ok) continue;
+        size_t i = 0;
+        while (i < tlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)tok[i])) {
+            ++i;
+        }
+        if (i == tlen && (!p[tlen] || !isalnum((unsigned char)p[tlen]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const mcode_model_option *find_live_fast_model(const mcode_model_catalog *cat,
+                                                      app_agent_kind agent,
+                                                      const char *const *families,
+                                                      size_t family_count,
+                                                      bool require_low_or_untiered) {
+    for (size_t fi = 0; fi < family_count; ++fi) {
+        const mcode_model_option *fallback_untiered = NULL;
+        for (int i = 0; i < cat->count[agent]; ++i) {
+            const mcode_model_option *opt = &cat->items[agent][i];
+            if (!model_id_has_token(opt->id, families[fi])) continue;
+            if (!require_low_or_untiered) return opt;
+            if (str_ends_with_icase_local(opt->id, "-low") ||
+                str_ends_with_icase_local(opt->id, "-minimal")) {
+                return opt;
+            }
+            const char *dash = strrchr(opt->id, '-');
+            int rank = (dash && dash > opt->id) ? one_shot_effort_rank(dash + 1) : -1;
+            if (rank < 0 && !fallback_untiered) fallback_untiered = opt;
+        }
+        if (fallback_untiered) return fallback_untiered;
+    }
+    return NULL;
+}
+
+bool mcode_agent_resolve_one_shot_fast_model(const mcode_model_catalog *cat,
+                                             app_agent_kind agent,
+                                             const char *current_model,
+                                             char *out_model, size_t out_model_cap,
+                                             char *out_effort, size_t out_effort_cap) {
+    if (!cat || agent < 0 || agent >= APP_AGENT_COUNT) return false;
+    const char *cur = current_model ? current_model : "";
+
+    /* Match only against live-discovered CLI models using version-agnostic family names
+     * so model renames/removals never pass stale slugs and automatically fall back. */
+    if (agent == APP_AGENT_AGY) {
+        if (!cat->loaded_agy || cat->count[APP_AGENT_AGY] <= 0) return false;
+        static const char *const k_agy_families[] = {
+            "helium", "flash", "hydrogen", "lite", "mini", "nano"
+        };
+        for (size_t i = 0; i < sizeof k_agy_families / sizeof k_agy_families[0]; ++i) {
+            if (model_id_has_token(cur, k_agy_families[i])) return false;
+        }
+        const mcode_model_option *chosen = find_live_fast_model(
+            cat, APP_AGENT_AGY, k_agy_families,
+            sizeof k_agy_families / sizeof k_agy_families[0], true);
+        if (!chosen) return false;
+        if (out_model && out_model_cap > 0) snprintf(out_model, out_model_cap, "%s", chosen->id);
+        if (out_effort && out_effort_cap > 0) out_effort[0] = '\0';
+        return true;
+    }
+
+    if (agent == APP_AGENT_CLAUDE) {
+        if (!cat->loaded_claude || cat->count[APP_AGENT_CLAUDE] <= 0) return false;
+        if (model_id_has_token(cur, "haiku")) return false;
+        static const char *const k_claude_families[] = { "haiku" };
+        const mcode_model_option *chosen = mcode_model_find(cat, APP_AGENT_CLAUDE, "haiku");
+        if (!chosen) {
+            chosen = find_live_fast_model(cat, APP_AGENT_CLAUDE, k_claude_families, 1, false);
+        }
+        if (!chosen) return false;
+        if (out_model && out_model_cap > 0) snprintf(out_model, out_model_cap, "%s", chosen->id);
+        if (out_effort && out_effort_cap > 0) {
+            snprintf(out_effort, out_effort_cap, "%s", pick_low_effort_for_option(chosen));
+        }
+        return true;
+    }
+
+    if (agent == APP_AGENT_CODEX) {
+        if (!cat->loaded_codex || cat->count[APP_AGENT_CODEX] <= 0) return false;
+        static const char *const k_codex_families[] = { "spark", "mini", "nano" };
+        for (size_t i = 0; i < sizeof k_codex_families / sizeof k_codex_families[0]; ++i) {
+            if (model_id_has_token(cur, k_codex_families[i])) return false;
+        }
+        const mcode_model_option *chosen = find_live_fast_model(
+            cat, APP_AGENT_CODEX, k_codex_families,
+            sizeof k_codex_families / sizeof k_codex_families[0], false);
+        if (!chosen) return false;
+        if (out_model && out_model_cap > 0) snprintf(out_model, out_model_cap, "%s", chosen->id);
+        if (out_effort && out_effort_cap > 0) {
+            snprintf(out_effort, out_effort_cap, "%s", pick_low_effort_for_option(chosen));
+        }
+        return true;
+    }
+
+    return false;
+}
+
 static mcode_proc *spawn_one_shot_resolved(app_agent_kind agent, const char *bin,
                                            const char *resolved_model,
                                            const char *resolved_effort,
                                            const char *workdir,
+                                           const char *sys_prompt,
                                            const char *prompt, const char *agy_timeout_s,
                                            mcode_proc_bytes_fn on_bytes,
                                            mcode_proc_exit_fn on_exit, void *user) {
     char codex_effort_cfg[64] = "";
-    const char *argv[24];
+    const char *argv[32];
     int n = 0;
     bool use_stdin = false;
 
@@ -11813,8 +11953,15 @@ static mcode_proc *spawn_one_shot_resolved(app_agent_kind agent, const char *bin
         argv[n++] = "--output-format";
         argv[n++] = "json";
         argv[n++] = "--no-session-persistence";
+        argv[n++] = "--disable-slash-commands";
+        argv[n++] = "--strict-mcp-config";
+        argv[n++] = "--no-chrome";
         argv[n++] = "--tools";
         argv[n++] = "";
+        if (sys_prompt && sys_prompt[0]) {
+            argv[n++] = "--system-prompt";
+            argv[n++] = sys_prompt;
+        }
         if (resolved_effort && resolved_effort[0]) {
             argv[n++] = "--effort";
             argv[n++] = resolved_effort;
@@ -11832,6 +11979,8 @@ static mcode_proc *spawn_one_shot_resolved(app_agent_kind agent, const char *bin
         argv[n++] = "--skip-git-repo-check";
         argv[n++] = "-s";
         argv[n++] = "read-only";
+        argv[n++] = "-c";
+        argv[n++] = "mcp_servers={}";
         if (resolved_effort && resolved_effort[0]) {
             snprintf(codex_effort_cfg, sizeof codex_effort_cfg,
                      "model_reasoning_effort=\"%s\"", resolved_effort);
@@ -11861,7 +12010,7 @@ static mcode_proc *spawn_one_shot_resolved(app_agent_kind agent, const char *bin
         argv[n++] = "-p";
         argv[n++] = prompt;
         argv[n++] = "--output-format";
-        argv[n++] = "json";
+        argv[n++] = "stream-json";
         argv[n++] = "--disable-slash-commands";
         argv[n++] = "--settings";
         argv[n++] = k_agy_one_shot_settings;
@@ -11894,6 +12043,67 @@ static mcode_proc *spawn_one_shot_resolved(app_agent_kind agent, const char *bin
         mcode_proc_close_stdin(proc);
     }
     return proc;
+}
+
+static bool one_shot_stdout_has_terminal_event(app_agent_kind agent,
+                                               const char *raw, size_t len) {
+    if (!raw || len == 0) return false;
+    const char *p = raw;
+    const char *end = raw + len;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        if (!nl) break; /* Only inspect complete lines for early return */
+        size_t line_len = (size_t)(nl - p);
+        while (line_len > 0 && p[line_len - 1] == '\r') --line_len;
+        const char *trim = p;
+        size_t tlen = line_len;
+        while (tlen > 0 && isspace((unsigned char)*trim)) { ++trim; --tlen; }
+        while (tlen > 0 && isspace((unsigned char)trim[tlen - 1])) --tlen;
+
+        if (tlen >= 2 && trim[0] == '{') {
+            yyjson_doc *doc = yyjson_read(trim, tlen, 0);
+            if (doc) {
+                yyjson_val *root = yyjson_doc_get_root(doc);
+                bool terminal = false;
+                if (yyjson_is_obj(root)) {
+                    if (agent == APP_AGENT_CLAUDE) {
+                        const char *type = jstr(root, "type");
+                        yyjson_val *ev = yyjson_obj_get(root, "is_error");
+                        bool is_err = yyjson_is_bool(ev) && yyjson_get_bool(ev);
+                        if (type && strcmp(type, "result") == 0 && !is_err) {
+                            const char *res = jstr(root, "result");
+                            if (res && res[0]) terminal = true;
+                        }
+                    } else if (agent == APP_AGENT_CODEX) {
+                        const char *type = jstr(root, "type");
+                        if (type && strcmp(type, "turn.completed") == 0) {
+                            terminal = true;
+                        }
+                    } else { /* APP_AGENT_AGY */
+                        const char *event = jstr(root, "event");
+                        if (event && strcmp(event, "result") == 0) {
+                            yyjson_val *ro = yyjson_obj_get(root, "result");
+                            const char *st = jstr(ro, "status");
+                            const char *resp = jstr(ro, "response");
+                            if (resp && resp[0] && (!st || strcmp(st, "SUCCESS") == 0)) {
+                                terminal = true;
+                            }
+                        } else if (!event) {
+                            const char *st = jstr(root, "status");
+                            const char *resp = jstr(root, "response");
+                            if (resp && resp[0] && (!st || strcmp(st, "SUCCESS") == 0)) {
+                                terminal = true;
+                            }
+                        }
+                    }
+                }
+                yyjson_doc_free(doc);
+                if (terminal) return true;
+            }
+        }
+        p = nl + 1;
+    }
+    return false;
 }
 
 static void copy_first_clean_line(const char *raw, size_t len, char *out, size_t cap) {
@@ -12026,16 +12236,18 @@ static void on_one_shot_exit(int exit_code, bool killed, void *user) {
 static void one_shot_spec_clear(one_shot_spec *sp) {
     if (!sp) return;
     free(sp->bin);     sp->bin = NULL;
-    free(sp->model);   sp->model = NULL;
-    free(sp->effort);  sp->effort = NULL;
-    free(sp->workdir); sp->workdir = NULL;
-    free(sp->prompt);  sp->prompt = NULL;
+    free(sp->model);      sp->model = NULL;
+    free(sp->effort);     sp->effort = NULL;
+    free(sp->workdir);    sp->workdir = NULL;
+    free(sp->sys_prompt); sp->sys_prompt = NULL;
+    free(sp->prompt);     sp->prompt = NULL;
     sp->agy_timeout[0] = '\0';
 }
 
 static bool one_shot_spec_set(one_shot_spec *sp, app_agent_kind agent, const char *bin,
                               const char *model, const char *effort, const char *workdir,
-                              const char *prompt, const char *agy_timeout_s) {
+                              const char *sys_prompt, const char *prompt,
+                              const char *agy_timeout_s) {
     one_shot_spec_clear(sp);
     if (!sp || !bin || !bin[0] || !prompt) return false;
     sp->agent = agent;
@@ -12043,24 +12255,837 @@ static bool one_shot_spec_set(one_shot_spec *sp, app_agent_kind agent, const cha
     sp->model = dup_or_null(model ? model : "");
     sp->effort = dup_or_null(effort ? effort : "");
     sp->workdir = (workdir && workdir[0]) ? dup_or_null(workdir) : NULL;
+    sp->sys_prompt = (sys_prompt && sys_prompt[0]) ? dup_or_null(sys_prompt) : NULL;
     sp->prompt = dup_or_null(prompt);
     snprintf(sp->agy_timeout, sizeof sp->agy_timeout, "%s",
              (agy_timeout_s && agy_timeout_s[0]) ? agy_timeout_s : "30s");
     if (!sp->bin || !sp->model || !sp->effort || !sp->prompt ||
-        (workdir && workdir[0] && !sp->workdir)) {
+        (workdir && workdir[0] && !sp->workdir) ||
+        (sys_prompt && sys_prompt[0] && !sp->sys_prompt)) {
         one_shot_spec_clear(sp);
         return false;
     }
     return true;
 }
 
+/* ---- Warm persistent one-shot worker pool (AGY ACP & Codex app-server) ---- */
+
+struct warm_one_shot_worker {
+    app_agent_kind agent;
+    char bin[APP_CLI_PATH_MAX];
+    char cwd[MCODE_PATH_MAX];
+    mcode_proc *proc;
+    mcode_mutex mu;
+    mcode_str line_buf;
+    mcode_str resp_text;
+    mcode_str err_text;
+    bool initialized;
+    bool init_failed;
+    bool proc_exited;
+    bool busy;
+    bool req_done;
+    bool req_ok;
+    int next_rpc_id;
+    int pending_init_id;
+    int pending_sess_id;
+    int pending_model_id;
+    int pending_prompt_id;
+    char active_sess[MCODE_SESSION_MAX];
+    char *req_model;
+    char *req_effort;
+    char *req_sys_inst;
+    char *req_prompt;
+    double last_activity_mono;
+};
+
+struct mcode_one_shot_pool {
+    warm_one_shot_worker workers[APP_AGENT_COUNT];
+    char empty_cwd[MCODE_PATH_MAX];
+};
+
+static const double k_warm_one_shot_idle_ttl_s = 180.0;
+static const double k_warm_one_shot_init_timeout_s = 2.5;
+
+static const char *warm_pool_ensure_empty_cwd(mcode_one_shot_pool *pool) {
+    if (!pool) return NULL;
+    if (pool->empty_cwd[0]) return pool->empty_cwd;
+
+    char base[MCODE_PATH_MAX] = "";
+#ifdef _WIN32
+    DWORD tn = GetTempPathA((DWORD)sizeof base, base);
+    if (tn == 0 || tn >= sizeof base) return NULL;
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+    static volatile long g_os_dir_seq = 0;
+    unsigned long seq = (unsigned long)InterlockedIncrement(&g_os_dir_seq);
+#else
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+    snprintf(base, sizeof base, "%s", tmp);
+    unsigned long pid = (unsigned long)getpid();
+    static unsigned long g_os_dir_seq = 0;
+    unsigned long seq = __sync_add_and_fetch(&g_os_dir_seq, 1UL);
+#endif
+    size_t blen = strlen(base);
+    while (blen > 1 && (base[blen - 1] == '/' || base[blen - 1] == '\\')) {
+        base[--blen] = '\0';
+    }
+    char dir[MCODE_PATH_MAX];
+    int n = snprintf(dir, sizeof dir, "%s/mcode-os-%lu-%lu", base, pid, seq);
+    if (n <= 0 || (size_t)n >= sizeof dir) return NULL;
+#ifdef _WIN32
+    if (_mkdir(dir) != 0) return NULL;
+#else
+    if (mkdir(dir, 0700) != 0) return NULL;
+#endif
+    snprintf(pool->empty_cwd, sizeof pool->empty_cwd, "%s", dir);
+    return pool->empty_cwd;
+}
+
+static void warm_worker_clear_req_locked(warm_one_shot_worker *w) {
+    free(w->req_model);    w->req_model = NULL;
+    free(w->req_effort);   w->req_effort = NULL;
+    free(w->req_sys_inst); w->req_sys_inst = NULL;
+    free(w->req_prompt);   w->req_prompt = NULL;
+    w->active_sess[0] = '\0';
+    w->pending_sess_id = 0;
+    w->pending_model_id = 0;
+    w->pending_prompt_id = 0;
+}
+
+static void warm_worker_reset(warm_one_shot_worker *w, bool immediate_kill, bool keep_init_failed) {
+    if (!w) return;
+    mcode_mutex_lock(&w->mu);
+    mcode_proc *p = w->proc;
+    w->proc = NULL;
+    mcode_mutex_unlock(&w->mu);
+
+    if (p) {
+        mcode_proc_destroy_timeout(p, immediate_kill ? 0 : 80);
+    }
+
+    /* Reset state AFTER p's reader thread is joined so on_warm_exit cannot race. */
+    mcode_mutex_lock(&w->mu);
+    w->initialized = false;
+    if (!keep_init_failed) w->init_failed = false;
+    w->proc_exited = false;
+    w->busy = false;
+    w->req_done = false;
+    w->req_ok = false;
+    w->pending_init_id = 0;
+    warm_worker_clear_req_locked(w);
+    mcode_str_clear(&w->line_buf);
+    mcode_str_clear(&w->resp_text);
+    mcode_str_clear(&w->err_text);
+    mcode_mutex_unlock(&w->mu);
+}
+
+static bool warm_send_initialize(app_agent_kind agent, mcode_proc *proc, int rpc_id) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+    yyjson_mut_obj_add_int(doc, root, "id", rpc_id);
+    yyjson_mut_obj_add_str(doc, root, "method", "initialize");
+    yyjson_mut_val *params = yyjson_mut_obj(doc);
+    if (agent == APP_AGENT_AGY) {
+        yyjson_mut_obj_add_int(doc, params, "protocolVersion", 1);
+        yyjson_mut_obj_add_val(doc, params, "clientCapabilities", yyjson_mut_obj(doc));
+    } else {
+        yyjson_mut_val *ci = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, ci, "name", "mcode");
+        yyjson_mut_obj_add_str(doc, ci, "version", "1.0");
+        yyjson_mut_obj_add_val(doc, params, "clientInfo", ci);
+    }
+    yyjson_mut_obj_add_val(doc, root, "params", params);
+    bool ok = send_json_doc(proc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+static bool warm_send_codex_initialized(mcode_proc *proc) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+    yyjson_mut_obj_add_str(doc, root, "method", "initialized");
+    bool ok = send_json_doc(proc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+static bool warm_send_session_open(app_agent_kind agent, mcode_proc *proc, int rpc_id,
+                                   const char *cwd, const char *model, const char *sys_inst) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+    yyjson_mut_obj_add_int(doc, root, "id", rpc_id);
+    yyjson_mut_val *params = yyjson_mut_obj(doc);
+    if (agent == APP_AGENT_AGY) {
+        yyjson_mut_obj_add_str(doc, root, "method", "session/new");
+        yyjson_mut_obj_add_strcpy(doc, params, "cwd", (cwd && cwd[0]) ? cwd : ".");
+        yyjson_mut_obj_add_val(doc, params, "mcpServers", yyjson_mut_arr(doc));
+    } else {
+        yyjson_mut_obj_add_str(doc, root, "method", "thread/start");
+        yyjson_mut_obj_add_strcpy(doc, params, "cwd", (cwd && cwd[0]) ? cwd : ".");
+        yyjson_mut_obj_add_bool(doc, params, "ephemeral", true);
+        yyjson_mut_obj_add_str(doc, params, "approvalPolicy", "never");
+        yyjson_mut_obj_add_str(doc, params, "sandbox", "read-only");
+        if (model && model[0]) yyjson_mut_obj_add_strcpy(doc, params, "model", model);
+        if (sys_inst && sys_inst[0]) {
+            yyjson_mut_obj_add_strcpy(doc, params, "baseInstructions", sys_inst);
+        }
+    }
+    yyjson_mut_obj_add_val(doc, root, "params", params);
+    bool ok = send_json_doc(proc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+static bool warm_send_agy_set_model(mcode_proc *proc, int rpc_id,
+                                    const char *session_id, const char *model_id) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+    yyjson_mut_obj_add_int(doc, root, "id", rpc_id);
+    yyjson_mut_obj_add_str(doc, root, "method", "session/set_model");
+    yyjson_mut_val *params = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strcpy(doc, params, "sessionId", session_id);
+    yyjson_mut_obj_add_strcpy(doc, params, "modelId", model_id);
+    yyjson_mut_obj_add_val(doc, root, "params", params);
+    bool ok = send_json_doc(proc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+static bool warm_send_prompt(app_agent_kind agent, mcode_proc *proc, int rpc_id,
+                             const char *session_id, const char *cwd,
+                             const char *model, const char *effort, const char *prompt) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+    yyjson_mut_obj_add_int(doc, root, "id", rpc_id);
+    yyjson_mut_val *params = yyjson_mut_obj(doc);
+    if (agent == APP_AGENT_AGY) {
+        yyjson_mut_obj_add_str(doc, root, "method", "session/prompt");
+        yyjson_mut_obj_add_strcpy(doc, params, "sessionId", session_id);
+        yyjson_mut_val *arr = yyjson_mut_arr(doc);
+        yyjson_mut_val *part = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, part, "type", "text");
+        yyjson_mut_obj_add_strcpy(doc, part, "text", prompt ? prompt : "");
+        yyjson_mut_arr_append(arr, part);
+        yyjson_mut_obj_add_val(doc, params, "prompt", arr);
+    } else {
+        yyjson_mut_obj_add_str(doc, root, "method", "turn/start");
+        yyjson_mut_obj_add_strcpy(doc, params, "threadId", session_id);
+        yyjson_mut_val *inp = yyjson_mut_arr(doc);
+        yyjson_mut_val *part = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, part, "type", "text");
+        yyjson_mut_obj_add_strcpy(doc, part, "text", prompt ? prompt : "");
+        yyjson_mut_arr_append(inp, part);
+        yyjson_mut_obj_add_val(doc, params, "input", inp);
+        if (cwd && cwd[0]) yyjson_mut_obj_add_strcpy(doc, params, "cwd", cwd);
+        yyjson_mut_obj_add_str(doc, params, "approvalPolicy", "never");
+        yyjson_mut_val *sp = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, sp, "type", "readOnly");
+        yyjson_mut_obj_add_val(doc, params, "sandboxPolicy", sp);
+        if (model && model[0]) yyjson_mut_obj_add_strcpy(doc, params, "model", model);
+        if (effort && effort[0]) yyjson_mut_obj_add_strcpy(doc, params, "effort", effort);
+    }
+    yyjson_mut_obj_add_val(doc, root, "params", params);
+    bool ok = send_json_doc(proc, doc);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+static void warm_reply_deny_server_request(app_agent_kind agent, mcode_proc *proc,
+                                           yyjson_val *id_val, const char *method) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return;
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "jsonrpc", "2.0");
+    if (yyjson_is_str(id_val)) {
+        yyjson_mut_obj_add_strcpy(doc, root, "id", yyjson_get_str(id_val));
+    } else {
+        yyjson_mut_obj_add_sint(doc, root, "id", yyjson_get_sint(id_val));
+    }
+    if (agent == APP_AGENT_AGY && strcmp(method, "session/request_permission") == 0) {
+        yyjson_mut_val *res = yyjson_mut_obj(doc);
+        yyjson_mut_val *out = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, out, "outcome", "cancelled");
+        yyjson_mut_obj_add_val(doc, res, "outcome", out);
+        yyjson_mut_obj_add_val(doc, root, "result", res);
+    } else if (agent == APP_AGENT_AGY && strcmp(method, "elicitation/create") == 0) {
+        yyjson_mut_val *res = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, res, "action", "decline");
+        yyjson_mut_obj_add_val(doc, root, "result", res);
+    } else if (agent == APP_AGENT_CODEX && str_contains_icase_local(method, "requestUserInput")) {
+        yyjson_mut_val *res = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_val(doc, res, "answers", yyjson_mut_obj(doc));
+        yyjson_mut_obj_add_val(doc, root, "result", res);
+    } else if (agent == APP_AGENT_CODEX && str_contains_icase_local(method, "approval")) {
+        yyjson_mut_val *res = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, res, "decision", "decline");
+        yyjson_mut_obj_add_val(doc, root, "result", res);
+    } else {
+        yyjson_mut_val *err = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_int(doc, err, "code", -32601);
+        yyjson_mut_obj_add_str(doc, err, "message", "denied in one-shot mode");
+        yyjson_mut_obj_add_val(doc, root, "error", err);
+    }
+    (void)send_json_doc(proc, doc);
+    yyjson_mut_doc_free(doc);
+}
+
+static bool warm_agy_pick_low_from_session_models(yyjson_val *models_obj, const char *cur_model,
+                                                  char *out_model, size_t cap) {
+    if (!yyjson_is_obj(models_obj) || !cur_model || !cur_model[0] || !out_model || cap == 0) {
+        return false;
+    }
+    const char *dash = strrchr(cur_model, '-');
+    int rank = (dash && dash > cur_model) ? one_shot_effort_rank(dash + 1) : -1;
+    if (rank < 2) return false;
+    size_t base_len = (size_t)(dash - cur_model);
+    if (base_len == 0 || base_len >= APP_MODEL_NAME_MAX - 8) return false;
+    char cand[APP_MODEL_NAME_MAX];
+    snprintf(cand, sizeof cand, "%.*s-low", (int)base_len, cur_model);
+    yyjson_val *avail = yyjson_obj_get(models_obj, "availableModels");
+    if (!yyjson_is_arr(avail)) return false;
+    size_t idx, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(avail, idx, max, item) {
+        const char *mid = jstr(item, "modelId");
+        if (mid && strcmp(mid, cand) == 0) {
+            snprintf(out_model, cap, "%s", cand);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void warm_worker_handle_line(warm_one_shot_worker *w, mcode_proc *proc,
+                                    const char *line, size_t len) {
+    while (len > 0 && isspace((unsigned char)*line)) { ++line; --len; }
+    while (len > 0 && isspace((unsigned char)line[len - 1])) --len;
+    if (len < 2 || line[0] != '{') return;
+
+    yyjson_doc *doc = yyjson_read(line, len, 0);
+    if (!doc) return;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return;
+    }
+
+    const char *method = jstr(root, "method");
+    yyjson_val *id_v = yyjson_obj_get(root, "id");
+
+    /* 1. Server-initiated request (permissions / elicitation / approvals): decline immediately. */
+    if (method && method[0] && id_v && !yyjson_is_null(id_v)) {
+        warm_reply_deny_server_request(w->agent, proc, id_v, method);
+        yyjson_doc_free(doc);
+        return;
+    }
+
+    /* 2. Response to one of our JSON-RPC requests. */
+    if ((!method || !method[0]) && id_v && yyjson_is_int(id_v)) {
+        int resp_id = (int)yyjson_get_sint(id_v);
+        yyjson_val *err_obj = yyjson_obj_get(root, "error");
+        yyjson_val *res_obj = yyjson_obj_get(root, "result");
+        const char *err_msg = yyjson_is_obj(err_obj) ? jstr(err_obj, "message") : NULL;
+
+        int send_kind = 0; /* 1=sess_open, 2=agy_set_model, 3=prompt */
+        bool send_codex_inited = false;
+        int next_id = 0;
+        char s_cwd[MCODE_PATH_MAX] = "";
+        char s_sid[MCODE_SESSION_MAX] = "";
+        char s_model[APP_MODEL_NAME_MAX] = "";
+        char s_effort[APP_EFFORT_NAME_MAX] = "";
+        char *s_sys = NULL;
+        char *s_prompt = NULL;
+
+        mcode_mutex_lock(&w->mu);
+        if (resp_id == w->pending_init_id && w->pending_init_id > 0) {
+            w->pending_init_id = 0;
+            if (err_obj) {
+                w->init_failed = true;
+                if (err_msg && err_msg[0]) mcode_str_set(&w->err_text, err_msg);
+                if (w->busy) { w->req_done = true; w->req_ok = false; }
+            } else {
+                w->initialized = true;
+                w->last_activity_mono = mcode_now_mono();
+                if (w->agent == APP_AGENT_CODEX) send_codex_inited = true;
+                if (w->busy && w->req_prompt) {
+                    next_id = ++w->next_rpc_id;
+                    w->pending_sess_id = next_id;
+                    snprintf(s_cwd, sizeof s_cwd, "%s", w->cwd);
+                    snprintf(s_model, sizeof s_model, "%s", w->req_model ? w->req_model : "");
+                    s_sys = w->req_sys_inst ? dup_or_null(w->req_sys_inst) : NULL;
+                    send_kind = 1;
+                }
+            }
+        } else if (resp_id == w->pending_sess_id && w->pending_sess_id > 0) {
+            w->pending_sess_id = 0;
+            if (err_obj || !yyjson_is_obj(res_obj)) {
+                if (err_msg && err_msg[0]) mcode_str_set(&w->err_text, err_msg);
+                w->req_done = true;
+                w->req_ok = false;
+            } else if (w->agent == APP_AGENT_AGY) {
+                const char *sid = jstr(res_obj, "sessionId");
+                if (!sid || !sid[0]) {
+                    mcode_str_set(&w->err_text, "ACP session/new returned no sessionId");
+                    w->req_done = true;
+                    w->req_ok = false;
+                } else {
+                    snprintf(w->active_sess, sizeof w->active_sess, "%s", sid);
+                    snprintf(s_sid, sizeof s_sid, "%s", sid);
+                    yyjson_val *models_obj = yyjson_obj_get(res_obj, "models");
+                    const char *cur_model = jstr(models_obj, "currentModelId");
+                    char want_model[APP_MODEL_NAME_MAX] = "";
+                    if (w->req_model && w->req_model[0]) {
+                        snprintf(want_model, sizeof want_model, "%s", w->req_model);
+                    } else if (w->req_effort && strcmp(w->req_effort, "low") == 0) {
+                        (void)warm_agy_pick_low_from_session_models(models_obj, cur_model,
+                                                                    want_model, sizeof want_model);
+                    }
+                    if (want_model[0] && (!cur_model || strcmp(cur_model, want_model) != 0)) {
+                        next_id = ++w->next_rpc_id;
+                        w->pending_model_id = next_id;
+                        snprintf(s_model, sizeof s_model, "%s", want_model);
+                        send_kind = 2;
+                    } else {
+                        next_id = ++w->next_rpc_id;
+                        w->pending_prompt_id = next_id;
+                        s_prompt = w->req_prompt ? dup_or_null(w->req_prompt) : NULL;
+                        send_kind = 3;
+                    }
+                }
+            } else { /* APP_AGENT_CODEX */
+                yyjson_val *th = yyjson_obj_get(res_obj, "thread");
+                const char *tid = yyjson_is_obj(th) ? jstr(th, "id") : NULL;
+                if (!tid || !tid[0]) tid = jstr(res_obj, "threadId");
+                if (!tid || !tid[0]) {
+                    mcode_str_set(&w->err_text, "Codex thread/start returned no threadId");
+                    w->req_done = true;
+                    w->req_ok = false;
+                } else {
+                    snprintf(w->active_sess, sizeof w->active_sess, "%s", tid);
+                    snprintf(s_sid, sizeof s_sid, "%s", tid);
+                    snprintf(s_cwd, sizeof s_cwd, "%s", w->cwd);
+                    snprintf(s_model, sizeof s_model, "%s", w->req_model ? w->req_model : "");
+                    snprintf(s_effort, sizeof s_effort, "%s", w->req_effort ? w->req_effort : "");
+                    s_prompt = w->req_prompt ? dup_or_null(w->req_prompt) : NULL;
+                    next_id = ++w->next_rpc_id;
+                    w->pending_prompt_id = next_id;
+                    send_kind = 3;
+                }
+            }
+        } else if (resp_id == w->pending_model_id && w->pending_model_id > 0) {
+            w->pending_model_id = 0;
+            if (err_obj) {
+                if (err_msg && err_msg[0]) mcode_str_set(&w->err_text, err_msg);
+                w->req_done = true;
+                w->req_ok = false;
+            } else {
+                next_id = ++w->next_rpc_id;
+                w->pending_prompt_id = next_id;
+                snprintf(s_sid, sizeof s_sid, "%s", w->active_sess);
+                s_prompt = w->req_prompt ? dup_or_null(w->req_prompt) : NULL;
+                send_kind = 3;
+            }
+        } else if (resp_id == w->pending_prompt_id && w->pending_prompt_id > 0) {
+            if (w->agent == APP_AGENT_AGY) {
+                w->pending_prompt_id = 0;
+                if (err_obj) {
+                    if (err_msg && err_msg[0]) mcode_str_set(&w->err_text, err_msg);
+                    w->req_ok = false;
+                } else {
+                    w->req_ok = (w->resp_text.len > 0);
+                }
+                w->req_done = true;
+                w->last_activity_mono = mcode_now_mono();
+            } else if (err_obj) {
+                w->pending_prompt_id = 0;
+                if (err_msg && err_msg[0]) mcode_str_set(&w->err_text, err_msg);
+                w->req_ok = false;
+                w->req_done = true;
+                w->last_activity_mono = mcode_now_mono();
+            }
+        }
+        mcode_mutex_unlock(&w->mu);
+
+        bool send_ok = true;
+        if (send_codex_inited) {
+            send_ok = warm_send_codex_initialized(proc);
+        }
+        if (send_ok && send_kind == 1) {
+            send_ok = warm_send_session_open(w->agent, proc, next_id, s_cwd, s_model, s_sys);
+        } else if (send_ok && send_kind == 2) {
+            send_ok = warm_send_agy_set_model(proc, next_id, s_sid, s_model);
+        } else if (send_ok && send_kind == 3) {
+            send_ok = warm_send_prompt(w->agent, proc, next_id, s_sid, s_cwd,
+                                       s_model, s_effort, s_prompt);
+        }
+        free(s_sys);
+        free(s_prompt);
+        if (!send_ok) {
+            mcode_mutex_lock(&w->mu);
+            if (w->busy && !w->req_done) {
+                mcode_str_set(&w->err_text, "warm worker write failed");
+                w->req_done = true;
+                w->req_ok = false;
+            }
+            mcode_mutex_unlock(&w->mu);
+        }
+        yyjson_doc_free(doc);
+        return;
+    }
+
+    /* 3. Server notification (streaming deltas & turn completion). */
+    if (method && method[0]) {
+        yyjson_val *params = yyjson_obj_get(root, "params");
+        mcode_mutex_lock(&w->mu);
+        if (w->busy && !w->req_done && yyjson_is_obj(params)) {
+            if (w->agent == APP_AGENT_AGY && strcmp(method, "session/update") == 0) {
+                const char *sid = jstr(params, "sessionId");
+                if (!sid || !sid[0] || !w->active_sess[0] || strcmp(sid, w->active_sess) == 0) {
+                    yyjson_val *upd = yyjson_obj_get(params, "update");
+                    const char *su = jstr(upd, "sessionUpdate");
+                    if (su && strcmp(su, "agent_message_chunk") == 0) {
+                        yyjson_val *content = yyjson_obj_get(upd, "content");
+                        const char *ct = jstr(content, "type");
+                        const char *txt = jstr(content, "text");
+                        if (ct && strcmp(ct, "text") == 0 && txt && txt[0] &&
+                            w->resp_text.len < 64 * 1024) {
+                            mcode_str_append_cstr(&w->resp_text, txt);
+                        }
+                    }
+                }
+            } else if (w->agent == APP_AGENT_CODEX) {
+                const char *tid = jstr(params, "threadId");
+                bool match = (!tid || !tid[0] || !w->active_sess[0] ||
+                              strcmp(tid, w->active_sess) == 0);
+                if (match && strcmp(method, "item/agentMessage/delta") == 0) {
+                    const char *delta = jstr(params, "delta");
+                    if (delta && delta[0] && w->resp_text.len < 64 * 1024) {
+                        mcode_str_append_cstr(&w->resp_text, delta);
+                    }
+                } else if (match && strcmp(method, "item/completed") == 0) {
+                    yyjson_val *item = yyjson_obj_get(params, "item");
+                    const char *itype = jstr(item, "type");
+                    if (itype && (strcmp(itype, "agentMessage") == 0 ||
+                                  strcmp(itype, "agent_message") == 0)) {
+                        const char *txt = jstr(item, "text");
+                        if (txt && txt[0]) mcode_str_set(&w->resp_text, txt);
+                    }
+                } else if (match && strcmp(method, "turn/completed") == 0) {
+                    yyjson_val *turn = yyjson_obj_get(params, "turn");
+                    const char *st = jstr(turn, "status");
+                    if (st && (strcmp(st, "failed") == 0 || strcmp(st, "interrupted") == 0)) {
+                        yyjson_val *terr = yyjson_obj_get(turn, "error");
+                        const char *emsg = jstr(terr, "message");
+                        if (emsg && emsg[0]) mcode_str_set(&w->err_text, emsg);
+                        w->req_ok = false;
+                    } else {
+                        w->req_ok = (w->resp_text.len > 0);
+                    }
+                    w->pending_prompt_id = 0;
+                    w->req_done = true;
+                    w->last_activity_mono = mcode_now_mono();
+                }
+            }
+        }
+        mcode_mutex_unlock(&w->mu);
+    }
+
+    yyjson_doc_free(doc);
+}
+
+static void on_warm_bytes(const char *data, size_t len, bool is_stderr, void *user) {
+    warm_one_shot_worker *w = (warm_one_shot_worker *)user;
+    if (!w || !data || len == 0) return;
+
+    if (is_stderr) {
+        mcode_mutex_lock(&w->mu);
+        if (w->err_text.len == 0) {
+            char line[256] = "";
+            copy_first_clean_line(data, len, line, sizeof line);
+            if (line[0]) mcode_str_set(&w->err_text, line);
+        }
+        mcode_mutex_unlock(&w->mu);
+        return;
+    }
+
+    mcode_mutex_lock(&w->mu);
+    if (w->line_buf.len + len <= 256 * 1024) {
+        mcode_str_append(&w->line_buf, data, len);
+    }
+    mcode_proc *proc = w->proc;
+    if (!proc) {
+        mcode_mutex_unlock(&w->mu);
+        return;
+    }
+    for (;;) {
+        const char *buf = mcode_str_cstr(&w->line_buf);
+        const char *nl = memchr(buf, '\n', w->line_buf.len);
+        if (!nl) break;
+        size_t line_len = (size_t)(nl - buf);
+        size_t consume = line_len + 1;
+        char *copy = malloc(line_len + 1);
+        if (copy) {
+            memcpy(copy, buf, line_len);
+            copy[line_len] = '\0';
+        }
+        size_t rem = w->line_buf.len - consume;
+        if (rem > 0) memmove(w->line_buf.data, w->line_buf.data + consume, rem);
+        w->line_buf.len = rem;
+        if (w->line_buf.data) w->line_buf.data[rem] = '\0';
+        mcode_mutex_unlock(&w->mu);
+
+        if (copy) {
+            warm_worker_handle_line(w, proc, copy, line_len);
+            free(copy);
+        }
+
+        mcode_mutex_lock(&w->mu);
+        proc = w->proc;
+        if (!proc) break;
+    }
+    mcode_mutex_unlock(&w->mu);
+}
+
+static void on_warm_exit(int exit_code, bool killed, void *user) {
+    (void)exit_code;
+    warm_one_shot_worker *w = (warm_one_shot_worker *)user;
+    if (!w) return;
+    mcode_mutex_lock(&w->mu);
+    w->proc_exited = true;
+    if (!w->initialized && !killed) {
+        w->init_failed = true;
+    }
+    if (w->busy && !w->req_done) {
+        w->req_done = true;
+        w->req_ok = false;
+    }
+    mcode_mutex_unlock(&w->mu);
+}
+
+mcode_one_shot_pool *mcode_one_shot_pool_create(void) {
+    mcode_one_shot_pool *pool = calloc(1, sizeof *pool);
+    if (!pool) return NULL;
+    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+        pool->workers[i].agent = (app_agent_kind)i;
+        mcode_mutex_init(&pool->workers[i].mu);
+        mcode_str_init(&pool->workers[i].line_buf);
+        mcode_str_init(&pool->workers[i].resp_text);
+        mcode_str_init(&pool->workers[i].err_text);
+    }
+    return pool;
+}
+
+void mcode_one_shot_pool_tick(mcode_one_shot_pool *pool) {
+    if (!pool) return;
+    double now = mcode_now_mono();
+    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+        warm_one_shot_worker *w = &pool->workers[i];
+        bool evict = false;
+        mcode_mutex_lock(&w->mu);
+        if (w->proc && !w->busy &&
+            (w->proc_exited || (now - w->last_activity_mono) > k_warm_one_shot_idle_ttl_s)) {
+            evict = true;
+        }
+        mcode_mutex_unlock(&w->mu);
+        if (evict) {
+            warm_worker_reset(w, false, true);
+        }
+    }
+}
+
+void mcode_one_shot_pool_close_agent(mcode_one_shot_pool *pool, app_agent_kind agent) {
+    if (!pool || agent < 0 || agent >= APP_AGENT_COUNT) return;
+    warm_one_shot_worker *w = &pool->workers[agent];
+    mcode_mutex_lock(&w->mu);
+    bool is_busy = w->busy;
+    mcode_mutex_unlock(&w->mu);
+    if (!is_busy) {
+        warm_worker_reset(w, false, false);
+    }
+}
+
+void mcode_one_shot_pool_begin_shutdown(mcode_one_shot_pool *pool) {
+    if (!pool) return;
+    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+        warm_one_shot_worker *w = &pool->workers[i];
+        mcode_mutex_lock(&w->mu);
+        mcode_proc *p = w->proc;
+        mcode_mutex_unlock(&w->mu);
+        if (p) mcode_proc_kill(p);
+    }
+}
+
+void mcode_one_shot_pool_destroy(mcode_one_shot_pool *pool) {
+    if (!pool) return;
+    for (int i = 0; i < APP_AGENT_COUNT; ++i) {
+        warm_one_shot_worker *w = &pool->workers[i];
+        warm_worker_reset(w, true, false);
+        mcode_str_free(&w->line_buf);
+        mcode_str_free(&w->resp_text);
+        mcode_str_free(&w->err_text);
+        mcode_mutex_destroy(&w->mu);
+    }
+    if (pool->empty_cwd[0]) {
+#ifdef _WIN32
+        (void)_rmdir(pool->empty_cwd);
+#else
+        (void)rmdir(pool->empty_cwd);
+#endif
+    }
+    free(pool);
+}
+
+static warm_one_shot_worker *warm_pool_try_start(mcode_one_shot_pool *pool, app_agent_kind agent,
+                                                 const char *bin, const char *model,
+                                                 const char *effort, const char *workdir,
+                                                 const char *sys_prompt, const char *prompt) {
+    if (!pool || !bin || !bin[0] || !prompt) return NULL;
+    if (agent != APP_AGENT_AGY && agent != APP_AGENT_CODEX) return NULL;
+
+    warm_one_shot_worker *w = &pool->workers[agent];
+    mcode_mutex_lock(&w->mu);
+    if (w->busy) {
+        mcode_mutex_unlock(&w->mu);
+        return NULL;
+    }
+    bool bin_changed = (w->bin[0] != '\0' && strcmp(w->bin, bin) != 0);
+    bool permanently_disabled = (!bin_changed && w->init_failed);
+    bool need_spawn = (w->proc == NULL || w->proc_exited || bin_changed);
+    mcode_mutex_unlock(&w->mu);
+
+    if (permanently_disabled) return NULL;
+
+    if (need_spawn) {
+        warm_worker_reset(w, false, false);
+        const char *ecwd = warm_pool_ensure_empty_cwd(pool);
+        const char *use_cwd = (ecwd && ecwd[0]) ? ecwd : ((workdir && workdir[0]) ? workdir : ".");
+
+        const char *argv[12];
+        int n = 0;
+        if (agent == APP_AGENT_AGY) {
+            argv[n++] = bin;
+            argv[n++] = "acp";
+            argv[n++] = "--stdio";
+            argv[n++] = "--include-default-customizations=false";
+            argv[n++] = "--disable-telemetry";
+        } else {
+            argv[n++] = bin;
+            argv[n++] = "app-server";
+            argv[n++] = "--listen";
+            argv[n++] = "stdio://";
+            argv[n++] = "-c";
+            argv[n++] = "mcp_servers={}";
+        }
+        argv[n] = NULL;
+
+        mcode_mutex_lock(&w->mu);
+        snprintf(w->bin, sizeof w->bin, "%s", bin);
+        snprintf(w->cwd, sizeof w->cwd, "%s", use_cwd);
+        w->next_rpc_id = 1;
+        w->pending_init_id = 1;
+        w->busy = true;
+        w->req_done = false;
+        w->req_ok = false;
+        w->last_activity_mono = mcode_now_mono();
+        w->req_model = dup_or_null(model ? model : "");
+        w->req_effort = dup_or_null(effort ? effort : "");
+        w->req_sys_inst = (sys_prompt && sys_prompt[0]) ? dup_or_null(sys_prompt) : NULL;
+        w->req_prompt = dup_or_null(prompt);
+        mcode_mutex_unlock(&w->mu);
+
+        if (agent == APP_AGENT_AGY) {
+            agy_note_immediate_launch(mcode_now_mono());
+        }
+        mcode_proc *proc = mcode_proc_spawn(&(mcode_proc_desc){
+            .argv = argv,
+            .cwd = use_cwd,
+            .merge_stderr = false,
+            .open_stdin = true,
+            .on_bytes = on_warm_bytes,
+            .on_exit = on_warm_exit,
+            .user = w,
+        });
+        if (!proc) {
+            warm_worker_reset(w, true, false);
+            return NULL;
+        }
+        mcode_mutex_lock(&w->mu);
+        w->proc = proc;
+        mcode_mutex_unlock(&w->mu);
+
+        if (!warm_send_initialize(agent, proc, 1)) {
+            mcode_mutex_lock(&w->mu);
+            w->init_failed = true;
+            mcode_mutex_unlock(&w->mu);
+            warm_worker_reset(w, true, true);
+            return NULL;
+        }
+        return w;
+    }
+
+    /* Reuse already-initialized warm worker immediately (0.01s session open). */
+    mcode_mutex_lock(&w->mu);
+    if (!w->proc || w->proc_exited || !w->initialized) {
+        mcode_mutex_unlock(&w->mu);
+        return NULL;
+    }
+    mcode_proc *proc = w->proc;
+    w->busy = true;
+    w->req_done = false;
+    w->req_ok = false;
+    mcode_str_clear(&w->resp_text);
+    mcode_str_clear(&w->err_text);
+    warm_worker_clear_req_locked(w);
+    w->req_model = dup_or_null(model ? model : "");
+    w->req_effort = dup_or_null(effort ? effort : "");
+    w->req_sys_inst = (sys_prompt && sys_prompt[0]) ? dup_or_null(sys_prompt) : NULL;
+    w->req_prompt = dup_or_null(prompt);
+    int sess_id = ++w->next_rpc_id;
+    w->pending_sess_id = sess_id;
+    w->last_activity_mono = mcode_now_mono();
+    char use_cwd[MCODE_PATH_MAX];
+    snprintf(use_cwd, sizeof use_cwd, "%s", w->cwd);
+    mcode_mutex_unlock(&w->mu);
+
+    if (!warm_send_session_open(agent, proc, sess_id, use_cwd, model, sys_prompt)) {
+        warm_worker_reset(w, true, false);
+        return NULL;
+    }
+    return w;
+}
+
 static void one_shot_cleanup(one_shot_run *os) {
     if (!os) return;
+    if (os->warm_worker) {
+        warm_worker_reset(os->warm_worker, true, true);
+        os->warm_worker = NULL;
+    }
     if (os->proc) {
-        mcode_proc_destroy(os->proc);
+        int grace = (os->early_completed &&
+                     (os->agent == APP_AGENT_CODEX || os->agent == APP_AGENT_CLAUDE))
+            ? 0 : 150;
+        mcode_proc_destroy_timeout(os->proc, grace);
         os->proc = NULL;
     }
     one_shot_spec_clear(&os->pending);
+    one_shot_spec_clear(&os->warm_cold_fallback);
+    os->has_warm_cold_fallback = false;
     one_shot_spec_clear(&os->fallback);
     os->has_fallback = false;
     mcode_str_free(&os->stdout_buf);
@@ -12164,31 +13189,76 @@ static bool effort_supported_by_option(const mcode_model_option *opt, const char
     return false;
 }
 
-static bool one_shot_launch_resolved(one_shot_run *os, app_agent_kind agent, const char *bin,
-                                     const char *resolved_model, const char *resolved_effort,
-                                     const char *workdir, const char *prompt,
-                                     const char *agy_timeout_s) {
+static bool one_shot_launch_cold(one_shot_run *os, app_agent_kind agent, const char *bin,
+                                 const char *resolved_model, const char *resolved_effort,
+                                 const char *workdir, const char *sys_prompt, const char *prompt,
+                                 const char *agy_timeout_s) {
     os->agent = agent;
+    os->warm_worker = NULL;
     os->started_mono = 0.0;
     os->launch_after_mono = 0.0;
+    os->scanned_stdout_len = 0;
     os->timed_out = false;
     os->finished = false;
     os->killed = false;
+    os->early_completed = false;
+    os->from_warm = false;
     os->exit_code = 0;
+
+    const char *cold_wd = workdir;
+    if (os->pool) {
+        const char *ecwd = warm_pool_ensure_empty_cwd(os->pool);
+        if (ecwd && ecwd[0]) cold_wd = ecwd;
+    }
 
     double now = mcode_now_mono();
     double launch_at = (agent == APP_AGENT_AGY) ? agy_reserve_launch_slot(now) : now;
     if (launch_at > now) {
         os->launch_after_mono = launch_at;
         return one_shot_spec_set(&os->pending, agent, bin, resolved_model, resolved_effort,
-                                 workdir, prompt, agy_timeout_s);
+                                 cold_wd, sys_prompt, prompt, agy_timeout_s);
     }
 
     os->started_mono = now;
     os->proc = spawn_one_shot_resolved(agent, bin, resolved_model, resolved_effort,
-                                       workdir, prompt, agy_timeout_s,
+                                       cold_wd, sys_prompt, prompt, agy_timeout_s,
                                        on_one_shot_bytes, on_one_shot_exit, os);
     return os->proc != NULL;
+}
+
+static bool one_shot_launch_resolved(one_shot_run *os, app_agent_kind agent, const char *bin,
+                                     const char *resolved_model, const char *resolved_effort,
+                                     const char *workdir, const char *sys_prompt,
+                                     const char *prompt, const char *agy_timeout_s) {
+    one_shot_spec_clear(&os->warm_cold_fallback);
+    os->has_warm_cold_fallback = false;
+
+    if (os->pool && (agent == APP_AGENT_AGY || agent == APP_AGENT_CODEX)) {
+        warm_one_shot_worker *w = warm_pool_try_start(os->pool, agent, bin, resolved_model,
+                                                      resolved_effort, workdir,
+                                                      sys_prompt, prompt);
+        if (w) {
+            os->agent = agent;
+            os->warm_worker = w;
+            os->started_mono = mcode_now_mono();
+            os->launch_after_mono = 0.0;
+            os->scanned_stdout_len = 0;
+            os->timed_out = false;
+            os->finished = false;
+            os->killed = false;
+            os->early_completed = false;
+            os->from_warm = true;
+            os->exit_code = 0;
+            os->has_warm_cold_fallback = one_shot_spec_set(&os->warm_cold_fallback, agent, bin,
+                                                           resolved_model, resolved_effort,
+                                                           workdir, sys_prompt, prompt,
+                                                           agy_timeout_s);
+            return true;
+        }
+    }
+
+    return one_shot_launch_cold(os, agent, bin, resolved_model, resolved_effort,
+                                workdir, sys_prompt, prompt, agy_timeout_s);
 }
 
 static void one_shot_arm_chat_fallback(one_shot_run *os, app_agent_kind primary_agent,
@@ -12197,8 +13267,8 @@ static void one_shot_arm_chat_fallback(one_shot_run *os, app_agent_kind primary_
                                        const app_settings *settings,
                                        const mcode_cli_status *status,
                                        const mcode_model_catalog *models,
-                                       const char *workdir, const char *prompt,
-                                       const char *agy_timeout_s) {
+                                       const char *workdir, const char *sys_prompt,
+                                       const char *prompt, const char *agy_timeout_s) {
     if (!os || !status) return;
     app_agent_kind fb_agent = APP_AGENT_CLAUDE;
     const char *fb_raw_model = NULL;
@@ -12231,17 +13301,24 @@ static void one_shot_arm_chat_fallback(one_shot_run *os, app_agent_kind primary_
     }
 
     os->has_fallback = one_shot_spec_set(&os->fallback, fb_agent, status->resolved_path[fb_agent],
-                                         fb_model, fb_effort, workdir, prompt, agy_timeout_s);
+                                         fb_model, fb_effort, workdir, sys_prompt, prompt,
+                                         agy_timeout_s);
 }
 
 static bool one_shot_try_fallback(one_shot_run *os, const char *task_label) {
     if (!os || !os->has_fallback || os->user_stopped) return false;
 
+    if (os->warm_worker) {
+        warm_worker_reset(os->warm_worker, true, true);
+        os->warm_worker = NULL;
+    }
     if (os->proc) {
         mcode_proc_destroy(os->proc);
         os->proc = NULL;
     }
     one_shot_spec_clear(&os->pending);
+    one_shot_spec_clear(&os->warm_cold_fallback);
+    os->has_warm_cold_fallback = false;
     mcode_str_clear(&os->stdout_buf);
     mcode_str_clear(&os->stderr_buf);
 
@@ -12250,7 +13327,7 @@ static bool one_shot_try_fallback(one_shot_run *os, const char *task_label) {
     os->has_fallback = false;
 
     bool launched = one_shot_launch_resolved(os, fb.agent, fb.bin, fb.model, fb.effort,
-                                             fb.workdir, fb.prompt, fb.agy_timeout);
+                                             fb.workdir, fb.sys_prompt, fb.prompt, fb.agy_timeout);
     if (launched) {
         if (fb.model && fb.model[0] && fb.effort && fb.effort[0]) {
             app_log_info("Falling back to active chat model for %s: %s (%s, effort=%s)",
@@ -12277,13 +13354,15 @@ static bool one_shot_try_fallback(one_shot_run *os, const char *task_label) {
 
 static bool one_shot_start(one_shot_run *os, app_agent_kind agent, const mcode_cli_status *status,
                            const app_settings *settings, const mcode_model_catalog *models,
+                           mcode_one_shot_pool *pool,
                            const mcode_thread *fallback_thread,
                            const char *model, const char *explicit_effort, bool explicit_model,
-                           const char *workdir, const char *prompt,
+                           const char *workdir, const char *sys_prompt, const char *prompt,
                            const char *agy_timeout_s, double timeout_s,
                            const char *task_label) {
     memset(os, 0, sizeof *os);
     os->agent = agent;
+    os->pool = pool;
     os->timeout_s = timeout_s;
     mcode_str_init(&os->stdout_buf);
     mcode_str_init(&os->stderr_buf);
@@ -12295,7 +13374,9 @@ static bool one_shot_start(one_shot_run *os, app_agent_kind agent, const mcode_c
         if (explicit_model && model && model[0]) {
             /* Explicit AGY slugs already carry their effort tier; preserve exact selection. */
             snprintf(resolved_model, sizeof resolved_model, "%s", model);
-        } else {
+        } else if (!mcode_agent_resolve_one_shot_fast_model(models, agent, model,
+                                                            resolved_model, sizeof resolved_model,
+                                                            resolved_effort, sizeof resolved_effort)) {
             mcode_agent_resolve_one_shot_low_effort(models, agent, model,
                                                     resolved_model, sizeof resolved_model,
                                                     resolved_effort, sizeof resolved_effort);
@@ -12315,25 +13396,32 @@ static bool one_shot_start(one_shot_run *os, app_agent_kind agent, const mcode_c
                                                     resolved_model, sizeof resolved_model,
                                                     resolved_effort, sizeof resolved_effort);
         }
-    } else {
+    } else if (explicit_model ||
+               !mcode_agent_resolve_one_shot_fast_model(models, agent, model,
+                                                        resolved_model, sizeof resolved_model,
+                                                        resolved_effort, sizeof resolved_effort)) {
         mcode_agent_resolve_one_shot_low_effort(models, agent, model,
                                                 resolved_model, sizeof resolved_model,
                                                 resolved_effort, sizeof resolved_effort);
     }
 
     one_shot_arm_chat_fallback(os, agent, resolved_model, resolved_effort, fallback_thread,
-                               settings, status, models, workdir, prompt, agy_timeout_s);
+                               settings, status, models, workdir, sys_prompt, prompt,
+                               agy_timeout_s);
 
     const char *bin = (status && agent >= 0 && agent < APP_AGENT_COUNT && status->available[agent])
         ? status->resolved_path[agent] : NULL;
     if (bin && bin[0] &&
         one_shot_launch_resolved(os, agent, bin, resolved_model, resolved_effort,
-                                 workdir, prompt, agy_timeout_s)) {
+                                 workdir, sys_prompt, prompt, agy_timeout_s)) {
         if (resolved_model[0]) {
-            app_log_info("Requested %s from %s (%s)",
-                         task_label, mcode_agent_label(agent), resolved_model);
+            app_log_info("Requested %s from %s (%s%s)",
+                         task_label, mcode_agent_label(agent), resolved_model,
+                         os->warm_worker ? ", warm" : "");
         } else {
-            app_log_info("Requested %s from %s", task_label, mcode_agent_label(agent));
+            app_log_info("Requested %s from %s%s",
+                         task_label, mcode_agent_label(agent),
+                         os->warm_worker ? " (warm)" : "");
         }
         return true;
     }
@@ -12350,8 +13438,89 @@ static bool one_shot_start(one_shot_run *os, app_agent_kind agent, const mcode_c
     return false;
 }
 
+static bool one_shot_poll_warm(one_shot_run *os) {
+    warm_one_shot_worker *w = os->warm_worker;
+    if (!w) return true;
+    if (os->user_stopped) {
+        warm_worker_reset(w, true, true);
+        os->warm_worker = NULL;
+        os->killed = true;
+        os->finished = true;
+        return true;
+    }
+
+    double now = mcode_now_mono();
+    mcode_mutex_lock(&w->mu);
+    bool initialized = w->initialized;
+    bool init_failed = w->init_failed;
+    bool proc_exited = w->proc_exited;
+    bool req_done = w->req_done;
+    mcode_mutex_unlock(&w->mu);
+
+    /* If the CLI doesn't support ACP/app-server flags or fails handshake, disable warm
+     * mode for this binary and seamlessly run the same request cold. */
+    if (!initialized && (init_failed || proc_exited ||
+                         (now - os->started_mono) > k_warm_one_shot_init_timeout_s)) {
+        mcode_mutex_lock(&w->mu);
+        w->init_failed = true;
+        mcode_mutex_unlock(&w->mu);
+        warm_worker_reset(w, true, true);
+        os->warm_worker = NULL;
+        if (os->has_warm_cold_fallback) {
+            one_shot_spec cold = os->warm_cold_fallback;
+            memset(&os->warm_cold_fallback, 0, sizeof os->warm_cold_fallback);
+            os->has_warm_cold_fallback = false;
+            bool started = one_shot_launch_cold(os, cold.agent, cold.bin, cold.model, cold.effort,
+                                                cold.workdir, cold.sys_prompt, cold.prompt,
+                                                cold.agy_timeout);
+            one_shot_spec_clear(&cold);
+            if (started) return false;
+        }
+        os->exit_code = -1;
+        os->finished = true;
+        return true;
+    }
+
+    if (req_done || proc_exited) {
+        mcode_mutex_lock(&w->mu);
+        mcode_str_set(&os->stdout_buf, mcode_str_cstr(&w->resp_text));
+        mcode_str_set(&os->stderr_buf, mcode_str_cstr(&w->err_text));
+        bool ok_flag = w->req_ok && !w->proc_exited;
+        bool was_dead = w->proc_exited;
+        w->busy = false;
+        w->req_done = false;
+        w->req_ok = false;
+        warm_worker_clear_req_locked(w);
+        mcode_str_clear(&w->resp_text);
+        mcode_str_clear(&w->err_text);
+        mcode_mutex_unlock(&w->mu);
+
+        if (was_dead) {
+            warm_worker_reset(w, true, false);
+        }
+        os->warm_worker = NULL;
+        os->finished = true;
+        os->exit_code = ok_flag ? 0 : 1;
+        return true;
+    }
+
+    if (!os->timed_out && (now - os->started_mono) > os->timeout_s) {
+        os->timed_out = true;
+        warm_worker_reset(w, true, true);
+        os->warm_worker = NULL;
+        os->finished = true;
+        os->exit_code = -1;
+        return true;
+    }
+
+    return false;
+}
+
 static bool one_shot_poll(one_shot_run *os) {
     if (!os) return true;
+    if (os->warm_worker) {
+        return one_shot_poll_warm(os);
+    }
     if (!os->proc && !os->finished) {
         if (os->killed || os->user_stopped) {
             os->finished = true;
@@ -12362,7 +13531,8 @@ static bool one_shot_poll(one_shot_run *os) {
         os->started_mono = now;
         os->proc = spawn_one_shot_resolved(os->agent, os->pending.bin, os->pending.model,
                                            os->pending.effort, os->pending.workdir,
-                                           os->pending.prompt, os->pending.agy_timeout,
+                                           os->pending.sys_prompt, os->pending.prompt,
+                                           os->pending.agy_timeout,
                                            on_one_shot_bytes, on_one_shot_exit, os);
         one_shot_spec_clear(&os->pending);
         if (!os->proc) {
@@ -12389,22 +13559,78 @@ static bool one_shot_poll(one_shot_run *os) {
 
 typedef bool (*one_shot_parse_fn)(app_agent_kind agent, const char *raw, size_t len,
                                   char *out, size_t cap);
+typedef bool (*one_shot_sanitize_fn)(const char *raw, char *out, size_t cap);
 
 static bool one_shot_poll_parsed(one_shot_run *os, one_shot_parse_fn parse_fn,
+                                 one_shot_sanitize_fn sanitize_fn,
                                  const char *task_label, char *out, size_t cap, bool *out_ok) {
     if (out && cap > 0) out[0] = '\0';
     if (out_ok) *out_ok = false;
     if (!os) return true;
+
+    /* Early return on cold streaming CLI once a complete terminal JSON event arrives,
+     * avoiding 0.5-3.5s of post-response CLI teardown latency. */
+    if (!os->warm_worker && os->proc && !os->user_stopped && !os->killed) {
+        char *snap = NULL;
+        size_t snap_len = 0;
+        mcode_mutex_lock(&os->mu);
+        bool fin = os->finished;
+        if (!fin && os->stdout_buf.len > os->scanned_stdout_len) {
+            const char *b = mcode_str_cstr(&os->stdout_buf);
+            if (memchr(b + os->scanned_stdout_len, '\n',
+                       os->stdout_buf.len - os->scanned_stdout_len)) {
+                snap_len = os->stdout_buf.len;
+                snap = malloc(snap_len + 1);
+                if (snap) {
+                    memcpy(snap, b, snap_len);
+                    snap[snap_len] = '\0';
+                    os->scanned_stdout_len = snap_len;
+                }
+            }
+        }
+        mcode_mutex_unlock(&os->mu);
+
+        if (snap) {
+            bool ready = one_shot_stdout_has_terminal_event(os->agent, snap, snap_len) &&
+                         parse_fn(os->agent, snap, snap_len, out, cap);
+            free(snap);
+            if (ready) {
+                os->early_completed = true;
+                if (os->agent == APP_AGENT_CODEX || os->agent == APP_AGENT_CLAUDE) {
+                    mcode_proc_kill(os->proc);
+                } else {
+                    mcode_proc_stop(os->proc);
+                }
+                if (out_ok) *out_ok = true;
+                return true;
+            }
+        }
+    }
+
     if (!one_shot_poll(os)) return false;
 
     bool ok = false;
     if (!os->killed && !os->user_stopped && os->exit_code == 0 && os->stdout_buf.len > 0) {
-        ok = parse_fn(os->agent, mcode_str_cstr(&os->stdout_buf), os->stdout_buf.len, out, cap);
+        if (os->from_warm && sanitize_fn) {
+            ok = sanitize_fn(mcode_str_cstr(&os->stdout_buf), out, cap);
+        } else {
+            ok = parse_fn(os->agent, mcode_str_cstr(&os->stdout_buf), os->stdout_buf.len, out, cap);
+        }
     }
     if (!ok && !os->user_stopped) {
         char reason[256] = "";
         if (os->timed_out) {
             snprintf(reason, sizeof reason, "timed out after %.0fs", os->timeout_s);
+        } else if (os->from_warm) {
+            if (os->stderr_buf.len > 0) {
+                copy_first_clean_line(mcode_str_cstr(&os->stderr_buf), os->stderr_buf.len,
+                                      reason, sizeof reason);
+            } else if (os->stdout_buf.len == 0) {
+                snprintf(reason, sizeof reason, "empty response");
+            } else {
+                snprintf(reason, sizeof reason, "unparseable response (%zu bytes)",
+                         os->stdout_buf.len);
+            }
         } else {
             summarize_one_shot_failure(&os->stdout_buf, &os->stderr_buf, reason, sizeof reason);
         }
@@ -12423,7 +13649,12 @@ static bool one_shot_poll_parsed(one_shot_run *os, one_shot_parse_fn parse_fn,
 static void one_shot_stop(one_shot_run *os) {
     if (!os) return;
     os->user_stopped = true;
-    if (os->proc) {
+    if (os->warm_worker) {
+        mcode_mutex_lock(&os->warm_worker->mu);
+        mcode_proc *p = os->warm_worker->proc;
+        mcode_mutex_unlock(&os->warm_worker->mu);
+        if (p) mcode_proc_stop(p);
+    } else if (os->proc) {
         mcode_proc_stop(os->proc);
     } else {
         os->killed = true;
@@ -12434,7 +13665,12 @@ static void one_shot_stop(one_shot_run *os) {
 static void one_shot_kill(one_shot_run *os) {
     if (!os) return;
     os->user_stopped = true;
-    if (os->proc) {
+    if (os->warm_worker) {
+        mcode_mutex_lock(&os->warm_worker->mu);
+        mcode_proc *p = os->warm_worker->proc;
+        mcode_mutex_unlock(&os->warm_worker->mu);
+        if (p) mcode_proc_kill(p);
+    } else if (os->proc) {
         mcode_proc_kill(os->proc);
     } else {
         os->killed = true;
@@ -12442,10 +13678,25 @@ static void one_shot_kill(one_shot_run *os) {
     }
 }
 
-mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
-                                         const app_settings *settings,
-                                         const mcode_model_catalog *models,
-                                         const char *prompt) {
+static const char k_title_sys_prompt[] =
+    "Generate a concise 3 to 6 word title summarizing the provided coding request. "
+    "Use ONLY the provided text; never run commands, read files, or call any tools. "
+    "Reply with ONLY the title text: no quotes, no markdown, no prefixes, "
+    "no explanation, and no trailing punctuation.";
+
+static const char k_commit_sys_prompt[] =
+    "Write a concise single-line git commit message summarizing the provided changes. "
+    "Use ONLY the provided context; never run commands, read files, or call any tools. "
+    "Match the repository's recent commit style if shown (such as conventional commits); "
+    "otherwise use imperative mood (about 50 to 72 characters). "
+    "Reply with ONLY the commit message line: no quotes, no code fences, no markdown, "
+    "no prefixes like \"Commit message:\", no trailing period, and no explanation.";
+
+mcode_title_run *mcode_agent_start_title_ex(const mcode_thread *thread,
+                                            const app_settings *settings,
+                                            const mcode_model_catalog *models,
+                                            mcode_one_shot_pool *pool,
+                                            const char *prompt) {
     if (!thread || !prompt || !prompt[0]) return NULL;
 
     mcode_cli_status status;
@@ -12476,11 +13727,8 @@ mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
 
     mcode_str title_prompt;
     mcode_str_init(&title_prompt);
-    mcode_str_append_cstr(&title_prompt,
-        "Generate a concise 3 to 6 word title summarizing this coding request. "
-        "Use ONLY the request text below; do not run commands, read files, or call any tools. "
-        "Reply with ONLY the title text: no quotes, no markdown, no prefixes, "
-        "no explanation, and no trailing punctuation.\n\nRequest:\n");
+    mcode_str_append_cstr(&title_prompt, k_title_sys_prompt);
+    mcode_str_append_cstr(&title_prompt, "\n\nRequest:\n");
     mcode_str_append(&title_prompt, prompt, plen);
 
     mcode_title_run *run = calloc(1, sizeof *run);
@@ -12488,9 +13736,9 @@ mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
         mcode_str_free(&title_prompt);
         return NULL;
     }
-    bool started = one_shot_start(&run->os, agent, &status, settings, models, thread,
+    bool started = one_shot_start(&run->os, agent, &status, settings, models, pool, thread,
                                   model, effort, explicit_model, thread->workdir,
-                                  mcode_str_cstr(&title_prompt), "30s", 45.0,
+                                  k_title_sys_prompt, mcode_str_cstr(&title_prompt), "30s", 45.0,
                                   "thread title");
     mcode_str_free(&title_prompt);
     if (!started) {
@@ -12500,8 +13748,16 @@ mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
     return run;
 }
 
+mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
+                                         const app_settings *settings,
+                                         const mcode_model_catalog *models,
+                                         const char *prompt) {
+    return mcode_agent_start_title_ex(thread, settings, models, NULL, prompt);
+}
+
 bool mcode_agent_poll_title(mcode_title_run *run, char *out_title, size_t cap, bool *out_ok) {
     return one_shot_poll_parsed(run ? &run->os : NULL, mcode_agent_parse_title_response,
+                                mcode_agent_sanitize_title,
                                 "thread title", out_title, cap, out_ok);
 }
 
@@ -12525,15 +13781,16 @@ app_agent_kind mcode_agent_title_agent(const mcode_title_run *run) {
 
 /* ---- Asynchronous commit message generation ---- */
 
-mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
-                                                   const char *model,
-                                                   const char *effort,
-                                                   bool explicit_model,
-                                                   const mcode_thread *fallback_thread,
-                                                   const char *workdir,
-                                                   const app_settings *settings,
-                                                   const mcode_model_catalog *models,
-                                                   const char *diff_context) {
+mcode_commit_msg_run *mcode_agent_start_commit_msg_ex(app_agent_kind agent,
+                                                      const char *model,
+                                                      const char *effort,
+                                                      bool explicit_model,
+                                                      const mcode_thread *fallback_thread,
+                                                      const char *workdir,
+                                                      const app_settings *settings,
+                                                      const mcode_model_catalog *models,
+                                                      mcode_one_shot_pool *pool,
+                                                      const char *diff_context) {
     if (!diff_context || !diff_context[0]) return NULL;
     if (agent < 0 || agent >= APP_AGENT_COUNT) agent = APP_AGENT_CLAUDE;
 
@@ -12548,13 +13805,8 @@ mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
 
     mcode_str prompt;
     mcode_str_init(&prompt);
-    mcode_str_append_cstr(&prompt,
-        "Write a concise single-line git commit message summarizing the changes below. "
-        "Use ONLY the context provided below; do not run commands, read files, or call any tools. "
-        "Match the repository's recent commit style if shown (such as conventional commits); "
-        "otherwise use imperative mood (about 50 to 72 characters). "
-        "Reply with ONLY the commit message line: no quotes, no code fences, no markdown, "
-        "no prefixes like \"Commit message:\", no trailing period, and no explanation.\n\n");
+    mcode_str_append_cstr(&prompt, k_commit_sys_prompt);
+    mcode_str_append_cstr(&prompt, "\n\n");
     mcode_str_append(&prompt, diff_context, dlen);
 
     const char *eff_model = (model && model[0]) ? model : mcode_agent_default_model(settings, agent);
@@ -12564,9 +13816,9 @@ mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
         mcode_str_free(&prompt);
         return NULL;
     }
-    bool started = one_shot_start(&run->os, agent, &status, settings, models, fallback_thread,
+    bool started = one_shot_start(&run->os, agent, &status, settings, models, pool, fallback_thread,
                                   eff_model, effort, explicit_model, workdir,
-                                  mcode_str_cstr(&prompt), "45s", 60.0,
+                                  k_commit_sys_prompt, mcode_str_cstr(&prompt), "45s", 60.0,
                                   "commit message");
     mcode_str_free(&prompt);
     if (!started) {
@@ -12576,9 +13828,23 @@ mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
     return run;
 }
 
+mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
+                                                   const char *model,
+                                                   const char *effort,
+                                                   bool explicit_model,
+                                                   const mcode_thread *fallback_thread,
+                                                   const char *workdir,
+                                                   const app_settings *settings,
+                                                   const mcode_model_catalog *models,
+                                                   const char *diff_context) {
+    return mcode_agent_start_commit_msg_ex(agent, model, effort, explicit_model, fallback_thread,
+                                           workdir, settings, models, NULL, diff_context);
+}
+
 bool mcode_agent_poll_commit_msg(mcode_commit_msg_run *run, char *out_msg, size_t cap,
                                  bool *out_ok) {
     return one_shot_poll_parsed(run ? &run->os : NULL, mcode_agent_parse_commit_msg_response,
+                                mcode_agent_sanitize_commit_msg,
                                 "commit message", out_msg, cap, out_ok);
 }
 

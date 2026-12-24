@@ -162,6 +162,7 @@ static void draw_cli_update_card(mcode_app *app, cui_ctx *ui, app_agent_kind age
                                .icon = CUI_ICON_DOWNLOAD,
                                .disabled = ag_busy,
                                .tooltip = tip)) {
+                    mcode_one_shot_pool_close_agent(app->one_shot_pool, agent);
                     if (!mcode_cli_updates_start_install(&app->cli_updates,
                                                          &app->cli_status, agent)) {
                         app_chrome_notify(app->chrome, ui,
@@ -270,6 +271,7 @@ static void draw_cli_updates_popover_body(mcode_app *app, cui_ctx *ui,
                         app_agent_kind ag = k_order[oi];
                         if (snap->items[ag].installed && snap->items[ag].update_available &&
                             !snap->items[ag].updating && !is_agent_busy(app, ag)) {
+                            mcode_one_shot_pool_close_agent(app->one_shot_pool, ag);
                             mcode_cli_updates_start_install(&app->cli_updates,
                                                             &app->cli_status, ag);
                         }

@@ -8,6 +8,7 @@
 typedef struct mcode_agent_run mcode_agent_run;
 typedef struct mcode_title_run mcode_title_run;
 typedef struct mcode_commit_msg_run mcode_commit_msg_run;
+typedef struct mcode_one_shot_pool mcode_one_shot_pool;
 
 typedef struct {
     bool available[APP_AGENT_COUNT];
@@ -74,6 +75,7 @@ typedef struct {
     bool loading_claude;
     bool loaded_claude;
     mcode_model_fetch *claude_fetch;
+    bool loaded_codex;
 } mcode_model_catalog;
 
 enum {
@@ -299,6 +301,14 @@ void mcode_agent_destroy(mcode_agent_run *run);
 /* Destroy an agent run with an explicit graceful-SIGTERM wait budget in ms (0 = immediate SIGKILL). */
 void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms);
 
+/* Reusable warm worker pool for fast one-shot title & commit-message generation
+ * (keeps AGY ACP / Codex app-server warm with fresh sessions per request and auto-evicts when idle). */
+mcode_one_shot_pool *mcode_one_shot_pool_create(void);
+void mcode_one_shot_pool_tick(mcode_one_shot_pool *pool);
+void mcode_one_shot_pool_close_agent(mcode_one_shot_pool *pool, app_agent_kind agent);
+void mcode_one_shot_pool_begin_shutdown(mcode_one_shot_pool *pool);
+void mcode_one_shot_pool_destroy(mcode_one_shot_pool *pool);
+
 /* Start an asynchronous one-shot title generation request using the configured
  * background text-generation provider/model (or `thread->agent` when unset).
  * If the selected model fails, automatically falls back once to `thread`'s active
@@ -308,6 +318,11 @@ mcode_title_run *mcode_agent_start_title(const mcode_thread *thread,
                                          const app_settings *settings,
                                          const mcode_model_catalog *models,
                                          const char *prompt);
+mcode_title_run *mcode_agent_start_title_ex(const mcode_thread *thread,
+                                            const app_settings *settings,
+                                            const mcode_model_catalog *models,
+                                            mcode_one_shot_pool *pool,
+                                            const char *prompt);
 
 /* Poll an active title request. Returns true once finished; if a valid title
  * was extracted, writes it to `out_title` and sets `*out_ok = true`. */
@@ -341,6 +356,16 @@ mcode_commit_msg_run *mcode_agent_start_commit_msg(app_agent_kind agent,
                                                    const app_settings *settings,
                                                    const mcode_model_catalog *models,
                                                    const char *diff_context);
+mcode_commit_msg_run *mcode_agent_start_commit_msg_ex(app_agent_kind agent,
+                                                      const char *model,
+                                                      const char *effort,
+                                                      bool explicit_model,
+                                                      const mcode_thread *fallback_thread,
+                                                      const char *workdir,
+                                                      const app_settings *settings,
+                                                      const mcode_model_catalog *models,
+                                                      mcode_one_shot_pool *pool,
+                                                      const char *diff_context);
 bool mcode_agent_poll_commit_msg(mcode_commit_msg_run *run, char *out_msg, size_t cap,
                                  bool *out_ok);
 void mcode_agent_commit_msg_stop(mcode_commit_msg_run *run);
@@ -366,6 +391,14 @@ bool mcode_agent_resolve_text_gen(const app_settings *settings,
 void mcode_agent_resolve_one_shot_low_effort(const mcode_model_catalog *cat,
                                              app_agent_kind agent,
                                              const char *model,
+                                             char *out_model, size_t out_model_cap,
+                                             char *out_effort, size_t out_effort_cap);
+/* Pick a confirmed fast lightweight model from `cat` for automatic one-shot tasks
+ * when the user did not explicitly pin a text-generation model. Returns true if a
+ * faster model was selected. */
+bool mcode_agent_resolve_one_shot_fast_model(const mcode_model_catalog *cat,
+                                             app_agent_kind agent,
+                                             const char *current_model,
                                              char *out_model, size_t out_model_cap,
                                              char *out_effort, size_t out_effort_cap);
 /* Reserve the next staggered launch timestamp for an Antigravity process. */
