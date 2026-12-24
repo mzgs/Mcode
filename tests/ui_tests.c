@@ -348,6 +348,35 @@ static bool test_capture_open_url(const char *url, void *user) {
     return cap->allow;
 }
 
+typedef struct {
+    int calls;
+    bool last_save;
+    char last_dir[MCODE_PATH_MAX];
+    char last_default_name[128];
+    char last_filter[128];
+    char return_path[MCODE_PATH_MAX];
+} test_file_dialog_capture;
+
+static bool test_capture_file_dialog(bool save, const char *title, const char *default_dir,
+                                     const char *default_name, const char *filter_name,
+                                     const char *filter, char *out, size_t cap_sz, void *user) {
+    (void)title;
+    (void)filter_name;
+    test_file_dialog_capture *cap = (test_file_dialog_capture *)user;
+    if (!cap) return false;
+    cap->calls++;
+    cap->last_save = save;
+    snprintf(cap->last_dir, sizeof cap->last_dir, "%s", default_dir ? default_dir : "");
+    snprintf(cap->last_default_name, sizeof cap->last_default_name, "%s",
+             default_name ? default_name : "");
+    snprintf(cap->last_filter, sizeof cap->last_filter, "%s", filter ? filter : "");
+    if (cap->return_path[0] && out && cap_sz > 0) {
+        snprintf(out, cap_sz, "%s", cap->return_path);
+        return true;
+    }
+    return false;
+}
+
 static void focus_composer_and_type(ui_harness *h, mcode_thread *t, const char *txt) {
     mcode_str_clear(&t->composer_draft);
     mcode_ui_focus_composer(&h->mcode, h->ui);
@@ -369,6 +398,13 @@ static cui_id get_indexed_id(cui_ctx *ui, int idx, const char *name, cui_rect *o
 static cui_rect get_popover_rect(cui_ctx *ui, const char *pop_id, const char *name) {
     cui_id pid = cui_make_id(ui, pop_id);
     cui_push_id_int(ui, (int)pid);
+    cui_rect r = cui_get_rect(ui, cui_make_id(ui, name));
+    cui_pop_id(ui);
+    return r;
+}
+
+static cui_rect get_dialog_rect(cui_ctx *ui, const char *title, const char *name) {
+    cui_push_id_int(ui, (int)(cui_make_id(ui, title) ^ 0xD1A106u));
     cui_rect r = cui_get_rect(ui, cui_make_id(ui, name));
     cui_pop_id(ui);
     return r;
@@ -14971,21 +15007,25 @@ int main(int argc, char **argv) {
 
     /* Interactive test: Android projects show topbar Run button (no auto-open) that opens/switches emulator tab and runs debug app */
     {
-        char old_adb[512] = "", old_emu[512] = "", old_gdir[512] = "";
+        char old_adb[512] = "", old_emu[512] = "", old_gdir[512] = "", old_kt[512] = "";
         const char *ea = getenv("MCODE_ANDROID_ADB");
         const char *ee = getenv("MCODE_ANDROID_EMULATOR");
         const char *eg = getenv("MCODE_ANDROID_GRPC_DIR");
+        const char *ek = getenv("MCODE_ANDROID_KEYTOOL");
         if (ea) snprintf(old_adb, sizeof old_adb, "%s", ea);
         if (ee) snprintf(old_emu, sizeof old_emu, "%s", ee);
         if (eg) snprintf(old_gdir, sizeof old_gdir, "%s", eg);
+        if (ek) snprintf(old_kt, sizeof old_kt, "%s", ek);
 #ifdef _WIN32
         _putenv_s("MCODE_ANDROID_ADB", "__disabled__");
         _putenv_s("MCODE_ANDROID_EMULATOR", "__disabled__");
         _putenv_s("MCODE_ANDROID_GRPC_DIR", "__disabled__");
+        _putenv_s("MCODE_ANDROID_KEYTOOL", "__disabled__");
 #else
         setenv("MCODE_ANDROID_ADB", "__disabled__", 1);
         setenv("MCODE_ANDROID_EMULATOR", "__disabled__", 1);
         setenv("MCODE_ANDROID_GRPC_DIR", "__disabled__", 1);
+        setenv("MCODE_ANDROID_KEYTOOL", "__disabled__", 1);
 #endif
         char saved_sdk_setting[APP_CLI_PATH_MAX] = "";
         snprintf(saved_sdk_setting, sizeof saved_sdk_setting, "%s",
@@ -15180,7 +15220,7 @@ int main(int argc, char **argv) {
         CHECK(!h.mcode.store.show_terminal_panel);
 
         /* 4. Configure mock SDK (1 AVD, initially offline -> mock emulator boots -> connects -> runs debug app!) */
-        char mock_adb[MCODE_PATH_MAX], mock_emu[MCODE_PATH_MAX];
+        char mock_adb[MCODE_PATH_MAX], mock_emu[MCODE_PATH_MAX], mock_kt[MCODE_PATH_MAX];
         char mode_file[MCODE_PATH_MAX], adb_log[MCODE_PATH_MAX], raw_frame[MCODE_PATH_MAX];
         snprintf(mode_file, sizeof mode_file, "%s/online", sdk_dir);
         snprintf(adb_log, sizeof adb_log, "%s/adb.log", sdk_dir);
@@ -15275,9 +15315,61 @@ int main(int argc, char **argv) {
         }
         _putenv_s("MCODE_ANDROID_ADB", mock_adb);
         _putenv_s("MCODE_ANDROID_EMULATOR", mock_emu);
+        snprintf(mock_kt, sizeof mock_kt, "%s/keytool.cmd", sdk_dir);
+        {
+            FILE *kf = fopen(mock_kt, "wb");
+            CHECK(kf != NULL);
+            if (kf) {
+                fprintf(kf,
+                        "@echo off\r\n"
+                        "setlocal enabledelayedexpansion\r\n"
+                        "set \"MODE=\"\r\n"
+                        "set \"KS=\"\r\n"
+                        "set \"AL=\"\r\n"
+                        ":argloop\r\n"
+                        "if \"%%~1\"==\"\" goto run\r\n"
+                        "if \"%%~1\"==\"-genkeypair\" set \"MODE=gen\"\r\n"
+                        "if \"%%~1\"==\"-list\" set \"MODE=list\"\r\n"
+                        "if \"%%~1\"==\"-keystore\" ( set \"KS=%%~2\" & shift & shift & goto argloop )\r\n"
+                        "if \"%%~1\"==\"-alias\" ( set \"AL=%%~2\" & shift & shift & goto argloop )\r\n"
+                        "shift\r\n"
+                        "goto argloop\r\n"
+                        ":run\r\n"
+                        "if \"%%MODE%%\"==\"gen\" (\r\n"
+                        "  > \"%%KS%%\" echo %%MCODE_KS_STOREPASS%%:%%AL%%\r\n"
+                        "  exit /b 0\r\n"
+                        ")\r\n"
+                        "if \"%%MODE%%\"==\"list\" (\r\n"
+                        "  if not exist \"%%KS%%\" ( echo Keystore file does not exist & exit /b 1 )\r\n"
+                        "  set /p LINE=<\"%%KS%%\"\r\n"
+                        "  for /f \"tokens=1,2 delims=:\" %%%%a in (\"!LINE!\") do ( set \"SPW=%%%%a\" & set \"SAL=%%%%b\" )\r\n"
+                        "  if not \"%%MCODE_KS_STOREPASS%%\"==\"!SPW!\" (\r\n"
+                        "    echo keytool error: java.io.IOException: Keystore password was incorrect\r\n"
+                        "    exit /b 1\r\n"
+                        "  )\r\n"
+                        "  if \"%%AL%%\"==\"\" (\r\n"
+                        "    echo Alias name: !SAL!\r\n"
+                        "    echo Entry type: PrivateKeyEntry\r\n"
+                        "    echo Alias name: release-key\r\n"
+                        "    echo Entry type: PrivateKeyEntry\r\n"
+                        "    exit /b 0\r\n"
+                        "  )\r\n"
+                        "  if not \"%%AL%%\"==\"!SAL!\" if not \"%%AL%%\"==\"release-key\" (\r\n"
+                        "    echo keytool error: java.lang.Exception: Alias ^<%%AL%%^> does not exist\r\n"
+                        "    exit /b 1\r\n"
+                        "  )\r\n"
+                        "  echo Alias name: %%AL%%\r\n"
+                        "  exit /b 0\r\n"
+                        ")\r\n"
+                        "exit /b 1\r\n");
+                fclose(kf);
+            }
+        }
+        _putenv_s("MCODE_ANDROID_KEYTOOL", mock_kt);
 #else
         snprintf(mock_adb, sizeof mock_adb, "%s/adb", sdk_dir);
         snprintf(mock_emu, sizeof mock_emu, "%s/emulator", sdk_dir);
+        snprintf(mock_kt, sizeof mock_kt, "%s/keytool", sdk_dir);
         {
             FILE *af = fopen(mock_adb, "wb");
             CHECK(af != NULL);
@@ -15324,6 +15416,54 @@ int main(int argc, char **argv) {
         }
         setenv("MCODE_ANDROID_ADB", mock_adb, 1);
         setenv("MCODE_ANDROID_EMULATOR", mock_emu, 1);
+        {
+            FILE *kf = fopen(mock_kt, "wb");
+            CHECK(kf != NULL);
+            if (kf) {
+                fprintf(kf,
+                        "#!/bin/sh\n"
+                        "mode=\"\"\n"
+                        "ks=\"\"\n"
+                        "alias=\"\"\n"
+                        "while [ $# -gt 0 ]; do\n"
+                        "  case \"$1\" in\n"
+                        "    -genkeypair) mode=\"gen\" ;;\n"
+                        "    -list) mode=\"list\" ;;\n"
+                        "    -keystore) ks=\"$2\"; shift ;;\n"
+                        "    -alias) alias=\"$2\"; shift ;;\n"
+                        "  esac\n"
+                        "  shift\n"
+                        "done\n"
+                        "if [ \"$mode\" = \"gen\" ]; then\n"
+                        "  printf '%%s:%%s\\n' \"$MCODE_KS_STOREPASS\" \"$alias\" > \"$ks\"\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "if [ \"$mode\" = \"list\" ]; then\n"
+                        "  if [ ! -f \"$ks\" ]; then echo 'Keystore file does not exist'; exit 1; fi\n"
+                        "  line=$(cat \"$ks\")\n"
+                        "  saved_pw=\"${line%%:*}\"\n"
+                        "  saved_al=\"${line#*:}\"\n"
+                        "  if [ \"$MCODE_KS_STOREPASS\" != \"$saved_pw\" ]; then\n"
+                        "    echo 'keytool error: java.io.IOException: Keystore password was incorrect'\n"
+                        "    exit 1\n"
+                        "  fi\n"
+                        "  if [ -z \"$alias\" ]; then\n"
+                        "    printf 'Alias name: %%s\\nEntry type: PrivateKeyEntry\\nAlias name: release-key\\nEntry type: PrivateKeyEntry\\n' \"$saved_al\"\n"
+                        "    exit 0\n"
+                        "  fi\n"
+                        "  if [ \"$alias\" != \"$saved_al\" ] && [ \"$alias\" != \"release-key\" ]; then\n"
+                        "    echo \"keytool error: java.lang.Exception: Alias <$alias> does not exist\"\n"
+                        "    exit 1\n"
+                        "  fi\n"
+                        "  echo \"Alias name: $alias\"\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "exit 1\n");
+                fclose(kf);
+                chmod(mock_kt, 0755);
+            }
+        }
+        setenv("MCODE_ANDROID_KEYTOOL", mock_kt, 1);
 #endif
         /* Reset android_ui so it picks up the mock SDK fresh, and close emulator tab first */
         mcode_ui_android_shutdown(&h.mcode);
@@ -15396,7 +15536,9 @@ int main(int argc, char **argv) {
         }
         CHECK(saw_second_run);
 
-        /* 5b. Emulator toolbar vertical 3-dot menu next to Stop Emulator: Build Release AAB + ADB tools */
+        /* 5b. Emulator toolbar vertical 3-dot menu next to Stop Emulator:
+         *     Release AAB signing dialog -> Create New Key Store -> wrong-password rejection ->
+         *     signed release build -> per-project signing saved -> 2nd click builds directly without dialog. */
         remove(run_log);
         cui_rect stop_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-stop"));
         cui_rect more_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more"));
@@ -15411,37 +15553,190 @@ int main(int argc, char **argv) {
         cui_rect aab_item_r = get_popover_rect(h.ui, "an-more-pop", "an-more-aab");
         CHECK(aab_item_r.w > 120.0f && aab_item_r.h >= 24.0f);
 
+        /* First click on Build Release AAB opens the signing dialog (no build.gradle changes needed) */
         click_rect_center(&h, aab_item_r);
-        step_frames(&h, 3);
+        step_frames(&h, 4);
         CHECK(!cui_popover_is_open(h.ui, "an-more-pop"));
-        CHECK(h.mcode.store.show_terminal_panel);
+        CHECK(mcode_ui_android_has_modal_open(&h.mcode));
+        CHECK(get_dialog_rect(h.ui, "Build Release AAB", "an-aab-store-path").w > 180.0f);
+        CHECK(get_dialog_rect(h.ui, "Build Release AAB", "###an-aab-browse").w > 60.0f);
+        CHECK(get_dialog_rect(h.ui, "Build Release AAB", "###an-aab-create-new").w > 80.0f);
+        CHECK(get_dialog_rect(h.ui, "Build Release AAB", "an-aab-store-pass").w > 180.0f);
+        CHECK(get_dialog_rect(h.ui, "Build Release AAB", "an-aab-key-alias").w > 120.0f);
+        CHECK(get_dialog_rect(h.ui, "Build Release AAB", "an-aab-key-pass").w > 120.0f);
+        save_screenshot(&h, "182_android_aab_dialog_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "183_android_aab_dialog_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Browse… defaults to the project root folder */
+        test_file_dialog_capture fd_cap;
+        memset(&fd_cap, 0, sizeof fd_cap);
+        mcode_ui_set_test_file_dialog(test_capture_file_dialog, &fd_cap);
+        click_rect_center(&h, get_dialog_rect(h.ui, "Build Release AAB", "###an-aab-browse"));
+        step_frames(&h, 2);
+        CHECK(fd_cap.calls == 1 && !fd_cap.last_save);
+        CHECK_STR(fd_cap.last_dir, android_dir);
+        CHECK_STR(fd_cap.last_filter, "");
+
+        /* Switch to Create New Key Store inline view, verify Save As… defaults to project root, create keystore */
+        click_rect_center(&h, get_dialog_rect(h.ui, "Build Release AAB", "###an-aab-create-new"));
+        step_frames(&h, 4);
+        cui_rect ks_path_r = get_dialog_rect(h.ui, "Build Release AAB", "an-ks-path");
+        cui_rect ks_pass_r = get_dialog_rect(h.ui, "Build Release AAB", "an-ks-pass");
+        cui_rect ks_conf_r = get_dialog_rect(h.ui, "Build Release AAB", "an-ks-confirm");
+        cui_rect ks_sub_r = get_dialog_rect(h.ui, "Build Release AAB", "###an-ks-submit");
+        CHECK(ks_path_r.w > 180.0f && ks_pass_r.w > 120.0f && ks_conf_r.w > 120.0f && ks_sub_r.w > 100.0f);
+        save_screenshot(&h, "184_android_create_keystore_dark.png");
+
+        char created_ks[MCODE_PATH_MAX];
+        snprintf(created_ks, sizeof created_ks, "%s/upload-test.jks", sdk_dir);
+        snprintf(fd_cap.return_path, sizeof fd_cap.return_path, "%s", created_ks);
+        click_rect_center(&h, get_dialog_rect(h.ui, "Build Release AAB", "###an-ks-browse"));
+        step_frames(&h, 2);
+        CHECK(fd_cap.calls == 2 && fd_cap.last_save);
+        CHECK_STR(fd_cap.last_dir, android_dir);
+        CHECK_STR(fd_cap.last_default_name, "upload-keystore.jks");
+        CHECK_STR(fd_cap.last_filter, "");
+        mcode_ui_set_test_file_dialog(NULL, NULL);
+
+        click_rect_center(&h, ks_pass_r);
+        step_frames(&h, 2);
+        type_text(&h, "releasepass1");
+        click_rect_center(&h, ks_conf_r);
+        step_frames(&h, 2);
+        type_text(&h, "releasepass1");
+        step_frames(&h, 2);
+        h.chrome.last_notify_message[0] = '\0';
+        click_rect_center(&h, get_dialog_rect(h.ui, "Build Release AAB", "###an-ks-submit"));
+        step_frames(&h, 4);
+        CHECK(strstr(h.chrome.last_notify_message, "Keystore created") != NULL);
+        {
+            FILE *ksf = fopen(created_ks, "rb");
+            CHECK(ksf != NULL);
+            if (ksf) fclose(ksf);
+        }
+        /* Back on Sign view with path/alias/passwords pre-filled */
+        CHECK(mcode_ui_android_has_modal_open(&h.mcode));
+        cui_rect spw_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-store-pass");
+        CHECK(spw_r.w > 180.0f);
+
+        /* Wrong keystore password must fail, NOT save project signing, and re-open the dialog */
+        click_rect_center(&h, spw_r);
+        step_frames(&h, 2);
+        press_key(&h, CUI_KEY_A, CUI_MOD_PRIMARY);
+        press_key(&h, CUI_KEY_BACKSPACE, 0);
+        type_text(&h, "wrongpass");
+        step_frames(&h, 2);
+        h.chrome.last_notify_message[0] = '\0';
+        click_rect_center(&h, get_dialog_rect(h.ui, "Build Release AAB", "###an-aab-submit"));
+        bool saw_bad_pw = false;
+        for (int i = 0; i < 200; ++i) {
+            step_frame(&h);
+            if (strstr(h.chrome.last_notify_message, "Incorrect keystore password") != NULL) {
+                saw_bad_pw = true;
+                break;
+            }
+            ui_sleep_ms(15);
+        }
+        step_frames(&h, 3);
+        CHECK(saw_bad_pw);
+        CHECK(mcode_ui_android_has_modal_open(&h.mcode));
+        ap = mcode_store_find_project(&h.mcode.store, android_pid);
+        CHECK(ap != NULL && ap->android_sign_store_path[0] == '\0');
+
+        /* Fix password, use the Key Alias picker icon button to choose an alias, then build */
+        spw_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-store-pass");
+        click_rect_center(&h, spw_r);
+        step_frames(&h, 2);
+        press_key(&h, CUI_KEY_A, CUI_MOD_PRIMARY);
+        press_key(&h, CUI_KEY_BACKSPACE, 0);
+        type_text(&h, "releasepass1");
+        step_frames(&h, 2);
+
+        /* Click the alias picker icon right next to Key Alias -> lists keystore aliases */
+        cui_rect alias_in_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-key-alias");
+        cui_rect alias_btn_r = get_dialog_rect(h.ui, "Build Release AAB", CUI_ICON_KEY_ROUND);
+        cui_rect kpw_in_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-key-pass");
+        CHECK(alias_btn_r.w >= 30.0f && alias_btn_r.h >= 30.0f);
+        CHECK(alias_in_r.x + alias_in_r.w <= alias_btn_r.x + 1.0f);
+        CHECK(fabsf(alias_in_r.y - kpw_in_r.y) <= 1.5f);
+        click_rect_center(&h, alias_btn_r);
+        step_frames(&h, 4);
+        cui_push_id_int(h.ui, (int)(cui_make_id(h.ui, "Build Release AAB") ^ 0xD1A106u));
+        bool alias_pop_open = cui_popover_is_open(h.ui, "an-aab-alias-pop");
+        cui_rect al_row0 = get_popover_indexed_rect(h.ui, "an-aab-alias-pop", 0, "an-aab-alias-row");
+        cui_rect al_row1 = get_popover_indexed_rect(h.ui, "an-aab-alias-pop", 1, "an-aab-alias-row");
+        cui_pop_id(h.ui);
+        CHECK(alias_pop_open && al_row0.w > 120.0f && al_row1.w > 120.0f);
+        save_screenshot(&h, "185_android_alias_picker_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "186_android_alias_picker_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+        /* Pick the second alias ("release-key") then switch back to "upload" */
+        click_rect_center(&h, al_row1);
+        step_frames(&h, 3);
+        cui_push_id_int(h.ui, (int)(cui_make_id(h.ui, "Build Release AAB") ^ 0xD1A106u));
+        CHECK(!cui_popover_is_open(h.ui, "an-aab-alias-pop"));
+        cui_pop_id(h.ui);
+        click_rect_center(&h, alias_btn_r);
+        step_frames(&h, 4);
+        cui_push_id_int(h.ui, (int)(cui_make_id(h.ui, "Build Release AAB") ^ 0xD1A106u));
+        al_row0 = get_popover_indexed_rect(h.ui, "an-aab-alias-pop", 0, "an-aab-alias-row");
+        cui_pop_id(h.ui);
+        click_rect_center(&h, al_row0);
+        step_frames(&h, 3);
+
+        h.chrome.last_notify_message[0] = '\0';
+        click_rect_center(&h, get_dialog_rect(h.ui, "Build Release AAB", "###an-aab-submit"));
         char built_aab[MCODE_PATH_MAX];
         snprintf(built_aab, sizeof built_aab,
                  "%s/app/build/outputs/bundle/release/app-release.aab", android_dir);
         bool saw_aab_build = false;
-        for (int i = 0; i < 400; ++i) {
+        for (int i = 0; i < 300; ++i) {
             step_frame(&h);
-            FILE *af = fopen(built_aab, "rb");
-            if (af) {
-                fclose(af);
-                FILE *rf = fopen(run_log, "rb");
-                if (rf) {
-                    char rbuf[512] = "";
-                    size_t rn = fread(rbuf, 1, sizeof rbuf - 1, rf);
-                    rbuf[rn] = '\0';
-                    fclose(rf);
-                    if (strstr(rbuf, ":app:bundleRelease") != NULL) {
-                        saw_aab_build = true;
-                        break;
-                    }
-                }
+            if (strstr(h.chrome.last_notify_message, "Built signed app-release.aab") != NULL) {
+                saw_aab_build = true;
+                break;
             }
-            ui_sleep_ms(25);
+            ui_sleep_ms(20);
         }
+        step_frames(&h, 3);
         CHECK(saw_aab_build);
+        CHECK(!mcode_ui_android_has_modal_open(&h.mcode));
+        CHECK(!h.mcode.store.show_terminal_panel);
+        {
+            FILE *af = fopen(built_aab, "rb");
+            CHECK(af != NULL);
+            if (af) fclose(af);
+            FILE *rf = fopen(run_log, "rb");
+            CHECK(rf != NULL);
+            if (rf) {
+                char rbuf[1024] = "";
+                size_t rn = fread(rbuf, 1, sizeof rbuf - 1, rf);
+                rbuf[rn] = '\0';
+                fclose(rf);
+                CHECK(strstr(rbuf, ":app:bundleRelease") != NULL);
+                CHECK(strstr(rbuf, "-Pandroid.injected.signing.store.file=") != NULL);
+                CHECK(strstr(rbuf, "-Pandroid.injected.signing.store.password=releasepass1") != NULL);
+                CHECK(strstr(rbuf, "-Pandroid.injected.signing.key.alias=upload") != NULL);
+                CHECK(strstr(rbuf, "-Pandroid.injected.signing.key.password=releasepass1") != NULL);
+            }
+        }
+        ap = mcode_store_find_project(&h.mcode.store, android_pid);
+        CHECK(ap != NULL);
+        if (ap) {
+            CHECK(strstr(ap->android_sign_store_path, "upload-test.jks") != NULL);
+            CHECK_STR(ap->android_sign_store_pass, "releasepass1");
+            CHECK_STR(ap->android_sign_key_alias, "upload");
+            CHECK_STR(ap->android_sign_key_pass, "releasepass1");
+        }
 
-        /* Re-opening 3-dot menu now surfaces Reveal Release AAB alongside ADB app & device tools */
-        h.mcode.store.show_terminal_panel = false;
+        /* Re-opening 3-dot menu now surfaces Release Signing… and Reveal Release AAB alongside ADB tools */
         step_frames(&h, 3);
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more")));
         step_frames(&h, 4);
@@ -15449,6 +15744,7 @@ int main(int argc, char **argv) {
         CHECK(strstr(h.mcode.android_release_aab_path, "app-release.aab") != NULL);
         CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-run").w > 120.0f);
         CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-aab").w > 120.0f);
+        CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-signing").w > 120.0f);
         CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-reveal-aab").w > 120.0f);
         CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-force-stop").w > 120.0f);
         CHECK(get_popover_rect(h.ui, "an-more-pop", "an-more-clear-data").w > 120.0f);
@@ -15463,6 +15759,46 @@ int main(int argc, char **argv) {
         save_screenshot(&h, "181_android_more_menu_light.png");
         h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
         step_frames(&h, 2);
+
+        /* Second Build Release AAB click reuses saved project signing directly without opening dialog */
+        remove(run_log);
+        remove(built_aab);
+        h.chrome.last_notify_message[0] = '\0';
+        click_rect_center(&h, get_popover_rect(h.ui, "an-more-pop", "an-more-aab"));
+        step_frames(&h, 2);
+        CHECK(!mcode_ui_android_has_modal_open(&h.mcode));
+        bool saw_second_aab = false;
+        for (int i = 0; i < 300; ++i) {
+            step_frame(&h);
+            if (strstr(h.chrome.last_notify_message, "Built signed app-release.aab") != NULL) {
+                saw_second_aab = true;
+                break;
+            }
+            ui_sleep_ms(20);
+        }
+        CHECK(saw_second_aab);
+        CHECK(!mcode_ui_android_has_modal_open(&h.mcode));
+
+        /* Release Signing… opens pre-filled dialog with Clear Saved button */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more")));
+        step_frames(&h, 4);
+        click_rect_center(&h, get_popover_rect(h.ui, "an-more-pop", "an-more-signing"));
+        step_frames(&h, 4);
+        CHECK(mcode_ui_android_has_modal_open(&h.mcode));
+        cui_rect clear_r = get_dialog_rect(h.ui, "Build Release AAB", "###an-aab-clear-saved");
+        CHECK(clear_r.w > 70.0f);
+        click_rect_center(&h, clear_r);
+        step_frames(&h, 3);
+        ap = mcode_store_find_project(&h.mcode.store, android_pid);
+        CHECK(ap != NULL && ap->android_sign_store_path[0] == '\0');
+        press_key(&h, CUI_KEY_ESCAPE, 0);
+        step_frames(&h, 3);
+        CHECK(!mcode_ui_android_has_modal_open(&h.mcode));
+
+        /* Re-open 3-dot menu for ADB tools checks */
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more")));
+        step_frames(&h, 4);
+        CHECK(cui_popover_is_open(h.ui, "an-more-pop"));
 
         /* Trigger Clear App Data -> verify pm clear + success toast */
         remove(adb_log);
@@ -15620,6 +15956,7 @@ int main(int argc, char **argv) {
         _putenv_s("MCODE_ANDROID_ADB", old_adb);
         _putenv_s("MCODE_ANDROID_EMULATOR", old_emu);
         _putenv_s("MCODE_ANDROID_GRPC_DIR", old_gdir);
+        _putenv_s("MCODE_ANDROID_KEYTOOL", old_kt);
 #else
         if (old_adb[0]) setenv("MCODE_ANDROID_ADB", old_adb, 1);
         else unsetenv("MCODE_ANDROID_ADB");
@@ -15627,6 +15964,8 @@ int main(int argc, char **argv) {
         else unsetenv("MCODE_ANDROID_EMULATOR");
         if (old_gdir[0]) setenv("MCODE_ANDROID_GRPC_DIR", old_gdir, 1);
         else unsetenv("MCODE_ANDROID_GRPC_DIR");
+        if (old_kt[0]) setenv("MCODE_ANDROID_KEYTOOL", old_kt, 1);
+        else unsetenv("MCODE_ANDROID_KEYTOOL");
 #endif
         cui_input_mouse_leave(h.ui);
         step_frames(&h, 4);

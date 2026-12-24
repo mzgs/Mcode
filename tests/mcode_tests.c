@@ -640,6 +640,10 @@ static void test_store_sqlite(void) {
     snprintf(p->custom_instructions, sizeof p->custom_instructions, "Use C99.");
     snprintf(p->env_vars, sizeof p->env_vars, "FOO=bar");
     snprintf(p->mcp_config_path, sizeof p->mcp_config_path, "/tmp/mcp.json");
+    snprintf(p->android_sign_store_path, sizeof p->android_sign_store_path, "/keys/upload.jks");
+    snprintf(p->android_sign_store_pass, sizeof p->android_sign_store_pass, "store\"pw\\1");
+    snprintf(p->android_sign_key_alias, sizeof p->android_sign_key_alias, "upload");
+    snprintf(p->android_sign_key_pass, sizeof p->android_sign_key_pass, "keypw123");
 
     mcode_thread *t = mcode_store_add_thread(&s1, p, "Initial Thread",
                                              APP_AGENT_CLAUDE, "sonnet", false, dir, "main");
@@ -679,6 +683,10 @@ static void test_store_sqlite(void) {
     CHECK_STR(s2.projects[0].custom_instructions, "Use C99.");
     CHECK_STR(s2.projects[0].env_vars, "FOO=bar");
     CHECK_STR(s2.projects[0].mcp_config_path, "/tmp/mcp.json");
+    CHECK_STR(s2.projects[0].android_sign_store_path, "/keys/upload.jks");
+    CHECK_STR(s2.projects[0].android_sign_store_pass, "store\"pw\\1");
+    CHECK_STR(s2.projects[0].android_sign_key_alias, "upload");
+    CHECK_STR(s2.projects[0].android_sign_key_pass, "keypw123");
     CHECK(s2.thread_count == 1);
     CHECK(!s2.threads[0].turns_dirty);
     CHECK(s2.threads[0].has_scroll_y && s2.threads[0].scroll_y > 142.0f && s2.threads[0].scroll_y < 143.0f);
@@ -8512,6 +8520,136 @@ static void test_android_emulator(void) {
                 CHECK(!mcode_android_run_adb_tool(vmgr, MCODE_ANDROID_TOOL_CLEAR_DATA, "nodot"));
                 CHECK(!mcode_android_run_adb_tool(vmgr, MCODE_ANDROID_TOOL_FORCE_STOP, ""));
                 mcode_android_destroy(vmgr);
+            }
+
+            /* Keystore creation validation + mock keytool invocation */
+            {
+                char old_kt[512] = "";
+                const char *ekt = getenv("MCODE_ANDROID_KEYTOOL");
+                if (ekt) snprintf(old_kt, sizeof old_kt, "%s", ekt);
+
+                char ks_err[256] = "";
+                CHECK(!mcode_android_create_keystore("", "secret123", "upload", "secret123",
+                                                     "Demo", "", 25, ks_err, sizeof ks_err));
+                CHECK(!mcode_android_create_keystore("out.jks", "12345", "upload", "12345",
+                                                     "Demo", "", 25, ks_err, sizeof ks_err));
+                CHECK(!mcode_android_create_keystore("out.jks", "secret123", "", "secret123",
+                                                     "Demo", "", 25, ks_err, sizeof ks_err));
+                CHECK(!mcode_android_create_keystore("out.jks", "secret123", "upload", "secret123",
+                                                     "", "", 25, ks_err, sizeof ks_err));
+
+                char mock_kt[MCODE_PATH_MAX], kt_log[MCODE_PATH_MAX], ks_out[MCODE_PATH_MAX];
+                snprintf(kt_log, sizeof kt_log, "%s/kt.log", root);
+                snprintf(ks_out, sizeof ks_out, "%s/keys/upload.jks", root);
+#ifdef _WIN32
+                snprintf(mock_kt, sizeof mock_kt, "%s/keytool.cmd", root);
+                char kt_log_win[MCODE_PATH_MAX];
+                snprintf(kt_log_win, sizeof kt_log_win, "%s", kt_log);
+                for (char *p = kt_log_win; *p; ++p) if (*p == '/') *p = '\\';
+                FILE *kf = fopen(mock_kt, "wb");
+                CHECK(kf != NULL);
+                if (kf) {
+                    fprintf(kf,
+                            "@echo off\r\n"
+                            ">> \"%s\" echo ARGS=%%*\r\n"
+                            ">> \"%s\" echo SP=%%MCODE_KS_STOREPASS%%\r\n"
+                            ">> \"%s\" echo KP=%%MCODE_KS_KEYPASS%%\r\n"
+                            "set \"KS=\"\r\n"
+                            ":loop\r\n"
+                            "if \"%%~1\"==\"\" goto done\r\n"
+                            "if \"%%~1\"==\"-keystore\" ( set \"KS=%%~2\" & shift & shift & goto loop )\r\n"
+                            "shift\r\n"
+                            "goto loop\r\n"
+                            ":done\r\n"
+                            "if not \"%%KS%%\"==\"\" > \"%%KS%%\" echo MOCK_KEYSTORE\r\n"
+                            "exit /b 0\r\n",
+                            kt_log_win, kt_log_win, kt_log_win);
+                    fclose(kf);
+                }
+                _putenv_s("MCODE_ANDROID_KEYTOOL", mock_kt);
+#else
+                snprintf(mock_kt, sizeof mock_kt, "%s/keytool", root);
+                FILE *kf = fopen(mock_kt, "wb");
+                CHECK(kf != NULL);
+                if (kf) {
+                    fprintf(kf,
+                            "#!/bin/sh\n"
+                            "printf 'ARGS=%%s\\n' \"$*\" >> '%s'\n"
+                            "printf 'SP=%%s\\nKP=%%s\\n' \"$MCODE_KS_STOREPASS\" \"$MCODE_KS_KEYPASS\" >> '%s'\n"
+                            "ks=''\n"
+                            "while [ $# -gt 0 ]; do\n"
+                            "  if [ \"$1\" = \"-keystore\" ]; then ks=\"$2\"; shift; fi\n"
+                            "  shift\n"
+                            "done\n"
+                            "if [ -n \"$ks\" ]; then printf 'MOCK_KEYSTORE' > \"$ks\"; fi\n"
+                            "exit 0\n",
+                            kt_log, kt_log);
+                    fclose(kf);
+                    chmod(mock_kt, 0755);
+                }
+                setenv("MCODE_ANDROID_KEYTOOL", mock_kt, 1);
+#endif
+                char resolved_kt[1024] = "";
+                CHECK(mcode_android_resolve_keytool(resolved_kt, sizeof resolved_kt));
+                CHECK_STR(resolved_kt, mock_kt);
+
+                CHECK(mcode_android_create_keystore(ks_out, "secret123", "upload", "secret123",
+                                                    "Acme, Inc.", "Dev+Ops", 25,
+                                                    ks_err, sizeof ks_err));
+                FILE *lf = fopen(kt_log, "rb");
+                CHECK(lf != NULL);
+                if (lf) {
+                    char lbuf[2048] = "";
+                    size_t ln = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                    lbuf[ln] = '\0';
+                    fclose(lf);
+                    CHECK(strstr(lbuf, "-genkeypair") != NULL);
+                    CHECK(strstr(lbuf, "-storetype PKCS12") != NULL);
+                    CHECK(strstr(lbuf, "-keyalg RSA") != NULL);
+                    CHECK(strstr(lbuf, "-keysize 2048") != NULL);
+                    CHECK(strstr(lbuf, "-validity 9125") != NULL);
+                    CHECK(strstr(lbuf, "-alias upload") != NULL);
+                    CHECK(strstr(lbuf, "-storepass:env MCODE_KS_STOREPASS") != NULL);
+                    CHECK(strstr(lbuf, "SP=secret123") != NULL);
+                    CHECK(strstr(lbuf, "KP=secret123") != NULL);
+                    CHECK(strstr(lbuf, "CN=Acme\\, Inc., O=Dev\\+Ops") != NULL);
+                }
+                /* Must refuse overwriting an existing keystore */
+                CHECK(!mcode_android_create_keystore(ks_out, "secret123", "upload", "secret123",
+                                                     "Acme", "", 25, ks_err, sizeof ks_err));
+                CHECK(strstr(ks_err, "already exists") != NULL);
+
+                /* keytool -list -v alias parser: keeps PrivateKeyEntry & keyEntry, skips trustedCertEntry, dedups */
+                {
+                    const char *kt_out =
+                        "Keystore type: PKCS12\r\n"
+                        "Your keystore contains 4 entries\r\n\r\n"
+                        "Alias name: my key, 2\r\n"
+                        "Creation date: Dec 25, 2026\r\n"
+                        "Entry type: PrivateKeyEntry\r\n"
+                        "Alias name: ca-root\r\n"
+                        "Entry type: trustedCertEntry\r\n"
+                        "Alias name: upload\r\n"
+                        "Entry type: keyEntry\r\n"
+                        "Alias name: upload\r\n"
+                        "Entry type: PrivateKeyEntry\r\n";
+                    char aliases[8][128];
+                    int n = mcode_android_parse_keytool_aliases(kt_out, aliases, 8);
+                    CHECK(n == 2);
+                    if (n == 2) {
+                        CHECK_STR(aliases[0], "my key, 2");
+                        CHECK_STR(aliases[1], "upload");
+                    }
+                    int n2 = mcode_android_parse_keytool_aliases("Alias name: single-key\n", aliases, 8);
+                    CHECK(n2 == 1 && strcmp(aliases[0], "single-key") == 0);
+                }
+
+#ifdef _WIN32
+                _putenv_s("MCODE_ANDROID_KEYTOOL", old_kt);
+#else
+                if (old_kt[0]) setenv("MCODE_ANDROID_KEYTOOL", old_kt, 1);
+                else unsetenv("MCODE_ANDROID_KEYTOOL");
+#endif
             }
         }
     }

@@ -26,6 +26,13 @@ const char *app_open_folder_label(void);
 /* Reveal and select `path` in the OS file manager. */
 bool app_reveal_in_file_manager(const char *path);
 
+/* Native file open/save dialog with an optional starting folder (`default_dir`).
+ * `filter` is semicolon-separated extensions (e.g. "jks;keystore;p12;pfx").
+ * Returns true and writes the chosen UTF-8 path to `out` on confirmation. */
+bool app_file_dialog(bool save, const char *title, const char *default_dir,
+                     const char *default_name, const char *filter_name,
+                     const char *filter, char *out, size_t cap);
+
 /* True when the application window currently has OS input focus. */
 bool app_window_is_focused(void *native_window, const char *backend);
 

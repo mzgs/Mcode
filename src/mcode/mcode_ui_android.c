@@ -23,6 +23,7 @@ struct mcode_android_ui {
     char synced_sdk_path[APP_CLI_PATH_MAX];
     uint64_t seen_apk_seq;
     uint64_t seen_run_seq;
+    uint64_t seen_aab_seq;
 
     cui_texture tex;
     cui_texture retired_tex;
@@ -97,7 +98,60 @@ struct mcode_android_ui {
 
     /* Cached project package ID refreshed when opening the emulator 3-dot tools menu */
     char menu_app_id[256];
+
+    /* Build Release AAB signing & Create Key Store dialog state */
+    bool aab_dialog_open;
+    bool aab_create_mode;
+    bool aab_want_focus;
+    bool ks_want_focus;
+    char aab_project_id[MCODE_ID_MAX];
+    char aab_workdir[MCODE_PATH_MAX];
+    int aab_project_kind;
+    char aab_store_path[1024];
+    char aab_store_pass[128];
+    char aab_key_alias[128];
+    char aab_key_pass[128];
+    char aab_err[256];
+    char aab_aliases[MCODE_ANDROID_MAX_ALIASES][128];
+    int aab_alias_count;
+
+    char ks_path[1024];
+    char ks_pass[128];
+    char ks_confirm[128];
+    char ks_alias[128];
+    char ks_validity[16];
+    char ks_cn[128];
+    char ks_org[128];
+    char ks_err[256];
 };
+
+static mcode_file_dialog_fn s_test_file_dialog_fn = NULL;
+static void *s_test_file_dialog_user = NULL;
+
+void mcode_ui_set_test_file_dialog(mcode_file_dialog_fn fn, void *user) {
+    s_test_file_dialog_fn = fn;
+    s_test_file_dialog_user = user;
+}
+
+static bool android_pick_file(cui_ctx *ui, bool save, const char *title,
+                              const char *default_dir, const char *default_name,
+                              const char *filter_name, const char *filter,
+                              char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    bool ok = s_test_file_dialog_fn
+        ? s_test_file_dialog_fn(save, title, default_dir, default_name,
+                                filter_name, filter, out, cap, s_test_file_dialog_user)
+        : app_file_dialog(save, title, default_dir, default_name,
+                          filter_name, filter, out, cap);
+    if (ui) {
+        cui_input_focus(ui, false);
+        cui_input_focus(ui, true);
+        cui_input_mouse_leave(ui);
+        cui_request_redraw(ui);
+    }
+    return ok && out[0] != '\0';
+}
 
 static bool pt_in_rect(cui_rect r, cui_vec2 p) {
     return r.w > 0.0f && r.h > 0.0f &&
@@ -609,14 +663,98 @@ static void trigger_android_adb_tool(mcode_app *app, cui_ctx *ui, mcode_android_
     }
 }
 
+static bool project_has_android_signing(const mcode_project *p) {
+    return p && p->android_sign_store_path[0] && p->android_sign_store_pass[0] &&
+           p->android_sign_key_alias[0] && p->android_sign_key_pass[0];
+}
+
+static bool android_file_exists(const char *path) {
+    if (!path || !path[0]) return false;
+#ifdef _WIN32
+    DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static void open_aab_signing_dialog(mcode_app *app, cui_ctx *ui, mcode_android_ui *au,
+                                    const mcode_project *proj, const char *workdir,
+                                    mcode_android_project_kind kind, const char *initial_err) {
+    if (!app || !au || !proj || !workdir || !workdir[0]) return;
+    bool same_proj = (strcmp(au->aab_project_id, proj->id) == 0);
+    snprintf(au->aab_project_id, sizeof au->aab_project_id, "%s", proj->id);
+    snprintf(au->aab_workdir, sizeof au->aab_workdir, "%s", workdir);
+    au->aab_project_kind = (int)kind;
+    if (!initial_err || !same_proj || !au->aab_store_path[0]) {
+        snprintf(au->aab_store_path, sizeof au->aab_store_path, "%s", proj->android_sign_store_path);
+        snprintf(au->aab_store_pass, sizeof au->aab_store_pass, "%s", proj->android_sign_store_pass);
+        snprintf(au->aab_key_alias, sizeof au->aab_key_alias, "%s", proj->android_sign_key_alias);
+        snprintf(au->aab_key_pass, sizeof au->aab_key_pass, "%s", proj->android_sign_key_pass);
+    }
+    memset(au->ks_pass, 0, sizeof au->ks_pass);
+    memset(au->ks_confirm, 0, sizeof au->ks_confirm);
+    snprintf(au->aab_err, sizeof au->aab_err, "%s", initial_err ? initial_err : "");
+    au->aab_alias_count = 0;
+    au->ks_err[0] = '\0';
+    au->aab_create_mode = false;
+    au->aab_dialog_open = true;
+    au->aab_want_focus = true;
+    if (ui) cui_request_redraw(ui);
+}
+
+static void open_aab_signing_dialog_for_active(mcode_app *app, cui_ctx *ui) {
+    if (!app) return;
+    char workdir[MCODE_PATH_MAX] = "";
+    mcode_remote_ws_ref rem;
+    memset(&rem, 0, sizeof rem);
+    mcode_project *proj = NULL;
+    bool has_ws = mcode_ui_active_workspace(app, workdir, sizeof workdir, NULL, &rem, &proj, NULL);
+    mcode_android_project_kind kind =
+        (mcode_android_project_kind)mcode_ui_active_android_project_kind(app);
+    if (!has_ws || !proj || !workdir[0] || kind == MCODE_ANDROID_PROJ_NONE) return;
+    mcode_android_ui *au = ensure_android_ui(app);
+    if (!au) return;
+    open_aab_signing_dialog(app, ui, au, proj, workdir, kind, NULL);
+}
+
+static bool start_signed_aab_build(mcode_app *app, cui_ctx *ui, mcode_android_ui *au,
+                                   const char *project_id, const char *workdir,
+                                   mcode_android_project_kind kind,
+                                   const mcode_android_signing *signing) {
+    if (!app || !au || !au->mgr || !workdir || !workdir[0] || !signing) return false;
+    sync_android_sdk_setting(app, au);
+    bool started = mcode_android_build_aab(au->mgr, project_id, workdir, kind, signing);
+    if (started) {
+        mcode_android_get_snapshot(au->mgr, &au->snap);
+        if (ui && app->chrome) {
+            app_chrome_notify(app->chrome, ui, "Building signed release AAB...", CUI_TONE_INFO);
+        }
+        if (ui) cui_request_redraw(ui);
+    } else if (ui && app->chrome) {
+        app_chrome_notify(app->chrome, ui,
+                          au->snap.aab_building ? "A release AAB build is already running."
+                                                : "Could not start release AAB build.",
+                          CUI_TONE_WARNING);
+    }
+    return started;
+}
+
 static void draw_android_more_popover(mcode_app *app, cui_ctx *ui, mcode_android_ui *au) {
     const mcode_android_snapshot *snap = &au->snap;
     cui_vec2 mp = cui_mouse_pos(ui);
     bool is_android_proj = (mcode_ui_active_android_project_kind(app) != MCODE_ANDROID_PROJ_NONE);
     bool run_busy = mcode_ui_android_is_starting_run(app);
+    bool aab_busy = snap->aab_building;
     bool worker_busy = snap->apk_installing || snap->media_copying || snap->adb_tool_busy;
     bool dev_ready = snap->connected && !worker_busy;
     bool has_app_id = is_android_proj && au->menu_app_id[0] != '\0';
+    mcode_project *active_proj = NULL;
+    if (is_android_proj) {
+        (void)mcode_ui_active_workspace(app, NULL, 0, NULL, NULL, &active_proj, NULL);
+    }
+    bool has_saved_signing = project_has_android_signing(active_proj);
     bool close_pop = false;
 
     cui_popover(ui, "an-more-pop", .placement = CUI_PLACE_BOTTOM_END,
@@ -630,10 +768,19 @@ static void draw_android_more_popover(mcode_app *app, cui_ctx *ui, mcode_android
                     mcode_ui_run_android_debug(app, ui);
                     close_pop = true;
                 }
-                if (draw_popover_action_row(ui, "an-more-aab", CUI_ICON_PACKAGE,
-                                            "Build Release AAB", false, mp)) {
+                if (draw_popover_action_row(ui, "an-more-aab",
+                                            aab_busy ? CUI_ICON_SQUARE : CUI_ICON_PACKAGE,
+                                            aab_busy ? "Cancel AAB Build" : "Build Release AAB",
+                                            false, mp)) {
                     mcode_ui_build_android_aab(app, ui);
                     close_pop = true;
+                }
+                if (has_saved_signing) {
+                    if (draw_popover_action_row(ui, "an-more-signing", CUI_ICON_KEY_ROUND,
+                                                "Release Signing…", aab_busy, mp)) {
+                        open_aab_signing_dialog_for_active(app, ui);
+                        close_pop = true;
+                    }
                 }
                 if (app->android_release_aab_path[0]) {
                     const char *p = app->android_release_aab_path;
@@ -717,13 +864,12 @@ static void draw_android_more_popover(mcode_app *app, cui_ctx *ui, mcode_android
             if (draw_popover_action_row(ui, "an-more-install-apk", CUI_ICON_UPLOAD,
                                         "Install APK / XAPK…", !dev_ready, mp)) {
                 cui_popover_close(ui, "an-more-pop");
+                const char *proj_root = (active_proj && active_proj->path[0])
+                    ? active_proj->path : NULL;
                 char pkg_path[MCODE_PATH_MAX] = "";
-                if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
-                        .kind = CUI_FILE_OPEN,
-                        .title = "Install APK / XAPK",
-                        .filter_name = "Android Packages",
-                        .filter = "apk;xapk",
-                    }, pkg_path, sizeof pkg_path) && pkg_path[0]) {
+                if (android_pick_file(ui, false, "Install APK / XAPK", proj_root, NULL,
+                                      "Android Packages", "apk;xapk",
+                                      pkg_path, sizeof pkg_path)) {
                     (void)mcode_ui_android_install_apk(app, ui, pkg_path);
                 }
                 close_pop = true;
@@ -1965,48 +2111,42 @@ void mcode_ui_build_android_aab(mcode_app *app, cui_ctx *ui) {
         return;
     }
 
-    char sdk_root[1024] = "";
-    if (app->android_ui && app->android_ui->snap.sdk_root[0]) {
-        snprintf(sdk_root, sizeof sdk_root, "%s", app->android_ui->snap.sdk_root);
-    } else {
-        const char *custom_sdk = app->chrome
-            ? app->chrome->settings.mcode.android_sdk_path : "";
-        (void)mcode_android_resolve_tools_ex(custom_sdk, NULL, 0, NULL, 0,
-                                             sdk_root, sizeof sdk_root);
-    }
-    if (!sdk_root[0]) {
-        if (!mcode_android_read_local_sdk_dir(workdir, sdk_root, sizeof sdk_root)) {
-            char sub[MCODE_PATH_MAX];
-            int n = snprintf(sub, sizeof sub, "%s/android", workdir);
-            if (n > 0 && (size_t)n < sizeof sub) {
-                (void)mcode_android_read_local_sdk_dir(sub, sdk_root, sizeof sdk_root);
-            }
-        }
-    }
-
-    char java_home[1024] = "";
-    const char *env_jh = getenv("JAVA_HOME");
-    if (!env_jh || !env_jh[0]) {
-        (void)mcode_android_resolve_java_home(java_home, sizeof java_home);
-    }
-
-    mcode_android_shell_kind shell = MCODE_ANDROID_SHELL_POSIX;
-#ifdef _WIN32
-    shell = mcode_default_terminal_shell(NULL, 0)
-        ? MCODE_ANDROID_SHELL_POWERSHELL
-        : MCODE_ANDROID_SHELL_CMD;
-#endif
-    char cmd[2048] = "";
-    if (!mcode_android_build_aab_cmd(workdir, kind, sdk_root, java_home,
-                                     shell, cmd, sizeof cmd)) {
-        if (ui && app->chrome) {
-            app_chrome_notify(app->chrome, ui,
-                              "Could not build Android release AAB command.",
-                              CUI_TONE_DANGER);
-        }
+    mcode_android_ui *au = ensure_android_ui(app);
+    if (!au || !au->mgr) return;
+    mcode_android_get_snapshot(au->mgr, &au->snap);
+    if (au->snap.aab_building) {
+        mcode_android_cancel_aab(au->mgr);
+        if (ui) cui_request_redraw(ui);
         return;
     }
-    mcode_ui_run_terminal_cmd(app, ui, cmd, workdir);
+
+    /* Reuse saved project signing info directly once previously built & saved */
+    if (project_has_android_signing(proj)) {
+        if (!android_file_exists(proj->android_sign_store_path)) {
+            open_aab_signing_dialog(app, ui, au, proj, workdir, kind,
+                                    "Saved keystore file was not found. Browse for it or create a new one.");
+            return;
+        }
+        mcode_android_signing signing;
+        memset(&signing, 0, sizeof signing);
+        snprintf(signing.store_path, sizeof signing.store_path, "%s", proj->android_sign_store_path);
+        snprintf(signing.store_pass, sizeof signing.store_pass, "%s", proj->android_sign_store_pass);
+        snprintf(signing.key_alias, sizeof signing.key_alias, "%s", proj->android_sign_key_alias);
+        snprintf(signing.key_pass, sizeof signing.key_pass, "%s", proj->android_sign_key_pass);
+        /* Remember tried fields in case signing fails and we reopen the dialog */
+        snprintf(au->aab_project_id, sizeof au->aab_project_id, "%s", proj->id);
+        snprintf(au->aab_workdir, sizeof au->aab_workdir, "%s", workdir);
+        au->aab_project_kind = (int)kind;
+        snprintf(au->aab_store_path, sizeof au->aab_store_path, "%s", signing.store_path);
+        snprintf(au->aab_store_pass, sizeof au->aab_store_pass, "%s", signing.store_pass);
+        snprintf(au->aab_key_alias, sizeof au->aab_key_alias, "%s", signing.key_alias);
+        snprintf(au->aab_key_pass, sizeof au->aab_key_pass, "%s", signing.key_pass);
+        (void)start_signed_aab_build(app, ui, au, proj->id, workdir, kind, &signing);
+        memset(&signing, 0, sizeof signing);
+        return;
+    }
+
+    open_aab_signing_dialog(app, ui, au, proj, workdir, kind, NULL);
 }
 
 bool mcode_ui_android_is_connected(const mcode_app *app) {
@@ -2016,7 +2156,7 @@ bool mcode_ui_android_is_connected(const mcode_app *app) {
 
 bool mcode_ui_android_has_modal_open(const mcode_app *app) {
     if (!app || !app->android_ui) return false;
-    return app->android_ui->create_avd_open;
+    return app->android_ui->create_avd_open || app->android_ui->aab_dialog_open;
 }
 
 bool mcode_ui_android_install_apk(mcode_app *app, cui_ctx *ui, const char *apk_path) {
@@ -2177,6 +2317,395 @@ void mcode_ui_android_draw_dialogs(mcode_app *app, cui_ctx *ui) {
             }
         }
     }
+
+    /* Build Release AAB (Signing & Create New Key Store) Dialog */
+    cui_dialog(ui, "Build Release AAB", &au->aab_dialog_open,
+               .description = au->aab_create_mode
+                   ? "Create a new RSA 2048 upload keystore (.jks) with keytool."
+                   : "Sign and build a release Android App Bundle (.aab) without modifying build.gradle.",
+               .width = 500) {
+        if (au->aab_create_mode) {
+            bool do_create = false;
+            cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER, .gap = 6) {
+                if (cui_button(ui, "Back###an-ks-back", .variant = CUI_BUTTON_GHOST,
+                               .size = CUI_SIZE_SM, .icon = CUI_ICON_ARROW_LEFT)) {
+                    au->aab_create_mode = false;
+                    au->ks_err[0] = '\0';
+                    au->aab_want_focus = true;
+                }
+                cui_text(ui, "New Key Store", .font = CUI_FONT_MEDIUM, .size = 12.5f,
+                         .color = CUI_COLOR_FOREGROUND);
+            }
+
+            cui_column(ui, .width = CUI_FILL, .gap = 4) {
+                cui_text(ui, "Key Store File", .font = CUI_FONT_MEDIUM, .size = 12.0f,
+                         .color = CUI_COLOR_FOREGROUND);
+                cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    int f_kp = cui_input(ui, "an-ks-path", au->ks_path, sizeof au->ks_path,
+                                         .placeholder = "~/upload-keystore.jks",
+                                         .width = CUI_FILL);
+                    cui_id kp_id = cui_last_id(ui);
+                    if (au->ks_want_focus && kp_id != 0) {
+                        cui_set_focus(ui, kp_id);
+                        cui_request_redraw(ui);
+                        au->ks_want_focus = false;
+                    }
+                    if (f_kp & CUI_CHANGED) au->ks_err[0] = '\0';
+                    if (f_kp & CUI_SUBMITTED) do_create = true;
+                    if (cui_button(ui, "Save As…###an-ks-browse", .variant = CUI_BUTTON_SECONDARY,
+                                   .icon = CUI_ICON_FOLDER_OPEN)) {
+                        mcode_project *ks_proj = au->aab_project_id[0]
+                            ? mcode_store_find_project(&app->store, au->aab_project_id) : NULL;
+                        const char *proj_root = (ks_proj && ks_proj->path[0])
+                            ? ks_proj->path : au->aab_workdir;
+                        char picked[1024] = "";
+                        if (android_pick_file(ui, true, "Create Android Key Store", proj_root,
+                                              "upload-keystore.jks", NULL, NULL,
+                                              picked, sizeof picked)) {
+                            snprintf(au->ks_path, sizeof au->ks_path, "%s", picked);
+                            au->ks_err[0] = '\0';
+                        }
+                    }
+                }
+            }
+
+            cui_row(ui, .width = CUI_FILL, .gap = 8) {
+                int f_p1 = cui_input(ui, "an-ks-pass", au->ks_pass, sizeof au->ks_pass,
+                                     .label = "Password", .password = true,
+                                     .placeholder = "Min 6 characters", .width = CUI_FILL);
+                int f_p2 = cui_input(ui, "an-ks-confirm", au->ks_confirm, sizeof au->ks_confirm,
+                                     .label = "Confirm Password", .password = true,
+                                     .placeholder = "Repeat password", .width = CUI_FILL);
+                if ((f_p1 | f_p2) & CUI_CHANGED) au->ks_err[0] = '\0';
+                if ((f_p1 | f_p2) & CUI_SUBMITTED) do_create = true;
+            }
+
+            cui_row(ui, .width = CUI_FILL, .gap = 8) {
+                int f_al = cui_input(ui, "an-ks-alias", au->ks_alias, sizeof au->ks_alias,
+                                     .label = "Key Alias", .placeholder = "upload",
+                                     .width = CUI_FILL);
+                int f_vl = cui_input(ui, "an-ks-validity", au->ks_validity, sizeof au->ks_validity,
+                                     .label = "Validity (Years)", .placeholder = "25",
+                                     .width = CUI_PX(120));
+                if ((f_al | f_vl) & CUI_CHANGED) au->ks_err[0] = '\0';
+                if ((f_al | f_vl) & CUI_SUBMITTED) do_create = true;
+            }
+
+            cui_row(ui, .width = CUI_FILL, .gap = 8) {
+                int f_cn = cui_input(ui, "an-ks-cn", au->ks_cn, sizeof au->ks_cn,
+                                     .label = "Name (CN)", .placeholder = "Your Name or App",
+                                     .width = CUI_FILL);
+                int f_og = cui_input(ui, "an-ks-org", au->ks_org, sizeof au->ks_org,
+                                     .label = "Organization", .placeholder = "Optional",
+                                     .width = CUI_FILL);
+                if ((f_cn | f_og) & CUI_CHANGED) au->ks_err[0] = '\0';
+                if ((f_cn | f_og) & CUI_SUBMITTED) do_create = true;
+            }
+
+            if (au->ks_err[0]) {
+                cui_alert(ui, au->ks_err, .tone = CUI_TONE_DANGER);
+            }
+
+            cui_dialog_footer(ui) {
+                if (cui_button(ui, "Cancel###an-ks-cancel", .variant = CUI_BUTTON_SECONDARY)) {
+                    au->aab_create_mode = false;
+                    au->ks_err[0] = '\0';
+                    au->aab_want_focus = true;
+                }
+                if (cui_button(ui, "Create Key Store###an-ks-submit", .variant = CUI_BUTTON_PRIMARY,
+                               .icon = CUI_ICON_KEY_ROUND)) {
+                    do_create = true;
+                }
+            }
+
+            if (do_create) {
+                if (!au->ks_path[0]) {
+                    snprintf(au->ks_err, sizeof au->ks_err, "Choose where to save the keystore file.");
+                } else if (strlen(au->ks_pass) < 6) {
+                    snprintf(au->ks_err, sizeof au->ks_err, "Password must be at least 6 characters.");
+                } else if (strcmp(au->ks_pass, au->ks_confirm) != 0) {
+                    snprintf(au->ks_err, sizeof au->ks_err, "Passwords do not match.");
+                } else if (!au->ks_alias[0]) {
+                    snprintf(au->ks_err, sizeof au->ks_err, "Enter a key alias (for example: upload).");
+                } else if (!au->ks_cn[0]) {
+                    snprintf(au->ks_err, sizeof au->ks_err, "Enter a certificate name (CN).");
+                } else {
+                    int years = atoi(au->ks_validity);
+                    if (years < 1) years = 25;
+                    char err[256] = "";
+                    if (mcode_android_create_keystore(au->ks_path, au->ks_pass, au->ks_alias,
+                                                      au->ks_pass, au->ks_cn, au->ks_org,
+                                                      years, err, sizeof err)) {
+                        snprintf(au->aab_store_path, sizeof au->aab_store_path, "%s", au->ks_path);
+                        snprintf(au->aab_store_pass, sizeof au->aab_store_pass, "%s", au->ks_pass);
+                        snprintf(au->aab_key_alias, sizeof au->aab_key_alias, "%s", au->ks_alias);
+                        snprintf(au->aab_key_pass, sizeof au->aab_key_pass, "%s", au->ks_pass);
+                        memset(au->ks_pass, 0, sizeof au->ks_pass);
+                        memset(au->ks_confirm, 0, sizeof au->ks_confirm);
+                        au->ks_err[0] = '\0';
+                        au->aab_err[0] = '\0';
+                        au->aab_create_mode = false;
+                        au->aab_want_focus = true;
+                        if (app->chrome) {
+                            app_chrome_notify(app->chrome, ui,
+                                              "Keystore created. Ready to build signed AAB.",
+                                              CUI_TONE_SUCCESS);
+                        }
+                    } else {
+                        snprintf(au->ks_err, sizeof au->ks_err, "%s",
+                                 err[0] ? err : "Could not create keystore.");
+                    }
+                }
+            }
+        } else {
+            bool do_build = false;
+            mcode_project *dlg_proj = au->aab_project_id[0]
+                ? mcode_store_find_project(&app->store, au->aab_project_id) : NULL;
+            bool has_saved = project_has_android_signing(dlg_proj);
+
+            cui_column(ui, .width = CUI_FILL, .gap = 4) {
+                cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER, .gap = 6) {
+                    cui_text(ui, "Key Store Path", .font = CUI_FONT_MEDIUM, .size = 12.0f,
+                             .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL);
+                    if (cui_button(ui, "Create New…###an-aab-create-new",
+                                   .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                                   .icon = CUI_ICON_PLUS)) {
+                        au->ks_path[0] = '\0';
+                        memset(au->ks_pass, 0, sizeof au->ks_pass);
+                        memset(au->ks_confirm, 0, sizeof au->ks_confirm);
+                        snprintf(au->ks_alias, sizeof au->ks_alias, "upload");
+                        snprintf(au->ks_validity, sizeof au->ks_validity, "25");
+                        snprintf(au->ks_cn, sizeof au->ks_cn, "%s",
+                                 (dlg_proj && dlg_proj->name[0]) ? dlg_proj->name : "");
+                        au->ks_org[0] = '\0';
+                        au->ks_err[0] = '\0';
+                        au->aab_alias_count = 0;
+                        cui_popover_close(ui, "an-aab-alias-pop");
+                        au->aab_create_mode = true;
+                        au->ks_want_focus = true;
+                    }
+                }
+                cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    int f_sp = cui_input(ui, "an-aab-store-path",
+                                         au->aab_store_path, sizeof au->aab_store_path,
+                                         .placeholder = "/path/to/upload-keystore.jks",
+                                         .width = CUI_FILL);
+                    cui_id sp_id = cui_last_id(ui);
+                    if (au->aab_want_focus && sp_id != 0) {
+                        cui_set_focus(ui, sp_id);
+                        cui_request_redraw(ui);
+                        au->aab_want_focus = false;
+                    }
+                    if (f_sp & CUI_CHANGED) {
+                        au->aab_err[0] = '\0';
+                        au->aab_alias_count = 0;
+                        cui_popover_close(ui, "an-aab-alias-pop");
+                    }
+                    if (f_sp & CUI_SUBMITTED) do_build = true;
+                    if (cui_button(ui, "Browse…###an-aab-browse", .variant = CUI_BUTTON_SECONDARY,
+                                   .icon = CUI_ICON_FOLDER_OPEN)) {
+                        const char *proj_root = (dlg_proj && dlg_proj->path[0])
+                            ? dlg_proj->path : au->aab_workdir;
+                        char picked[1024] = "";
+                        if (android_pick_file(ui, false, "Select Android Key Store", proj_root,
+                                              NULL, NULL, NULL,
+                                              picked, sizeof picked)) {
+                            snprintf(au->aab_store_path, sizeof au->aab_store_path, "%s", picked);
+                            au->aab_err[0] = '\0';
+                            au->aab_alias_count = 0;
+                            cui_popover_close(ui, "an-aab-alias-pop");
+                        }
+                    }
+                }
+            }
+
+            int f_pw = cui_input(ui, "an-aab-store-pass",
+                                 au->aab_store_pass, sizeof au->aab_store_pass,
+                                 .label = "Key Store Password", .password = true,
+                                 .placeholder = "Keystore password", .width = CUI_FILL);
+            if (f_pw & CUI_CHANGED) au->aab_err[0] = '\0';
+            if (f_pw & CUI_SUBMITTED) do_build = true;
+
+            cui_row(ui, .width = CUI_FILL, .gap = 8) {
+                cui_column(ui, .width = CUI_FILL, .gap = 6) {
+                    cui_text(ui, "Key Alias", .font = CUI_FONT_MEDIUM,
+                             .color = CUI_COLOR_FOREGROUND, .line_height = 1.35f);
+                    cui_row(ui, .width = CUI_FILL, .gap = 4, .align = CUI_ALIGN_CENTER) {
+                        int f_al = cui_input(ui, "an-aab-key-alias",
+                                             au->aab_key_alias, sizeof au->aab_key_alias,
+                                             .placeholder = "e.g. upload",
+                                             .width = CUI_FILL);
+                        if (f_al & CUI_CHANGED) au->aab_err[0] = '\0';
+                        if (f_al & CUI_SUBMITTED) do_build = true;
+                        bool alias_pop_open = cui_popover_is_open(ui, "an-aab-alias-pop");
+                        if (cui_icon_button(ui, CUI_ICON_KEY_ROUND,
+                                            .variant = CUI_BUTTON_SECONDARY,
+                                            .selected = alias_pop_open)) {
+                            if (alias_pop_open) {
+                                cui_popover_close(ui, "an-aab-alias-pop");
+                            } else if (!au->aab_store_path[0]) {
+                                snprintf(au->aab_err, sizeof au->aab_err,
+                                         "Select a keystore file first.");
+                            } else if (!au->aab_store_pass[0]) {
+                                snprintf(au->aab_err, sizeof au->aab_err,
+                                         "Enter the keystore password first to list aliases.");
+                            } else {
+                                char list_err[256] = "";
+                                int cnt = 0;
+                                if (mcode_android_list_keystore_aliases(
+                                        au->aab_store_path, au->aab_workdir, au->aab_store_pass,
+                                        au->aab_aliases, MCODE_ANDROID_MAX_ALIASES, &cnt,
+                                        list_err, sizeof list_err)) {
+                                    au->aab_alias_count = cnt;
+                                    if (cnt > 0) {
+                                        au->aab_err[0] = '\0';
+                                        cui_popover_open(ui, "an-aab-alias-pop");
+                                    } else {
+                                        snprintf(au->aab_err, sizeof au->aab_err,
+                                                 "No private key aliases found in this keystore.");
+                                    }
+                                } else {
+                                    au->aab_alias_count = 0;
+                                    snprintf(au->aab_err, sizeof au->aab_err, "%s",
+                                             list_err[0] ? list_err : "Could not read keystore aliases.");
+                                }
+                            }
+                        }
+                        if (!alias_pop_open) {
+                            cui_tooltip(ui, "Choose key alias from keystore");
+                        }
+                        bool close_ap = false;
+                        cui_popover(ui, "an-aab-alias-pop", .placement = CUI_PLACE_BOTTOM_END,
+                                    .width = 220, .pad = 6, .gap = 2) {
+                            cui_vec2 amp = cui_mouse_pos(ui);
+                            cui_column(ui, .width = CUI_FILL, .gap = 2) {
+                                cui_box(ui, .width = CUI_FILL, .pad_x = 8, .pad_top = 2, .pad_bottom = 2) {
+                                    cui_text(ui, "Key Aliases", .font = CUI_FONT_MEDIUM,
+                                             .size = 10.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                             .nowrap = true);
+                                }
+                                for (int ai = 0; ai < au->aab_alias_count; ++ai) {
+                                    bool is_cur = (strcmp(au->aab_aliases[ai], au->aab_key_alias) == 0);
+                                    cui_push_id_int(ui, ai);
+                                    cui_id rid = cui_make_id(ui, "an-aab-alias-row");
+                                    bool rhov = pt_in_rect(cui_get_rect(ui, rid), amp);
+                                    cui_color rbg = rhov
+                                        ? cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), 0.08f)
+                                        : (is_cur ? cui_alpha(cui_color_of(ui, CUI_COLOR_ACCENT), 0.12f)
+                                                  : CUI_RGBA(0x00000001u));
+                                    bool rclk = cui_card_begin(ui, &(cui_card_opts){
+                                        .id = "an-aab-alias-row",
+                                        .dir = CUI_ROW,
+                                        .align = CUI_ALIGN_CENTER,
+                                        .width = CUI_FILL,
+                                        .pad_x = 8,
+                                        .pad_y = 6,
+                                        .gap = 7,
+                                        .hoverable = true,
+                                        .border = -1.0f,
+                                        .radius = 6.0f,
+                                        .bg = rbg,
+                                    });
+                                    cui_icon(ui, CUI_ICON_KEY_ROUND, 11.0f,
+                                             is_cur ? CUI_COLOR_ACCENT : CUI_COLOR_TEXT_SECONDARY);
+                                    cui_text(ui, au->aab_aliases[ai],
+                                             .font = is_cur ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                                             .size = 12.0f, .color = CUI_COLOR_FOREGROUND,
+                                             .width = CUI_FILL, .nowrap = true);
+                                    if (is_cur) {
+                                        cui_icon(ui, CUI_ICON_CHECK, 12.0f, CUI_COLOR_ACCENT);
+                                    }
+                                    cui_card_end(ui);
+                                    if (rclk) {
+                                        snprintf(au->aab_key_alias, sizeof au->aab_key_alias,
+                                                 "%s", au->aab_aliases[ai]);
+                                        au->aab_err[0] = '\0';
+                                        close_ap = true;
+                                    }
+                                    cui_pop_id(ui);
+                                }
+                            }
+                        }
+                        if (close_ap) cui_popover_close(ui, "an-aab-alias-pop");
+                    }
+                }
+                int f_kp = cui_input(ui, "an-aab-key-pass",
+                                     au->aab_key_pass, sizeof au->aab_key_pass,
+                                     .label = "Key Password", .password = true,
+                                     .placeholder = "Key password", .width = CUI_FILL);
+                if (f_kp & CUI_CHANGED) au->aab_err[0] = '\0';
+                if (f_kp & CUI_SUBMITTED) do_build = true;
+            }
+
+            cui_text(ui, "Saved for this project after a successful build; future Release AAB builds reuse it automatically.",
+                     .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED);
+
+            if (au->aab_err[0]) {
+                cui_alert(ui, au->aab_err, .tone = CUI_TONE_DANGER);
+            }
+
+            cui_dialog_footer(ui) {
+                if (has_saved) {
+                    if (cui_button(ui, "Clear Saved###an-aab-clear-saved",
+                                   .variant = CUI_BUTTON_GHOST)) {
+                        memset(dlg_proj->android_sign_store_path, 0, sizeof dlg_proj->android_sign_store_path);
+                        memset(dlg_proj->android_sign_store_pass, 0, sizeof dlg_proj->android_sign_store_pass);
+                        memset(dlg_proj->android_sign_key_alias, 0, sizeof dlg_proj->android_sign_key_alias);
+                        memset(dlg_proj->android_sign_key_pass, 0, sizeof dlg_proj->android_sign_key_pass);
+                        au->aab_store_path[0] = '\0';
+                        memset(au->aab_store_pass, 0, sizeof au->aab_store_pass);
+                        au->aab_key_alias[0] = '\0';
+                        memset(au->aab_key_pass, 0, sizeof au->aab_key_pass);
+                        au->aab_err[0] = '\0';
+                        au->aab_alias_count = 0;
+                        cui_popover_close(ui, "an-aab-alias-pop");
+                        mcode_ui_mark_dirty(app);
+                        if (app->chrome) {
+                            app_chrome_notify(app->chrome, ui,
+                                              "Cleared saved Android release signing for this project.",
+                                              CUI_TONE_INFO);
+                        }
+                    }
+                    cui_spacer(ui);
+                }
+                if (cui_button(ui, "Cancel###an-aab-cancel-dlg", .variant = CUI_BUTTON_SECONDARY)) {
+                    cui_popover_close(ui, "an-aab-alias-pop");
+                    au->aab_dialog_open = false;
+                }
+                if (cui_button(ui, "Build Signed AAB###an-aab-submit", .variant = CUI_BUTTON_PRIMARY,
+                               .icon = CUI_ICON_PACKAGE, .disabled = au->snap.aab_building)) {
+                    do_build = true;
+                }
+            }
+
+            if (do_build && !au->snap.aab_building) {
+                if (!au->aab_store_path[0]) {
+                    snprintf(au->aab_err, sizeof au->aab_err,
+                             "Select a keystore file or click Create New…");
+                } else if (!au->aab_store_pass[0]) {
+                    snprintf(au->aab_err, sizeof au->aab_err, "Enter the keystore password.");
+                } else if (!au->aab_key_alias[0]) {
+                    snprintf(au->aab_err, sizeof au->aab_err, "Enter the key alias.");
+                } else if (!au->aab_key_pass[0]) {
+                    snprintf(au->aab_err, sizeof au->aab_err, "Enter the key password.");
+                } else {
+                    mcode_android_signing signing;
+                    memset(&signing, 0, sizeof signing);
+                    snprintf(signing.store_path, sizeof signing.store_path, "%s", au->aab_store_path);
+                    snprintf(signing.store_pass, sizeof signing.store_pass, "%s", au->aab_store_pass);
+                    snprintf(signing.key_alias, sizeof signing.key_alias, "%s", au->aab_key_alias);
+                    snprintf(signing.key_pass, sizeof signing.key_pass, "%s", au->aab_key_pass);
+                    au->aab_dialog_open = false;
+                    au->aab_err[0] = '\0';
+                    (void)start_signed_aab_build(app, ui, au, au->aab_project_id,
+                                                 au->aab_workdir,
+                                                 (mcode_android_project_kind)au->aab_project_kind,
+                                                 &signing);
+                    memset(&signing, 0, sizeof signing);
+                }
+            }
+        }
+    }
 }
 
 void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
@@ -2333,6 +2862,63 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             cui_request_redraw(ui);
         }
 
+        /* Surface async signed release AAB build completion and persist signing on success */
+        {
+            bool aab_ok = false, aab_sign_err = false;
+            char aab_pid[MCODE_ID_MAX] = "";
+            char aab_path[1024] = "";
+            char aab_status[MCODE_ANDROID_ERR_MAX] = "";
+            mcode_android_signing aab_sign;
+            memset(&aab_sign, 0, sizeof aab_sign);
+            if (mcode_android_take_aab_result(au->mgr, &au->seen_aab_seq,
+                                              &aab_ok, &aab_sign_err,
+                                              aab_pid, sizeof aab_pid,
+                                              aab_path, sizeof aab_path,
+                                              aab_status, sizeof aab_status,
+                                              &aab_sign)) {
+                if (aab_ok) {
+                    mcode_project *sp = aab_pid[0]
+                        ? mcode_store_find_project(&app->store, aab_pid) : NULL;
+                    if (sp && !mcode_project_is_remote(sp) && aab_sign.store_path[0]) {
+                        snprintf(sp->android_sign_store_path, sizeof sp->android_sign_store_path,
+                                 "%s", aab_sign.store_path);
+                        snprintf(sp->android_sign_store_pass, sizeof sp->android_sign_store_pass,
+                                 "%s", aab_sign.store_pass);
+                        snprintf(sp->android_sign_key_alias, sizeof sp->android_sign_key_alias,
+                                 "%s", aab_sign.key_alias);
+                        snprintf(sp->android_sign_key_pass, sizeof sp->android_sign_key_pass,
+                                 "%s", aab_sign.key_pass);
+                        mcode_ui_mark_dirty(app);
+                    }
+                    if (aab_path[0]) {
+                        snprintf(app->android_release_aab_path, sizeof app->android_release_aab_path,
+                                 "%s", aab_path);
+                    }
+                } else if (aab_sign_err && aab_pid[0]) {
+                    mcode_project *cur_p = NULL;
+                    char cur_wd[MCODE_PATH_MAX] = "";
+                    if (mcode_ui_active_workspace(app, cur_wd, sizeof cur_wd, NULL, NULL, &cur_p, NULL) &&
+                        cur_p && strcmp(cur_p->id, aab_pid) == 0) {
+                        mcode_android_project_kind k =
+                            (mcode_android_project_kind)mcode_ui_active_android_project_kind(app);
+                        if (k != MCODE_ANDROID_PROJ_NONE) {
+                            open_aab_signing_dialog(app, ui, au, cur_p, cur_wd, k,
+                                                    aab_status[0] ? aab_status : "Keystore signing failed.");
+                        }
+                    }
+                }
+                memset(&aab_sign, 0, sizeof aab_sign);
+                if (aab_status[0] && app->chrome) {
+                    cui_tone tone = aab_ok
+                        ? CUI_TONE_SUCCESS
+                        : (strcmp(aab_status, "AAB build cancelled.") == 0
+                               ? CUI_TONE_INFO : CUI_TONE_DANGER);
+                    app_chrome_notify(app->chrome, ui, aab_status, tone);
+                }
+                cui_request_redraw(ui);
+            }
+        }
+
         /* Sync logcat ring buffer into UI cache when open (pause sync mid-drag so lines stay still) */
         if (au->logcat_open && !au->logcat_selecting &&
             au->snap.logcat_gen != au->logcat_cache_gen) {
@@ -2387,13 +2973,13 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             }
         }
 
-        if (au->snap.app_running || au->snap.adb_tool_busy) {
+        if (au->snap.app_running || au->snap.aab_building || au->snap.adb_tool_busy) {
             cui_request_wakeup(ui, 0.12f);
         }
         if (visible) {
             if (au->snap.launching || au->snap.refreshing ||
                 au->snap.apk_installing || au->snap.media_copying ||
-                au->snap.adb_tool_busy) {
+                au->snap.aab_building || au->snap.adb_tool_busy) {
                 cui_request_wakeup(ui, 0.12f);
             } else if (au->snap.connected && (!au->snap.paused || au->logcat_open)) {
                 const char *be = cui_app_ui(NULL) ? cui_app_backend(NULL) : NULL;
@@ -2428,6 +3014,10 @@ void mcode_ui_android_shutdown(mcode_app *app) {
     au->logcat_vis_idx = NULL;
     free(au->last_rgba);
     au->last_rgba = NULL;
+    memset(au->aab_store_pass, 0, sizeof au->aab_store_pass);
+    memset(au->aab_key_pass, 0, sizeof au->aab_key_pass);
+    memset(au->ks_pass, 0, sizeof au->ks_pass);
+    memset(au->ks_confirm, 0, sizeof au->ks_confirm);
     free(au);
 }
 
@@ -2588,6 +3178,23 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                     if (draw_ctrl_icon_btn(ui, "an-run-cancel", CUI_ICON_X, 18.0f, 10.5f,
                                            false, false, true, hover_blocked, "Cancel Run")) {
                         mcode_android_cancel_run(au->mgr);
+                    }
+                }
+            }
+        }
+
+        if (snap->aab_building) {
+            cui_box(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8, .pad_bottom = 6) {
+                cui_row(ui, .id = "an-aab-banner", .width = CUI_FILL, .pad_x = 8, .pad_y = 6,
+                        .gap = 6, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
+                        .border = 1.0f, .border_color = CUI_COLOR_ACCENT,
+                        .align = CUI_ALIGN_CENTER) {
+                    cui_spinner(ui, 12.0f);
+                    cui_text(ui, snap->aab_build_stage[0] ? snap->aab_build_stage : "Building signed release AAB...",
+                             .size = 11.5f, .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL);
+                    if (draw_ctrl_icon_btn(ui, "an-aab-cancel", CUI_ICON_X, 18.0f, 10.5f,
+                                           false, false, true, hover_blocked, "Cancel AAB Build")) {
+                        mcode_android_cancel_aab(au->mgr);
                     }
                 }
             }

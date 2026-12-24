@@ -71,6 +71,13 @@ typedef struct {
     char env_vars[2048];
     char mcp_config_path[MCODE_PATH_MAX];
 
+    /* Local Android release AAB signing config (persisted in local SQLite, never synced remotely).
+     * shortcut: keystore passwords are stored in local mcode.db; move to OS keychain if shared-account hardening is needed. */
+    char android_sign_store_path[MCODE_PATH_MAX];
+    char android_sign_store_pass[128];
+    char android_sign_key_alias[128];
+    char android_sign_key_pass[128];
+
     /* SQLite pagination & sidebar UI tracking (not persisted) */
     int total_open_threads;
     int64_t open_cursor_pos;

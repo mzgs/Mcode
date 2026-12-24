@@ -41,6 +41,7 @@ typedef enum {
     PROC_SLOT_INPUT,
     PROC_SLOT_APK,
     PROC_SLOT_RUN,
+    PROC_SLOT_AAB,
 } android_proc_slot;
 
 typedef enum {
@@ -148,6 +149,7 @@ struct mcode_android_mgr {
     mcode_proc *active_input_proc;
     mcode_proc *active_apk_proc;
     mcode_proc *active_run_proc;
+    mcode_proc *active_aab_proc;
     mcode_android_grpc_conn *active_grpc_stream;
     mcode_android_grpc_conn *active_grpc_input;
 
@@ -179,6 +181,25 @@ struct mcode_android_mgr {
     char app_run_status[MCODE_ANDROID_ERR_MAX];
     bool app_run_status_ok;
     uint64_t app_run_status_seq;
+
+    /* Async signed release AAB build worker */
+    mcode_thread_handle aab_thread;
+    bool aab_thread_valid;
+    bool aab_thread_done;
+    bool aab_building;
+    bool aab_cancel;
+    char aab_pending_project_id[MCODE_ID_MAX];
+    char aab_pending_root[MCODE_PATH_MAX];
+    mcode_android_project_kind aab_pending_kind;
+    mcode_android_signing aab_pending_signing;
+    char aab_build_stage[128];
+    char aab_build_status[MCODE_ANDROID_ERR_MAX];
+    char aab_built_path[1024];
+    char aab_result_project_id[MCODE_ID_MAX];
+    mcode_android_signing aab_result_signing;
+    bool aab_build_ok;
+    bool aab_build_signing_err;
+    uint64_t aab_build_seq;
 
     /* Live logcat stream & bounded ring buffer (heap-allocated on demand) */
     bool logcat_enabled;
@@ -1395,7 +1416,9 @@ static bool run_proc_cancellable_ex(mcode_android_mgr *mgr, android_proc_slot sl
     if (out_len) *out_len = 0;
 
     mcode_mutex_lock(&mgr->mu);
-    bool quitting = mgr->shutdown || (slot == PROC_SLOT_RUN && mgr->run_cancel);
+    bool quitting = mgr->shutdown ||
+                    (slot == PROC_SLOT_RUN && mgr->run_cancel) ||
+                    (slot == PROC_SLOT_AAB && mgr->aab_cancel);
     mcode_mutex_unlock(&mgr->mu);
     if (quitting) return false;
 
@@ -1425,7 +1448,9 @@ static bool run_proc_cancellable_ex(mcode_android_mgr *mgr, android_proc_slot sl
     }
 
     mcode_mutex_lock(&mgr->mu);
-    if (mgr->shutdown || (slot == PROC_SLOT_RUN && mgr->run_cancel)) {
+    if (mgr->shutdown ||
+        (slot == PROC_SLOT_RUN && mgr->run_cancel) ||
+        (slot == PROC_SLOT_AAB && mgr->aab_cancel)) {
         mcode_mutex_unlock(&mgr->mu);
         mcode_proc_kill(proc);
         mcode_proc_destroy_timeout(proc, 0);
@@ -1437,7 +1462,8 @@ static bool run_proc_cancellable_ex(mcode_android_mgr *mgr, android_proc_slot sl
     if (slot == PROC_SLOT_CAPTURE) mgr->active_capture_proc = proc;
     else if (slot == PROC_SLOT_INPUT) mgr->active_input_proc = proc;
     else if (slot == PROC_SLOT_APK) mgr->active_apk_proc = proc;
-    else mgr->active_run_proc = proc;
+    else if (slot == PROC_SLOT_RUN) mgr->active_run_proc = proc;
+    else mgr->active_aab_proc = proc;
     mcode_mutex_unlock(&mgr->mu);
 
     bool timed_out = false;
@@ -1445,9 +1471,10 @@ static bool run_proc_cancellable_ex(mcode_android_mgr *mgr, android_proc_slot sl
     double deadline = mcode_now_mono() + (double)timeout_ms * 1e-3;
     mcode_mutex_lock(&ctx.mu);
     while (!ctx.done) {
-        if (slot == PROC_SLOT_RUN) {
+        if (slot == PROC_SLOT_RUN || slot == PROC_SLOT_AAB) {
             mcode_mutex_lock(&mgr->mu);
-            cancelled = mgr->shutdown || mgr->run_cancel;
+            cancelled = mgr->shutdown ||
+                        (slot == PROC_SLOT_RUN ? mgr->run_cancel : mgr->aab_cancel);
             mcode_mutex_unlock(&mgr->mu);
             if (cancelled) break;
         }
@@ -1470,6 +1497,7 @@ static bool run_proc_cancellable_ex(mcode_android_mgr *mgr, android_proc_slot sl
     if (slot == PROC_SLOT_INPUT && mgr->active_input_proc == proc) mgr->active_input_proc = NULL;
     if (slot == PROC_SLOT_APK && mgr->active_apk_proc == proc) mgr->active_apk_proc = NULL;
     if (slot == PROC_SLOT_RUN && mgr->active_run_proc == proc) mgr->active_run_proc = NULL;
+    if (slot == PROC_SLOT_AAB && mgr->active_aab_proc == proc) mgr->active_aab_proc = NULL;
     mcode_mutex_unlock(&mgr->mu);
 
     mcode_proc_destroy_timeout(proc, 0);
@@ -5167,12 +5195,14 @@ void mcode_android_begin_shutdown(mcode_android_mgr *mgr) {
     mgr->shutdown = true;
     mgr->active = false;
     mgr->run_cancel = true;
+    mgr->aab_cancel = true;
     /* Kill in-flight subprocesses & abort gRPC sockets while holding mgr->mu so
      * worker threads cannot destroy them out from under us. */
     if (mgr->active_capture_proc) mcode_proc_kill(mgr->active_capture_proc);
     if (mgr->active_input_proc) mcode_proc_kill(mgr->active_input_proc);
     if (mgr->active_apk_proc) mcode_proc_kill(mgr->active_apk_proc);
     if (mgr->active_run_proc) mcode_proc_kill(mgr->active_run_proc);
+    if (mgr->active_aab_proc) mcode_proc_kill(mgr->active_aab_proc);
     if (mgr->logcat_proc) mcode_proc_kill(mgr->logcat_proc);
     if (mgr->active_grpc_stream) mcode_android_grpc_abort(mgr->active_grpc_stream);
     if (mgr->active_grpc_input) mcode_android_grpc_abort(mgr->active_grpc_input);
@@ -5205,6 +5235,12 @@ void mcode_android_destroy(mcode_android_mgr *mgr) {
         mcode_thread_join(mgr->run_thread);
         mgr->run_thread_valid = false;
     }
+    if (mgr->aab_thread_valid) {
+        mcode_thread_join(mgr->aab_thread);
+        mgr->aab_thread_valid = false;
+    }
+    memset(&mgr->aab_pending_signing, 0, sizeof mgr->aab_pending_signing);
+    memset(&mgr->aab_result_signing, 0, sizeof mgr->aab_result_signing);
     free_media_list(mgr->apk_pending_media, mgr->apk_pending_media_count);
     mgr->apk_pending_media = NULL;
     mgr->apk_pending_media_count = 0;
@@ -6344,6 +6380,804 @@ void mcode_android_cancel_run(mcode_android_mgr *mgr) {
     wake_ui(mgr);
 }
 
+/* ---- Keystore Resolution, Creation & Async Signed Release AAB Builder ---- */
+
+static void expand_user_path(const char *raw, const char *base_dir, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!raw) return;
+    while (*raw && isspace((unsigned char)*raw)) ++raw;
+    size_t len = strlen(raw);
+    while (len > 0 && isspace((unsigned char)raw[len - 1])) --len;
+    if (len == 0) return;
+
+    char expanded[2048];
+    if (raw[0] == '~' && (len == 1 || raw[1] == '/' || raw[1] == '\\')) {
+        const char *home = getenv("HOME");
+#ifdef _WIN32
+        if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
+        if (home && home[0]) {
+            snprintf(expanded, sizeof expanded, "%s%.*s", home, (int)(len - 1), raw + 1);
+        } else {
+            snprintf(expanded, sizeof expanded, "%.*s", (int)len, raw);
+        }
+    } else {
+        snprintf(expanded, sizeof expanded, "%.*s", (int)len, raw);
+    }
+
+    bool is_abs = (expanded[0] == '/' || expanded[0] == '\\' ||
+                   (isalpha((unsigned char)expanded[0]) && expanded[1] == ':'));
+    if (!is_abs && base_dir && base_dir[0]) {
+        size_t blen = trim_root_len(base_dir);
+        snprintf(out, cap, "%.*s/%s", (int)blen, base_dir, expanded);
+    } else {
+        snprintf(out, cap, "%s", expanded);
+    }
+}
+
+bool mcode_android_resolve_keytool(char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!out || cap < 8) return false;
+
+    const char *ov = getenv("MCODE_ANDROID_KEYTOOL");
+    if (ov && ov[0]) {
+        if (strcmp(ov, "__disabled__") == 0 || strcmp(ov, "none") == 0) return false;
+        return mcode_find_executable(ov, out, cap);
+    }
+
+    char jh[1024] = "";
+    if (mcode_android_resolve_java_home(jh, sizeof jh)) {
+        char cand[2048];
+#ifdef _WIN32
+        int n = snprintf(cand, sizeof cand, "%s\\bin\\keytool.exe", jh);
+#else
+        int n = snprintf(cand, sizeof cand, "%s/bin/keytool", jh);
+#endif
+        if (n > 0 && (size_t)n < sizeof cand && path_is_file(cand)) {
+            snprintf(out, cap, "%s", cand);
+            return true;
+        }
+    }
+    return mcode_find_executable("keytool", out, cap);
+}
+
+static void append_dname_val(mcode_str *out, const char *s) {
+    if (!out || !s) return;
+    while (*s == ' ' || *s == '\t') ++s;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) --len;
+    for (size_t i = 0; i < len; ++i) {
+        char c = s[i];
+        if (c == '\r' || c == '\n') continue;
+        if (c == ',' || c == '+' || c == '"' || c == '\\' ||
+            c == '<' || c == '>' || c == ';' || c == '=' ||
+            (i == 0 && c == '#')) {
+            mcode_str_append(out, "\\", 1);
+        }
+        mcode_str_append(out, &c, 1);
+    }
+}
+
+static bool str_has_ctrl_chars(const char *s) {
+    if (!s) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p < 0x20 || *p == 0x7f) return true;
+    }
+    return false;
+}
+
+bool mcode_android_create_keystore(const char *store_path, const char *store_pass,
+                                   const char *key_alias, const char *key_pass,
+                                   const char *common_name, const char *org_name,
+                                   int validity_years,
+                                   char *err, size_t err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+
+    char resolved_path[1024] = "";
+    expand_user_path(store_path, NULL, resolved_path, sizeof resolved_path);
+    if (!resolved_path[0] || str_has_ctrl_chars(resolved_path)) {
+        snprintf(err, err_cap, "Enter a valid destination path for the keystore file.");
+        return false;
+    }
+    if (path_exists(resolved_path)) {
+        snprintf(err, err_cap, "Keystore file already exists. Choose a different path.");
+        return false;
+    }
+    if (!store_pass || strlen(store_pass) < 6 || str_has_ctrl_chars(store_pass)) {
+        snprintf(err, err_cap, "Keystore password must be at least 6 characters.");
+        return false;
+    }
+    const char *eff_key_pass = (key_pass && key_pass[0]) ? key_pass : store_pass;
+    if (strlen(eff_key_pass) < 6 || str_has_ctrl_chars(eff_key_pass)) {
+        snprintf(err, err_cap, "Key password must be at least 6 characters.");
+        return false;
+    }
+    if (!key_alias || !key_alias[0] || str_has_ctrl_chars(key_alias)) {
+        snprintf(err, err_cap, "Enter a key alias (for example: upload).");
+        return false;
+    }
+    if (!common_name || !common_name[0]) {
+        snprintf(err, err_cap, "Enter a certificate name (CN).");
+        return false;
+    }
+    if (validity_years < 1) validity_years = 25;
+    if (validity_years > 100) validity_years = 100;
+
+    char keytool[1024] = "";
+    if (!mcode_android_resolve_keytool(keytool, sizeof keytool)) {
+        snprintf(err, err_cap, "Could not find keytool (install JDK or Android Studio).");
+        return false;
+    }
+
+    /* Ensure parent directory exists */
+    const char *s1 = strrchr(resolved_path, '/');
+    const char *s2 = strrchr(resolved_path, '\\');
+    const char *sep = (s2 && (!s1 || s2 > s1)) ? s2 : s1;
+    if (sep && sep > resolved_path) {
+        char parent[1024];
+        size_t plen = (size_t)(sep - resolved_path);
+        if (plen < sizeof parent) {
+            memcpy(parent, resolved_path, plen);
+            parent[plen] = '\0';
+            if (plen > 0 && !(plen == 2 && parent[1] == ':') &&
+                !path_is_dir(parent) && !mcode_mkdir_p(parent)) {
+                snprintf(err, err_cap, "Could not create parent folder for keystore.");
+                return false;
+            }
+        }
+    }
+
+    mcode_str dname;
+    mcode_str_init(&dname);
+    mcode_str_append_cstr(&dname, "CN=");
+    append_dname_val(&dname, common_name);
+    if (org_name && org_name[0]) {
+        const char *o = org_name;
+        while (*o == ' ' || *o == '\t') ++o;
+        if (*o) {
+            mcode_str_append_cstr(&dname, ", O=");
+            append_dname_val(&dname, o);
+        }
+    }
+
+    char days_str[24];
+    snprintf(days_str, sizeof days_str, "%d", validity_years * 365);
+    bool same_pass = (strcmp(store_pass, eff_key_pass) == 0);
+    const char *storetype = same_pass ? "PKCS12" : "JKS";
+
+    /* Pass passwords via environment variables so they never appear in process argv. */
+    char env_sp[192], env_kp[192], env_jh[1088];
+    snprintf(env_sp, sizeof env_sp, "MCODE_KS_STOREPASS=%s", store_pass);
+    snprintf(env_kp, sizeof env_kp, "MCODE_KS_KEYPASS=%s", eff_key_pass);
+    const char *envp[4];
+    int envc = 0;
+    envp[envc++] = env_sp;
+    envp[envc++] = env_kp;
+    char jh[1024] = "";
+    if (mcode_android_resolve_java_home(jh, sizeof jh)) {
+        snprintf(env_jh, sizeof env_jh, "JAVA_HOME=%s", jh);
+        envp[envc++] = env_jh;
+    }
+    envp[envc] = NULL;
+
+    const char *argv[] = {
+        keytool, "-genkeypair", "-noprompt",
+        "-keystore", resolved_path,
+        "-storetype", storetype,
+        "-keyalg", "RSA",
+        "-keysize", "2048",
+        "-validity", days_str,
+        "-alias", key_alias,
+        "-dname", mcode_str_cstr(&dname),
+        "-storepass:env", "MCODE_KS_STOREPASS",
+        "-keypass:env", "MCODE_KS_KEYPASS",
+        NULL
+    };
+
+    int ec = -1;
+    char *out = NULL;
+    bool ran = mcode_proc_run_capture_env(argv, NULL, envp, true, &ec, &out, NULL);
+    memset(env_sp, 0, sizeof env_sp);
+    memset(env_kp, 0, sizeof env_kp);
+    mcode_str_free(&dname);
+
+    if (!ran || ec != 0 || !path_is_file(resolved_path)) {
+        char summary[192];
+        summarize_failure_output(out, "keytool failed to create keystore.", summary, sizeof summary);
+        snprintf(err, err_cap, "%s", summary);
+        free(out);
+        return false;
+    }
+    free(out);
+#ifndef _WIN32
+    (void)chmod(resolved_path, 0600);
+#endif
+    return true;
+}
+
+static bool str_starts_with_icase(const char *s, const char *prefix) {
+    if (!s || !prefix) return false;
+    while (*prefix) {
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return false;
+        s++;
+        prefix++;
+    }
+    return true;
+}
+
+static void alias_list_add_unique(char (*out_aliases)[128], int max_aliases,
+                                  int *count, const char *alias) {
+    if (!out_aliases || !count || *count >= max_aliases || !alias || !alias[0]) return;
+    for (int i = 0; i < *count; ++i) {
+        if (strcmp(out_aliases[i], alias) == 0) return;
+    }
+    snprintf(out_aliases[*count], 128, "%s", alias);
+    (*count)++;
+}
+
+int mcode_android_parse_keytool_aliases(const char *output,
+                                        char (*out_aliases)[128], int max_aliases) {
+    if (!output || !out_aliases || max_aliases <= 0) return 0;
+    int count = 0;
+    char pending[128] = "";
+    const char *p = output;
+    while (*p && count < max_aliases) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        const char *s = p;
+        while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
+
+        char line[512];
+        size_t take = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
+        memcpy(line, s, take);
+        line[take] = '\0';
+
+        if (str_starts_with_icase(line, "Alias name:")) {
+            if (pending[0]) {
+                alias_list_add_unique(out_aliases, max_aliases, &count, pending);
+                pending[0] = '\0';
+            }
+            const char *val = line + strlen("Alias name:");
+            while (*val == ' ' || *val == '\t') val++;
+            snprintf(pending, sizeof pending, "%s", val);
+        } else if (str_starts_with_icase(line, "Entry type:") && pending[0]) {
+            if (!str_contains_icase(line, "trustedCertEntry")) {
+                alias_list_add_unique(out_aliases, max_aliases, &count, pending);
+            }
+            pending[0] = '\0';
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (pending[0] && count < max_aliases) {
+        alias_list_add_unique(out_aliases, max_aliases, &count, pending);
+    }
+    return count;
+}
+
+bool mcode_android_list_keystore_aliases(const char *store_path, const char *project_root,
+                                         const char *store_pass,
+                                         char (*out_aliases)[128], int max_aliases,
+                                         int *out_count, char *err, size_t err_cap) {
+    if (out_count) *out_count = 0;
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!out_aliases || max_aliases <= 0) return false;
+
+    char resolved_path[1024] = "";
+    expand_user_path(store_path, project_root, resolved_path, sizeof resolved_path);
+    if (!resolved_path[0] || !path_is_file(resolved_path)) {
+        snprintf(err, err_cap, "Keystore file not found.");
+        return false;
+    }
+    if (!store_pass || !store_pass[0] || str_has_ctrl_chars(store_pass)) {
+        snprintf(err, err_cap, "Enter the keystore password first to list aliases.");
+        return false;
+    }
+    char keytool[1024] = "";
+    if (!mcode_android_resolve_keytool(keytool, sizeof keytool)) {
+        snprintf(err, err_cap, "Could not find keytool (install JDK or Android Studio).");
+        return false;
+    }
+
+    char env_sp[192], env_jh[1088];
+    snprintf(env_sp, sizeof env_sp, "MCODE_KS_STOREPASS=%s", store_pass);
+    const char *envp[3];
+    int envc = 0;
+    envp[envc++] = env_sp;
+    char jh[1024] = "";
+    if (mcode_android_resolve_java_home(jh, sizeof jh)) {
+        snprintf(env_jh, sizeof env_jh, "JAVA_HOME=%s", jh);
+        envp[envc++] = env_jh;
+    }
+    envp[envc] = NULL;
+
+    const char *argv[] = {
+        keytool, "-list", "-v",
+        "-J-Duser.language=en",
+        "-J-Duser.country=US",
+        "-keystore", resolved_path,
+        "-storepass:env", "MCODE_KS_STOREPASS",
+        NULL
+    };
+    int ec = -1;
+    char *out = NULL;
+    bool ran = mcode_proc_run_capture_env(argv, NULL, envp, true, &ec, &out, NULL);
+    memset(env_sp, 0, sizeof env_sp);
+
+    if (!ran || ec != 0) {
+        if (out && str_contains_icase(out, "unable to locate a java runtime")) {
+            snprintf(err, err_cap, "Java runtime (keytool) not found. Install a JDK or Android Studio.");
+        } else if (out && (str_contains_icase(out, "password was incorrect") ||
+                           str_contains_icase(out, "mac verification failed"))) {
+            snprintf(err, err_cap, "Incorrect keystore password.");
+        } else {
+            char summary[192];
+            summarize_failure_output(out, "Could not read aliases from keystore.",
+                                     summary, sizeof summary);
+            snprintf(err, err_cap, "%s", summary);
+        }
+        free(out);
+        return false;
+    }
+
+    int count = mcode_android_parse_keytool_aliases(out, out_aliases, max_aliases);
+    free(out);
+    if (out_count) *out_count = count;
+    return true;
+}
+
+static void aab_set_stage(mcode_android_mgr *mgr, const char *stage) {
+    mcode_mutex_lock(&mgr->mu);
+    snprintf(mgr->aab_build_stage, sizeof mgr->aab_build_stage, "%s", stage ? stage : "");
+    mcode_mutex_unlock(&mgr->mu);
+    wake_ui(mgr);
+}
+
+static bool aab_is_cancelled(mcode_android_mgr *mgr) {
+    mcode_mutex_lock(&mgr->mu);
+    bool c = mgr->shutdown || mgr->aab_cancel;
+    mcode_mutex_unlock(&mgr->mu);
+    return c;
+}
+
+static void aab_finish(mcode_android_mgr *mgr, bool ok, bool signing_err,
+                       const char *project_id, const char *aab_path,
+                       const char *status, const mcode_android_signing *signing) {
+    mcode_mutex_lock(&mgr->mu);
+    mgr->aab_building = false;
+    mgr->aab_thread_done = true;
+    mgr->aab_build_stage[0] = '\0';
+    mgr->aab_build_ok = ok;
+    mgr->aab_build_signing_err = signing_err;
+    snprintf(mgr->aab_build_status, sizeof mgr->aab_build_status, "%s", status ? status : "");
+    snprintf(mgr->aab_built_path, sizeof mgr->aab_built_path, "%s", aab_path ? aab_path : "");
+    snprintf(mgr->aab_result_project_id, sizeof mgr->aab_result_project_id,
+             "%s", project_id ? project_id : "");
+    memset(&mgr->aab_result_signing, 0, sizeof mgr->aab_result_signing);
+    if (ok && signing) {
+        mgr->aab_result_signing = *signing;
+    }
+    memset(&mgr->aab_pending_signing, 0, sizeof mgr->aab_pending_signing);
+    mgr->aab_build_seq++;
+    mcode_mutex_unlock(&mgr->mu);
+    wake_ui(mgr);
+}
+
+typedef struct {
+    char project_id[MCODE_ID_MAX];
+    char project_root[MCODE_PATH_MAX];
+    mcode_android_project_kind kind;
+    mcode_android_signing signing;
+    char abs_store_path[1024];
+    char gradle_root[MCODE_PATH_MAX];
+    char module[128];
+    char task[192];
+    char sdk_root[1024];
+    char java_home[1024];
+    char keytool_path[1024];
+    char wrapper_path[2048];
+    char aab_path[1024];
+    char p_file[1152];
+    char p_spass[256];
+    char p_alias[256];
+    char p_kpass[256];
+    char env_ah[1088];
+    char env_asr[1088];
+    char env_jh[1088];
+    char env_sp[192];
+    char *env_path;
+} android_aab_work;
+
+static void free_aab_work(android_aab_work *w) {
+    if (!w) return;
+    free(w->env_path);
+    memset(w, 0, sizeof *w);
+    free(w);
+}
+
+static bool output_looks_like_signing_error(const char *out) {
+    if (!out || !out[0]) return false;
+    return str_contains_icase(out, "keystore") ||
+           str_contains_icase(out, "key store") ||
+           str_contains_icase(out, "signing") ||
+           str_contains_icase(out, "failed to read key") ||
+           str_contains_icase(out, "cannot recover key") ||
+           str_contains_icase(out, "password was incorrect") ||
+           str_contains_icase(out, "pkcs12");
+}
+
+static void *aab_build_thread_main(void *arg) {
+    mcode_android_mgr *mgr = (mcode_android_mgr *)arg;
+    android_aab_work *w = (android_aab_work *)calloc(1, sizeof *w);
+    if (!w) {
+        aab_finish(mgr, false, false, "", "", "Out of memory starting AAB build.", NULL);
+        return NULL;
+    }
+
+    char custom_sdk[1024] = "";
+    mcode_mutex_lock(&mgr->mu);
+    snprintf(w->project_id, sizeof w->project_id, "%s", mgr->aab_pending_project_id);
+    snprintf(w->project_root, sizeof w->project_root, "%s", mgr->aab_pending_root);
+    w->kind = mgr->aab_pending_kind;
+    w->signing = mgr->aab_pending_signing;
+    snprintf(w->sdk_root, sizeof w->sdk_root, "%s", mgr->sdk_root);
+    snprintf(custom_sdk, sizeof custom_sdk, "%s", mgr->custom_sdk_path);
+    mcode_mutex_unlock(&mgr->mu);
+
+    expand_user_path(w->signing.store_path, w->project_root,
+                     w->abs_store_path, sizeof w->abs_store_path);
+    snprintf(w->signing.store_path, sizeof w->signing.store_path, "%s", w->abs_store_path);
+
+    if (!w->abs_store_path[0] || !path_is_file(w->abs_store_path)) {
+        char pid[MCODE_ID_MAX];
+        snprintf(pid, sizeof pid, "%s", w->project_id);
+        free_aab_work(w);
+        aab_finish(mgr, false, true, pid, "", "Keystore file not found.", NULL);
+        return NULL;
+    }
+
+    /* Resolve Gradle root & app module */
+    size_t plen = trim_root_len(w->project_root);
+    if (w->kind == MCODE_ANDROID_PROJ_FLUTTER ||
+        w->kind == MCODE_ANDROID_PROJ_REACT_NATIVE ||
+        w->kind == MCODE_ANDROID_PROJ_EXPO ||
+        w->kind == MCODE_ANDROID_PROJ_CAPACITOR) {
+        char adir[2048];
+        if (!join_root_rel(w->project_root, plen, "android", adir, sizeof adir) ||
+            !path_is_dir(adir)) {
+            char pid[MCODE_ID_MAX];
+            snprintf(pid, sizeof pid, "%s", w->project_id);
+            const char *msg = (w->kind == MCODE_ANDROID_PROJ_EXPO)
+                ? "Managed Expo project has no android/ folder. Run 'npx expo prebuild --platform android' or use EAS Build."
+                : "Android Gradle folder (android/) not found in this project.";
+            free_aab_work(w);
+            aab_finish(mgr, false, false, pid, "", msg, NULL);
+            return NULL;
+        }
+        snprintf(w->gradle_root, sizeof w->gradle_root, "%s", adir);
+        detect_gradle_module_in(w->gradle_root, w->module, sizeof w->module);
+    } else {
+        detect_gradle_root_and_module(w->project_root, w->gradle_root, sizeof w->gradle_root,
+                                      w->module, sizeof w->module);
+    }
+    if (w->module[0]) {
+        snprintf(w->task, sizeof w->task, ":%s:bundleRelease", w->module);
+    } else {
+        snprintf(w->task, sizeof w->task, "bundleRelease");
+    }
+
+    /* Resolve SDK & Java toolchain environment */
+    if (!w->sdk_root[0]) {
+        (void)mcode_android_resolve_tools_ex(custom_sdk, NULL, 0, NULL, 0,
+                                             w->sdk_root, sizeof w->sdk_root);
+    }
+    if (!w->sdk_root[0]) {
+        (void)mcode_android_read_local_sdk_dir(w->gradle_root, w->sdk_root, sizeof w->sdk_root);
+    }
+    const char *envp[7];
+    int envc = 0;
+    if (w->sdk_root[0]) {
+        snprintf(w->env_ah, sizeof w->env_ah, "ANDROID_HOME=%s", w->sdk_root);
+        snprintf(w->env_asr, sizeof w->env_asr, "ANDROID_SDK_ROOT=%s", w->sdk_root);
+        envp[envc++] = w->env_ah;
+        envp[envc++] = w->env_asr;
+    }
+    if (mcode_android_resolve_java_home(w->java_home, sizeof w->java_home)) {
+        snprintf(w->env_jh, sizeof w->env_jh, "JAVA_HOME=%s", w->java_home);
+        envp[envc++] = w->env_jh;
+        const char *old_path = getenv("PATH");
+        size_t need = strlen(w->java_home) + (old_path ? strlen(old_path) : 0) + 32;
+        w->env_path = (char *)malloc(need);
+        if (w->env_path) {
+#ifdef _WIN32
+            snprintf(w->env_path, need, "PATH=%s\\bin;%s", w->java_home, old_path ? old_path : "");
+#else
+            snprintf(w->env_path, need, "PATH=%s/bin:%s", w->java_home, old_path ? old_path : "");
+#endif
+            envp[envc++] = w->env_path;
+        }
+    }
+    envp[envc] = NULL;
+
+    /* Fast keystore & alias verification via keytool before launching Gradle */
+    if (mcode_android_resolve_keytool(w->keytool_path, sizeof w->keytool_path)) {
+        aab_set_stage(mgr, "Verifying keystore...");
+        snprintf(w->env_sp, sizeof w->env_sp, "MCODE_KS_STOREPASS=%s", w->signing.store_pass);
+        const char *kt_env[8];
+        for (int i = 0; i < envc; ++i) kt_env[i] = envp[i];
+        kt_env[envc] = w->env_sp;
+        kt_env[envc + 1] = NULL;
+        const char *kt_argv[] = {
+            w->keytool_path, "-list",
+            "-keystore", w->abs_store_path,
+            "-alias", w->signing.key_alias,
+            "-storepass:env", "MCODE_KS_STOREPASS",
+            NULL
+        };
+        int kec = -1;
+        char *kout = NULL;
+        bool kran = run_proc_cancellable_ex(mgr, PROC_SLOT_AAB, kt_argv, NULL, kt_env,
+                                            true, 32768, 15000, &kec, &kout, NULL);
+        memset(w->env_sp, 0, sizeof w->env_sp);
+        if (aab_is_cancelled(mgr)) {
+            free(kout);
+            char pid[MCODE_ID_MAX];
+            snprintf(pid, sizeof pid, "%s", w->project_id);
+            free_aab_work(w);
+            aab_finish(mgr, false, false, pid, "", "AAB build cancelled.", NULL);
+            return NULL;
+        }
+        if (!kran || kec != 0) {
+            char msg[MCODE_ANDROID_ERR_MAX];
+            bool missing_java = (kout && str_contains_icase(kout, "unable to locate a java runtime"));
+            if (missing_java) {
+                snprintf(msg, sizeof msg, "Java runtime (keytool) not found. Install a JDK or Android Studio.");
+            } else if (kout && (str_contains_icase(kout, "password was incorrect") ||
+                                str_contains_icase(kout, "mac verification failed"))) {
+                snprintf(msg, sizeof msg, "Incorrect keystore password.");
+            } else if (kout && str_contains_icase(kout, "does not exist")) {
+                snprintf(msg, sizeof msg, "Key alias \"%s\" was not found in this keystore.",
+                         w->signing.key_alias);
+            } else {
+                char summary[192];
+                summarize_failure_output(kout, "Could not verify keystore credentials.",
+                                         summary, sizeof summary);
+                snprintf(msg, sizeof msg, "Keystore check failed: %s", summary);
+            }
+            free(kout);
+            char pid[MCODE_ID_MAX];
+            snprintf(pid, sizeof pid, "%s", w->project_id);
+            free_aab_work(w);
+            aab_finish(mgr, false, !missing_java, pid, "", msg, NULL);
+            return NULL;
+        }
+        free(kout);
+    }
+
+    if (w->kind == MCODE_ANDROID_PROJ_CAPACITOR) {
+        aab_set_stage(mgr, "Syncing Capacitor Android...");
+#ifdef _WIN32
+        const char *cargv[] = { "npx.cmd", "cap", "sync", "android", NULL };
+#else
+        const char *cargv[] = { "npx", "cap", "sync", "android", NULL };
+#endif
+        int cec = -1;
+        char *cout = NULL;
+        bool cok = run_proc_cancellable_ex(mgr, PROC_SLOT_AAB, cargv, w->project_root, envp,
+                                           true, 512 * 1024, 5 * 60 * 1000, &cec, &cout, NULL);
+        if (aab_is_cancelled(mgr)) {
+            free(cout);
+            char pid[MCODE_ID_MAX];
+            snprintf(pid, sizeof pid, "%s", w->project_id);
+            free_aab_work(w);
+            aab_finish(mgr, false, false, pid, "", "AAB build cancelled.", NULL);
+            return NULL;
+        }
+        if (!cok || cec != 0) {
+            char err[MCODE_ANDROID_ERR_MAX], summary[192];
+            summarize_failure_output(cout, "npx cap sync android failed.", summary, sizeof summary);
+            snprintf(err, sizeof err, "Capacitor sync failed: %s", summary);
+            free(cout);
+            char pid[MCODE_ID_MAX];
+            snprintf(pid, sizeof pid, "%s", w->project_id);
+            free_aab_work(w);
+            aab_finish(mgr, false, false, pid, "", err, NULL);
+            return NULL;
+        }
+        free(cout);
+    }
+
+    /* Run Gradle bundleRelease with AGP injected signing properties (no build.gradle changes needed) */
+    {
+        char stage[128];
+        snprintf(stage, sizeof stage, "Building %.96s...", w->task);
+        aab_set_stage(mgr, stage);
+    }
+    snprintf(w->p_file, sizeof w->p_file,
+             "-Pandroid.injected.signing.store.file=%s", w->abs_store_path);
+    snprintf(w->p_spass, sizeof w->p_spass,
+             "-Pandroid.injected.signing.store.password=%s", w->signing.store_pass);
+    snprintf(w->p_alias, sizeof w->p_alias,
+             "-Pandroid.injected.signing.key.alias=%s", w->signing.key_alias);
+    snprintf(w->p_kpass, sizeof w->p_kpass,
+             "-Pandroid.injected.signing.key.password=%s", w->signing.key_pass);
+
+    size_t glen = trim_root_len(w->gradle_root);
+#ifdef _WIN32
+    bool has_wrapper = join_root_rel(w->gradle_root, glen, "gradlew.bat",
+                                     w->wrapper_path, sizeof w->wrapper_path) &&
+                       path_is_file(w->wrapper_path);
+    const char *gargv[10];
+    int gargc = 0;
+    gargv[gargc++] = has_wrapper ? w->wrapper_path : "gradle";
+#else
+    bool has_wrapper = join_root_rel(w->gradle_root, glen, "gradlew",
+                                     w->wrapper_path, sizeof w->wrapper_path) &&
+                       path_is_file(w->wrapper_path);
+    const char *gargv[10];
+    int gargc = 0;
+    if (has_wrapper) {
+        gargv[gargc++] = "/bin/sh";
+        gargv[gargc++] = w->wrapper_path;
+    } else {
+        gargv[gargc++] = "gradle";
+    }
+#endif
+    gargv[gargc++] = w->task;
+    gargv[gargc++] = "--console=plain";
+    gargv[gargc++] = w->p_file;
+    gargv[gargc++] = w->p_spass;
+    gargv[gargc++] = w->p_alias;
+    gargv[gargc++] = w->p_kpass;
+    gargv[gargc] = NULL;
+
+    int gec = -1;
+    char *gout = NULL;
+    bool gok = run_proc_cancellable_ex(mgr, PROC_SLOT_AAB, gargv, w->gradle_root, envp,
+                                       true, 2 * 1024 * 1024, 25 * 60 * 1000, &gec, &gout, NULL);
+    if (aab_is_cancelled(mgr)) {
+        free(gout);
+        char pid[MCODE_ID_MAX];
+        snprintf(pid, sizeof pid, "%s", w->project_id);
+        free_aab_work(w);
+        aab_finish(mgr, false, false, pid, "", "AAB build cancelled.", NULL);
+        return NULL;
+    }
+    if (!gok || gec != 0) {
+        char err[MCODE_ANDROID_ERR_MAX], summary[192];
+        bool sign_err = output_looks_like_signing_error(gout);
+        summarize_failure_output(gout, "Release AAB build failed.", summary, sizeof summary);
+        snprintf(err, sizeof err, "AAB build failed: %s", summary);
+        free(gout);
+        char pid[MCODE_ID_MAX];
+        snprintf(pid, sizeof pid, "%s", w->project_id);
+        free_aab_work(w);
+        aab_finish(mgr, false, sign_err, pid, "", err, NULL);
+        return NULL;
+    }
+    free(gout);
+
+    bool found = mcode_android_find_release_aab(w->project_root, w->aab_path, sizeof w->aab_path);
+    char done_msg[MCODE_ANDROID_ERR_MAX];
+    if (found) {
+        snprintf(done_msg, sizeof done_msg, "Built signed %.180s.", path_basename(w->aab_path));
+    } else {
+        snprintf(done_msg, sizeof done_msg, "Built signed release AAB.");
+    }
+    char pid[MCODE_ID_MAX], built[1024];
+    mcode_android_signing ok_sign = w->signing;
+    snprintf(pid, sizeof pid, "%s", w->project_id);
+    snprintf(built, sizeof built, "%s", w->aab_path);
+    free_aab_work(w);
+    aab_finish(mgr, true, false, pid, built, done_msg, &ok_sign);
+    memset(&ok_sign, 0, sizeof ok_sign);
+    return NULL;
+}
+
+static void reap_finished_aab_thread(mcode_android_mgr *mgr) {
+    mcode_thread_handle old_th;
+    bool join_old = false;
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->aab_thread_valid && mgr->aab_thread_done) {
+        old_th = mgr->aab_thread;
+        mgr->aab_thread_valid = false;
+        mgr->aab_thread_done = false;
+        join_old = true;
+    }
+    mcode_mutex_unlock(&mgr->mu);
+    if (join_old) mcode_thread_join(old_th);
+}
+
+bool mcode_android_build_aab(mcode_android_mgr *mgr, const char *project_id,
+                             const char *project_root, mcode_android_project_kind kind,
+                             const mcode_android_signing *signing) {
+    if (!mgr || !project_root || !project_root[0] || kind == MCODE_ANDROID_PROJ_NONE ||
+        !signing || !signing->store_path[0] || !signing->store_pass[0] ||
+        !signing->key_alias[0] || !signing->key_pass[0]) {
+        return false;
+    }
+    reap_finished_aab_thread(mgr);
+
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown || mgr->aab_building) {
+        mcode_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    mgr->aab_building = true;
+    mgr->aab_cancel = false;
+    mgr->aab_thread_done = false;
+    snprintf(mgr->aab_pending_project_id, sizeof mgr->aab_pending_project_id,
+             "%s", project_id ? project_id : "");
+    snprintf(mgr->aab_pending_root, sizeof mgr->aab_pending_root, "%s", project_root);
+    mgr->aab_pending_kind = kind;
+    mgr->aab_pending_signing = *signing;
+    snprintf(mgr->aab_build_stage, sizeof mgr->aab_build_stage, "Starting release AAB build...");
+    bool spawned = mcode_thread_create(&mgr->aab_thread, aab_build_thread_main, mgr);
+    if (spawned) {
+        mgr->aab_thread_valid = true;
+    } else {
+        mgr->aab_building = false;
+        mgr->aab_build_stage[0] = '\0';
+        memset(&mgr->aab_pending_signing, 0, sizeof mgr->aab_pending_signing);
+        mgr->aab_build_ok = false;
+        mgr->aab_build_signing_err = false;
+        snprintf(mgr->aab_build_status, sizeof mgr->aab_build_status,
+                 "Failed to start release AAB worker thread.");
+        mgr->aab_build_seq++;
+    }
+    mcode_mutex_unlock(&mgr->mu);
+    wake_ui(mgr);
+    return spawned;
+}
+
+void mcode_android_cancel_aab(mcode_android_mgr *mgr) {
+    if (!mgr) return;
+    mcode_mutex_lock(&mgr->mu);
+    mgr->aab_cancel = true;
+    if (mgr->active_aab_proc) mcode_proc_kill(mgr->active_aab_proc);
+    mcode_cond_broadcast(&mgr->cond);
+    mcode_mutex_unlock(&mgr->mu);
+    wake_ui(mgr);
+}
+
+bool mcode_android_take_aab_result(mcode_android_mgr *mgr, uint64_t *io_seen_seq,
+                                   bool *out_ok, bool *out_signing_err,
+                                   char *out_project_id, size_t pid_cap,
+                                   char *out_aab_path, size_t aab_cap,
+                                   char *out_status, size_t status_cap,
+                                   mcode_android_signing *out_signing) {
+    if (!mgr || !io_seen_seq) return false;
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->aab_build_seq == *io_seen_seq) {
+        mcode_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    *io_seen_seq = mgr->aab_build_seq;
+    if (out_ok) *out_ok = mgr->aab_build_ok;
+    if (out_signing_err) *out_signing_err = mgr->aab_build_signing_err;
+    if (out_project_id && pid_cap > 0) {
+        snprintf(out_project_id, pid_cap, "%s", mgr->aab_result_project_id);
+    }
+    if (out_aab_path && aab_cap > 0) {
+        snprintf(out_aab_path, aab_cap, "%s", mgr->aab_built_path);
+    }
+    if (out_status && status_cap > 0) {
+        snprintf(out_status, status_cap, "%s", mgr->aab_build_status);
+    }
+    if (out_signing) {
+        if (mgr->aab_build_ok) {
+            *out_signing = mgr->aab_result_signing;
+        } else {
+            memset(out_signing, 0, sizeof *out_signing);
+        }
+    }
+    memset(&mgr->aab_result_signing, 0, sizeof mgr->aab_result_signing);
+    mcode_mutex_unlock(&mgr->mu);
+    return true;
+}
+
 void mcode_android_set_logcat_enabled(mcode_android_mgr *mgr, bool enabled) {
     if (!mgr) return;
     mcode_mutex_lock(&mgr->mu);
@@ -6500,6 +7334,12 @@ void mcode_android_get_snapshot(mcode_android_mgr *mgr, mcode_android_snapshot *
     snprintf(out->app_run_status, sizeof out->app_run_status, "%s", mgr->app_run_status);
     out->app_run_status_ok = mgr->app_run_status_ok;
     out->app_run_status_seq = mgr->app_run_status_seq;
+    out->aab_building = mgr->aab_building;
+    snprintf(out->aab_build_stage, sizeof out->aab_build_stage, "%s", mgr->aab_build_stage);
+    snprintf(out->aab_build_status, sizeof out->aab_build_status, "%s", mgr->aab_build_status);
+    snprintf(out->aab_built_path, sizeof out->aab_built_path, "%s", mgr->aab_built_path);
+    out->aab_build_ok = mgr->aab_build_ok;
+    out->aab_build_seq = mgr->aab_build_seq;
     out->logcat_enabled = mgr->logcat_enabled;
     out->logcat_paused = mgr->logcat_paused;
     out->logcat_running = (mgr->logcat_proc != NULL && !mgr->logcat_exited);

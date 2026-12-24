@@ -1707,6 +1707,140 @@ bool app_reveal_in_file_manager(const char *path) {
     return cui_app_open_url("/");
 }
 
+static bool linux_have_exe(const char *name) {
+    const char *path = getenv("PATH");
+    if (!name || !name[0] || !path || !path[0]) return false;
+    const char *p = path;
+    while (*p) {
+        const char *sep = strchr(p, ':');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        if (len > 0 && len + strlen(name) + 2 < PATH_MAX) {
+            char probe[PATH_MAX];
+            memcpy(probe, p, len);
+            probe[len] = '/';
+            snprintf(probe + len + 1, sizeof probe - len - 1, "%s", name);
+            if (access(probe, X_OK) == 0) return true;
+        }
+        p = sep ? sep + 1 : p + len;
+    }
+    return false;
+}
+
+bool app_file_dialog(bool save, const char *title, const char *default_dir,
+                     const char *default_name, const char *filter_name,
+                     const char *filter, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+
+    char initial[PATH_MAX] = "";
+    bool has_dir = false;
+    if (default_dir && default_dir[0]) {
+        struct stat st;
+        if (stat(default_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            has_dir = true;
+            size_t dlen = strlen(default_dir);
+            while (dlen > 1 && default_dir[dlen - 1] == '/') dlen--;
+            if (save && default_name && default_name[0]) {
+                snprintf(initial, sizeof initial, "%.*s/%s", (int)dlen, default_dir, default_name);
+            } else {
+                snprintf(initial, sizeof initial, "%.*s/", (int)dlen, default_dir);
+            }
+        }
+    }
+    if (!has_dir && save && default_name && default_name[0]) {
+        snprintf(initial, sizeof initial, "%s", default_name);
+    }
+
+    const char *eff_title = (title && title[0]) ? title : (save ? "Save" : "Open");
+
+    if (linux_have_exe("zenity")) {
+        char arg_title[320];
+        char arg_file[PATH_MAX + 16] = "";
+        char arg_filter[448] = "";
+        snprintf(arg_title, sizeof arg_title, "--title=%s", eff_title);
+        if (initial[0]) snprintf(arg_file, sizeof arg_file, "--filename=%s", initial);
+
+        char *argv[12];
+        int argc = 0;
+        argv[argc++] = "zenity";
+        argv[argc++] = "--file-selection";
+        argv[argc++] = arg_title;
+        if (save) {
+            argv[argc++] = "--save";
+            argv[argc++] = "--confirm-overwrite";
+        }
+        if (arg_file[0]) argv[argc++] = arg_file;
+        if (filter && filter[0]) {
+            char spec[384] = "";
+            size_t pos = (size_t)snprintf(spec, sizeof spec, "%s |",
+                                          (filter_name && filter_name[0]) ? filter_name : "Files");
+            bool fit = pos < sizeof spec;
+            for (const char *p = filter; fit && *p;) {
+                const char *e = strchr(p, ';');
+                size_t l = e ? (size_t)(e - p) : strlen(p);
+                if (l > 0) {
+                    int w = snprintf(spec + pos, sizeof spec - pos, " *.%.*s", (int)l, p);
+                    if (w < 0 || (size_t)w >= sizeof spec - pos) { fit = false; break; }
+                    pos += (size_t)w;
+                }
+                p = e ? e + 1 : p + l;
+            }
+            if (fit) {
+                snprintf(arg_filter, sizeof arg_filter, "--file-filter=%s", spec);
+                argv[argc++] = arg_filter;
+                argv[argc++] = "--file-filter=All files | *";
+            }
+        }
+        argv[argc] = NULL;
+        if (!linux_run_process(argv, out, cap, NULL, NULL, NULL, NULL, NULL, 0)) {
+            out[0] = '\0';
+            return false;
+        }
+        return out[0] != '\0';
+    }
+
+    if (linux_have_exe("kdialog")) {
+        char kfilter[448] = "";
+        if (filter && filter[0]) {
+            char spec[320] = "";
+            size_t pos = 0;
+            bool fit = true;
+            for (const char *p = filter; *p;) {
+                const char *e = strchr(p, ';');
+                size_t l = e ? (size_t)(e - p) : strlen(p);
+                if (l > 0) {
+                    int w = snprintf(spec + pos, sizeof spec - pos, "%s*.%.*s",
+                                     pos ? " " : "", (int)l, p);
+                    if (w < 0 || (size_t)w >= sizeof spec - pos) { fit = false; break; }
+                    pos += (size_t)w;
+                }
+                p = e ? e + 1 : p + l;
+            }
+            if (fit && pos > 0) {
+                snprintf(kfilter, sizeof kfilter, "%s|%s\n*|All files",
+                         spec, (filter_name && filter_name[0]) ? filter_name : "Files");
+            }
+        }
+        char *argv[10];
+        int argc = 0;
+        argv[argc++] = "kdialog";
+        argv[argc++] = save ? "--getsavefilename" : "--getopenfilename";
+        argv[argc++] = "--title";
+        argv[argc++] = (char *)eff_title;
+        argv[argc++] = "--";
+        argv[argc++] = initial[0] ? initial : ".";
+        if (kfilter[0]) argv[argc++] = kfilter;
+        argv[argc] = NULL;
+        if (!linux_run_process(argv, out, cap, NULL, NULL, NULL, NULL, NULL, 0)) {
+            out[0] = '\0';
+            return false;
+        }
+        return out[0] != '\0';
+    }
+
+    return false;
+}
+
 bool app_window_wake_event_loop(void *native_window, const char *backend) {
     (void)native_window;
     (void)backend;

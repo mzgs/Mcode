@@ -109,6 +109,14 @@ typedef struct {
     bool app_run_status_ok;
     uint64_t app_run_status_seq;
 
+    /* Async signed release AAB build status */
+    bool aab_building;
+    char aab_build_stage[128];
+    char aab_build_status[MCODE_ANDROID_ERR_MAX];
+    char aab_built_path[1024];
+    bool aab_build_ok;
+    uint64_t aab_build_seq;
+
     /* Live logcat stream status */
     bool logcat_enabled;
     bool logcat_paused;
@@ -160,7 +168,28 @@ bool mcode_android_escape_input_text(const char *utf8, char *out, size_t cap);
 mcode_android_project_kind mcode_android_detect_project(const char *root);
 bool mcode_android_is_project_dir(const char *root);
 bool mcode_android_read_local_sdk_dir(const char *gradle_root, char *out, size_t cap);
+typedef struct {
+    char store_path[1024];
+    char store_pass[128];
+    char key_alias[128];
+    char key_pass[128];
+} mcode_android_signing;
+
+#define MCODE_ANDROID_MAX_ALIASES 32
+
 bool mcode_android_resolve_java_home(char *out, size_t cap);
+bool mcode_android_resolve_keytool(char *out, size_t cap);
+int mcode_android_parse_keytool_aliases(const char *output,
+                                        char (*out_aliases)[128], int max_aliases);
+bool mcode_android_list_keystore_aliases(const char *store_path, const char *project_root,
+                                         const char *store_pass,
+                                         char (*out_aliases)[128], int max_aliases,
+                                         int *out_count, char *err, size_t err_cap);
+bool mcode_android_create_keystore(const char *store_path, const char *store_pass,
+                                   const char *key_alias, const char *key_pass,
+                                   const char *common_name, const char *org_name,
+                                   int validity_years,
+                                   char *err, size_t err_cap);
 bool mcode_android_find_debug_apk(const char *gradle_root, const char *module,
                                   const char *preferred_abi,
                                   char *apk_out, size_t apk_cap,
@@ -227,6 +256,16 @@ bool mcode_android_run_adb_tool(mcode_android_mgr *mgr, mcode_android_adb_tool t
                                 const char *app_id);
 bool mcode_android_run_debug(mcode_android_mgr *mgr, const char *project_root);
 void mcode_android_cancel_run(mcode_android_mgr *mgr);
+bool mcode_android_build_aab(mcode_android_mgr *mgr, const char *project_id,
+                             const char *project_root, mcode_android_project_kind kind,
+                             const mcode_android_signing *signing);
+void mcode_android_cancel_aab(mcode_android_mgr *mgr);
+bool mcode_android_take_aab_result(mcode_android_mgr *mgr, uint64_t *io_seen_seq,
+                                   bool *out_ok, bool *out_signing_err,
+                                   char *out_project_id, size_t pid_cap,
+                                   char *out_aab_path, size_t aab_cap,
+                                   char *out_status, size_t status_cap,
+                                   mcode_android_signing *out_signing);
 
 /* Live Logcat streaming */
 void mcode_android_set_logcat_enabled(mcode_android_mgr *mgr, bool enabled);

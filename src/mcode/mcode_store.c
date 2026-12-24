@@ -752,6 +752,49 @@ static yyjson_val *parse_json_str_arr(const char *json, yyjson_doc **out_doc) {
     return root;
 }
 
+static char *serialize_android_signing_json_str(const mcode_project *p) {
+    if (!p || (!p->android_sign_store_path[0] && !p->android_sign_key_alias[0])) {
+        return strdup("");
+    }
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return NULL;
+    yyjson_mut_val *obj = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, obj);
+    json_obj_add_utf8(doc, obj, "store_path", p->android_sign_store_path);
+    json_obj_add_utf8(doc, obj, "store_pass", p->android_sign_store_pass);
+    json_obj_add_utf8(doc, obj, "key_alias", p->android_sign_key_alias);
+    json_obj_add_utf8(doc, obj, "key_pass", p->android_sign_key_pass);
+    char *out = write_mut_doc_json(doc, "android_signing");
+    yyjson_mut_doc_free(doc);
+    return out;
+}
+
+static void load_android_signing_json(mcode_project *p, const char *json) {
+    if (!p || !json || !json[0]) return;
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    if (!doc) return;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (yyjson_is_obj(root)) {
+        yyjson_val *v = yyjson_obj_get(root, "store_path");
+        if (yyjson_is_str(v)) {
+            snprintf(p->android_sign_store_path, sizeof p->android_sign_store_path, "%s", yyjson_get_str(v));
+        }
+        v = yyjson_obj_get(root, "store_pass");
+        if (yyjson_is_str(v)) {
+            snprintf(p->android_sign_store_pass, sizeof p->android_sign_store_pass, "%s", yyjson_get_str(v));
+        }
+        v = yyjson_obj_get(root, "key_alias");
+        if (yyjson_is_str(v)) {
+            snprintf(p->android_sign_key_alias, sizeof p->android_sign_key_alias, "%s", yyjson_get_str(v));
+        }
+        v = yyjson_obj_get(root, "key_pass");
+        if (yyjson_is_str(v)) {
+            snprintf(p->android_sign_key_pass, sizeof p->android_sign_key_pass, "%s", yyjson_get_str(v));
+        }
+    }
+    yyjson_doc_free(doc);
+}
+
 static char *serialize_actions_json_str(const mcode_project *p) {
     if (!p || p->action_count <= 0) return strdup("[]");
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -957,7 +1000,8 @@ static const char *MCODE_STORE_SCHEMA_SQL =
     "  custom_instructions TEXT NOT NULL DEFAULT '',"
     "  env_vars TEXT NOT NULL DEFAULT '',"
     "  mcp_config_path TEXT NOT NULL DEFAULT '',"
-    "  actions_json TEXT NOT NULL DEFAULT '[]'"
+    "  actions_json TEXT NOT NULL DEFAULT '[]',"
+    "  android_signing_json TEXT NOT NULL DEFAULT ''"
     ");"
     "CREATE INDEX IF NOT EXISTS idx_projects_position ON projects(position);"
     "CREATE TABLE IF NOT EXISTS threads ("
@@ -1247,6 +1291,8 @@ static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out
               "ALTER TABLE threads ADD COLUMN comparison_id TEXT NOT NULL DEFAULT '';" },
             { "turns", "provider_turn_id",
               "ALTER TABLE turns ADD COLUMN provider_turn_id TEXT NOT NULL DEFAULT '';" },
+            { "projects", "android_signing_json",
+              "ALTER TABLE projects ADD COLUMN android_signing_json TEXT NOT NULL DEFAULT '';" },
         };
         if (!exec_sql(db, "BEGIN IMMEDIATE;") ||
             !exec_sql(db, MCODE_STORE_SCHEMA_SQL)) {
@@ -1274,6 +1320,12 @@ static sqlite3 *open_store_db(const char *path, bool create_if_needed, bool *out
         if (!table_has_column(db, "threads", "comparison_id") &&
             !exec_sql(db, "CREATE TEMP VIEW threads AS"
                           " SELECT *, '' AS comparison_id FROM main.threads;")) {
+            sqlite3_close(db);
+            return NULL;
+        }
+        if (!table_has_column(db, "projects", "android_signing_json") &&
+            !exec_sql(db, "CREATE TEMP VIEW projects AS"
+                          " SELECT *, '' AS android_signing_json FROM main.projects;")) {
             sqlite3_close(db);
             return NULL;
         }
@@ -2139,7 +2191,8 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
     if (sqlite3_prepare_v2(
             db,
             "SELECT id, name, path, default_branch, remote_url, is_git_repo,"
-            " collapsed, custom_instructions, env_vars, mcp_config_path, actions_json"
+            " collapsed, custom_instructions, env_vars, mcp_config_path, actions_json,"
+            " android_signing_json"
             " FROM projects ORDER BY position ASC;",
             -1, &st_proj, NULL) != SQLITE_OK) {
         app_log_error("SQLite prepare projects failed: %s", sqlite3_errmsg(db));
@@ -2176,6 +2229,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
         yyjson_val *aarr = parse_json_str_arr(col_text_or(st_proj, 10, "[]"), &adoc);
         if (aarr) load_actions_from_arr(p, aarr);
         if (adoc) yyjson_doc_free(adoc);
+        load_android_signing_json(p, col_text_or(st_proj, 11, ""));
     }
     if (rc != SQLITE_DONE) {
         app_log_error("SQLite read projects failed: %s", sqlite3_errmsg(db));
@@ -2585,8 +2639,9 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             db,
             "INSERT INTO projects ("
             "  id, position, name, path, default_branch, remote_url, is_git_repo,"
-            "  collapsed, custom_instructions, env_vars, mcp_config_path, actions_json"
-            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+            "  collapsed, custom_instructions, env_vars, mcp_config_path, actions_json,"
+            "  android_signing_json"
+            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
             " ON CONFLICT(id) DO UPDATE SET"
             "  position=excluded.position,"
             "  name=excluded.name,"
@@ -2598,7 +2653,8 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             "  custom_instructions=excluded.custom_instructions,"
             "  env_vars=excluded.env_vars,"
             "  mcp_config_path=excluded.mcp_config_path,"
-            "  actions_json=excluded.actions_json;",
+            "  actions_json=excluded.actions_json,"
+            "  android_signing_json=excluded.android_signing_json;",
             -1, &st_proj, NULL) != SQLITE_OK) {
         app_log_error("SQLite prepare save projects failed: %s", sqlite3_errmsg(db));
         goto cleanup;
@@ -2610,6 +2666,13 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         char *actions_json = serialize_actions_json_str(p);
         if (!actions_json) {
             app_log_error("Could not serialize quick actions for project %s", p->id);
+            goto cleanup;
+        }
+
+        char *signing_json = serialize_android_signing_json_str(p);
+        if (!signing_json) {
+            free(actions_json);
+            app_log_error("Could not serialize Android signing for project %s", p->id);
             goto cleanup;
         }
 
@@ -2627,7 +2690,9 @@ bool mcode_store_save(mcode_store *store, const char *path) {
         sqlite3_bind_text(st_proj, 10, p->env_vars, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st_proj, 11, p->mcp_config_path, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st_proj, 12, actions_json, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st_proj, 13, signing_json, -1, SQLITE_TRANSIENT);
         free(actions_json);
+        free(signing_json);
 
         if (sqlite3_step(st_proj) != SQLITE_DONE) {
             app_log_error("SQLite save project %s failed: %s", p->id, sqlite3_errmsg(db));

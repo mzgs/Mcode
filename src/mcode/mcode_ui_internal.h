@@ -290,6 +290,10 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_smartphone_icon(cui_ctx *ui, const char *id, float size, cui_color color);
 typedef bool (*mcode_open_url_fn)(const char *url, void *user);
 void mcode_ui_set_test_open_url(mcode_open_url_fn fn, void *user);
+typedef bool (*mcode_file_dialog_fn)(bool save, const char *title, const char *default_dir,
+                                     const char *default_name, const char *filter_name,
+                                     const char *filter, char *out, size_t cap, void *user);
+void mcode_ui_set_test_file_dialog(mcode_file_dialog_fn fn, void *user);
 bool mcode_ui_open_chat_file(mcode_app *app, cui_ctx *ui,
                              const char *full_path, const char *workdir, int line);
 bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,

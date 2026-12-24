@@ -16,6 +16,7 @@
 #define COBJMACROS
 #endif
 #include <windows.h>
+#include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wchar.h>
@@ -252,6 +253,98 @@ bool app_reveal_in_file_manager(const char *path) {
         }
     }
     return ok;
+}
+
+static bool win32_w_append_utf8(wchar_t *buf, int cap, int *n, const char *s) {
+    if (!buf || !n || *n >= cap) return false;
+    int k = MultiByteToWideChar(CP_UTF8, 0, s ? s : "", -1, buf + *n, cap - *n);
+    if (k <= 0) return false;
+    *n += k;
+    return true;
+}
+
+bool app_file_dialog(bool save, const char *title, const char *default_dir,
+                     const char *default_name, const char *filter_name,
+                     const char *filter, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+
+    wchar_t wtitle[256] = { 0 };
+    wchar_t wpath[MAX_PATH * 4] = { 0 };
+    wchar_t wdir[MAX_PATH * 4] = { 0 };
+    wchar_t wfilter[512] = { 0 };
+
+    MultiByteToWideChar(CP_UTF8, 0,
+                        (title && title[0]) ? title : (save ? "Save" : "Open"),
+                        -1, wtitle, (int)(sizeof wtitle / sizeof wtitle[0]));
+    if (save && default_name && default_name[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, default_name, -1,
+                            wpath, (int)(sizeof wpath / sizeof wpath[0]));
+    }
+    const wchar_t *init_dir = NULL;
+    if (default_dir && default_dir[0] &&
+        MultiByteToWideChar(CP_UTF8, 0, default_dir, -1,
+                            wdir, (int)(sizeof wdir / sizeof wdir[0])) > 0) {
+        for (wchar_t *p = wdir; *p; ++p) {
+            if (*p == L'/') *p = L'\\';
+        }
+        DWORD attr = GetFileAttributesW(wdir);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            init_dir = wdir;
+        }
+    }
+
+    int fn = 0;
+    if (filter && filter[0]) {
+        char spec[384] = "";
+        size_t pos = 0;
+        bool fit = true;
+        for (const char *p = filter; *p;) {
+            const char *e = strchr(p, ';');
+            size_t l = e ? (size_t)(e - p) : strlen(p);
+            if (l > 0) {
+                int w = snprintf(spec + pos, sizeof spec - pos, "%s*.%.*s",
+                                 pos ? ";" : "", (int)l, p);
+                if (w < 0 || (size_t)w >= sizeof spec - pos) { fit = false; break; }
+                pos += (size_t)w;
+            }
+            p = e ? e + 1 : p + l;
+        }
+        if (fit && pos > 0) {
+            if (!win32_w_append_utf8(wfilter, 511, &fn,
+                                     (filter_name && filter_name[0]) ? filter_name : "Files") ||
+                !win32_w_append_utf8(wfilter, 511, &fn, spec)) {
+                fn = 0;
+            }
+        }
+    }
+    if (!win32_w_append_utf8(wfilter, 511, &fn, "All files") ||
+        !win32_w_append_utf8(wfilter, 511, &fn, "*.*")) {
+        fn = 0;
+    }
+    wfilter[fn] = L'\0';
+
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = GetActiveWindow();
+    ofn.lpstrFilter = fn > 0 ? wfilter : NULL;
+    ofn.lpstrFile = wpath;
+    ofn.nMaxFile = (DWORD)(sizeof wpath / sizeof wpath[0]);
+    ofn.lpstrInitialDir = init_dir;
+    ofn.lpstrTitle = wtitle;
+    ofn.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR |
+                (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+
+    BOOL ok = save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn);
+    if (!ok) return false;
+    int limit = cap > (size_t)INT_MAX ? INT_MAX : (int)cap;
+    int u8 = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, out, limit, NULL, NULL);
+    if (u8 <= 1) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
 }
 
 typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);

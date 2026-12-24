@@ -2,6 +2,7 @@
 #import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 #include "app_config.h"
 #include "fs_watch_filter.h"
@@ -783,6 +784,74 @@ bool app_reveal_in_file_manager(const char *path) {
         NSURL *url = [NSURL fileURLWithPath:nsPath];
         if (!url) return false;
         [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ url ]];
+        return true;
+    }
+}
+
+bool app_file_dialog(bool save, const char *title, const char *default_dir,
+                     const char *default_name, const char *filter_name,
+                     const char *filter, char *out, size_t cap) {
+    (void)filter_name;
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    @autoreleasepool {
+        NSSavePanel *panel = save ? [NSSavePanel savePanel] : [NSOpenPanel openPanel];
+        if (!panel) return false;
+        if (!save) {
+            NSOpenPanel *openPanel = (NSOpenPanel *)panel;
+            openPanel.canChooseFiles = YES;
+            openPanel.canChooseDirectories = NO;
+            openPanel.allowsMultipleSelection = NO;
+        } else {
+            panel.canCreateDirectories = YES;
+        }
+        if (title && title[0]) {
+            NSString *t = [NSString stringWithUTF8String:title];
+            if (t.length) {
+                panel.title = t;
+                panel.message = t;
+            }
+        }
+        if (default_dir && default_dir[0]) {
+            NSString *dir = [NSString stringWithUTF8String:default_dir];
+            BOOL isDir = NO;
+            if (dir.length &&
+                [[NSFileManager defaultManager] fileExistsAtPath:dir isDirectory:&isDir] &&
+                isDir) {
+                panel.directoryURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+            }
+        }
+        if (save && default_name && default_name[0]) {
+            NSString *name = [NSString stringWithUTF8String:default_name];
+            if (name.length) panel.nameFieldStringValue = name;
+        }
+        if (filter && filter[0]) {
+            NSMutableArray<UTType *> *types = [NSMutableArray array];
+            const char *p = filter;
+            while (*p) {
+                const char *e = strchr(p, ';');
+                size_t l = e ? (size_t)(e - p) : strlen(p);
+                if (l > 0) {
+                    NSString *ext = [[NSString alloc] initWithBytes:p length:l encoding:NSUTF8StringEncoding];
+                    if (ext.length) {
+                        UTType *ut = [UTType typeWithFilenameExtension:ext];
+                        if (ut) [types addObject:ut];
+                    }
+                }
+                p = e ? e + 1 : p + l;
+            }
+            if (types.count > 0) {
+                panel.allowedContentTypes = types;
+                panel.allowsOtherFileTypes = YES;
+            }
+        }
+        if ([panel runModal] != NSModalResponseOK) return false;
+        NSURL *url = save ? panel.URL : ((NSOpenPanel *)panel).URLs.firstObject;
+        const char *fs = url ? url.path.UTF8String : NULL;
+        if (!fs || !fs[0]) return false;
+        size_t len = strlen(fs);
+        if (len + 1 > cap) return false;
+        memcpy(out, fs, len + 1);
         return true;
     }
 }
