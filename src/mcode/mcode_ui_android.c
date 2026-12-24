@@ -1897,7 +1897,7 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
 
     cui_column(ui, .id = "rs-android-panel", .width = CUI_FILL, .height = CUI_FILL,
                .bg = bg, .gap = 0) {
-        /* Top toolbar: Device/AVD picker + Refresh + Stop/Start */
+        /* Top toolbar: Device/AVD picker + Stop/Start */
         cui_row(ui, .id = "an-toolbar", .width = CUI_FILL, .pad_left = 8, .pad_right = 8,
                 .pad_top = 7, .pad_bottom = 7, .gap = 4, .align = CUI_ALIGN_CENTER) {
             cui_id dev_btn_id = cui_make_id(ui, "an-dev-picker");
@@ -1969,29 +1969,6 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
             }
 
             draw_device_picker_popover(app, ui, au);
-
-            if (snap->connected) {
-                if (draw_ctrl_icon_btn(ui, "an-btn-logcat", CUI_ICON_TERMINAL, 24.0f, 12.0f,
-                                       au->logcat_open, false, false, hover_blocked,
-                                       au->logcat_open ? "Hide Logcat" : "Show Logcat")) {
-                    au->logcat_open = !au->logcat_open;
-                    mcode_android_set_logcat_enabled(au->mgr, au->logcat_open);
-                    if (au->logcat_open) {
-                        au->logcat_cache_gen = (uint64_t)-1;
-                        au->logcat_vis_gen = (uint64_t)-1;
-                        au->logcat_scroll_frames = 2;
-                    } else {
-                        au->logcat_has_sel = false;
-                        au->logcat_selecting = false;
-                    }
-                }
-            }
-
-            if (draw_ctrl_icon_btn(ui, "an-btn-refresh", CUI_ICON_REFRESH_CW, 24.0f, 12.0f,
-                                   false, false, false, hover_blocked,
-                                   "Refresh Devices & AVDs")) {
-                mcode_android_refresh(au->mgr);
-            }
 
             if (sel_dev && sel_dev->is_emulator && sel_dev->state == MCODE_ANDROID_DEV_ONLINE) {
                 if (draw_ctrl_icon_btn(ui, "an-btn-stop", CUI_ICON_SQUARE, 24.0f, 11.0f,
@@ -2261,11 +2238,19 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                                        "Attach Screenshot to Chat")) {
                     (void)attach_emulator_screenshot_to_chat(app, ui, au);
                 }
-                if (draw_ctrl_icon_btn(ui, "an-btn-pause",
-                                       snap->paused ? CUI_ICON_PLAY : CUI_ICON_PAUSE,
-                                       28.0f, 12.5f, snap->paused, false, false, hover_blocked,
-                                       snap->paused ? "Resume Live Preview" : "Pause Live Preview")) {
-                    mcode_android_set_paused(au->mgr, !snap->paused);
+                if (draw_ctrl_icon_btn(ui, "an-btn-logcat", CUI_ICON_TERMINAL, 28.0f, 12.5f,
+                                       au->logcat_open, false, false, hover_blocked,
+                                       au->logcat_open ? "Hide Logcat" : "Show Logcat")) {
+                    au->logcat_open = !au->logcat_open;
+                    mcode_android_set_logcat_enabled(au->mgr, au->logcat_open);
+                    if (au->logcat_open) {
+                        au->logcat_cache_gen = (uint64_t)-1;
+                        au->logcat_vis_gen = (uint64_t)-1;
+                        au->logcat_scroll_frames = 2;
+                    } else {
+                        au->logcat_has_sel = false;
+                        au->logcat_selecting = false;
+                    }
                 }
             }
         }

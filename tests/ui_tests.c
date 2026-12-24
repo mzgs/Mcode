@@ -14106,9 +14106,19 @@ int main(int argc, char **argv) {
         setenv("MCODE_ANDROID_ADB", mock_adb, 1);
         setenv("MCODE_ANDROID_EMULATOR", mock_emu, 1);
 #endif
-        cui_rect an_ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-refresh"));
-        CHECK(an_ref_r.w >= 22.0f && an_ref_r.h >= 22.0f);
-        click_rect_center(&h, an_ref_r);
+        /* Toolbar refresh icon is removed; trigger refresh via device picker popover ("Rescan Devices & AVDs") */
+        CHECK(cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-refresh")).w == 0.0f);
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-dev-picker")));
+        step_frames(&h, 2);
+        CHECK(cui_popover_is_open(h.ui, "an-dev-pop"));
+        {
+            cui_id pop_id = cui_make_id(h.ui, "an-dev-pop");
+            cui_push_id_int(h.ui, (int)pop_id);
+            cui_rect pop_ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-pop-refresh"));
+            cui_pop_id(h.ui);
+            CHECK(pop_ref_r.w > 100.0f && pop_ref_r.h > 18.0f);
+            click_rect_center(&h, pop_ref_r);
+        }
 
         cui_rect avd0_r = { 0 };
         for (int i = 0; i < 100; ++i) {
@@ -14126,10 +14136,17 @@ int main(int argc, char **argv) {
             CHECK(mf != NULL);
             if (mf) { fputs("live\n", mf); fclose(mf); }
         }
-        /* Re-query refresh button rect because an-btn-quick-start shifted it left once AVDs loaded */
-        an_ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-refresh"));
-        CHECK(an_ref_r.w >= 22.0f && an_ref_r.h >= 22.0f);
-        click_rect_center(&h, an_ref_r);
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-dev-picker")));
+        step_frames(&h, 2);
+        CHECK(cui_popover_is_open(h.ui, "an-dev-pop"));
+        {
+            cui_id pop_id = cui_make_id(h.ui, "an-dev-pop");
+            cui_push_id_int(h.ui, (int)pop_id);
+            cui_rect pop_ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-pop-refresh"));
+            cui_pop_id(h.ui);
+            CHECK(pop_ref_r.w > 100.0f && pop_ref_r.h > 18.0f);
+            click_rect_center(&h, pop_ref_r);
+        }
         cui_rect vp_r = { 0 };
         for (int i = 0; i < 240; ++i) {
             step_frame(&h);
@@ -14173,9 +14190,11 @@ int main(int argc, char **argv) {
         cui_rect narrow_bar_r = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-bar"));
         cui_rect narrow_an_x = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x"));
         cui_rect narrow_ctrl_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-controls"));
-        cui_rect narrow_pause_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-pause"));
+        cui_rect narrow_lc_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-logcat"));
         CHECK(narrow_an_x.x + narrow_an_x.w <= narrow_bar_r.x + narrow_bar_r.w + 2.0f);
-        CHECK(narrow_pause_r.x + narrow_pause_r.w <= narrow_ctrl_r.x + narrow_ctrl_r.w + 2.0f);
+        CHECK(narrow_lc_r.x + narrow_lc_r.w <= narrow_ctrl_r.x + narrow_ctrl_r.w + 2.0f);
+        CHECK(narrow_lc_r.y >= narrow_ctrl_r.y - 1.0f);
+        CHECK(cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-pause")).w == 0.0f);
         h.mcode.store.diff_ratio = saved_diff_ratio;
         step_frames(&h, 3);
 
@@ -14209,17 +14228,12 @@ int main(int argc, char **argv) {
         type_text(&h, an_typed_txt);
         press_key(&h, CUI_KEY_ENTER, 0);
 
-        /* Bottom control bar buttons: Back, Home, Recents, Rotate, Pause */
+        /* Bottom control bar buttons: Back, Home, Recents, Rotate */
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-back")));
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-home")));
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-recents")));
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-rotate")));
-        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-pause")));
         step_frames(&h, 3);
-        save_screenshot(&h, "135e_android_paused_dark.png");
-        /* Resume live preview before firing toasts that sit over the bottom-right controls */
-        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-pause")));
-        step_frames(&h, 2);
 
         bool saw_cmds = false;
         for (int i = 0; i < 320; ++i) {
@@ -14394,11 +14408,15 @@ int main(int argc, char **argv) {
             mcode_thread_set_composer_draft(an_t, saved_draft);
         }
 
-        /* Open live Logcat viewer (in top toolbar), wait for streamed entries, filter, copy, clear & close */
+        /* Let prior drop toast expire so bottom controls bar is unobstructed */
+        step_frames(&h, 270);
+
+        /* Open live Logcat viewer (in bottom controls bar), wait for streamed entries, filter, copy, clear & close */
         cui_rect panel_before_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "rs-android-panel"));
         cui_rect vp_before_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
         cui_rect lc_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-logcat"));
-        CHECK(lc_btn_r.w >= 20.0f && lc_btn_r.h >= 20.0f);
+        CHECK(lc_btn_r.w >= 24.0f && lc_btn_r.h >= 24.0f);
+        CHECK(lc_btn_r.y > vp_before_lc.y + vp_before_lc.h);
         click_rect_center(&h, lc_btn_r);
         cui_rect lc_pane_r = { 0 };
         for (int i = 0; i < 120; ++i) {
