@@ -3289,7 +3289,7 @@ static void launch_provider_test(mcode_app *app, cui_ctx *ui, mcode_provider_tes
     mcode_permission_mode perm = app_settings_effective_perm_mode(s);
     const mcode_thread *selected = mcode_store_selected_thread(&app->store);
     bool has_draft = selected && selected->is_draft &&
-        (!mcode_ui_str_is_blank(selected->composer_draft) || selected->composer_images.count > 0);
+        (!mcode_ui_str_is_blank(mcode_str_cstr(&selected->composer_draft)) || selected->composer_images.count > 0);
     bool keep_workspace = has_draft || has_dirty_inspector_tabs(app);
     char previous_id[MCODE_ID_MAX];
     snprintf(previous_id, sizeof previous_id, "%s", app->store.selected_thread_id);
@@ -3334,7 +3334,7 @@ static void launch_provider_test(mcode_app *app, cui_ctx *ui, mcode_provider_tes
         if (start_thread_turn(app, ui, t, app->provider_test_task, NULL, 0, false, setup->commit)) {
             ++started;
         } else if (t->turn_count == 0) {
-            snprintf(t->composer_draft, sizeof t->composer_draft, "%s", app->provider_test_task);
+            mcode_thread_set_composer_draft(t, app->provider_test_task);
         }
     }
     if (keep_workspace) {
@@ -3391,9 +3391,9 @@ static bool thread_uses_remote_queue_rpc(const mcode_app *app, const mcode_threa
 static void restore_composer_if_empty(mcode_thread *thread, const char *prompt,
                                       const char *const *images, int image_count) {
     if (!thread) return;
-    if (!thread->composer_draft[0] && thread->composer_images.count == 0) {
+    if (!mcode_str_cstr(&thread->composer_draft)[0] && thread->composer_images.count == 0) {
         if (prompt && prompt[0]) {
-            snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", prompt);
+            mcode_thread_set_composer_draft(thread, prompt);
         }
         if (images && image_count > 0) {
             mcode_image_list_append_from(&thread->composer_images, images, image_count);
@@ -3785,14 +3785,15 @@ bool mcode_ui_edit_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread
     mcode_image_list_init(&pulled_imgs);
     mcode_image_list_copy(&pulled_imgs, &thread->queued_msgs[index].images);
 
-    bool has_draft = !mcode_ui_str_is_blank(thread->composer_draft) ||
+    const char *cur_draft = mcode_str_cstr(&thread->composer_draft);
+    bool has_draft = !mcode_ui_str_is_blank(cur_draft) ||
                      thread->composer_images.count > 0;
     if (thread_uses_remote_queue_rpc(app, thread)) {
         char req_id[32] = "";
         char rem_err[256] = "";
         bool ok = has_draft
             ? mcode_remote_queue_replace(app->remote, thread, msg_id,
-                                         thread->composer_draft,
+                                         cur_draft,
                                          (const char *const *)thread->composer_images.items,
                                          thread->composer_images.count,
                                          req_id, sizeof req_id, rem_err, sizeof rem_err)
@@ -3812,13 +3813,13 @@ bool mcode_ui_edit_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread
 
     if (has_draft) {
         /* Swap current draft and images into this queue slot so nothing is lost. */
-        mcode_str_set(&thread->queued_msgs[index].text, thread->composer_draft);
+        mcode_str_set(&thread->queued_msgs[index].text, cur_draft);
         mcode_image_list_copy(&thread->queued_msgs[index].images, &thread->composer_images);
     } else {
         mcode_thread_queue_remove(thread, index);
         if (thread->queued_count == 0) thread->queue_paused = false;
     }
-    snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", pulled);
+    mcode_thread_set_composer_draft(thread, pulled);
     mcode_image_list_copy(&thread->composer_images, &pulled_imgs);
     free(pulled);
     mcode_image_list_free(&pulled_imgs);
@@ -3830,7 +3831,7 @@ bool mcode_ui_edit_queued_item(mcode_app *app, cui_ctx *ui, mcode_thread *thread
 
 void mcode_ui_cancel_pending_steer(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     if (!app || !thread || !thread->steer_pending) return;
-    bool requeue = (thread->composer_draft[0] != '\0' || thread->composer_images.count > 0);
+    bool requeue = (mcode_str_cstr(&thread->composer_draft)[0] != '\0' || thread->composer_images.count > 0);
     if (thread_uses_remote_queue_rpc(app, thread)) {
         char req_id[32] = "";
         char rem_err[256] = "";
@@ -3846,8 +3847,7 @@ void mcode_ui_cancel_pending_steer(mcode_app *app, cui_ctx *ui, mcode_thread *th
     }
     if (thread->pending_steer.len > 0 || thread->pending_steer_images.count > 0) {
         if (!requeue) {
-            snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s",
-                     mcode_str_cstr(&thread->pending_steer));
+            mcode_thread_set_composer_draft(thread, mcode_str_cstr(&thread->pending_steer));
             mcode_image_list_copy(&thread->composer_images, &thread->pending_steer_images);
         } else {
             mcode_thread_queue_push_front_ex(thread, mcode_str_cstr(&thread->pending_steer),
@@ -8020,8 +8020,8 @@ void mcode_ui_rewind_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
         if (ui) app_chrome_notify(app->chrome, ui, "Stop the running turn before rewinding.", CUI_TONE_WARNING);
         return;
     }
-    char saved_prompt[MCODE_COMPOSER_MAX], ckpt[sizeof thread->turns[0].checkpoint_tree];
-    snprintf(saved_prompt, sizeof saved_prompt, "%s", mcode_str_cstr(&thread->turns[turn_idx].prompt));
+    char *saved_prompt = strdup(mcode_str_cstr(&thread->turns[turn_idx].prompt));
+    char ckpt[sizeof thread->turns[0].checkpoint_tree];
     snprintf(ckpt, sizeof ckpt, "%s", thread->turns[turn_idx].checkpoint_tree);
     mcode_image_list saved_imgs;
     mcode_image_list_init(&saved_imgs);
@@ -8036,7 +8036,8 @@ void mcode_ui_rewind_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
 
     mcode_store_truncate_turns(thread, turn_idx);
     memset(&thread->pending_question, 0, sizeof thread->pending_question);
-    snprintf(thread->composer_draft, sizeof thread->composer_draft, "%s", saved_prompt);
+    mcode_thread_set_composer_draft(thread, saved_prompt ? saved_prompt : "");
+    free(saved_prompt);
     mcode_image_list_copy(&thread->composer_images, &saved_imgs);
     mcode_image_list_free(&saved_imgs);
     app->composer_cursor_to_end = true;

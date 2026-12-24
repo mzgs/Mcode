@@ -50,7 +50,7 @@ typedef struct serve_msg {
 
 enum {
     MCODE_SERVE_MAX_TERMS = 16,
-    MCODE_SERVE_MAX_UPLOADS = 16,
+    MCODE_SERVE_MAX_UPLOADS = 32,
     MCODE_SERVE_UPLOAD_TTL_SEC = 120,
 };
 

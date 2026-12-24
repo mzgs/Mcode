@@ -71,6 +71,34 @@ bool mcode_str_set(mcode_str *s, const char *cstr) {
     return mcode_str_append_cstr(s, cstr);
 }
 
+char *mcode_str_reserve(mcode_str *s, size_t min_cap) {
+    if (!s || min_cap == 0) return NULL;
+    if (s->cap < min_cap) {
+        size_t new_cap = s->cap ? s->cap : 128;
+        while (new_cap < min_cap) {
+            if (new_cap > ((size_t)-1) / 2) {
+                new_cap = min_cap;
+                break;
+            }
+            new_cap *= 2;
+        }
+        char *buf = realloc(s->data, new_cap);
+        if (!buf) return NULL;
+        if (!s->data) {
+            buf[0] = '\0';
+            s->len = 0;
+        }
+        s->data = buf;
+        s->cap = new_cap;
+    }
+    return s->data;
+}
+
+void mcode_str_sync_len(mcode_str *s) {
+    if (!s) return;
+    s->len = s->data ? strlen(s->data) : 0;
+}
+
 const char *mcode_str_cstr(const mcode_str *s) {
     return (s && s->data) ? s->data : "";
 }
@@ -439,6 +467,7 @@ static void mcode_thread_free_runtime(mcode_thread *thread) {
     thread->diff_file_count = 0;
     mcode_str_free(&thread->pending_steer);
     mcode_image_list_free(&thread->pending_steer_images);
+    mcode_str_free(&thread->composer_draft);
     mcode_image_list_free(&thread->composer_images);
     thread->steer_pending = false;
     thread->stop_requested = false;
@@ -455,6 +484,16 @@ void mcode_thread_free(mcode_thread *thread) {
     thread->turn_cap = 0;
     mcode_thread_queue_clear(thread);
     mcode_thread_free_runtime(thread);
+}
+
+bool mcode_thread_set_composer_draft(mcode_thread *thread, const char *text) {
+    if (!thread) return false;
+    mcode_str_clear(&thread->composer_draft);
+    if (!text || !text[0]) return true;
+    size_t len = strlen(text);
+    size_t max_bytes = (size_t)MCODE_COMPOSER_MAX - 1;
+    if (len > max_bytes) len = mcode_utf8_truncate_len(text, max_bytes);
+    return mcode_str_append(&thread->composer_draft, text, len);
 }
 
 static bool queue_ensure_cap(mcode_thread *thread) {

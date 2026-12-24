@@ -16,8 +16,8 @@ enum {
     MCODE_CMD_MAX = 512,
     MCODE_SESSION_MAX = 192,
     MCODE_MAX_QUICK_ACTIONS = 16,
-    MCODE_COMPOSER_MAX = 8192,
-    MCODE_MAX_PROMPT_IMAGES = 6,
+    MCODE_COMPOSER_MAX = 131072,
+    MCODE_MAX_PROMPT_IMAGES = 20,
 };
 
 typedef struct {
@@ -32,6 +32,10 @@ void mcode_str_clear(mcode_str *s);
 bool mcode_str_append(mcode_str *s, const char *data, size_t n);
 bool mcode_str_append_cstr(mcode_str *s, const char *cstr);
 bool mcode_str_set(mcode_str *s, const char *cstr);
+/* Ensure s->data has at least min_cap bytes (NUL-terminated) for in-place editing. */
+char *mcode_str_reserve(mcode_str *s, size_t min_cap);
+/* Sync s->len after in-place modification of s->data. */
+void mcode_str_sync_len(mcode_str *s);
 const char *mcode_str_cstr(const mcode_str *s);
 
 typedef struct {
@@ -392,7 +396,7 @@ typedef struct {
     int total_removed;
     int selected_diff_file;
 
-    char composer_draft[MCODE_COMPOSER_MAX];
+    mcode_str composer_draft;
     mcode_image_list composer_images;
 
     /* Persisted transcript scroll state */
@@ -431,6 +435,8 @@ mcode_block *mcode_turn_find_tool(mcode_turn *turn, const char *tool_id);
 void mcode_turn_finish_reasoning(mcode_turn *turn);
 void mcode_turn_free(mcode_turn *turn);
 void mcode_thread_free(mcode_thread *thread);
+/* Copy text into thread->composer_draft, UTF-8-safely clamped to MCODE_COMPOSER_MAX - 1 bytes. */
+bool mcode_thread_set_composer_draft(mcode_thread *thread, const char *text);
 
 static inline bool mcode_project_is_remote(const mcode_project *p) {
     return p && p->remote_worker_id[0] != '\0';

@@ -857,7 +857,6 @@ static bool parse_acp_elicitation_schema(yyjson_val *params, mcode_pending_quest
 
 /* ---- Multimodal local image extraction & base64 encoding for prompt inputs ---- */
 enum {
-    MCODE_PROMPT_IMAGE_MAX = 6,
     MCODE_PROMPT_IMAGE_MAX_BYTES = 15 * 1024 * 1024,
 };
 
@@ -1156,16 +1155,19 @@ static int collect_prompt_local_images(const char *s,
         }
     }
     if (s && s[0] && count < max_imgs) {
-        char inline_paths[MCODE_PROMPT_IMAGE_MAX][MCODE_PATH_MAX];
-        int n_inline = extract_prompt_local_images(s, workdir, inline_paths, MCODE_PROMPT_IMAGE_MAX);
-        for (int i = 0; i < n_inline && count < max_imgs; ++i) {
-            bool dup = false;
-            for (int j = 0; j < count; ++j) {
-                if (strcmp(out[j], inline_paths[i]) == 0) { dup = true; break; }
+        char (*inline_paths)[MCODE_PATH_MAX] = calloc((size_t)MCODE_MAX_PROMPT_IMAGES, sizeof *inline_paths);
+        if (inline_paths) {
+            int n_inline = extract_prompt_local_images(s, workdir, inline_paths, MCODE_MAX_PROMPT_IMAGES);
+            for (int i = 0; i < n_inline && count < max_imgs; ++i) {
+                bool dup = false;
+                for (int j = 0; j < count; ++j) {
+                    if (strcmp(out[j], inline_paths[i]) == 0) { dup = true; break; }
+                }
+                if (!dup) {
+                    snprintf(out[count++], MCODE_PATH_MAX, "%s", inline_paths[i]);
+                }
             }
-            if (!dup) {
-                snprintf(out[count++], MCODE_PATH_MAX, "%s", inline_paths[i]);
-            }
+            free(inline_paths);
         }
     }
     return count;
@@ -1731,10 +1733,13 @@ static bool claude_ctl_send_user_msg(mcode_agent_run *run, const char *uuid,
     yyjson_mut_val *msg = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_str(doc, msg, "role", "user");
 
-    char img_paths[MCODE_PROMPT_IMAGE_MAX][MCODE_PATH_MAX];
-    int img_count = collect_prompt_local_images(text, images, image_count, run->init_cwd,
-                                                img_paths, MCODE_PROMPT_IMAGE_MAX);
+    char (*img_paths)[MCODE_PATH_MAX] = calloc((size_t)MCODE_MAX_PROMPT_IMAGES, sizeof *img_paths);
+    int img_count = img_paths
+        ? collect_prompt_local_images(text, images, image_count, run->init_cwd,
+                                      img_paths, MCODE_MAX_PROMPT_IMAGES)
+        : 0;
     if (!has_text && img_count == 0) {
+        free(img_paths);
         yyjson_mut_doc_free(doc);
         return false;
     }
@@ -1780,6 +1785,7 @@ static bool claude_ctl_send_user_msg(mcode_agent_run *run, const char *uuid,
     } else {
         yyjson_mut_obj_add_strcpy(doc, msg, "content", mcode_str_cstr(&wire_text));
     }
+    free(img_paths);
     mcode_str_free(&wire_text);
     yyjson_mut_obj_add_val(doc, root, "message", msg);
     bool ok = send_json_doc_run(run, doc);
@@ -2953,9 +2959,11 @@ static void codex_append_prompt_inputs(yyjson_mut_doc *doc, yyjson_mut_val *inp,
                                        const char *const *images, int image_count,
                                        const char *workdir,
                                        const char *skill_name, const char *skill_path) {
-    char img_paths[MCODE_PROMPT_IMAGE_MAX][MCODE_PATH_MAX];
-    int img_count = collect_prompt_local_images(text, images, image_count, workdir,
-                                                img_paths, MCODE_PROMPT_IMAGE_MAX);
+    char (*img_paths)[MCODE_PATH_MAX] = calloc((size_t)MCODE_MAX_PROMPT_IMAGES, sizeof *img_paths);
+    int img_count = img_paths
+        ? collect_prompt_local_images(text, images, image_count, workdir,
+                                      img_paths, MCODE_MAX_PROMPT_IMAGES)
+        : 0;
     if (skill_name && skill_name[0] && skill_path && skill_path[0]) {
         yyjson_mut_val *sk = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_str(doc, sk, "type", "skill");
@@ -2969,6 +2977,7 @@ static void codex_append_prompt_inputs(yyjson_mut_doc *doc, yyjson_mut_val *inp,
         yyjson_mut_obj_add_strcpy(doc, im, "path", img_paths[i]);
         yyjson_mut_arr_append(inp, im);
     }
+    free(img_paths);
     if ((text && text[0]) || img_count == 0) {
         yyjson_mut_val *part = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_str(doc, part, "type", "text");
@@ -4755,9 +4764,11 @@ static void agy_append_prompt_parts(yyjson_mut_doc *doc, yyjson_mut_val *prompt_
                                     const char *text,
                                     const char *const *images, int image_count,
                                     const char *workdir) {
-    char img_paths[MCODE_PROMPT_IMAGE_MAX][MCODE_PATH_MAX];
-    int img_count = collect_prompt_local_images(text, images, image_count, workdir,
-                                                img_paths, MCODE_PROMPT_IMAGE_MAX);
+    char (*img_paths)[MCODE_PATH_MAX] = calloc((size_t)MCODE_MAX_PROMPT_IMAGES, sizeof *img_paths);
+    int img_count = img_paths
+        ? collect_prompt_local_images(text, images, image_count, workdir,
+                                      img_paths, MCODE_MAX_PROMPT_IMAGES)
+        : 0;
     mcode_str wire_text;
     mcode_str_init(&wire_text);
     if (text && text[0]) mcode_str_append_cstr(&wire_text, text);
@@ -4780,6 +4791,7 @@ static void agy_append_prompt_parts(yyjson_mut_doc *doc, yyjson_mut_val *prompt_
             mcode_str_append_cstr(&wire_text, "]");
         }
     }
+    free(img_paths);
     if (wire_text.len > 0 || added == 0) {
         yyjson_mut_val *part = yyjson_mut_obj(doc);
         yyjson_mut_obj_add_str(doc, part, "type", "text");

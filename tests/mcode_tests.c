@@ -1379,6 +1379,44 @@ static void test_image_cache_eviction(void) {
 }
 
 static void test_image_attachments_and_store(void) {
+    CHECK(MCODE_COMPOSER_MAX == 131072);
+    CHECK(MCODE_MAX_PROMPT_IMAGES == 20);
+
+    /* 0. Dynamic composer_draft supports up to 128 KiB (UTF-8-safe clamp) */
+    {
+        mcode_thread dt;
+        memset(&dt, 0, sizeof dt);
+        size_t big_n = 100u * 1024u;
+        char *big = malloc(big_n + 1);
+        CHECK(big != NULL);
+        if (big) {
+            memset(big, 'a', big_n);
+            memcpy(big + big_n - 8, "END_100K", 8);
+            big[big_n] = '\0';
+            CHECK(mcode_thread_set_composer_draft(&dt, big));
+            CHECK(dt.composer_draft.len == big_n);
+            CHECK(strcmp(mcode_str_cstr(&dt.composer_draft) + big_n - 8, "END_100K") == 0);
+            free(big);
+        }
+        /* Place a 3-byte UTF-8 euro sign starting at byte MCODE_COMPOSER_MAX - 2 so it straddles the cap */
+        size_t over_n = (size_t)MCODE_COMPOSER_MAX + 64;
+        char *over = malloc(over_n + 1);
+        CHECK(over != NULL);
+        if (over) {
+            memset(over, 'b', over_n);
+            size_t boundary = (size_t)MCODE_COMPOSER_MAX - 2;
+            over[boundary]     = (char)0xE2;
+            over[boundary + 1] = (char)0x82;
+            over[boundary + 2] = (char)0xAC;
+            over[over_n] = '\0';
+            CHECK(mcode_thread_set_composer_draft(&dt, over));
+            CHECK(dt.composer_draft.len == boundary);
+            CHECK(mcode_utf8_is_valid(mcode_str_cstr(&dt.composer_draft), dt.composer_draft.len));
+            free(over);
+        }
+        mcode_thread_free(&dt);
+    }
+
     /* 1. mcode_image_list add / dedup / cap / remove / copy */
     mcode_image_list list;
     mcode_image_list_init(&list);
@@ -5497,7 +5535,7 @@ static void test_remote_relay_serve_and_client(void) {
             if (ed) {
                 CHECK(!ed->remote_running);
                 CHECK(ed->turn_count == 0);
-                CHECK(strcmp(ed->composer_draft, "Keep my prompt") == 0);
+                CHECK(strcmp(mcode_str_cstr(&ed->composer_draft), "Keep my prompt") == 0);
             }
             mcode_store_remove_thread(&cl_store, err_did);
             CHECK(cl_store.thread_count == 2);
@@ -5563,8 +5601,8 @@ static void test_remote_relay_serve_and_client(void) {
             CHECK(!ot->remote_running);
             CHECK(ot->turn_count == before_err_turns);
             CHECK(ot->remote_pending_turn_req[0] == '\0');
-            CHECK_STR(ot->composer_draft, "Restore failed follow-up");
-            ot->composer_draft[0] = '\0';
+            CHECK_STR(mcode_str_cstr(&ot->composer_draft), "Restore failed follow-up");
+            mcode_str_clear(&ot->composer_draft);
         }
     }
 
@@ -7734,8 +7772,8 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
         char target_tid[MCODE_ID_MAX];
         snprintf(target_tid, sizeof target_tid, "%s", cl_store.threads[0].id);
         snprintf(cl_store.selected_thread_id, sizeof cl_store.selected_thread_id, "%s", target_tid);
-        snprintf(cl_store.threads[0].composer_draft, sizeof cl_store.threads[0].composer_draft,
-                 "Unsent draft preserved across drop");
+        mcode_thread_set_composer_draft(&cl_store.threads[0],
+                                        "Unsent draft preserved across drop");
 
         test_proxy_set_reject_new(&cproxy, true);
         test_proxy_freeze_existing(&cproxy);
@@ -7762,7 +7800,7 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
                 CHECK(cl_store.project_count == 1);
                 CHECK(cl_store.thread_count == 1);
                 CHECK_STR(cl_store.selected_thread_id, target_tid);
-                CHECK_STR(cl_store.threads[0].composer_draft, "Unsent draft preserved across drop");
+                CHECK_STR(mcode_str_cstr(&cl_store.threads[0].composer_draft), "Unsent draft preserved across drop");
 
                 /* Verify grace -> reconnecting -> offline transitions & offline send guard */
                 mcode_remote_set_offline_grace_ms(rc, 60000, 120000);
@@ -7788,7 +7826,7 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
                 mcode_thread *t = mcode_store_find_thread(&cl_store, target_tid);
                 if (t && strcmp(cl_store.selected_thread_id, target_tid) == 0 &&
                     t->remote_hydrated && !t->remote_stale && t->turn_count == 2) {
-                    CHECK_STR(t->composer_draft, "Unsent draft preserved across drop");
+                    CHECK_STR(mcode_str_cstr(&t->composer_draft), "Unsent draft preserved across drop");
                     recovered_and_hydrated = true;
                     break;
                 }
@@ -7828,7 +7866,7 @@ static void test_remote_network_drop_and_auto_reconnect(void) {
             if (saw_worker_drop && mcode_serve_is_connected(srv) &&
                 w && w->online && w->state_synced &&
                 cur && cur->remote_hydrated && !cur->remote_stale && cur->turn_count == 2) {
-                CHECK_STR(cur->composer_draft, "Unsent draft preserved across drop");
+                CHECK_STR(mcode_str_cstr(&cur->composer_draft), "Unsent draft preserved across drop");
                 worker_rehydrated = true;
                 break;
             }

@@ -281,7 +281,7 @@ static bool test_capture_open_url(const char *url, void *user) {
 }
 
 static void focus_composer_and_type(ui_harness *h, mcode_thread *t, const char *txt) {
-    t->composer_draft[0] = '\0';
+    mcode_str_clear(&t->composer_draft);
     mcode_ui_focus_composer(&h->mcode, h->ui);
     step_frames(h, 2);
     if (txt && txt[0]) {
@@ -909,7 +909,7 @@ static void test_provider_comparison(ui_harness *h, const char *tmp_base, const 
     CHECK(draft != NULL);
     if (!draft) return;
     draft->is_draft = true;
-    snprintf(draft->composer_draft, sizeof draft->composer_draft, "Keep this unrelated draft");
+    mcode_thread_set_composer_draft(draft, "Keep this unrelated draft");
     snprintf(app->store.selected_project_id, sizeof app->store.selected_project_id, "%s", project_id);
     mcode_ui_promote_project(app, project_id);
     app->store.show_sidebar = true;
@@ -1036,7 +1036,7 @@ static void test_provider_comparison(ui_harness *h, const char *tmp_base, const 
     if (app->store.thread_count != first + 3) return;
     draft = mcode_store_selected_thread(&app->store);
     CHECK(draft && draft->is_draft);
-    if (draft) CHECK_STR(draft->composer_draft, "Keep this unrelated draft");
+    if (draft) CHECK_STR(mcode_str_cstr(&draft->composer_draft), "Keep this unrelated draft");
     check_file_contains(repo, "seed.txt", "Uncommitted project edit");
     CHECK(!file_exists_in(repo, "test-provider.jsonl"));
     char run_ids[3][MCODE_ID_MAX];
@@ -1566,18 +1566,18 @@ int main(int argc, char **argv) {
     CHECK(h.mcode.chat_autocomplete_open);
     save_screenshot(&h, "06_chat_autocomplete_terminal.png");
     press_key(&h, CUI_KEY_TAB, 0);
-    CHECK_STR(thread->composer_draft, "/compact ");
+    CHECK_STR(mcode_str_cstr(&thread->composer_draft), "/compact ");
     CHECK(!h.mcode.chat_autocomplete_open);
-    thread->composer_draft[0] = '\0';
+    mcode_str_clear(&thread->composer_draft);
     step_frames(&h, 1);
 
     type_text(&h, "inspect @z_target");
     step_frames(&h, 2);
     CHECK(h.mcode.chat_autocomplete_open);
     press_key(&h, CUI_KEY_TAB, 0);
-    CHECK(strstr(thread->composer_draft, "@src/z_target_needle.c ") != NULL);
+    CHECK(strstr(mcode_str_cstr(&thread->composer_draft), "@src/z_target_needle.c ") != NULL);
     type_text(&h, "please");
-    CHECK(strstr(thread->composer_draft, "@src/z_target_needle.c please") != NULL);
+    CHECK(strstr(mcode_str_cstr(&thread->composer_draft), "@src/z_target_needle.c please") != NULL);
 
     /* @main + Enter regression cases A–I */
     {
@@ -1593,9 +1593,9 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
         press_key(&h, CUI_KEY_ENTER, 0);
         CHECK(thread->turn_count == turns_before && !h.mcode.chat_autocomplete_open);
-        CHECK_STR(thread->composer_draft, "@main.c ");
+        CHECK_STR(mcode_str_cstr(&thread->composer_draft), "@main.c ");
         type_text(&h, "explain");
-        CHECK_STR(thread->composer_draft, "@main.c explain");
+        CHECK_STR(mcode_str_cstr(&thread->composer_draft), "@main.c explain");
 
         /* Case B: composer_want_focus pending + Enter in the same frame */
         focus_composer_and_type(&h, thread, "@main");
@@ -1604,7 +1604,7 @@ int main(int argc, char **argv) {
         h.mcode.composer_want_focus = true;
         press_key(&h, CUI_KEY_ENTER, 0);
         CHECK(thread->turn_count == turns_before);
-        CHECK_STR(thread->composer_draft, "@main.c ");
+        CHECK_STR(mcode_str_cstr(&thread->composer_draft), "@main.c ");
 
         /* Case C: Down + Enter arriving in the same frame */
         focus_composer_and_type(&h, thread, "@main");
@@ -1616,7 +1616,7 @@ int main(int argc, char **argv) {
         cui_input_key(h.ui, CUI_KEY_ENTER, false, 0);
         step_frame(&h);
         CHECK(thread->turn_count == turns_before);
-        CHECK_STR(thread->composer_draft, "@src/platform/platform_win32.c ");
+        CHECK_STR(mcode_str_cstr(&thread->composer_draft), "@src/platform/platform_win32.c ");
 
         /* Case D: Click fac-row 0 (main.c) with mouse */
         focus_composer_and_type(&h, thread, "@main");
@@ -1627,7 +1627,7 @@ int main(int argc, char **argv) {
         if (fac_r.w > 0.0f) {
             click_rect_center(&h, fac_r);
             CHECK(thread->turn_count == turns_before);
-            CHECK_STR(thread->composer_draft, "@main.c ");
+            CHECK_STR(mcode_str_cstr(&thread->composer_draft), "@main.c ");
         }
 
         /* Case E: fac-row focused + Enter must complete, NOT send */
@@ -1639,7 +1639,7 @@ int main(int argc, char **argv) {
         step_frame(&h);
         press_key(&h, CUI_KEY_ENTER, 0);
         CHECK(thread->turn_count == turns_before);
-        CHECK_STR(thread->composer_draft, "@main.c ");
+        CHECK_STR(mcode_str_cstr(&thread->composer_draft), "@main.c ");
 
         /* Case F: Fast typing (text_in + Enter in same frame) must not append stray char */
         focus_composer_and_type(&h, thread, "@mai");
@@ -1650,7 +1650,7 @@ int main(int argc, char **argv) {
         cui_input_key(h.ui, CUI_KEY_ENTER, false, 0);
         step_frame(&h);
         CHECK(thread->turn_count == turns_before);
-        CHECK_STR(thread->composer_draft, "@main.c ");
+        CHECK_STR(mcode_str_cstr(&thread->composer_draft), "@main.c ");
 
         /* Case G: Exact verbatim file path "@main.c" closes popup cleanly */
         focus_composer_and_type(&h, thread, "@main.c");
@@ -1661,7 +1661,7 @@ int main(int argc, char **argv) {
         type_text(&h, "@main");
         press_key(&h, CUI_KEY_TAB, 0);
         CHECK(thread->turn_count == turns_before);
-        CHECK_STR(thread->composer_draft, "@main.c ");
+        CHECK_STR(mcode_str_cstr(&thread->composer_draft), "@main.c ");
 
         /* Case I: fac-row focused -> Down -> Enter selects 2nd match without sending */
         focus_composer_and_type(&h, thread, "@main");
@@ -1671,7 +1671,7 @@ int main(int argc, char **argv) {
         press_key(&h, CUI_KEY_DOWN, 0);
         press_key(&h, CUI_KEY_ENTER, 0);
         CHECK(thread->turn_count == turns_before);
-        CHECK_STR(thread->composer_draft, "@src/platform/platform_win32.c ");
+        CHECK_STR(mcode_str_cstr(&thread->composer_draft), "@src/platform/platform_win32.c ");
     }
 
     /* Escape dismisses provider slash autocomplete cleanly */
@@ -1682,7 +1682,7 @@ int main(int argc, char **argv) {
     CHECK(ac_row_rect.w > 0.0f && ac_row_rect.h > 0.0f);
     press_key(&h, CUI_KEY_ESCAPE, 0);
     CHECK(!h.mcode.chat_autocomplete_open);
-    thread->composer_draft[0] = '\0';
+    mcode_str_clear(&thread->composer_draft);
     step_frames(&h, 1);
 
     /* TEST 9: Multi-tab terminal close tab 0 + terminal find bar Escape */
@@ -1705,7 +1705,7 @@ int main(int argc, char **argv) {
         mcode_ui_rewind_turn(&h.mcode, h.ui, thread, 5, true);
         step_frames(&h, 2);
         CHECK(thread->turn_count == 5 && thread->session_id[0] == '\0' &&
-              strstr(thread->composer_draft, "Turn 5 request") != NULL);
+              strstr(mcode_str_cstr(&thread->composer_draft), "Turn 5 request") != NULL);
         check_file_contains(repo_dir, "src/z_target_needle.c", "UNIQUE_SEARCH_TOKEN_42");
     }
 
@@ -1763,7 +1763,7 @@ int main(int argc, char **argv) {
             focus_composer_and_type(&h, ct, NULL);
             press_key(&h, CUI_KEY_V, CUI_MOD_PRIMARY);
             step_frames(&h, 3);
-            CHECK_STR(ct->composer_draft, "");
+            CHECK_STR(mcode_str_cstr(&ct->composer_draft), "");
             CHECK(ct->composer_images.count == 1);
             CHECK_STR(ct->composer_images.items[0], desktop_img);
 
@@ -1781,10 +1781,10 @@ int main(int argc, char **argv) {
 
             /* 2. Type clean prompt text: draft has ONLY "explain", never "@.../my image(1).jpg"! */
             type_text(&h, "explain");
-            CHECK_STR(ct->composer_draft, "explain");
-            CHECK(strstr(ct->composer_draft, "@") == NULL &&
-                  strstr(ct->composer_draft, "my image(1).jpg") == NULL &&
-                  strstr(ct->composer_draft, desktop_dir) == NULL);
+            CHECK_STR(mcode_str_cstr(&ct->composer_draft), "explain");
+            CHECK(strstr(mcode_str_cstr(&ct->composer_draft), "@") == NULL &&
+                  strstr(mcode_str_cstr(&ct->composer_draft), "my image(1).jpg") == NULL &&
+                  strstr(mcode_str_cstr(&ct->composer_draft), desktop_dir) == NULL);
 
             step_frames(&h, 4);
             cui_rect thumb_r = cui_get_rect(h.ui, cui_make_id(h.ui, "draft-img-0"));
@@ -1813,7 +1813,7 @@ int main(int argc, char **argv) {
                 step_frames(&h, 2);
                 CHECK(ct->composer_images.count == 0);
                 CHECK(!h.mcode.image_lightbox_open);
-                CHECK_STR(ct->composer_draft, "explain");
+                CHECK_STR(mcode_str_cstr(&ct->composer_draft), "explain");
             }
 
             /* 5. Selecting an image via file picker / drag-drop helper attaches without path text,
@@ -1821,12 +1821,12 @@ int main(int argc, char **argv) {
             bool was_img = false;
             CHECK(mcode_ui_attach_composer_path(&h.mcode, h.ui, ct, desktop_img2, &was_img));
             CHECK(was_img && ct->composer_images.count == 1);
-            CHECK_STR(ct->composer_draft, "explain");
+            CHECK_STR(mcode_str_cstr(&ct->composer_draft), "explain");
 
             char code_file[MCODE_PATH_MAX];
             snprintf(code_file, sizeof code_file, "%s/src/main.c", repo_dir);
             CHECK(mcode_ui_attach_composer_path(&h.mcode, h.ui, ct, code_file, &was_img));
-            CHECK(!was_img && strstr(ct->composer_draft, "@src/main.c ") != NULL);
+            CHECK(!was_img && strstr(mcode_str_cstr(&ct->composer_draft), "@src/main.c ") != NULL);
 
             /* 6. @ autocomplete picking an image (assets/logo.png) attaches image and strips @token. */
             mcode_image_list_clear(&ct->composer_images);
@@ -1834,7 +1834,7 @@ int main(int argc, char **argv) {
             CHECK(h.mcode.chat_autocomplete_open);
             press_key(&h, CUI_KEY_ENTER, 0);
             CHECK(!h.mcode.chat_autocomplete_open);
-            CHECK_STR(ct->composer_draft, "");
+            CHECK_STR(mcode_str_cstr(&ct->composer_draft), "");
             CHECK(ct->composer_images.count == 1 &&
                   strstr(ct->composer_images.items[0], "assets/logo.png") != NULL);
 
@@ -1845,7 +1845,7 @@ int main(int argc, char **argv) {
             mcode_ui_set_test_clipboard_files(two_imgs, 2);
             press_key(&h, CUI_KEY_V, CUI_MOD_PRIMARY);
             step_frames(&h, 3);
-            CHECK_STR(ct->composer_draft, "compare");
+            CHECK_STR(mcode_str_cstr(&ct->composer_draft), "compare");
             CHECK(ct->composer_images.count == 2);
             CHECK_STR(ct->composer_images.items[0], desktop_img);
             CHECK_STR(ct->composer_images.items[1], desktop_img2);
@@ -1856,7 +1856,7 @@ int main(int argc, char **argv) {
             int img_turn_idx = ct->turn_count - 1;
             mcode_ui_rewind_turn(&h.mcode, h.ui, ct, img_turn_idx, false);
             step_frames(&h, 2);
-            CHECK_STR(ct->composer_draft, "explain");
+            CHECK_STR(mcode_str_cstr(&ct->composer_draft), "explain");
             CHECK(ct->composer_images.count == 1);
             CHECK_STR(ct->composer_images.items[0], desktop_img);
             mcode_image_list_clear(&ct->composer_images);
@@ -1867,7 +1867,7 @@ int main(int argc, char **argv) {
             s_fake_clip_text = "plain pasted text";
             focus_composer_and_type(&h, ct, NULL);
             press_key(&h, CUI_KEY_V, CUI_MOD_PRIMARY);
-            CHECK_STR(ct->composer_draft, "plain pasted text");
+            CHECK_STR(mcode_str_cstr(&ct->composer_draft), "plain pasted text");
         }
         mcode_ui_set_test_clipboard_files(NULL, -1);
     }
@@ -2046,12 +2046,12 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
         CHECK(h.mcode.tab_count == 0);
 
-        /* 13f. >40 distinct images in a single frame must all retain distinct non-zero textures */
+        /* 13f. >MCODE_IMAGE_CACHE_MAX distinct images in a single frame must all retain distinct non-zero textures */
         {
             char many_dir[MCODE_PATH_MAX];
             snprintf(many_dir, sizeof many_dir, "%s/many_imgs", tmp_base);
             make_dir_p(many_dir);
-            enum { N_IMGS = 45 };
+            enum { N_IMGS = MCODE_IMAGE_CACHE_MAX + 5 };
             cui_texture seen[N_IMGS];
             memset(seen, 0, sizeof seen);
             cui_begin_frame(h.ui, 1.0f / 60.0f);
@@ -2553,7 +2553,7 @@ int main(int argc, char **argv) {
 
             press_key(&h, CUI_KEY_ENTER, 0);
             step_frames(&h, 3);
-            CHECK_STR(bt->composer_draft, "");
+            CHECK_STR(mcode_str_cstr(&bt->composer_draft), "");
             CHECK(bt->queued_count == 1);
             if (bt->queued_count == 1) {
                 CHECK_STR(mcode_str_cstr(&bt->queued_msgs[0].text), "Follow-up queued message");
@@ -4546,13 +4546,13 @@ int main(int argc, char **argv) {
             focus_composer_and_type(&h, pt, "/go");
             CHECK(h.mcode.chat_autocomplete_open);
             press_key(&h, CUI_KEY_TAB, 0);
-            CHECK_STR(pt->composer_draft, "/goal ");
+            CHECK_STR(mcode_str_cstr(&pt->composer_draft), "/goal ");
             CHECK(!h.mcode.chat_autocomplete_open);
             type_text(&h, "ship v2");
-            CHECK_STR(pt->composer_draft, "/goal ship v2");
+            CHECK_STR(mcode_str_cstr(&pt->composer_draft), "/goal ship v2");
             press_key(&h, CUI_KEY_ENTER, 0);
             step_frames(&h, 4);
-            CHECK_STR(pt->composer_draft, "");
+            CHECK_STR(mcode_str_cstr(&pt->composer_draft), "");
             CHECK(pt->turn_count == 1);
             if (pt->turn_count == 1) {
                 CHECK_STR(mcode_str_cstr(&pt->turns[0].prompt), "/goal ship v2");
@@ -4589,7 +4589,7 @@ int main(int argc, char **argv) {
             if (cl_row_r.w > 0.0f) {
                 click_rect_center(&h, cl_row_r);
                 step_frames(&h, 4);
-                CHECK_STR(pt->composer_draft, "");
+                CHECK_STR(mcode_str_cstr(&pt->composer_draft), "");
                 CHECK(pt->turn_count == 2);
                 if (pt->turn_count == 2) {
                     CHECK_STR(mcode_str_cstr(&pt->turns[1].prompt), "/code-review");
@@ -4600,7 +4600,7 @@ int main(int argc, char **argv) {
                 CHECK(h.mcode.chat_autocomplete_open);
                 press_key(&h, CUI_KEY_ENTER, 0);
                 step_frames(&h, 3);
-                CHECK_STR(pt->composer_draft, "");
+                CHECK_STR(mcode_str_cstr(&pt->composer_draft), "");
                 CHECK(pt->queued_count == 1);
                 if (pt->queued_count == 1) {
                     CHECK_STR(mcode_str_cstr(&pt->queued_msgs[0].text), "/compact");
@@ -4630,7 +4630,7 @@ int main(int argc, char **argv) {
             press_key(&h, CUI_KEY_ENTER, 0);
             step_frames(&h, 2);
             CHECK(pt->perm_mode == MCODE_PERM_PLAN);
-            CHECK_STR(pt->composer_draft, "");
+            CHECK_STR(mcode_str_cstr(&pt->composer_draft), "");
 
             focus_composer_and_type(&h, pt, "/fast on");
             press_key(&h, CUI_KEY_ENTER, 0);
@@ -4647,14 +4647,14 @@ int main(int argc, char **argv) {
             CHECK(h.mcode.chat_autocomplete_open);
             press_key(&h, CUI_KEY_ENTER, 0);
             step_frames(&h, 2);
-            CHECK_STR(pt->composer_draft, "/shell ");
+            CHECK_STR(mcode_str_cstr(&pt->composer_draft), "/shell ");
 
             /* Live Codex skills still complete right alongside native commands */
             focus_composer_and_type(&h, pt, "/an");
             CHECK(h.mcode.chat_autocomplete_open);
             press_key(&h, CUI_KEY_TAB, 0);
-            CHECK_STR(pt->composer_draft, "/animate ");
-            pt->composer_draft[0] = '\0';
+            CHECK_STR(mcode_str_cstr(&pt->composer_draft), "/animate ");
+            mcode_str_clear(&pt->composer_draft);
             step_frames(&h, 1);
 
             /* 5. Loading indicator renders cleanly when provider catalog is loading and empty */
@@ -4667,7 +4667,7 @@ int main(int argc, char **argv) {
             cui_rect load_box = cui_get_rect(h.ui, cui_make_id(h.ui, "slash-ac-box"));
             CHECK(load_box.w > 100.0f && load_box.h > 20.0f);
             h.mcode.commands.loading[APP_AGENT_CODEX] = false;
-            pt->composer_draft[0] = '\0';
+            mcode_str_clear(&pt->composer_draft);
             step_frames(&h, 1);
         }
 
@@ -6334,7 +6334,7 @@ int main(int argc, char **argv) {
         mcode_thread *st = mcode_store_selected_thread(&h.mcode.store);
         CHECK(st != NULL && strcmp(st->workdir, repo_dir) == 0);
         if (st) {
-            st->composer_draft[0] = '\0';
+            mcode_str_clear(&st->composer_draft);
             mcode_image_list_clear(&st->composer_images);
             h.mcode.store.show_diff_panel = true;
             h.mcode.store.changes_expanded = true;
@@ -6414,12 +6414,12 @@ int main(int argc, char **argv) {
                 step_frames(&h, 3);
                 CHECK(!h.mcode.file_ctx_open);
                 CHECK(h.mcode.active_tab == -1);
-                CHECK(strstr(st->composer_draft, "@src/send_demo.c:L3-L5\n```c\n") != NULL);
-                CHECK(strstr(st->composer_draft, "static int helper_a") != NULL);
+                CHECK(strstr(mcode_str_cstr(&st->composer_draft), "@src/send_demo.c:L3-L5\n```c\n") != NULL);
+                CHECK(strstr(mcode_str_cstr(&st->composer_draft), "static int helper_a") != NULL);
                 CHECK(cui_wants_keyboard(h.ui));
 
                 /* Click toolbar "Send to Chat" button directly from File tab while selection is active */
-                st->composer_draft[0] = '\0';
+                mcode_str_clear(&st->composer_draft);
                 mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/send_demo.c");
                 step_frames(&h, 2);
                 cui_rect tb_send_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Send to Chat"));
@@ -6428,7 +6428,7 @@ int main(int argc, char **argv) {
                     click_rect_center(&h, tb_send_r);
                     step_frames(&h, 3);
                     CHECK(h.mcode.active_tab == -1);
-                    CHECK(strstr(st->composer_draft, "@src/send_demo.c:L3-L5\n```c\n") != NULL);
+                    CHECK(strstr(mcode_str_cstr(&st->composer_draft), "@src/send_demo.c:L3-L5\n```c\n") != NULL);
                 }
             }
             mcode_ui_close_inspector(&h.mcode);
@@ -6437,7 +6437,7 @@ int main(int argc, char **argv) {
             step_frames(&h, 2);
 
             /* 26c. Primary+L in File tab without selection mentions @src/z_target_needle.c and leaks no 'l' */
-            st->composer_draft[0] = '\0';
+            mcode_str_clear(&st->composer_draft);
             mcode_ui_open_file_preview(&h.mcode, h.ui, repo_dir, "src/z_target_needle.c");
             step_frames(&h, 2);
             ftab = (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count)
@@ -6455,7 +6455,7 @@ int main(int argc, char **argv) {
                 cui_input_key(h.ui, CUI_KEY_L, false, 0);
                 step_frames(&h, 3);
                 CHECK(h.mcode.active_tab == -1);
-                CHECK_STR(st->composer_draft, "@src/z_target_needle.c ");
+                CHECK_STR(mcode_str_cstr(&st->composer_draft), "@src/z_target_needle.c ");
             }
 
             /* 26d. Diff tab Primary+L mentions the diffed file in Chat */
@@ -6467,7 +6467,7 @@ int main(int argc, char **argv) {
             }
             CHECK(target_diff_idx >= 0 && logo_diff_idx >= 0);
             if (target_diff_idx >= 0) {
-                st->composer_draft[0] = '\0';
+                mcode_str_clear(&st->composer_draft);
                 mcode_ui_open_diff_file(&h.mcode, target_diff_idx);
                 step_frames(&h, 3);
                 CHECK(h.mcode.active_tab >= 0 &&
@@ -6525,12 +6525,12 @@ int main(int argc, char **argv) {
                 press_key(&h, CUI_KEY_L, CUI_MOD_PRIMARY);
                 step_frames(&h, 2);
                 CHECK(h.mcode.active_tab == -1);
-                CHECK_STR(st->composer_draft, "@src/z_target_needle.c ");
+                CHECK_STR(mcode_str_cstr(&st->composer_draft), "@src/z_target_needle.c ");
             }
 
             /* 26e. Right-click Source Control change -> Mention in Chat (text) & Attach to Chat (image) */
             if (target_diff_idx >= 0) {
-                st->composer_draft[0] = '\0';
+                mcode_str_clear(&st->composer_draft);
                 cui_push_id(h.ui, "chg");
                 cui_push_id_int(h.ui, target_diff_idx);
                 cui_rect chg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
@@ -6546,7 +6546,7 @@ int main(int argc, char **argv) {
                     click_rect_center(&h, send_r);
                     step_frames(&h, 2);
                     CHECK(!h.mcode.file_ctx_open);
-                    CHECK_STR(st->composer_draft, "@src/z_target_needle.c ");
+                    CHECK_STR(mcode_str_cstr(&st->composer_draft), "@src/z_target_needle.c ");
                 }
             }
             if (logo_diff_idx >= 0) {
@@ -6575,7 +6575,7 @@ int main(int argc, char **argv) {
 
             /* 26f. Right-click File Explorer node -> Mention in Chat */
             if (h.mcode.file_tree.count > 0) {
-                st->composer_draft[0] = '\0';
+                mcode_str_clear(&st->composer_draft);
                 cui_push_id(h.ui, "src");
                 cui_rect node_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-row"));
                 cui_pop_id(h.ui);
@@ -6589,12 +6589,12 @@ int main(int argc, char **argv) {
                     click_rect_center(&h, fs_send_r);
                     step_frames(&h, 2);
                     CHECK(!h.mcode.file_ctx_open);
-                    CHECK_STR(st->composer_draft, "@src ");
+                    CHECK_STR(mcode_str_cstr(&st->composer_draft), "@src ");
                 }
             }
 
             mcode_ui_close_inspector(&h.mcode);
-            st->composer_draft[0] = '\0';
+            mcode_str_clear(&st->composer_draft);
             step_frames(&h, 2);
 
             /* 27. Terminal context menu: compact width, closes on empty-area click, Copy & Find work */
@@ -6676,7 +6676,7 @@ int main(int argc, char **argv) {
                 CHECK(!cui_vterm_has_selection(vt));
 
                 /* Right-click with selection -> Send to Chat appends fenced terminal output and clears selection */
-                st->composer_draft[0] = '\0';
+                mcode_str_clear(&st->composer_draft);
                 cui_vterm_select_all(vt);
                 step_frames(&h, 2);
                 right_click_point(&h, term_r.x + 80.0f, term_r.y + 40.0f);
@@ -6688,9 +6688,9 @@ int main(int argc, char **argv) {
                 CHECK(!h.mcode.file_ctx_open);
                 CHECK(h.mcode.active_tab == -1);
                 CHECK(!cui_vterm_has_selection(vt));
-                CHECK(strstr(st->composer_draft, "Terminal output:\n```\n$ echo hello\nhello world\n```\n") != NULL);
+                CHECK(strstr(mcode_str_cstr(&st->composer_draft), "Terminal output:\n```\n$ echo hello\nhello world\n```\n") != NULL);
                 CHECK(cui_wants_keyboard(h.ui));
-                st->composer_draft[0] = '\0';
+                mcode_str_clear(&st->composer_draft);
 
                 /* Right-click -> Find... opens terminal search bar */
                 right_click_point(&h, term_r.x + 80.0f, term_r.y + 40.0f);
@@ -6988,7 +6988,7 @@ int main(int argc, char **argv) {
                 mcode_thread *nt = mcode_store_selected_thread(&h.mcode.store);
                 CHECK(nt != NULL);
                 if (nt) {
-                    CHECK(strstr(nt->composer_draft, "int alpha = 1;") != NULL);
+                    CHECK(strstr(mcode_str_cstr(&nt->composer_draft), "int alpha = 1;") != NULL);
                 }
             }
 
@@ -7030,8 +7030,8 @@ int main(int argc, char **argv) {
                 char ta_id[MCODE_ID_MAX], tb_id[MCODE_ID_MAX];
                 snprintf(ta_id, sizeof ta_id, "%s", ta->id);
                 snprintf(tb_id, sizeof tb_id, "%s", tb->id);
-                snprintf(ta->composer_draft, sizeof ta->composer_draft, "Draft Alpha");
-                snprintf(tb->composer_draft, sizeof tb->composer_draft, "Draft Beta");
+                mcode_thread_set_composer_draft(ta, "Draft Alpha");
+                mcode_thread_set_composer_draft(tb, "Draft Beta");
 
                 mcode_ui_select_thread(&h.mcode, ta_id);
                 step_frames(&h, 3);
@@ -7048,7 +7048,7 @@ int main(int argc, char **argv) {
                 press_key(&h, CUI_KEY_Z, CUI_MOD_PRIMARY);
                 step_frames(&h, 2);
                 mcode_thread *tb_now = mcode_store_find_thread(&h.mcode.store, tb_id);
-                CHECK(tb_now != NULL && strcmp(tb_now->composer_draft, "Draft Beta") == 0);
+                CHECK(tb_now != NULL && strcmp(mcode_str_cstr(&tb_now->composer_draft), "Draft Beta") == 0);
 
                 /* Find-in-Chat non-matching query clears chat_find_scroll_pending (no redraw spin) */
                 (void)mcode_thread_add_turn(tb_now, "Sample turn text");
@@ -7068,12 +7068,12 @@ int main(int argc, char **argv) {
                 snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
                          "/nonexistent/mcode-missing-cli-binary");
                 h.mcode.cli_status.available[APP_AGENT_CLAUDE] = false;
-                snprintf(tb_now->composer_draft, sizeof tb_now->composer_draft, "Keep my unsent draft");
+                mcode_thread_set_composer_draft(tb_now, "Keep my unsent draft");
                 mcode_ui_focus_composer(&h.mcode, h.ui);
                 step_frames(&h, 2);
                 press_key(&h, CUI_KEY_ENTER, 0);
                 step_frames(&h, 3);
-                CHECK_STR(tb_now->composer_draft, "Keep my unsent draft");
+                CHECK_STR(mcode_str_cstr(&tb_now->composer_draft), "Keep my unsent draft");
                 snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
                          "%s", saved_claude_bin);
             }
@@ -11880,7 +11880,7 @@ int main(int argc, char **argv) {
                                         step_frames(&h, 2);
                                         rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
                                         CHECK(rth != NULL && rth->composer_images.count == 0 &&
-                                              rth->composer_draft[0] == '\0');
+                                              mcode_str_cstr(&rth->composer_draft)[0] == '\0');
                                         CHECK(h.chrome.last_notify_seq == notify_before2);
                                         bool turn1_done = false;
                                         for (int i = 0; i < 200 && !turn1_done; ++i) {
@@ -11975,7 +11975,7 @@ int main(int argc, char **argv) {
                                                 CHECK(rth->remote_running);
                                                 CHECK_STR(mcode_str_cstr(&rth->turns[before_turns].prompt),
                                                           "Immediate optimistic remote prompt");
-                                                CHECK(rth->composer_draft[0] == '\0');
+                                                CHECK(mcode_str_cstr(&rth->composer_draft)[0] == '\0');
                                             }
 
                                             /* Next frame renders the new user message bubble and live status pill */
@@ -12144,7 +12144,7 @@ int main(int argc, char **argv) {
                                                     step_frames(&h, 2);
 
                                                     rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
-                                                    CHECK(rth != NULL && rth->queued_count == 1 && rth->composer_draft[0] == '\0');
+                                                    CHECK(rth != NULL && rth->queued_count == 1 && mcode_str_cstr(&rth->composer_draft)[0] == '\0');
                                                     if (rth && rth->queued_count == 1) {
                                                         CHECK_STR(mcode_str_cstr(&rth->queued_msgs[0].text), "Remote queued A");
                                                     }
@@ -12213,7 +12213,7 @@ int main(int argc, char **argv) {
                                                         rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
                                                         if (rth && rth->queued_count == 1 &&
                                                             !rth->remote_pending_queue_req[0] &&
-                                                            strcmp(rth->composer_draft, "Remote queued A") == 0) {
+                                                            strcmp(mcode_str_cstr(&rth->composer_draft), "Remote queued A") == 0) {
                                                             recalled_ok = true;
                                                             break;
                                                         }
@@ -12239,7 +12239,7 @@ int main(int argc, char **argv) {
                                                             if (rth && rth->queued_count == 1 &&
                                                                 !rth->remote_pending_queue_req[0] &&
                                                                 strcmp(mcode_str_cstr(&rth->queued_msgs[0].text), "Remote queued A") == 0 &&
-                                                                strcmp(rth->composer_draft, "Remote queued B") == 0) {
+                                                                strcmp(mcode_str_cstr(&rth->composer_draft), "Remote queued B") == 0) {
                                                                 swapped_ok = true;
                                                                 break;
                                                             }
@@ -12540,8 +12540,7 @@ int main(int argc, char **argv) {
                     CHECK(rt_pre != NULL && rt_pre->remote_hydrated &&
                           rt_pre->turn_count > 0 && rt_pre->stored_turn_count > 0);
                     if (rt_pre) {
-                        snprintf(rt_pre->composer_draft, sizeof rt_pre->composer_draft,
-                                 "Draft kept while Mac drops");
+                        mcode_thread_set_composer_draft(rt_pre, "Draft kept while Mac drops");
                     }
                     mcode_project *rp_pre = mcode_store_find_project(&h.mcode.store, test_rem_pid);
                     if (rp_pre) {
@@ -12569,7 +12568,7 @@ int main(int argc, char **argv) {
                             mcode_thread *rt_off = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
                             CHECK(rt_off != NULL && rt_off->turn_count > 0 && rt_off->remote_stale);
                             CHECK_STR(h.mcode.store.selected_thread_id, test_rem_tid);
-                            if (rt_off) CHECK_STR(rt_off->composer_draft, "Draft kept while Mac drops");
+                            if (rt_off) CHECK_STR(mcode_str_cstr(&rt_off->composer_draft), "Draft kept while Mac drops");
                             saw_err_wakeup = true;
                             break;
                         }
@@ -12628,7 +12627,7 @@ int main(int argc, char **argv) {
                             CHECK(!mcode_ui_send_prompt_ex(&h.mcode, h.ui, rt_off,
                                                            "Draft kept while Mac drops", NULL, 0));
                             CHECK(strstr(h.chrome.last_notify_message, "offline") != NULL);
-                            CHECK_STR(rt_off->composer_draft, "Draft kept while Mac drops");
+                            CHECK_STR(mcode_str_cstr(&rt_off->composer_draft), "Draft kept while Mac drops");
                         }
                     }
                     mcode_remote_set_offline_grace_ms(h.mcode.remote, 0, 0);
@@ -12650,7 +12649,7 @@ int main(int argc, char **argv) {
                         if (ww && ww->online && ww->state_synced &&
                             rp_back && rt_back && rt_back->remote_hydrated && !rt_back->remote_stale) {
                             CHECK(ww->collapsed);
-                            CHECK_STR(rt_back->composer_draft, "Draft kept while Mac drops");
+                            CHECK_STR(mcode_str_cstr(&rt_back->composer_draft), "Draft kept while Mac drops");
                             rem_reappeared = true;
                             break;
                         }
@@ -12674,7 +12673,7 @@ int main(int argc, char **argv) {
                         mcode_thread *rt_back = mcode_store_find_thread(&h.mcode.store, test_rem_tid);
                         CHECK(rt_back != NULL && rt_back->stored_turn_count > 0);
                         if (rt_back) {
-                            rt_back->composer_draft[0] = '\0';
+                            mcode_str_clear(&rt_back->composer_draft);
                             for (int k = 0; k < rt_back->turn_count; ++k) mcode_turn_free(&rt_back->turns[k]);
                             free(rt_back->turns);
                             rt_back->turns = NULL;
@@ -14458,6 +14457,156 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
         CHECK(!h.mcode.stream_dirty);
         CHECK(!h.mcode.state_dirty);
+    }
+
+    /* TEST: 128 KiB composer paste limit & 20 prompt images (composer strip + user bubble) */
+    {
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        char saved_sel_tid[MCODE_ID_MAX];
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        const char *saved_clip = s_fake_clip_text;
+
+        mcode_project *p0 = h.mcode.store.project_count > 0 ? &h.mcode.store.projects[0] : NULL;
+        mcode_thread *lt = p0 ? mcode_store_add_thread(&h.mcode.store, p0, "Large Paste & 20 Images",
+                                                       APP_AGENT_CLAUDE, "", false, p0->path, "main") : NULL;
+        CHECK(lt != NULL);
+        if (lt) {
+            char lt_id[MCODE_ID_MAX];
+            snprintf(lt_id, sizeof lt_id, "%s", lt->id);
+            mcode_ui_select_thread(&h.mcode, lt_id);
+            h.mcode.active_tab = -1;
+            h.mcode.store.show_diff_panel = false;
+            h.mcode.store.show_terminal_panel = false;
+            step_frames(&h, 3);
+
+            /* 1. Paste 100 KiB text (>12x old 8 KiB cap): must land completely without truncation */
+            const char *no_files[] = { NULL };
+            mcode_ui_set_test_clipboard_files(no_files, 0);
+            size_t len_100k = 100u * 1024u;
+            char *txt_100k = malloc(len_100k + 1);
+            CHECK(txt_100k != NULL);
+            if (txt_100k) {
+                for (size_t i = 0; i < len_100k; ++i) {
+                    txt_100k[i] = ((i % 72) == 71) ? '\n' : (char)('a' + (i % 26));
+                }
+                memcpy(txt_100k, "START_100K_PASTE ", 17);
+                memcpy(txt_100k + len_100k - 14, " END_100K_OK!\n", 14);
+                txt_100k[len_100k] = '\0';
+
+                s_fake_clip_text = txt_100k;
+                focus_composer_and_type(&h, lt, NULL);
+                press_key(&h, CUI_KEY_V, CUI_MOD_PRIMARY);
+                step_frames(&h, 2);
+                lt = mcode_store_find_thread(&h.mcode.store, lt_id);
+                CHECK(lt != NULL && lt->composer_draft.len == len_100k);
+                CHECK(lt && strncmp(mcode_str_cstr(&lt->composer_draft), "START_100K_PASTE ", 17) == 0);
+                CHECK(lt && strcmp(mcode_str_cstr(&lt->composer_draft) + len_100k - 14, " END_100K_OK!\n") == 0);
+                free(txt_100k);
+            }
+
+            /* 2. Paste 140 KiB text (>128 KiB cap): cleanly clamped at MCODE_COMPOSER_MAX - 1 on UTF-8 boundary */
+            size_t len_140k = 140u * 1024u;
+            char *txt_140k = malloc(len_140k + 1);
+            CHECK(txt_140k != NULL);
+            if (txt_140k) {
+                memset(txt_140k, 'x', len_140k);
+                size_t boundary = (size_t)MCODE_COMPOSER_MAX - 2;
+                txt_140k[boundary]     = (char)0xE2;
+                txt_140k[boundary + 1] = (char)0x82;
+                txt_140k[boundary + 2] = (char)0xAC;
+                txt_140k[len_140k] = '\0';
+
+                s_fake_clip_text = txt_140k;
+                focus_composer_and_type(&h, lt, NULL);
+                press_key(&h, CUI_KEY_V, CUI_MOD_PRIMARY);
+                step_frames(&h, 2);
+                lt = mcode_store_find_thread(&h.mcode.store, lt_id);
+                CHECK(lt != NULL && lt->composer_draft.len == boundary);
+                CHECK(lt && mcode_utf8_is_valid(mcode_str_cstr(&lt->composer_draft), lt->composer_draft.len));
+                free(txt_140k);
+            }
+            s_fake_clip_text = saved_clip;
+            mcode_ui_set_test_clipboard_files(NULL, -1);
+
+            /* 3. Attach 20 prompt images: all 20 succeed, 21st warns "Up to 20 images...", strip stays scrollable */
+            char img20_dir[MCODE_PATH_MAX];
+            snprintf(img20_dir, sizeof img20_dir, "%s/img20", tmp_base);
+            make_dir_p(img20_dir);
+            mcode_thread_set_composer_draft(lt, "Inspect all 20 attached screenshots and summarize differences.");
+            for (int ii = 0; ii < MCODE_MAX_PROMPT_IMAGES; ++ii) {
+                char ip[MCODE_PATH_MAX];
+                snprintf(ip, sizeof ip, "%s/shot_%02d.png", img20_dir, ii + 1);
+                write_test_png(ip, (uint8_t)(40 + ii * 9), (uint8_t)(210 - ii * 7),
+                               (uint8_t)(90 + (ii % 5) * 30), 235, 240, 250);
+                bool was_img = false;
+                CHECK(mcode_ui_attach_composer_path(&h.mcode, h.ui, lt, ip, &was_img));
+                CHECK(was_img);
+            }
+            CHECK(lt->composer_images.count == 20);
+            char img21[MCODE_PATH_MAX];
+            snprintf(img21, sizeof img21, "%s/shot_21.png", img20_dir);
+            write_test_png(img21, 200, 60, 60, 240, 220, 220);
+            bool was_img21 = false;
+            CHECK(!mcode_ui_attach_composer_path(&h.mcode, h.ui, lt, img21, &was_img21));
+            CHECK(lt->composer_images.count == 20);
+            CHECK(strstr(h.chrome.last_notify_message, "Up to 20 images") != NULL);
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 4);
+            char scroll_id[MCODE_ID_MAX + 24];
+            snprintf(scroll_id, sizeof scroll_id, "composer-imgs-%s", lt->id);
+            cui_rect strip_r = cui_get_rect(h.ui, cui_make_id(h.ui, scroll_id));
+            cui_push_id(h.ui, lt->id);
+            cui_rect comp_r = cui_get_rect(h.ui, cui_make_id(h.ui, "thread-composer"));
+            cui_pop_id(h.ui);
+            CHECK(strip_r.w > 200.0f && strip_r.h > 80.0f && strip_r.h <= 152.0f);
+            CHECK(comp_r.w > 200.0f && comp_r.h >= 60.0f && comp_r.y >= strip_r.y + strip_r.h - 1.0f);
+            save_screenshot(&h, "170_composer_20_images_dark.png");
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 4);
+            save_screenshot(&h, "171_composer_20_images_light.png");
+
+            /* 4. User message bubble renders all 20 prompt images (uimg-0 .. uimg-19) */
+            mcode_turn *ut = mcode_thread_add_turn(lt, "Review all 20 attached screenshots.");
+            CHECK(ut != NULL);
+            if (ut) {
+                CHECK(mcode_image_list_copy(&ut->prompt_images, &lt->composer_images));
+                CHECK(ut->prompt_images.count == 20);
+                mcode_str_clear(&lt->composer_draft);
+                mcode_image_list_clear(&lt->composer_images);
+
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 5);
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, lt->id);
+                cui_push_id_int(h.ui, 0);
+                cui_push_id(h.ui, lt->id);
+                cui_push_id(h.ui, "user-msg");
+                cui_rect first_uimg = cui_get_rect(h.ui, cui_make_id(h.ui, "uimg-0"));
+                cui_rect last_uimg = cui_get_rect(h.ui, cui_make_id(h.ui, "uimg-19"));
+                cui_pop_id(h.ui); cui_pop_id(h.ui);
+                cui_pop_id(h.ui); cui_pop_id(h.ui); cui_pop_id(h.ui);
+                CHECK(first_uimg.w > 40.0f && first_uimg.h > 40.0f);
+                CHECK(last_uimg.w > 40.0f && last_uimg.h > 40.0f);
+                save_screenshot(&h, "172_user_msg_20_images_dark.png");
+
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 4);
+                save_screenshot(&h, "173_user_msg_20_images_light.png");
+            }
+
+            mcode_store_remove_thread(&h.mcode.store, lt_id);
+        }
+
+        snprintf(h.mcode.store.selected_thread_id, sizeof h.mcode.store.selected_thread_id, "%s", saved_sel_tid);
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        s_fake_clip_text = saved_clip;
+        step_frames(&h, 2);
     }
 
     mcode_app_shutdown(&h.mcode);

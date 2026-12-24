@@ -756,9 +756,8 @@ static void rollback_optimistic_turn(mcode_thread *t, bool restore_composer) {
     if (t->turn_count > 0 && t->turns[t->turn_count - 1].optimistic) {
         mcode_turn *opt = &t->turns[t->turn_count - 1];
         if (restore_composer) {
-            if (!t->composer_draft[0] && opt->prompt.len > 0) {
-                snprintf(t->composer_draft, sizeof t->composer_draft, "%s",
-                         mcode_str_cstr(&opt->prompt));
+            if (!mcode_str_cstr(&t->composer_draft)[0] && opt->prompt.len > 0) {
+                mcode_thread_set_composer_draft(t, mcode_str_cstr(&opt->prompt));
             }
             if (t->composer_images.count == 0 && opt->prompt_images.count > 0) {
                 mcode_image_list_copy(&t->composer_images, &opt->prompt_images);
@@ -781,9 +780,8 @@ static void rollback_optimistic_steer(mcode_thread *t, bool restore_composer) {
     if (cur->block_count > 0 && cur->blocks[cur->block_count - 1].optimistic) {
         mcode_block *opt = &cur->blocks[cur->block_count - 1];
         if (restore_composer) {
-            if (!t->composer_draft[0] && opt->text.len > 0) {
-                snprintf(t->composer_draft, sizeof t->composer_draft, "%s",
-                         mcode_str_cstr(&opt->text));
+            if (!mcode_str_cstr(&t->composer_draft)[0] && opt->text.len > 0) {
+                mcode_thread_set_composer_draft(t, mcode_str_cstr(&opt->text));
             }
             if (t->composer_images.count == 0 && opt->images.count > 0) {
                 mcode_image_list_copy(&t->composer_images, &opt->images);
@@ -1100,9 +1098,8 @@ static void rollback_pending_draft_create(mcode_remote_client *rc, mcode_store *
                 mcode_image_list_clear(&dt->pending_steer_images);
             }
             if (dt->queued_count > 0) dt->queue_paused = true;
-            if (rc->pending_prompt && rc->pending_prompt[0] && !dt->composer_draft[0]) {
-                snprintf(dt->composer_draft, sizeof dt->composer_draft, "%s",
-                         rc->pending_prompt);
+            if (rc->pending_prompt && rc->pending_prompt[0] && !mcode_str_cstr(&dt->composer_draft)[0]) {
+                mcode_thread_set_composer_draft(dt, rc->pending_prompt);
             }
             if (rc->pending_images.count > 0 && dt->composer_images.count == 0) {
                 mcode_image_list_copy(&dt->composer_images, &rc->pending_images);
@@ -1663,9 +1660,8 @@ bool mcode_remote_poll(mcode_remote_client *rc, mcode_store *store,
                     if (rc->pending_draft_id[0]) {
                         mcode_thread *dt = mcode_store_find_thread(store, rc->pending_draft_id);
                         if (dt && dt->is_draft) {
-                            if (!mt->composer_draft[0] && dt->composer_draft[0]) {
-                                snprintf(mt->composer_draft, sizeof mt->composer_draft, "%s",
-                                         dt->composer_draft);
+                            if (!mcode_str_cstr(&mt->composer_draft)[0] && mcode_str_cstr(&dt->composer_draft)[0]) {
+                                mcode_thread_set_composer_draft(mt, mcode_str_cstr(&dt->composer_draft));
                             }
                             if (mt->composer_images.count == 0 && dt->composer_images.count > 0) {
                                 mcode_image_list_copy(&mt->composer_images, &dt->composer_images);
