@@ -8644,6 +8644,114 @@ static void test_android_emulator(void) {
                     CHECK(n2 == 1 && strcmp(aliases[0], "single-key") == 0);
                 }
 
+                /* Verify signing checks storepass, alias, keypass, and PKCS12 mismatch */
+                {
+                    char vkt[MCODE_PATH_MAX], vks[MCODE_PATH_MAX];
+                    snprintf(vks, sizeof vks, "%s/keys/upload.jks", root);
+#ifdef _WIN32
+                    snprintf(vkt, sizeof vkt, "%s/verify_kt.cmd", root);
+                    FILE *vf = fopen(vkt, "wb");
+                    CHECK(vf != NULL);
+                    if (vf) {
+                        fprintf(vf,
+                                "@echo off\r\n"
+                                "set \"AL=\"\r\n"
+                                ":loop\r\n"
+                                "if \"%%~1\"==\"\" goto chk\r\n"
+                                "if \"%%~1\"==\"-alias\" ( set \"AL=%%~2\" & shift & shift & goto loop )\r\n"
+                                "shift\r\n"
+                                "goto loop\r\n"
+                                ":chk\r\n"
+                                "if not \"%%MCODE_KS_STOREPASS%%\"==\"storepw1\" (\r\n"
+                                "  echo keytool error: java.io.IOException: Keystore password was incorrect\r\n"
+                                "  exit /b 1\r\n"
+                                ")\r\n"
+                                "if not \"%%AL%%\"==\"upload\" (\r\n"
+                                "  echo keytool error: java.lang.Exception: Alias ^<%%AL%%^> does not exist\r\n"
+                                "  exit /b 1\r\n"
+                                ")\r\n"
+                                "if \"%%MCODE_KS_KEYPASS%%\"==\"p12mismatch\" (\r\n"
+                                "  echo Warning: Different store and key passwords not supported for PKCS12 KeyStores.\r\n"
+                                "  exit /b 0\r\n"
+                                ")\r\n"
+                                "if not \"%%MCODE_KS_KEYPASS%%\"==\"keypw2\" (\r\n"
+                                "  echo keytool error: java.security.UnrecoverableKeyException: Cannot recover key\r\n"
+                                "  exit /b 1\r\n"
+                                ")\r\n"
+                                "echo -----BEGIN NEW CERTIFICATE REQUEST-----\r\n"
+                                "exit /b 0\r\n");
+                        fclose(vf);
+                    }
+                    _putenv_s("MCODE_ANDROID_KEYTOOL", vkt);
+#else
+                    snprintf(vkt, sizeof vkt, "%s/verify_kt", root);
+                    FILE *vf = fopen(vkt, "wb");
+                    CHECK(vf != NULL);
+                    if (vf) {
+                        fprintf(vf,
+                                "#!/bin/sh\n"
+                                "al=\"\"\n"
+                                "while [ $# -gt 0 ]; do\n"
+                                "  if [ \"$1\" = \"-alias\" ]; then al=\"$2\"; shift; fi\n"
+                                "  shift\n"
+                                "done\n"
+                                "if [ \"$MCODE_KS_STOREPASS\" != \"storepw1\" ]; then\n"
+                                "  echo 'keytool error: java.io.IOException: Keystore password was incorrect'\n"
+                                "  exit 1\n"
+                                "fi\n"
+                                "if [ \"$al\" != \"upload\" ]; then\n"
+                                "  echo \"keytool error: java.lang.Exception: Alias <$al> does not exist\"\n"
+                                "  exit 1\n"
+                                "fi\n"
+                                "if [ \"$MCODE_KS_KEYPASS\" = \"p12mismatch\" ]; then\n"
+                                "  echo 'Warning: Different store and key passwords not supported for PKCS12 KeyStores.'\n"
+                                "  exit 0\n"
+                                "fi\n"
+                                "if [ \"$MCODE_KS_KEYPASS\" != \"keypw2\" ]; then\n"
+                                "  echo 'keytool error: java.security.UnrecoverableKeyException: Cannot recover key'\n"
+                                "  exit 1\n"
+                                "fi\n"
+                                "echo '-----BEGIN NEW CERTIFICATE REQUEST-----'\n"
+                                "exit 0\n");
+                        fclose(vf);
+                        chmod(vkt, 0755);
+                    }
+                    setenv("MCODE_ANDROID_KEYTOOL", vkt, 1);
+#endif
+                    mcode_android_signing sg;
+                    memset(&sg, 0, sizeof sg);
+                    snprintf(sg.store_path, sizeof sg.store_path, "%s", vks);
+                    snprintf(sg.store_pass, sizeof sg.store_pass, "wrongstore");
+                    snprintf(sg.key_alias, sizeof sg.key_alias, "upload");
+                    snprintf(sg.key_pass, sizeof sg.key_pass, "keypw2");
+                    char resolved[1024] = "";
+                    CHECK(!mcode_android_verify_signing(&sg, root, resolved, sizeof resolved,
+                                                        NULL, ks_err, sizeof ks_err));
+                    CHECK(strstr(ks_err, "Incorrect keystore password") != NULL);
+
+                    snprintf(sg.store_pass, sizeof sg.store_pass, "storepw1");
+                    snprintf(sg.key_alias, sizeof sg.key_alias, "missing");
+                    CHECK(!mcode_android_verify_signing(&sg, root, resolved, sizeof resolved,
+                                                        NULL, ks_err, sizeof ks_err));
+                    CHECK(strstr(ks_err, "was not found") != NULL);
+
+                    snprintf(sg.key_alias, sizeof sg.key_alias, "upload");
+                    snprintf(sg.key_pass, sizeof sg.key_pass, "wrongkey");
+                    CHECK(!mcode_android_verify_signing(&sg, root, resolved, sizeof resolved,
+                                                        NULL, ks_err, sizeof ks_err));
+                    CHECK(strstr(ks_err, "Incorrect key password") != NULL);
+
+                    snprintf(sg.key_pass, sizeof sg.key_pass, "p12mismatch");
+                    CHECK(!mcode_android_verify_signing(&sg, root, resolved, sizeof resolved,
+                                                        NULL, ks_err, sizeof ks_err));
+                    CHECK(strstr(ks_err, "PKCS12") != NULL);
+
+                    snprintf(sg.key_pass, sizeof sg.key_pass, "keypw2");
+                    CHECK(mcode_android_verify_signing(&sg, root, resolved, sizeof resolved,
+                                                       NULL, ks_err, sizeof ks_err));
+                    CHECK_STR(resolved, vks);
+                }
+
 #ifdef _WIN32
                 _putenv_s("MCODE_ANDROID_KEYTOOL", old_kt);
 #else

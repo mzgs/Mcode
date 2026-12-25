@@ -185,6 +185,11 @@ bool mcode_android_list_keystore_aliases(const char *store_path, const char *pro
                                          const char *store_pass,
                                          char (*out_aliases)[128], int max_aliases,
                                          int *out_count, char *err, size_t err_cap);
+bool mcode_android_verify_signing(const mcode_android_signing *signing,
+                                  const char *project_root,
+                                  char *resolved_path_out, size_t resolved_cap,
+                                  bool *out_missing_java,
+                                  char *err, size_t err_cap);
 bool mcode_android_create_keystore(const char *store_path, const char *store_pass,
                                    const char *key_alias, const char *key_pass,
                                    const char *common_name, const char *org_name,

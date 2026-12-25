@@ -377,6 +377,19 @@ static bool test_capture_file_dialog(bool save, const char *title, const char *d
     return false;
 }
 
+typedef struct {
+    int calls;
+    char last_path[MCODE_PATH_MAX];
+} test_reveal_file_capture;
+
+static bool test_capture_reveal_file(const char *path, void *user) {
+    test_reveal_file_capture *cap = (test_reveal_file_capture *)user;
+    if (!cap) return false;
+    cap->calls++;
+    snprintf(cap->last_path, sizeof cap->last_path, "%s", path ? path : "");
+    return true;
+}
+
 static void focus_composer_and_type(ui_harness *h, mcode_thread *t, const char *txt) {
     mcode_str_clear(&t->composer_draft);
     mcode_ui_focus_composer(&h->mcode, h->ui);
@@ -15330,38 +15343,44 @@ int main(int argc, char **argv) {
                         "if \"%%~1\"==\"\" goto run\r\n"
                         "if \"%%~1\"==\"-genkeypair\" set \"MODE=gen\"\r\n"
                         "if \"%%~1\"==\"-list\" set \"MODE=list\"\r\n"
+                        "if \"%%~1\"==\"-certreq\" set \"MODE=certreq\"\r\n"
                         "if \"%%~1\"==\"-keystore\" ( set \"KS=%%~2\" & shift & shift & goto argloop )\r\n"
                         "if \"%%~1\"==\"-alias\" ( set \"AL=%%~2\" & shift & shift & goto argloop )\r\n"
                         "shift\r\n"
                         "goto argloop\r\n"
                         ":run\r\n"
                         "if \"%%MODE%%\"==\"gen\" (\r\n"
-                        "  > \"%%KS%%\" echo %%MCODE_KS_STOREPASS%%:%%AL%%\r\n"
+                        "  > \"%%KS%%\" echo %%MCODE_KS_STOREPASS%%:%%AL%%:%%MCODE_KS_KEYPASS%%\r\n"
                         "  exit /b 0\r\n"
                         ")\r\n"
-                        "if \"%%MODE%%\"==\"list\" (\r\n"
-                        "  if not exist \"%%KS%%\" ( echo Keystore file does not exist & exit /b 1 )\r\n"
-                        "  set /p LINE=<\"%%KS%%\"\r\n"
-                        "  for /f \"tokens=1,2 delims=:\" %%%%a in (\"!LINE!\") do ( set \"SPW=%%%%a\" & set \"SAL=%%%%b\" )\r\n"
-                        "  if not \"%%MCODE_KS_STOREPASS%%\"==\"!SPW!\" (\r\n"
-                        "    echo keytool error: java.io.IOException: Keystore password was incorrect\r\n"
-                        "    exit /b 1\r\n"
-                        "  )\r\n"
-                        "  if \"%%AL%%\"==\"\" (\r\n"
-                        "    echo Alias name: !SAL!\r\n"
-                        "    echo Entry type: PrivateKeyEntry\r\n"
-                        "    echo Alias name: release-key\r\n"
-                        "    echo Entry type: PrivateKeyEntry\r\n"
-                        "    exit /b 0\r\n"
-                        "  )\r\n"
-                        "  if not \"%%AL%%\"==\"!SAL!\" if not \"%%AL%%\"==\"release-key\" (\r\n"
-                        "    echo keytool error: java.lang.Exception: Alias ^<%%AL%%^> does not exist\r\n"
-                        "    exit /b 1\r\n"
-                        "  )\r\n"
-                        "  echo Alias name: %%AL%%\r\n"
+                        "if \"%%MODE%%\"==\"list\" goto :check_ks\r\n"
+                        "if \"%%MODE%%\"==\"certreq\" goto :check_ks\r\n"
+                        "exit /b 1\r\n"
+                        ":check_ks\r\n"
+                        "if not exist \"%%KS%%\" ( echo Keystore file does not exist & exit /b 1 )\r\n"
+                        "set /p LINE=<\"%%KS%%\"\r\n"
+                        "for /f \"tokens=1,2,3 delims=:\" %%%%a in (\"!LINE!\") do ( set \"SPW=%%%%a\" & set \"SAL=%%%%b\" & set \"KPW=%%%%c\" )\r\n"
+                        "if not \"%%MCODE_KS_STOREPASS%%\"==\"!SPW!\" (\r\n"
+                        "  echo keytool error: java.io.IOException: Keystore password was incorrect\r\n"
+                        "  exit /b 1\r\n"
+                        ")\r\n"
+                        "if \"%%MODE%%\"==\"list\" if \"%%AL%%\"==\"\" (\r\n"
+                        "  echo Alias name: !SAL!\r\n"
+                        "  echo Entry type: PrivateKeyEntry\r\n"
+                        "  echo Alias name: release-key\r\n"
+                        "  echo Entry type: PrivateKeyEntry\r\n"
                         "  exit /b 0\r\n"
                         ")\r\n"
-                        "exit /b 1\r\n");
+                        "if not \"%%AL%%\"==\"!SAL!\" if not \"%%AL%%\"==\"release-key\" (\r\n"
+                        "  echo keytool error: java.lang.Exception: Alias ^<%%AL%%^> does not exist\r\n"
+                        "  exit /b 1\r\n"
+                        ")\r\n"
+                        "if \"%%MODE%%\"==\"certreq\" if not \"%%MCODE_KS_KEYPASS%%\"==\"!KPW!\" (\r\n"
+                        "  echo keytool error: java.security.UnrecoverableKeyException: Cannot recover key\r\n"
+                        "  exit /b 1\r\n"
+                        ")\r\n"
+                        "echo Alias name: %%AL%%\r\n"
+                        "exit /b 0\r\n");
                 fclose(kf);
             }
         }
@@ -15429,30 +15448,33 @@ int main(int argc, char **argv) {
                         "  case \"$1\" in\n"
                         "    -genkeypair) mode=\"gen\" ;;\n"
                         "    -list) mode=\"list\" ;;\n"
+                        "    -certreq) mode=\"certreq\" ;;\n"
                         "    -keystore) ks=\"$2\"; shift ;;\n"
                         "    -alias) alias=\"$2\"; shift ;;\n"
                         "  esac\n"
                         "  shift\n"
                         "done\n"
                         "if [ \"$mode\" = \"gen\" ]; then\n"
-                        "  printf '%%s:%%s\\n' \"$MCODE_KS_STOREPASS\" \"$alias\" > \"$ks\"\n"
+                        "  printf '%%s:%%s:%%s\\n' \"$MCODE_KS_STOREPASS\" \"$alias\" \"$MCODE_KS_KEYPASS\" > \"$ks\"\n"
                         "  exit 0\n"
                         "fi\n"
-                        "if [ \"$mode\" = \"list\" ]; then\n"
+                        "if [ \"$mode\" = \"list\" ] || [ \"$mode\" = \"certreq\" ]; then\n"
                         "  if [ ! -f \"$ks\" ]; then echo 'Keystore file does not exist'; exit 1; fi\n"
-                        "  line=$(cat \"$ks\")\n"
-                        "  saved_pw=\"${line%%:*}\"\n"
-                        "  saved_al=\"${line#*:}\"\n"
+                        "  IFS=: read -r saved_pw saved_al saved_kp < \"$ks\"\n"
                         "  if [ \"$MCODE_KS_STOREPASS\" != \"$saved_pw\" ]; then\n"
                         "    echo 'keytool error: java.io.IOException: Keystore password was incorrect'\n"
                         "    exit 1\n"
                         "  fi\n"
-                        "  if [ -z \"$alias\" ]; then\n"
+                        "  if [ \"$mode\" = \"list\" ] && [ -z \"$alias\" ]; then\n"
                         "    printf 'Alias name: %%s\\nEntry type: PrivateKeyEntry\\nAlias name: release-key\\nEntry type: PrivateKeyEntry\\n' \"$saved_al\"\n"
                         "    exit 0\n"
                         "  fi\n"
                         "  if [ \"$alias\" != \"$saved_al\" ] && [ \"$alias\" != \"release-key\" ]; then\n"
                         "    echo \"keytool error: java.lang.Exception: Alias <$alias> does not exist\"\n"
+                        "    exit 1\n"
+                        "  fi\n"
+                        "  if [ \"$mode\" = \"certreq\" ] && [ \"$MCODE_KS_KEYPASS\" != \"$saved_kp\" ]; then\n"
+                        "    echo 'keytool error: java.security.UnrecoverableKeyException: Cannot recover key'\n"
                         "    exit 1\n"
                         "  fi\n"
                         "  echo \"Alias name: $alias\"\n"
@@ -15623,43 +15645,43 @@ int main(int argc, char **argv) {
         cui_rect spw_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-store-pass");
         CHECK(spw_r.w > 180.0f);
 
-        /* Wrong keystore password must fail, NOT save project signing, and re-open the dialog */
+        /* Wrong keystore password must fail verification immediately, keep dialog open, and NOT save signing */
         click_rect_center(&h, spw_r);
         step_frames(&h, 2);
         press_key(&h, CUI_KEY_A, CUI_MOD_PRIMARY);
         press_key(&h, CUI_KEY_BACKSPACE, 0);
         type_text(&h, "wrongpass");
         step_frames(&h, 2);
-        h.chrome.last_notify_message[0] = '\0';
         click_rect_center(&h, get_dialog_rect(h.ui, "Build Release AAB", "###an-aab-submit"));
-        bool saw_bad_pw = false;
-        for (int i = 0; i < 200; ++i) {
-            step_frame(&h);
-            if (strstr(h.chrome.last_notify_message, "Incorrect keystore password") != NULL) {
-                saw_bad_pw = true;
-                break;
-            }
-            ui_sleep_ms(15);
-        }
         step_frames(&h, 3);
-        CHECK(saw_bad_pw);
         CHECK(mcode_ui_android_has_modal_open(&h.mcode));
         ap = mcode_store_find_project(&h.mcode.store, android_pid);
         CHECK(ap != NULL && ap->android_sign_store_path[0] == '\0');
 
-        /* Fix password, use the Key Alias picker icon button to choose an alias, then build */
+        /* Fix keystore password, but enter WRONG key password -> must reject key password and NOT save */
         spw_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-store-pass");
         click_rect_center(&h, spw_r);
         step_frames(&h, 2);
         press_key(&h, CUI_KEY_A, CUI_MOD_PRIMARY);
         press_key(&h, CUI_KEY_BACKSPACE, 0);
         type_text(&h, "releasepass1");
+        cui_rect kpw_in_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-key-pass");
+        click_rect_center(&h, kpw_in_r);
         step_frames(&h, 2);
+        press_key(&h, CUI_KEY_A, CUI_MOD_PRIMARY);
+        press_key(&h, CUI_KEY_BACKSPACE, 0);
+        type_text(&h, "badkeypass");
+        step_frames(&h, 2);
+        click_rect_center(&h, get_dialog_rect(h.ui, "Build Release AAB", "###an-aab-submit"));
+        step_frames(&h, 3);
+        CHECK(mcode_ui_android_has_modal_open(&h.mcode));
+        ap = mcode_store_find_project(&h.mcode.store, android_pid);
+        CHECK(ap != NULL && ap->android_sign_store_path[0] == '\0');
 
         /* Click the alias picker icon right next to Key Alias -> lists keystore aliases */
         cui_rect alias_in_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-key-alias");
         cui_rect alias_btn_r = get_dialog_rect(h.ui, "Build Release AAB", CUI_ICON_KEY_ROUND);
-        cui_rect kpw_in_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-key-pass");
+        kpw_in_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-key-pass");
         CHECK(alias_btn_r.w >= 30.0f && alias_btn_r.h >= 30.0f);
         CHECK(alias_in_r.x + alias_in_r.w <= alias_btn_r.x + 1.0f);
         CHECK(fabsf(alias_in_r.y - kpw_in_r.y) <= 1.5f);
@@ -15683,6 +15705,7 @@ int main(int argc, char **argv) {
         cui_push_id_int(h.ui, (int)(cui_make_id(h.ui, "Build Release AAB") ^ 0xD1A106u));
         CHECK(!cui_popover_is_open(h.ui, "an-aab-alias-pop"));
         cui_pop_id(h.ui);
+        alias_btn_r = get_dialog_rect(h.ui, "Build Release AAB", CUI_ICON_KEY_ROUND);
         click_rect_center(&h, alias_btn_r);
         step_frames(&h, 4);
         cui_push_id_int(h.ui, (int)(cui_make_id(h.ui, "Build Release AAB") ^ 0xD1A106u));
@@ -15691,8 +15714,28 @@ int main(int argc, char **argv) {
         click_rect_center(&h, al_row0);
         step_frames(&h, 3);
 
+        /* Fix key password -> verification succeeds, signing info is SAVED immediately, then build runs */
+        kpw_in_r = get_dialog_rect(h.ui, "Build Release AAB", "an-aab-key-pass");
+        click_rect_center(&h, kpw_in_r);
+        step_frames(&h, 2);
+        press_key(&h, CUI_KEY_A, CUI_MOD_PRIMARY);
+        press_key(&h, CUI_KEY_BACKSPACE, 0);
+        type_text(&h, "releasepass1");
+        step_frames(&h, 2);
+
         h.chrome.last_notify_message[0] = '\0';
         click_rect_center(&h, get_dialog_rect(h.ui, "Build Release AAB", "###an-aab-submit"));
+        step_frames(&h, 2);
+        CHECK(!mcode_ui_android_has_modal_open(&h.mcode));
+        /* Saved immediately upon key-password verification, before waiting for Gradle to finish */
+        ap = mcode_store_find_project(&h.mcode.store, android_pid);
+        CHECK(ap != NULL);
+        if (ap) {
+            CHECK(strstr(ap->android_sign_store_path, "upload-test.jks") != NULL);
+            CHECK_STR(ap->android_sign_store_pass, "releasepass1");
+            CHECK_STR(ap->android_sign_key_alias, "upload");
+            CHECK_STR(ap->android_sign_key_pass, "releasepass1");
+        }
         char built_aab[MCODE_PATH_MAX];
         snprintf(built_aab, sizeof built_aab,
                  "%s/app/build/outputs/bundle/release/app-release.aab", android_dir);
@@ -15778,6 +15821,24 @@ int main(int argc, char **argv) {
         }
         CHECK(saw_second_aab);
         CHECK(!mcode_ui_android_has_modal_open(&h.mcode));
+        /* Success toast includes clickable Show in Finder/Explorer action that reveals the built .aab */
+        {
+            test_reveal_file_capture rev_cap;
+            memset(&rev_cap, 0, sizeof rev_cap);
+            mcode_ui_set_test_reveal_file(test_capture_reveal_file, &rev_cap);
+            step_frames(&h, 6);
+            int th = h.chrome.last_notify_handle;
+            CHECK(th > 0);
+            cui_push_id_int(h.ui, th);
+            cui_rect reveal_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, app_reveal_in_file_manager_label()));
+            cui_pop_id(h.ui);
+            CHECK(reveal_btn_r.w > 70.0f && reveal_btn_r.h >= 22.0f);
+            click_rect_center(&h, reveal_btn_r);
+            step_frames(&h, 3);
+            mcode_ui_set_test_reveal_file(NULL, NULL);
+            CHECK(rev_cap.calls == 1);
+            CHECK(strstr(rev_cap.last_path, "app-release.aab") != NULL);
+        }
 
         /* Release Signing… opens pre-filled dialog with Clear Saved button */
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more")));

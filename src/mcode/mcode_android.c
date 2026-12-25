@@ -6728,6 +6728,117 @@ bool mcode_android_list_keystore_aliases(const char *store_path, const char *pro
     return true;
 }
 
+static bool classify_keytool_verify_result(bool ran, int ec, const char *out,
+                                           const char *key_alias,
+                                           bool *out_missing_java,
+                                           char *err, size_t err_cap) {
+    if (out_missing_java) *out_missing_java = false;
+    if (out && str_contains_icase(out, "different store and key passwords not supported for pkcs12")) {
+        snprintf(err, err_cap,
+                 "For PKCS12 keystores, the key password must match the keystore password.");
+        return false;
+    }
+    if (ran && ec == 0) return true;
+    if (out && str_contains_icase(out, "unable to locate a java runtime")) {
+        if (out_missing_java) *out_missing_java = true;
+        snprintf(err, err_cap, "Java runtime (keytool) not found. Install a JDK or Android Studio.");
+    } else if (out && (str_contains_icase(out, "cannot recover key") ||
+                       str_contains_icase(out, "unrecoverablekeyexception"))) {
+        snprintf(err, err_cap, "Incorrect key password.");
+    } else if (out && (str_contains_icase(out, "password was incorrect") ||
+                       str_contains_icase(out, "mac verification failed"))) {
+        snprintf(err, err_cap, "Incorrect keystore password.");
+    } else if (out && str_contains_icase(out, "does not exist")) {
+        snprintf(err, err_cap, "Key alias \"%s\" was not found in this keystore.",
+                 key_alias ? key_alias : "");
+    } else if (out && str_contains_icase(out, "has no key")) {
+        snprintf(err, err_cap, "Alias \"%s\" is not a private signing key.",
+                 key_alias ? key_alias : "");
+    } else {
+        char summary[192];
+        summarize_failure_output(out, "Could not verify keystore credentials.",
+                                 summary, sizeof summary);
+        snprintf(err, err_cap, "Keystore check failed: %s", summary);
+    }
+    return false;
+}
+
+bool mcode_android_verify_signing(const mcode_android_signing *signing,
+                                  const char *project_root,
+                                  char *resolved_path_out, size_t resolved_cap,
+                                  bool *out_missing_java,
+                                  char *err, size_t err_cap) {
+    if (resolved_path_out && resolved_cap > 0) resolved_path_out[0] = '\0';
+    if (out_missing_java) *out_missing_java = false;
+    if (err && err_cap > 0) err[0] = '\0';
+    if (!signing) return false;
+
+    char resolved_path[1024] = "";
+    expand_user_path(signing->store_path, project_root, resolved_path, sizeof resolved_path);
+    if (!resolved_path[0] || !path_is_file(resolved_path)) {
+        snprintf(err, err_cap, "Keystore file not found.");
+        return false;
+    }
+    if (!signing->store_pass[0] || str_has_ctrl_chars(signing->store_pass)) {
+        snprintf(err, err_cap, "Enter the keystore password.");
+        return false;
+    }
+    if (!signing->key_alias[0] || str_has_ctrl_chars(signing->key_alias)) {
+        snprintf(err, err_cap, "Enter the key alias.");
+        return false;
+    }
+    if (!signing->key_pass[0] || str_has_ctrl_chars(signing->key_pass)) {
+        snprintf(err, err_cap, "Enter the key password.");
+        return false;
+    }
+
+    char keytool[1024] = "";
+    if (!mcode_android_resolve_keytool(keytool, sizeof keytool)) {
+        if (out_missing_java) *out_missing_java = true;
+        snprintf(err, err_cap, "Could not find keytool (install JDK or Android Studio).");
+        return false;
+    }
+
+    char env_sp[192], env_kp[192], env_jh[1088];
+    snprintf(env_sp, sizeof env_sp, "MCODE_KS_STOREPASS=%s", signing->store_pass);
+    snprintf(env_kp, sizeof env_kp, "MCODE_KS_KEYPASS=%s", signing->key_pass);
+    const char *envp[4];
+    int envc = 0;
+    envp[envc++] = env_sp;
+    envp[envc++] = env_kp;
+    char jh[1024] = "";
+    if (mcode_android_resolve_java_home(jh, sizeof jh)) {
+        snprintf(env_jh, sizeof env_jh, "JAVA_HOME=%s", jh);
+        envp[envc++] = env_jh;
+    }
+    envp[envc] = NULL;
+
+    /* keytool -certreq is read-only and decrypts the private key, verifying storepass, alias, and keypass. */
+    const char *argv[] = {
+        keytool, "-certreq",
+        "-J-Duser.language=en",
+        "-J-Duser.country=US",
+        "-keystore", resolved_path,
+        "-alias", signing->key_alias,
+        "-storepass:env", "MCODE_KS_STOREPASS",
+        "-keypass:env", "MCODE_KS_KEYPASS",
+        NULL
+    };
+    int ec = -1;
+    char *out = NULL;
+    bool ran = mcode_proc_run_capture_env(argv, NULL, envp, true, &ec, &out, NULL);
+    memset(env_sp, 0, sizeof env_sp);
+    memset(env_kp, 0, sizeof env_kp);
+
+    bool ok = classify_keytool_verify_result(ran, ec, out, signing->key_alias,
+                                             out_missing_java, err, err_cap);
+    free(out);
+    if (ok && resolved_path_out && resolved_cap > 0) {
+        snprintf(resolved_path_out, resolved_cap, "%s", resolved_path);
+    }
+    return ok;
+}
+
 static void aab_set_stage(mcode_android_mgr *mgr, const char *stage) {
     mcode_mutex_lock(&mgr->mu);
     snprintf(mgr->aab_build_stage, sizeof mgr->aab_build_stage, "%s", stage ? stage : "");
@@ -6787,6 +6898,7 @@ typedef struct {
     char env_asr[1088];
     char env_jh[1088];
     char env_sp[192];
+    char env_kp[192];
     char *env_path;
 } android_aab_work;
 
@@ -6901,19 +7013,24 @@ static void *aab_build_thread_main(void *arg) {
     }
     envp[envc] = NULL;
 
-    /* Fast keystore & alias verification via keytool before launching Gradle */
+    /* Fast keystore, alias & key password verification via keytool -certreq before launching Gradle */
     if (mcode_android_resolve_keytool(w->keytool_path, sizeof w->keytool_path)) {
-        aab_set_stage(mgr, "Verifying keystore...");
+        aab_set_stage(mgr, "Verifying keystore & key password...");
         snprintf(w->env_sp, sizeof w->env_sp, "MCODE_KS_STOREPASS=%s", w->signing.store_pass);
-        const char *kt_env[8];
+        snprintf(w->env_kp, sizeof w->env_kp, "MCODE_KS_KEYPASS=%s", w->signing.key_pass);
+        const char *kt_env[9];
         for (int i = 0; i < envc; ++i) kt_env[i] = envp[i];
         kt_env[envc] = w->env_sp;
-        kt_env[envc + 1] = NULL;
+        kt_env[envc + 1] = w->env_kp;
+        kt_env[envc + 2] = NULL;
         const char *kt_argv[] = {
-            w->keytool_path, "-list",
+            w->keytool_path, "-certreq",
+            "-J-Duser.language=en",
+            "-J-Duser.country=US",
             "-keystore", w->abs_store_path,
             "-alias", w->signing.key_alias,
             "-storepass:env", "MCODE_KS_STOREPASS",
+            "-keypass:env", "MCODE_KS_KEYPASS",
             NULL
         };
         int kec = -1;
@@ -6921,6 +7038,7 @@ static void *aab_build_thread_main(void *arg) {
         bool kran = run_proc_cancellable_ex(mgr, PROC_SLOT_AAB, kt_argv, NULL, kt_env,
                                             true, 32768, 15000, &kec, &kout, NULL);
         memset(w->env_sp, 0, sizeof w->env_sp);
+        memset(w->env_kp, 0, sizeof w->env_kp);
         if (aab_is_cancelled(mgr)) {
             free(kout);
             char pid[MCODE_ID_MAX];
@@ -6929,23 +7047,10 @@ static void *aab_build_thread_main(void *arg) {
             aab_finish(mgr, false, false, pid, "", "AAB build cancelled.", NULL);
             return NULL;
         }
-        if (!kran || kec != 0) {
-            char msg[MCODE_ANDROID_ERR_MAX];
-            bool missing_java = (kout && str_contains_icase(kout, "unable to locate a java runtime"));
-            if (missing_java) {
-                snprintf(msg, sizeof msg, "Java runtime (keytool) not found. Install a JDK or Android Studio.");
-            } else if (kout && (str_contains_icase(kout, "password was incorrect") ||
-                                str_contains_icase(kout, "mac verification failed"))) {
-                snprintf(msg, sizeof msg, "Incorrect keystore password.");
-            } else if (kout && str_contains_icase(kout, "does not exist")) {
-                snprintf(msg, sizeof msg, "Key alias \"%s\" was not found in this keystore.",
-                         w->signing.key_alias);
-            } else {
-                char summary[192];
-                summarize_failure_output(kout, "Could not verify keystore credentials.",
-                                         summary, sizeof summary);
-                snprintf(msg, sizeof msg, "Keystore check failed: %s", summary);
-            }
+        char msg[MCODE_ANDROID_ERR_MAX] = "";
+        bool missing_java = false;
+        if (!classify_keytool_verify_result(kran, kec, kout, w->signing.key_alias,
+                                            &missing_java, msg, sizeof msg)) {
             free(kout);
             char pid[MCODE_ID_MAX];
             snprintf(pid, sizeof pid, "%s", w->project_id);

@@ -160,6 +160,8 @@ typedef struct {
     cui_tone last_notify_tone;
     uint64_t last_notify_seq;
     double last_notify_time;
+    double last_notify_duration;
+    int last_notify_handle;
 #ifdef __APPLE__
     int pending_action;
     cui_key pending_edit_key;
@@ -189,6 +191,8 @@ void app_chrome_end_frame(app_chrome *chrome, cui_ctx *ui);
 void app_chrome_shutdown(app_chrome *chrome);
 
 void app_chrome_notify(app_chrome *chrome, cui_ctx *ui, const char *message, cui_tone tone);
+int app_chrome_notify_action(app_chrome *chrome, cui_ctx *ui, const char *message,
+                             cui_tone tone, const char *action, float duration);
 bool app_chrome_has_active_toast(const app_chrome *chrome, cui_ctx *ui);
 void app_chrome_set_modal_open(app_chrome *chrome, bool open);
 void app_chrome_set_close_guard(app_chrome *chrome, app_close_guard_fn guard, void *user);

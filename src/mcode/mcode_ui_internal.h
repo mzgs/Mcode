@@ -294,6 +294,8 @@ typedef bool (*mcode_file_dialog_fn)(bool save, const char *title, const char *d
                                      const char *default_name, const char *filter_name,
                                      const char *filter, char *out, size_t cap, void *user);
 void mcode_ui_set_test_file_dialog(mcode_file_dialog_fn fn, void *user);
+typedef bool (*mcode_reveal_file_fn)(const char *path, void *user);
+void mcode_ui_set_test_reveal_file(mcode_reveal_file_fn fn, void *user);
 bool mcode_ui_open_chat_file(mcode_app *app, cui_ctx *ui,
                              const char *full_path, const char *workdir, int line);
 bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,

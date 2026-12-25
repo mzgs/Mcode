@@ -141,22 +141,34 @@ static cui_theme_mode resolve_theme_mode(app_chrome *chrome, cui_ctx *ui,
     return app_theme_spec_get(resolved)->is_dark ? CUI_THEME_DARK : CUI_THEME_LIGHT;
 }
 
-void app_chrome_notify(app_chrome *chrome, cui_ctx *ui, const char *message, cui_tone tone) {
+int app_chrome_notify_action(app_chrome *chrome, cui_ctx *ui, const char *message,
+                             cui_tone tone, const char *action, float duration) {
+    int handle = 0;
+    if (ui && message) {
+        handle = cui_toast(ui, message, .tone = tone, .action = action, .duration = duration);
+    }
     if (chrome && message) {
         snprintf(chrome->last_notify_message, sizeof chrome->last_notify_message, "%s", message);
         chrome->last_notify_tone = tone;
         chrome->last_notify_seq++;
+        chrome->last_notify_handle = handle;
+        chrome->last_notify_duration = duration > 0.0f ? (double)duration + 0.5 : 4.5;
         if (ui) chrome->last_notify_time = cui_time(ui);
     }
-    if (ui && message) cui_toast(ui, message, .tone = tone);
+    return handle;
+}
+
+void app_chrome_notify(app_chrome *chrome, cui_ctx *ui, const char *message, cui_tone tone) {
+    (void)app_chrome_notify_action(chrome, ui, message, tone, NULL, 0.0f);
 }
 
 bool app_chrome_has_active_toast(const app_chrome *chrome, cui_ctx *ui) {
     if (!chrome || !ui) return false;
     if (chrome->update_toast_handle > 0) return true;
     if (chrome->last_notify_seq == 0) return false;
+    double limit = chrome->last_notify_duration > 0.0 ? chrome->last_notify_duration : 4.5;
     double age = cui_time(ui) - chrome->last_notify_time;
-    return age >= 0.0 && age < 4.5;
+    return age >= 0.0 && age < limit;
 }
 
 const app_settings *app_chrome_settings(const app_chrome *chrome) {
