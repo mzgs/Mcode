@@ -8003,7 +8003,9 @@ void mcode_ui_open_quick_open(mcode_app *app, cui_ctx *ui) {
     mcode_ui_ensure_project_file_cache(app, root, is_git);
     app->quick_open_query[0] = '\0';
     app->quick_open_selected = 0;
+    app->quick_open_prev_mcount = -1;
     app->quick_open_want_focus = true;
+    app->quick_open_scroll_pending = true;
     app->quick_open_open = true;
 }
 

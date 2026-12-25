@@ -442,8 +442,10 @@ typedef struct {
     bool quick_open_open;
     bool quick_open_pop_synced;
     bool quick_open_want_focus;
+    bool quick_open_scroll_pending;
     char quick_open_query[160];
     int quick_open_selected;
+    int quick_open_prev_mcount;
 
     bool project_search_open;
     bool project_search_active;

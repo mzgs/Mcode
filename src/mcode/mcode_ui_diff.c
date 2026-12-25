@@ -208,6 +208,7 @@ void mcode_ui_draw_file_type_icon(cui_ctx *ui, const char *filename, bool muted)
         if (glyph) {
             cui_text(ui, glyph, .font = CUI_FONT_MONO, .size = glyph_size,
                      .color = col, .nowrap = true);
+            app_chrome_suppress_last_text_tooltip(ui);
         } else {
             cui_icon(ui, icon, 13.5f, col);
         }
@@ -1909,6 +1910,7 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
                  .color = name_col,
                  .width = CUI_FILL,
                  .nowrap = true);
+        app_chrome_suppress_last_text_tooltip(ui);
 
         if (drop && hit) {
             cui_text(ui, "Move here", .font = CUI_FONT_MEDIUM, .size = 11.5f,
@@ -1926,9 +1928,6 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
         cui_card_end(ui);
 
         bool rclick = cui_last_hovered(ui) && cui_mouse_clicked(ui, CUI_MOUSE_RIGHT);
-        if (!app->file_ctx_open && !drag->row) {
-            cui_tooltip(ui, node.rel_path);
-        }
         if (rclick) {
             if (!app->file_tree.nodes[idx].selected) {
                 mcode_file_tree_select_only(&app->file_tree, idx);

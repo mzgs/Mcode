@@ -204,5 +204,6 @@ void app_chrome_set_cli_install_action(app_chrome *chrome,
 bool app_chrome_request_quit(app_chrome *chrome);
 void app_chrome_force_quit(app_chrome *chrome);
 const app_settings *app_chrome_settings(const app_chrome *chrome);
+void app_chrome_suppress_last_text_tooltip(cui_ctx *ui);
 
 #endif

@@ -2133,12 +2133,15 @@ void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
         (void)cui_canvas(ui, "qo-anchor", CUI_FILL, CUI_PX(0), NULL, NULL, 0);
     }
 
-    if (app->quick_open_open && !app->quick_open_pop_synced) {
+    bool just_opened = app->quick_open_open && !app->quick_open_pop_synced;
+    if (just_opened) {
         cui_popover_open(ui, "Quick Open File");
         app->quick_open_pop_synced = true;
     } else if (!app->quick_open_open && app->quick_open_pop_synced) {
         cui_popover_close(ui, "Quick Open File");
         app->quick_open_pop_synced = false;
+        app->quick_open_scroll_pending = false;
+        app->quick_open_prev_mcount = -1;
     }
 
     bool close_after = false;
@@ -2182,13 +2185,16 @@ void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
         if (app->quick_open_selected < 0) app->quick_open_selected = 0;
 
         int open_idx = -1;
+        bool nav_moved = false;
         if (active && mcount > 0) {
             if (cui_key_pressed(ui, CUI_KEY_DOWN)) {
                 app->quick_open_selected = (app->quick_open_selected + 1) % mcount;
                 cui_key_consume(ui, CUI_KEY_DOWN);
+                nav_moved = true;
             } else if (cui_key_pressed(ui, CUI_KEY_UP)) {
                 app->quick_open_selected = (app->quick_open_selected + mcount - 1) % mcount;
                 cui_key_consume(ui, CUI_KEY_UP);
+                nav_moved = true;
             }
             if ((fl & CUI_SUBMITTED) || cui_key_pressed(ui, CUI_KEY_ENTER)) {
                 cui_key_consume(ui, CUI_KEY_ENTER);
@@ -2218,7 +2224,52 @@ void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
             ? fminf(max_list_h, (float)mcount * row_h + (float)(mcount - 1) * 1.0f + 2.0f)
             : ceilf(12.0f * font_scale * 1.45f) + 6.0f;
 
-        cui_scroll(ui, .id = "qo-list", .width = CUI_FILL, .height = CUI_PX(list_h), .gap = 1) {
+        bool list_layout_ready = !just_opened && !(fl & CUI_CHANGED) &&
+                                 app->quick_open_prev_mcount == mcount;
+        bool snap_scroll = false;
+        if (just_opened || (fl & CUI_CHANGED)) {
+            cui_scroll_to(ui, "qo-list", 0.0f);
+            snap_scroll = true;
+            app->quick_open_scroll_pending = nav_moved;
+            if (nav_moved) cui_request_redraw(ui);
+        } else if (active && (nav_moved || app->quick_open_scroll_pending) && mcount > 0) {
+            if (!list_layout_ready) {
+                app->quick_open_scroll_pending = true;
+                cui_request_redraw(ui);
+            } else {
+                cui_push_id_int(ui, 0);
+                cui_rect row0_r = cui_get_rect(ui, cui_make_id(ui, "qo-row"));
+                cui_pop_id(ui);
+                cui_push_id_int(ui, app->quick_open_selected);
+                cui_rect sel_r = cui_get_rect(ui, cui_make_id(ui, "qo-row"));
+                cui_pop_id(ui);
+                if (list_r.h > 0.0f && row0_r.h > 0.0f && sel_r.h > 0.0f) {
+                    float row_top = sel_r.y - row0_r.y;
+                    float row_bot = row_top + sel_r.h;
+                    if (sel_r.y < list_r.y) {
+                        cui_scroll_to(ui, "qo-list", fmaxf(0.0f, floorf(row_top)));
+                        snap_scroll = true;
+                    } else if (sel_r.y + sel_r.h > list_r.y + list_r.h - 0.5f) {
+                        cui_scroll_to(ui, "qo-list", fmaxf(0.0f, ceilf(row_bot - list_r.h + 0.5f)));
+                        snap_scroll = true;
+                    }
+                    app->quick_open_scroll_pending = false;
+                } else {
+                    app->quick_open_scroll_pending = true;
+                    cui_request_redraw(ui);
+                }
+            }
+        }
+        app->quick_open_prev_mcount = mcount;
+
+        /* Snap scroll immediately on keyboard navigation so held Up/Down never trails behind and clips rows. */
+        float saved_motion = cui_theme_get(ui)->motion;
+        if (snap_scroll) cui_theme_get(ui)->motion = 0.0f;
+        cui_scroll_begin(ui, &(cui_scroll_opts){
+            .id = "qo-list", .width = CUI_FILL, .height = CUI_PX(list_h), .gap = 1,
+        });
+        if (snap_scroll) cui_theme_get(ui)->motion = saved_motion;
+        {
             if (mcount == 0) {
                 if (app->cached_project_files_loading) {
                     cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
@@ -2281,7 +2332,12 @@ void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
                 if (clk && active) open_idx = matches[i].idx;
                 cui_pop_id(ui);
             }
+            if (mcount > 0) {
+                /* 2px trailing room (1px gap + 1px box) so the bottom border of the last row never clips. */
+                cui_box(ui, .height = CUI_PX(1)) {}
+            }
         }
+        cui_scroll_end(ui);
 
         if (open_idx >= 0 && open_idx < app->cached_project_file_count) {
             mcode_ui_open_file_at_line_ex(app, ui, app->cached_project_files_root,
@@ -2296,9 +2352,13 @@ void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
         app->quick_open_open = false;
         cui_popover_close(ui, "Quick Open File");
         app->quick_open_pop_synced = false;
+        app->quick_open_scroll_pending = false;
+        app->quick_open_prev_mcount = -1;
     } else if (app->quick_open_open && !cui_popover_is_open(ui, "Quick Open File")) {
         app->quick_open_open = false;
         app->quick_open_pop_synced = false;
+        app->quick_open_scroll_pending = false;
+        app->quick_open_prev_mcount = -1;
     }
 }
 

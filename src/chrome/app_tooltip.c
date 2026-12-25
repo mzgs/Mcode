@@ -19,6 +19,13 @@ typedef struct {
     cui_transition t;
 } chrome_tooltip_state;
 
+void app_chrome_suppress_last_text_tooltip(cui_ctx *ui) {
+    if (!ui || ui->node_count <= 0) return;
+    cui_node *n = &ui->nodes[ui->node_count - 1];
+    /* Clearing the synthetic nowrap text ID prevents CUI's passive truncation tooltip. */
+    if ((n->flags & CUI_NF_TEXT) && !(n->flags & CUI_NF_INTERACTIVE)) n->id = 0;
+}
+
 void chrome_render_tooltip(cui_ctx *ui) {
     if (!ui) return;
     cui_overlay_tooltip_state *tt =
