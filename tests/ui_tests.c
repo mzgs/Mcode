@@ -12208,7 +12208,9 @@ int main(int argc, char **argv) {
                                             step_frames(&h, 1);
                                             type_text(&h, "Immediate optimistic remote prompt");
                                             step_frames(&h, 1);
-                                            press_key(&h, CUI_KEY_ENTER, 0);
+                                            /* Check right after Enter keydown frame, before a second frame polls loopback */
+                                            cui_input_key(h.ui, CUI_KEY_ENTER, true, 0);
+                                            step_frame(&h);
 
                                             /* Immediately after Enter (zero sleeps): optimistic turn is already present */
                                             rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
@@ -12221,6 +12223,8 @@ int main(int argc, char **argv) {
                                                           "Immediate optimistic remote prompt");
                                                 CHECK(mcode_str_cstr(&rth->composer_draft)[0] == '\0');
                                             }
+                                            cui_input_key(h.ui, CUI_KEY_ENTER, false, 0);
+                                            step_frame(&h);
 
                                             /* Next frame renders the new user message bubble and live status pill */
                                             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
@@ -12262,7 +12266,9 @@ int main(int argc, char **argv) {
                                                 step_frames(&h, 1);
                                                 type_text(&h, "Immediate optimistic steer");
                                                 step_frames(&h, 1);
-                                                press_key(&h, CUI_KEY_ENTER, 0);
+                                                /* Check right after Enter keydown frame, before a second frame polls loopback */
+                                                cui_input_key(h.ui, CUI_KEY_ENTER, true, 0);
+                                                step_frame(&h);
                                                 rth = mcode_store_find_thread(&h.mcode.store, rge_tid);
                                                 bool has_opt_steer = false;
                                                 if (rth && rth->turn_count == before_turns + 1) {
@@ -12276,6 +12282,8 @@ int main(int argc, char **argv) {
                                                     }
                                                 }
                                                 CHECK(has_opt_steer);
+                                                cui_input_key(h.ui, CUI_KEY_ENTER, false, 0);
+                                                step_frame(&h);
                                                 h.chrome.settings.mcode.busy_submit_mode = saved_bsm;
                                             }
 
@@ -15458,7 +15466,7 @@ int main(int argc, char **argv) {
                         "if \"%%~4\"==\"cmd\" if \"%%~5\"==\"package\" ( echo priority=0 & echo com.example.demo/.MainActivity & exit /b 0 )\r\n"
                         "if \"%%~4\"==\"cmd\" if \"%%~5\"==\"uimode\" goto :uimode\r\n"
                         "if \"%%~4\"==\"am\" if \"%%~5\"==\"start\" goto :start\r\n"
-                        ">> \"%s\" echo %%*\r\n"
+                        ">> \"%s\" echo %%~1 %%~2 %%~3 %%~4 %%~5 %%~6 %%~7 %%~8 %%~9\r\n"
                         "exit /b 0\r\n"
                         ":dev\r\n"
                         "echo List of devices attached\r\n"
@@ -15472,17 +15480,17 @@ int main(int argc, char **argv) {
                         "type \"%s\"\r\n"
                         "exit /b 0\r\n"
                         ":inst\r\n"
-                        ">> \"%s\" echo %%*\r\n"
+                        ">> \"%s\" echo %%~1 %%~2 %%~3 %%~4 %%~5 %%~6 %%~7 %%~8 %%~9\r\n"
                         "echo Performing Streamed Install\r\n"
                         "echo Success\r\n"
                         "exit /b 0\r\n"
                         ":uimode\r\n"
                         "if \"%%~7\"==\"\" ( echo Night mode: no & exit /b 0 )\r\n"
-                        ">> \"%s\" echo %%*\r\n"
+                        ">> \"%s\" echo %%~1 %%~2 %%~3 %%~4 %%~5 %%~6 %%~7 %%~8 %%~9\r\n"
                         "echo Night mode: %%~7\r\n"
                         "exit /b 0\r\n"
                         ":start\r\n"
-                        ">> \"%s\" echo %%*\r\n"
+                        ">> \"%s\" echo %%~1 %%~2 %%~3 %%~4 %%~5 %%~6 %%~7 %%~8 %%~9\r\n"
                         "echo Starting: Intent { cmp=com.example.demo/.MainActivity }\r\n"
                         "echo Status: ok\r\n"
                         "exit /b 0\r\n",

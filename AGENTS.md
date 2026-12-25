@@ -105,6 +105,11 @@ adding or editing UI code or `tests/ui_tests.c`:
   - Normalize `/` vs `\` in path comparisons and keep large structs/buffers
     (`> 32 KB`) off the stack (Windows default stack is 1 MB; use `static` or
     heap).
+  - Never use raw `echo %%*` in Windows `.cmd` test mocks when assertions match
+    multi-token argument strings (`win32_append_cmd_arg` quotes every `.cmd`
+    argument, so `%*` logs `"-flag" "val"` instead of `-flag val`). Log
+    unquoted `%%~1 .. %%~9` (or build unquoted args in a `shift` loop with
+    delayed expansion when > 9 args).
   - Never place `#ifdef`/`#else` inside macro arguments (MSVC `error C2121`).
 - **Handle CUI rect caching & scroll clamping accurately**:
   - `cui_get_rect(ui, id)` returns the cached `states[]` rect (retained for up

@@ -4457,8 +4457,232 @@ static void filter_xapk_abi_splits(mcode_android_mgr *mgr, const char *adb_path,
     b->apk_count = w;
 }
 
+static uint16_t read_le16(const unsigned char *p) {
+    return (uint16_t)((unsigned int)p[0] | ((unsigned int)p[1] << 8));
+}
+
+static uint64_t read_le64(const unsigned char *p) {
+    return (uint64_t)read_le32(p) | ((uint64_t)read_le32(p + 4) << 32);
+}
+
+static bool xapk_zip_entry_name_is_safe(const char *name, size_t len) {
+    if (!name || len == 0) return false;
+    if (name[0] == '/' || name[0] == '\\') return false;
+    if (len >= 2 && isalpha((unsigned char)name[0]) && name[1] == ':') return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20u || c == 0x7fu) return false;
+    }
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && name[i] != '/' && name[i] != '\\') ++i;
+        size_t slen = i - start;
+        if (slen == 2 && name[start] == '.' && name[start + 1] == '.') return false;
+        if (i < len) ++i;
+    }
+    return true;
+}
+
+static int64_t xapk_fseek_tell_size(FILE *f) {
+#ifdef _WIN32
+    if (_fseeki64(f, 0, SEEK_END) != 0) return -1;
+    return (int64_t)_ftelli64(f);
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) return -1;
+    return (int64_t)ftello(f);
+#endif
+}
+
+static bool xapk_fseek_abs(FILE *f, uint64_t off) {
+    if (off > (uint64_t)INT64_MAX) return false;
+#ifdef _WIN32
+    return _fseeki64(f, (__int64)off, SEEK_SET) == 0;
+#else
+    return fseeko(f, (off_t)off, SEEK_SET) == 0;
+#endif
+}
+
+/* Validate ZIP central directory and local headers before spawning tar/unzip:
+ * Info-ZIP unzip strips "../" and exits 0, so extraction tools cannot be trusted alone. */
+static bool xapk_validate_zip_archive(const char *xapk_path, char *err, size_t err_cap) {
+    FILE *f = fopen(xapk_path, "rb");
+    if (!f) {
+        snprintf(err, err_cap, "Could not open XAPK archive.");
+        return false;
+    }
+    int64_t fsz = xapk_fseek_tell_size(f);
+    if (fsz < 22) {
+        fclose(f);
+        snprintf(err, err_cap, "Invalid XAPK archive.");
+        return false;
+    }
+    uint64_t file_size = (uint64_t)fsz;
+    size_t tail_len = (file_size > 65557u) ? 65557u : (size_t)file_size;
+    uint64_t tail_off = file_size - (uint64_t)tail_len;
+    unsigned char *tail = (unsigned char *)malloc(tail_len);
+    if (!tail) {
+        fclose(f);
+        snprintf(err, err_cap, "Out of memory while validating XAPK.");
+        return false;
+    }
+    if (!xapk_fseek_abs(f, tail_off) || fread(tail, 1, tail_len, f) != tail_len) {
+        free(tail);
+        fclose(f);
+        snprintf(err, err_cap, "Could not read XAPK archive.");
+        return false;
+    }
+
+    size_t eocd_pos = SIZE_MAX;
+    for (size_t i = tail_len - 22u; ; --i) {
+        if (read_le32(tail + i) == 0x06054b50u) {
+            uint16_t clen = read_le16(tail + i + 20u);
+            if (i + 22u + (size_t)clen == tail_len) {
+                eocd_pos = i;
+                break;
+            }
+        }
+        if (i == 0) break;
+    }
+    if (eocd_pos == SIZE_MAX) {
+        free(tail);
+        fclose(f);
+        snprintf(err, err_cap, "Invalid XAPK archive.");
+        return false;
+    }
+
+    const unsigned char *eocd = tail + eocd_pos;
+    uint64_t cd_entries = read_le16(eocd + 10u);
+    uint64_t cd_size = read_le32(eocd + 12u);
+    uint64_t cd_offset = read_le32(eocd + 16u);
+    uint64_t eocd_file_off = tail_off + (uint64_t)eocd_pos;
+    free(tail);
+
+    if (cd_entries == 0xFFFFu || cd_size == 0xFFFFFFFFu || cd_offset == 0xFFFFFFFFu) {
+        if (eocd_file_off < 20u) {
+            fclose(f);
+            snprintf(err, err_cap, "Invalid XAPK archive.");
+            return false;
+        }
+        unsigned char loc[20];
+        if (!xapk_fseek_abs(f, eocd_file_off - 20u) || fread(loc, 1, sizeof loc, f) != sizeof loc ||
+            read_le32(loc) != 0x07064b50u) {
+            fclose(f);
+            snprintf(err, err_cap, "Invalid XAPK archive.");
+            return false;
+        }
+        uint64_t z64_off = read_le64(loc + 8u);
+        unsigned char z64[56];
+        if (z64_off > file_size || file_size - z64_off < sizeof z64 ||
+            !xapk_fseek_abs(f, z64_off) || fread(z64, 1, sizeof z64, f) != sizeof z64 ||
+            read_le32(z64) != 0x06064b50u) {
+            fclose(f);
+            snprintf(err, err_cap, "Invalid XAPK archive.");
+            return false;
+        }
+        cd_entries = read_le64(z64 + 32u);
+        cd_size = read_le64(z64 + 40u);
+        cd_offset = read_le64(z64 + 48u);
+    }
+
+    if (cd_offset > file_size || cd_size > file_size - cd_offset || cd_size > (64u * 1024u * 1024u)) {
+        fclose(f);
+        snprintf(err, err_cap, "Invalid XAPK archive.");
+        return false;
+    }
+
+    unsigned char *cd = cd_size > 0 ? (unsigned char *)malloc((size_t)cd_size) : NULL;
+    if (cd_size > 0 && !cd) {
+        fclose(f);
+        snprintf(err, err_cap, "Out of memory while validating XAPK.");
+        return false;
+    }
+    if (cd_size > 0 && (!xapk_fseek_abs(f, cd_offset) || fread(cd, 1, (size_t)cd_size, f) != (size_t)cd_size)) {
+        free(cd);
+        fclose(f);
+        snprintf(err, err_cap, "Could not read XAPK central directory.");
+        return false;
+    }
+
+    bool ok = true;
+    size_t off = 0;
+    char *lh_name_buf = NULL;
+    size_t lh_name_cap = 0;
+    for (uint64_t idx = 0; idx < cd_entries; ++idx) {
+        if ((uint64_t)off + 46u > cd_size || read_le32(cd + off) != 0x02014b50u) {
+            snprintf(err, err_cap, "Invalid XAPK archive.");
+            ok = false;
+            break;
+        }
+        uint16_t ver_made = read_le16(cd + off + 4u);
+        uint16_t name_len = read_le16(cd + off + 28u);
+        uint16_t extra_len = read_le16(cd + off + 30u);
+        uint16_t comment_len = read_le16(cd + off + 32u);
+        uint32_t ext_attr = read_le32(cd + off + 38u);
+        uint32_t local_off = read_le32(cd + off + 42u);
+        size_t rec_len = 46u + (size_t)name_len + (size_t)extra_len + (size_t)comment_len;
+        if ((uint64_t)off + (uint64_t)rec_len > cd_size) {
+            snprintf(err, err_cap, "Invalid XAPK archive.");
+            ok = false;
+            break;
+        }
+        const char *entry_name = (const char *)(cd + off + 46u);
+        if (((ver_made >> 8) == 3u) && (((ext_attr >> 16) & 0170000u) == 0120000u)) {
+            snprintf(err, err_cap, "XAPK archive contains an unsafe symlink entry.");
+            ok = false;
+            break;
+        }
+        if (!xapk_zip_entry_name_is_safe(entry_name, name_len)) {
+            snprintf(err, err_cap, "XAPK archive contains an unsafe path.");
+            ok = false;
+            break;
+        }
+        if (local_off != 0xFFFFFFFFu) {
+            unsigned char lh[30];
+            if ((uint64_t)local_off + (uint64_t)sizeof lh > file_size ||
+                !xapk_fseek_abs(f, local_off) || fread(lh, 1, sizeof lh, f) != sizeof lh ||
+                read_le32(lh) != 0x04034b50u) {
+                snprintf(err, err_cap, "Invalid XAPK archive.");
+                ok = false;
+                break;
+            }
+            uint16_t lh_nlen = read_le16(lh + 26u);
+            if (lh_nlen != name_len ||
+                (uint64_t)local_off + (uint64_t)sizeof lh + (uint64_t)lh_nlen > file_size) {
+                snprintf(err, err_cap, "XAPK archive contains an unsafe path.");
+                ok = false;
+                break;
+            }
+            if (lh_nlen > lh_name_cap) {
+                char *nb = (char *)realloc(lh_name_buf, lh_nlen);
+                if (!nb) {
+                    snprintf(err, err_cap, "Out of memory while validating XAPK.");
+                    ok = false;
+                    break;
+                }
+                lh_name_buf = nb;
+                lh_name_cap = lh_nlen;
+            }
+            if (lh_nlen > 0 && (fread(lh_name_buf, 1, lh_nlen, f) != lh_nlen ||
+                                memcmp(lh_name_buf, entry_name, lh_nlen) != 0)) {
+                snprintf(err, err_cap, "XAPK archive contains an unsafe path.");
+                ok = false;
+                break;
+            }
+        }
+        off += rec_len;
+    }
+
+    free(lh_name_buf);
+    free(cd);
+    fclose(f);
+    return ok;
+}
+
 static bool extract_xapk_archive(mcode_android_mgr *mgr, const char *xapk_path,
                                  const char *tmp_dir, char *err, size_t err_cap) {
+    if (!xapk_validate_zip_archive(xapk_path, err, err_cap)) return false;
+
     int ec = -1;
     char *buf = NULL;
     size_t len = 0;

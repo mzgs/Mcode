@@ -8542,7 +8542,8 @@ static void test_android_emulator(void) {
                 snprintf(kt_log, sizeof kt_log, "%s/kt.log", root);
                 snprintf(ks_out, sizeof ks_out, "%s/keys/upload.jks", root);
 #ifdef _WIN32
-                snprintf(mock_kt, sizeof mock_kt, "%s/keytool.cmd", root);
+                snprintf(mock_kt, sizeof mock_kt, "%s\\keytool.cmd", root);
+                for (char *p = mock_kt; *p; ++p) if (*p == '/') *p = '\\';
                 char kt_log_win[MCODE_PATH_MAX];
                 snprintf(kt_log_win, sizeof kt_log_win, "%s", kt_log);
                 for (char *p = kt_log_win; *p; ++p) if (*p == '/') *p = '\\';
@@ -8551,17 +8552,20 @@ static void test_android_emulator(void) {
                 if (kf) {
                     fprintf(kf,
                             "@echo off\r\n"
-                            ">> \"%s\" echo ARGS=%%*\r\n"
-                            ">> \"%s\" echo SP=%%MCODE_KS_STOREPASS%%\r\n"
-                            ">> \"%s\" echo KP=%%MCODE_KS_KEYPASS%%\r\n"
+                            "setlocal enabledelayedexpansion\r\n"
+                            "set \"ARGS=\"\r\n"
                             "set \"KS=\"\r\n"
                             ":loop\r\n"
                             "if \"%%~1\"==\"\" goto done\r\n"
-                            "if \"%%~1\"==\"-keystore\" ( set \"KS=%%~2\" & shift & shift & goto loop )\r\n"
+                            "set \"ARGS=!ARGS! %%~1\"\r\n"
+                            "if \"%%~1\"==\"-keystore\" set \"KS=%%~2\"\r\n"
                             "shift\r\n"
                             "goto loop\r\n"
                             ":done\r\n"
-                            "if not \"%%KS%%\"==\"\" > \"%%KS%%\" echo MOCK_KEYSTORE\r\n"
+                            ">> \"%s\" echo ARGS=!ARGS!\r\n"
+                            ">> \"%s\" echo SP=!MCODE_KS_STOREPASS!\r\n"
+                            ">> \"%s\" echo KP=!MCODE_KS_KEYPASS!\r\n"
+                            "if not \"!KS!\"==\"\" > \"!KS!\" echo MOCK_KEYSTORE\r\n"
                             "exit /b 0\r\n",
                             kt_log_win, kt_log_win, kt_log_win);
                     fclose(kf);
@@ -9389,6 +9393,7 @@ static void test_android_emulator(void) {
                         remote_test_sleep_ms(20);
                     }
                     CHECK(done_evil && !asnap->apk_status_ok);
+                    CHECK(strstr(asnap->apk_status, "unsafe path") != NULL);
 
                     /* Async media push: single image with spaces, multi-type batch, push failure, missing file */
                     {
