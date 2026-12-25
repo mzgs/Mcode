@@ -2235,10 +2235,8 @@ void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
 
         bool list_layout_ready = !just_opened && !(fl & CUI_CHANGED) &&
                                  app->quick_open_prev_mcount == mcount;
-        bool snap_scroll = false;
         if (just_opened || (fl & CUI_CHANGED)) {
-            cui_scroll_to(ui, "qo-list", 0.0f);
-            snap_scroll = true;
+            cui_scroll_jump(ui, "qo-list", 0.0f);
             app->quick_open_scroll_pending = nav_moved;
             if (nav_moved) cui_request_redraw(ui);
         } else if (active && (nav_moved || app->quick_open_scroll_pending) && mcount > 0) {
@@ -2256,11 +2254,9 @@ void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
                     float row_top = sel_r.y - row0_r.y;
                     float row_bot = row_top + sel_r.h;
                     if (sel_r.y < list_r.y) {
-                        cui_scroll_to(ui, "qo-list", fmaxf(0.0f, floorf(row_top)));
-                        snap_scroll = true;
-                    } else if (sel_r.y + sel_r.h > list_r.y + list_r.h - 0.5f) {
-                        cui_scroll_to(ui, "qo-list", fmaxf(0.0f, ceilf(row_bot - list_r.h + 0.5f)));
-                        snap_scroll = true;
+                        cui_scroll_jump(ui, "qo-list", fmaxf(0.0f, floorf(row_top)));
+                    } else if (sel_r.y + sel_r.h > list_r.y + list_r.h) {
+                        cui_scroll_jump(ui, "qo-list", fmaxf(0.0f, ceilf(row_bot - list_r.h)));
                     }
                     app->quick_open_scroll_pending = false;
                 } else {
@@ -2271,14 +2267,7 @@ void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
         }
         app->quick_open_prev_mcount = mcount;
 
-        /* Snap scroll immediately on keyboard navigation so held Up/Down never trails behind and clips rows. */
-        float saved_motion = cui_theme_get(ui)->motion;
-        if (snap_scroll) cui_theme_get(ui)->motion = 0.0f;
-        cui_scroll_begin(ui, &(cui_scroll_opts){
-            .id = "qo-list", .width = CUI_FILL, .height = CUI_PX(list_h), .gap = 1,
-        });
-        if (snap_scroll) cui_theme_get(ui)->motion = saved_motion;
-        {
+        cui_scroll(ui, .id = "qo-list", .width = CUI_FILL, .height = CUI_PX(list_h), .gap = 1) {
             if (mcount == 0) {
                 if (app->cached_project_files_loading) {
                     cui_row(ui, .gap = 8, .align = CUI_ALIGN_CENTER) {
@@ -2341,12 +2330,7 @@ void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
                 if (clk && active) open_idx = matches[i].idx;
                 cui_pop_id(ui);
             }
-            if (mcount > 0) {
-                /* 2px trailing room (1px gap + 1px box) so the bottom border of the last row never clips. */
-                cui_box(ui, .height = CUI_PX(1)) {}
-            }
         }
-        cui_scroll_end(ui);
 
         if (open_idx >= 0 && open_idx < app->cached_project_file_count) {
             mcode_ui_open_file_at_line_ex(app, ui, app->cached_project_files_root,
