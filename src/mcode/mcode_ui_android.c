@@ -3230,7 +3230,6 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
             cui_box(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8, .pad_bottom = 6) {
                 cui_row(ui, .id = "an-run-banner", .width = CUI_FILL, .pad_x = 8, .pad_y = 6,
                         .gap = 6, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
-                        .border = 1.0f, .border_color = CUI_COLOR_ACCENT,
                         .align = CUI_ALIGN_CENTER) {
                     cui_spinner(ui, 12.0f);
                     cui_text(ui, snap->app_run_stage[0] ? snap->app_run_stage : "Running Android debug app...",
@@ -3247,7 +3246,6 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
             cui_box(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8, .pad_bottom = 6) {
                 cui_row(ui, .id = "an-aab-banner", .width = CUI_FILL, .pad_x = 8, .pad_y = 6,
                         .gap = 6, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
-                        .border = 1.0f, .border_color = CUI_COLOR_ACCENT,
                         .align = CUI_ALIGN_CENTER) {
                     cui_spinner(ui, 12.0f);
                     cui_text(ui, snap->aab_build_stage[0] ? snap->aab_build_stage : "Building signed release AAB...",
