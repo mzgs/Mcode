@@ -176,6 +176,7 @@ mcode_thread *mcode_ui_create_thread_ex(mcode_app *app, cui_ctx *ui, mcode_proje
                                         const char *model, mcode_permission_mode perm_mode,
                                         bool use_worktree, const char *wt_branch);
 mcode_thread *mcode_ui_quick_new_thread(mcode_app *app, cui_ctx *ui, mcode_project *proj);
+mcode_thread *mcode_ui_select_project(mcode_app *app, cui_ctx *ui, mcode_project *proj);
 void mcode_ui_open_new_thread_dialog(mcode_app *app, const mcode_project *proj);
 void mcode_ui_open_provider_test(mcode_app *app, const mcode_project *proj);
 void mcode_ui_start_provider_test(mcode_app *app, cui_ctx *ui, const mcode_project *proj);
@@ -283,6 +284,8 @@ void mcode_ui_draw_image_loading_card(cui_ctx *ui, const char *caption, float ma
 /* Panel renderers */
 void mcode_ui_draw_sidebar(mcode_app *app, cui_ctx *ui);
 void mcode_ui_keep_thread_scrolls_alive(mcode_app *app, cui_ctx *ui);
+void mcode_ui_keep_workspace_states_alive(mcode_app *app, cui_ctx *ui);
+const char *mcode_ui_ws_scroll_id(const mcode_app *app, const char *base, char *buf, size_t cap);
 void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread);

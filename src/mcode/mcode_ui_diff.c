@@ -1476,7 +1476,9 @@ static void draw_source_control_lists(mcode_app *app, cui_ctx *ui, mcode_project
     int staged_count = 0, unstaged_count = 0;
     count_git_groups(app, &staged_count, &unstaged_count);
 
-    cui_scroll(ui, .id = "sc-changes-scroll", .width = CUI_FILL, .height = CUI_FILL,
+    char changes_scroll_id[48];
+    mcode_ui_ws_scroll_id(app, "sc-changes-scroll", changes_scroll_id, sizeof changes_scroll_id);
+    cui_scroll(ui, .id = changes_scroll_id, .width = CUI_FILL, .height = CUI_FILL,
                .gap = 0, .fade_edges = true, .fade_color = bg) {
         cui_rect col_r = cui_get_rect(ui, cui_make_id(ui, "sc-changes-col"));
         float list_w = col_r.w > 14.0f ? col_r.w - 14.0f : 0.0f;
@@ -2032,6 +2034,8 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
     const float bottom_pad = 28;
     bool tree_focused = false;
     bool empty_clicked = false;
+    char files_scroll_id[48];
+    mcode_ui_ws_scroll_id(app, "exp-files-scroll", files_scroll_id, sizeof files_scroll_id);
     cui_box(ui, .dir = CUI_STACK, .width = CUI_FILL, .height = CUI_FILL) {
         /* Hit-tested backdrop behind the scroll area: rows, scrollbar, and overlays sit above it. */
         cui_canvas_state empty_bg = cui_canvas_ex(ui, "exp-files-empty", CUI_FILL, CUI_FILL,
@@ -2046,9 +2050,9 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
             if (rect_contains(empty_bg.rect, mp) && cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
                 float offset = empty_bg.rect.y - list.y;
                 if (mp.y < empty_bg.rect.y + 16)
-                    cui_scroll_to(ui, "exp-files-scroll", offset - 22);
+                    cui_scroll_to(ui, files_scroll_id, offset - 22);
                 else if (mp.y > empty_bg.rect.y + empty_bg.rect.h - 16)
-                    cui_scroll_to(ui, "exp-files-scroll", offset + 22);
+                    cui_scroll_to(ui, files_scroll_id, offset + 22);
             }
         }
         if (empty_bg.covered) {
@@ -2058,7 +2062,7 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
         if (empty_bg.hovered && !empty_bg.covered && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
             empty_clicked = true;
         }
-        cui_scroll(ui, .id = "exp-files-scroll", .width = CUI_FILL, .height = CUI_FILL,
+        cui_scroll(ui, .id = files_scroll_id, .width = CUI_FILL, .height = CUI_FILL,
                    .gap = 0, .fade_edges = true, .fade_color = bg) {
             cui_column(ui, .id = "exp-files-list", .width = CUI_FILL, .pad_left = 4, .pad_right = 10,
                        .pad_top = 2, .pad_bottom = bottom_pad, .gap = 1) {
@@ -2686,10 +2690,14 @@ static void draw_right_sidebar_search(mcode_app *app, cui_ctx *ui, const char *r
         cui_color sel_tint = app_theme_has_accent(ui)
             ? cui_color_of(ui, CUI_COLOR_ACCENT)
             : cui_color_of(ui, CUI_COLOR_INFO);
-        cui_rect view_r = cui_get_rect(ui, cui_make_id(ui, "ps-hits"));
+        char ps_scroll_id[48];
+        mcode_ui_ws_scroll_id(app, "ps-hits", ps_scroll_id, sizeof ps_scroll_id);
+        cui_rect view_r = cui_get_rect(ui, cui_make_id(ui, ps_scroll_id));
         cui_rect list_r = cui_get_rect(ui, cui_make_id(ui, "ps-hits-list"));
+        bool scroll_ps_to_target = false;
+        float scroll_ps_target = 0.0f;
 
-        cui_scroll(ui, .id = "ps-hits", .width = CUI_FILL, .height = CUI_FILL,
+        cui_scroll(ui, .id = ps_scroll_id, .width = CUI_FILL, .height = CUI_FILL,
                    .gap = 0, .fade_edges = true, .fade_color = bg) {
             cui_column(ui, .id = "ps-hits-list", .width = CUI_FILL,
                        .pad_left = 6, .pad_right = 10, .pad_top = 4, .pad_bottom = 12,
@@ -2772,7 +2780,8 @@ static void draw_right_sidebar_search(mcode_app *app, cui_ctx *ui, const char *r
                         hit_r.h > 0.0f && view_r.h > 0.0f && list_r.h > 0.0f) {
                         if (hit_r.y < view_r.y || hit_r.y + hit_r.h > view_r.y + view_r.h) {
                             float target = (hit_r.y - list_r.y) - (view_r.h - hit_r.h) * 0.5f;
-                            cui_scroll_to(ui, "ps-hits", target > 0.0f ? target : 0.0f);
+                            scroll_ps_target = target > 0.0f ? target : 0.0f;
+                            scroll_ps_to_target = true;
                         }
                         app->project_search_scroll_pending = false;
                     }
@@ -2782,6 +2791,9 @@ static void draw_right_sidebar_search(mcode_app *app, cui_ctx *ui, const char *r
                     cui_pop_id(ui);
                 }
             }
+        }
+        if (scroll_ps_to_target) {
+            cui_scroll_to(ui, ps_scroll_id, scroll_ps_target);
         }
     }
 
@@ -4548,7 +4560,9 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
             }
 
             /* Horizontally scrollable inspector tabs */
-            cui_scroll(ui, .id = "ws-tab-strip", .width = CUI_FILL, .height = CUI_PX(34),
+            char tab_strip_id[48];
+            mcode_ui_ws_scroll_id(app, "ws-tab-strip", tab_strip_id, sizeof tab_strip_id);
+            cui_scroll(ui, .id = tab_strip_id, .width = CUI_FILL, .height = CUI_PX(34),
                        .horizontal = true, .fade_edges = true,
                        .fade_color = cui_color_of(ui, CUI_COLOR_BACKGROUND)) {
                 cui_row(ui, .height = CUI_PX(34), .gap = 4, .align = CUI_ALIGN_CENTER) {

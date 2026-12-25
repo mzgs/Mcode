@@ -19,6 +19,7 @@ enum {
     MCODE_NAV_HISTORY_MAX = 64,
     MCODE_IMAGE_CACHE_MAX = 64,
     MCODE_MAX_INSPECTOR_TABS = 12,
+    MCODE_MAX_SAVED_WORKSPACES = 64,
     MCODE_MAX_PROJECT_TERM_TABS = 8,
     MCODE_MAX_TERM_TABS = 64,
     MCODE_MAX_GIT_BRANCHES = 64,
@@ -143,6 +144,45 @@ typedef struct {
 } mcode_inspector_tab;
 
 typedef struct {
+    int id; /* Stable workspace ID for CUI scroll containers */
+    char project_id[MCODE_ID_MAX];
+    char workdir[MCODE_PATH_MAX];
+    char remote_worker_id[MCODE_ID_MAX];
+    char remote_project_id[MCODE_ID_MAX];
+    char last_thread_id[MCODE_ID_MAX];
+    uint64_t last_active_seq;
+
+    mcode_inspector_tab tabs[MCODE_MAX_INSPECTOR_TABS];
+    int tab_count;
+    int active_tab; /* -1 = Chat, 0..tab_count-1 = inspector tab */
+
+    mcode_file_tree file_tree;
+    char sidebar_commit_msg[512];
+    bool staged_expanded;
+    char git_selected_path[512];
+    bool git_selected_staged;
+
+    bool project_search_show_replace;
+    bool project_search_show_filters;
+    int project_search_selected;
+    char project_search_root[MCODE_PATH_MAX];
+    mcode_remote_ws_ref project_search_remote;
+    char project_search_query[160];
+    char project_search_replace[160];
+    char project_search_include[160];
+    char project_search_exclude[160];
+    char project_search_last_query[160];
+    bool project_search_last_case;
+    bool project_search_last_regex;
+    char project_search_err[192];
+    char project_search_status[160];
+    bool project_search_case;
+    bool project_search_regex;
+    mcode_search_hit *project_search_hits;
+    int project_search_hit_count;
+} mcode_workspace_state;
+
+typedef struct {
     int id;
     cui_vterm_session *session;
     char cwd[MCODE_PATH_MAX];
@@ -211,9 +251,6 @@ typedef enum {
     MCODE_UNSAVED_CLOSE_TAB,
     MCODE_UNSAVED_CLOSE_ALL_TABS,
     MCODE_UNSAVED_CLOSE_OTHER_TABS,
-    MCODE_UNSAVED_SELECT_THREAD,
-    MCODE_UNSAVED_NAV_JUMP,
-    MCODE_UNSAVED_QUICK_NEW_THREAD,
     MCODE_UNSAVED_QUIT,
 } mcode_unsaved_action;
 
@@ -525,12 +562,8 @@ typedef struct {
     bool unsaved_dialog_open;
     mcode_unsaved_action unsaved_action;
     int unsaved_tab_id;
-    int unsaved_nav_idx;
-    char unsaved_target_id[MCODE_ID_MAX];
     mcode_unsaved_action pending_unsaved_action;
     int pending_unsaved_tab_id;
-    int pending_unsaved_nav_idx;
-    char pending_unsaved_target_id[MCODE_ID_MAX];
 
     /* Right sidebar (Source Control + Project Files Tree) & Center Multi-Tab Inspector */
     mcode_file_tree file_tree;
@@ -588,6 +621,22 @@ typedef struct {
     int tab_count;
     int active_tab; /* -1 = Chat, 0..tab_count-1 = inspector tab */
     int tab_next_id;
+
+    /* Per-workspace (project / worktree) preserved state across switches */
+    int active_ws_id;
+    char active_ws_project_id[MCODE_ID_MAX];
+    char active_ws_workdir[MCODE_PATH_MAX];
+    char active_ws_remote_worker_id[MCODE_ID_MAX];
+    char active_ws_remote_project_id[MCODE_ID_MAX];
+    char active_ws_thread_id[MCODE_ID_MAX];
+    char pending_git_selected_path[512];
+    bool pending_git_selected_staged;
+    bool has_pending_git_selected;
+    mcode_workspace_state *saved_workspaces;
+    int saved_workspace_count;
+    int saved_workspace_cap;
+    int ws_next_id;
+    uint64_t ws_active_seq;
 
     /* Compact mouse-positioned context menu for file browser, changes list & chat files */
     bool file_ctx_open;

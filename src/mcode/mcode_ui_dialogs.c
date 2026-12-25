@@ -1536,6 +1536,15 @@ static void draw_unsaved_changes_dialog(mcode_app *app, cui_ctx *ui) {
                     ++dirty_count;
                 }
             }
+            for (int w = 0; w < app->saved_workspace_count; ++w) {
+                const mcode_workspace_state *ws = &app->saved_workspaces[w];
+                for (int i = 0; i < ws->tab_count; ++i) {
+                    if (ws->tabs[i].kind == MCODE_TAB_FILE && ws->tabs[i].dirty) {
+                        if (!first_title) first_title = ws->tabs[i].title;
+                        ++dirty_count;
+                    }
+                }
+            }
             for (int i = 0; i < app->store.thread_count; ++i) {
                 if (app->store.threads[i].active_run) ++running_count;
             }

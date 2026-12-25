@@ -623,7 +623,7 @@ static bool draw_project_section(mcode_app *app, cui_ctx *ui, int proj_idx, bool
                     bool next_collapsed = (searching || caret_only)
                         ? cur->collapsed
                         : !cur->collapsed;
-                    mcode_ui_quick_new_thread(app, ui, cur);
+                    mcode_ui_select_project(app, ui, cur);
                     cur = mcode_store_find_project(&app->store, proj_id);
                     if (cur) {
                         mcode_ui_set_project_collapsed(app, cur, next_collapsed);

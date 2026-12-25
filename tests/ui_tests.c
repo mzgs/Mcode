@@ -1238,12 +1238,15 @@ static void test_provider_comparison(ui_harness *h, const char *tmp_base, const 
     CHECK(tab >= 0);
     if (tab >= 0) {
         app->tabs[tab].dirty = true;
+        /* Switching to another worktree run preserves Gemini's dirty tab in its own workspace */
         click_rect_center(h, cui_get_rect(h->ui, high_tab));
-        CHECK(app->unsaved_dialog_open);
+        CHECK(!app->unsaved_dialog_open);
+        CHECK_STR(app->store.selected_thread_id, run_ids[0]);
+        CHECK(app->tab_count == 0);
+        click_rect_center(h, cui_get_rect(h->ui, gemini_tab));
         CHECK_STR(app->store.selected_thread_id, run_ids[2]);
-        press_key(h, CUI_KEY_ESCAPE, 0);
-        CHECK(!app->unsaved_dialog_open && app->tabs[tab].dirty);
-        app->tabs[tab].dirty = false;
+        CHECK(app->tab_count == 1 && app->active_tab == 0 && app->tabs[0].dirty);
+        app->tabs[0].dirty = false;
         mcode_ui_close_inspector(app);
     }
 
@@ -2148,21 +2151,18 @@ int main(int argc, char **argv) {
         CHECK(!h.mcode.unsaved_dialog_open && h.mcode.tab_count == 0);
         check_file_contains(repo_dir, "src/z_target_needle.c", "DIRTY_GUARD");
 
-        /* Switching thread while dirty prompts and honors Discard */
+        /* Switching thread in the same project preserves dirty open tabs without blocking */
         mcode_ui_open_file_at_line(&h.mcode, h.ui, repo_dir, "src/z_target_needle.c", 1);
         step_frames(&h, 3);
         type_text(&h, "/* UNSAVED_SWITCH */ ");
         step_frames(&h, 2);
         CHECK(h.mcode.tabs[0].dirty);
-        char before_tid[MCODE_ID_MAX];
-        snprintf(before_tid, sizeof before_tid, "%s", h.mcode.store.selected_thread_id);
         mcode_ui_select_thread(&h.mcode, orig_tid);
         step_frames(&h, 2);
-        CHECK(h.mcode.unsaved_dialog_open && strcmp(h.mcode.store.selected_thread_id, before_tid) == 0);
-        mcode_ui_finish_unsaved_action(&h.mcode, h.ui, false);
-        step_frames(&h, 2);
         CHECK(!h.mcode.unsaved_dialog_open && strcmp(h.mcode.store.selected_thread_id, orig_tid) == 0 &&
-              h.mcode.tab_count == 0);
+              h.mcode.tab_count == 1 && h.mcode.tabs[0].dirty && h.mcode.active_tab == -1);
+        mcode_ui_close_inspector(&h.mcode);
+        step_frames(&h, 2);
 
         /* 13b. Single-file discard confirmation reloads clean file tab & closes stale diff tab */
         mcode_ui_refresh_workspace_git(&h.mcode);
@@ -2279,7 +2279,9 @@ int main(int argc, char **argv) {
         snprintf(del_tid, sizeof del_tid, "%s", h.mcode.store.selected_thread_id);
         mcode_ui_delete_thread(&h.mcode, h.ui, del_tid);
         step_frames(&h, 2);
-        CHECK(h.mcode.tab_count == 0);
+        /* Deleting a non-worktree thread in the same project keeps the project's open files */
+        CHECK(h.mcode.tab_count >= 1);
+        mcode_ui_close_inspector(&h.mcode);
 
         /* 13f. >MCODE_IMAGE_CACHE_MAX distinct images in a single frame must all retain distinct non-zero textures */
         {
@@ -5762,7 +5764,7 @@ int main(int argc, char **argv) {
                 cui_pop_id(h.ui);
                 CHECK(!attn_open);
 
-                /* 6. Unsaved editor tab guard blocks silent switch when jumping via Cmd/Ctrl+Shift+J */
+                /* 6. Cmd/Ctrl+Shift+J jumps cleanly to next attention thread while preserving dirty tab in worktree */
                 tc = mcode_store_find_thread(&h.mcode.store, tid_c);
                 if (tc && tc->active_run) {
                     mcode_agent_respond_question(tc->active_run, tc, false);
@@ -5778,10 +5780,13 @@ int main(int argc, char **argv) {
                     step_frames(&h, 2);
                     press_key(&h, CUI_KEY_J, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
                     step_frames(&h, 2);
-                    CHECK(h.mcode.unsaved_dialog_open);
-                    CHECK_STR(h.mcode.store.selected_thread_id, tid_c);
-                    h.mcode.unsaved_dialog_open = false;
-                    h.mcode.unsaved_action = MCODE_UNSAVED_NONE;
+                    CHECK(!h.mcode.unsaved_dialog_open);
+                    CHECK(strcmp(h.mcode.store.selected_thread_id, tid_c) != 0);
+                    CHECK(h.mcode.active_tab == -1);
+                    /* Switching back to tc restores its dirty clean.c tab */
+                    mcode_ui_select_thread(&h.mcode, tid_c);
+                    step_frames(&h, 2);
+                    CHECK(h.mcode.tab_count > 0 && h.mcode.tabs[0].dirty);
                     h.mcode.tabs[0].dirty = false;
                     mcode_ui_close_inspector(&h.mcode);
                     step_frames(&h, 2);
@@ -8417,7 +8422,11 @@ int main(int argc, char **argv) {
         release_tree_drag(&h);
         check_file_contains(repo_dir, "aa_folder/edit.txt", "unsaved");
         mcode_file_tree_collapse_all(&h.mcode.file_tree);
-        cui_scroll_to(h.ui, "exp-files-scroll", 0);
+        {
+            char exp_sc_id[48];
+            mcode_ui_ws_scroll_id(&h.mcode, "exp-files-scroll", exp_sc_id, sizeof exp_sc_id);
+            cui_scroll_to(h.ui, exp_sc_id, 0);
+        }
         CHECK(mcode_file_delete(repo_dir, "aa_box", ferr, sizeof ferr));
         CHECK(mcode_file_delete(repo_dir, "aa_folder", ferr, sizeof ferr));
         CHECK(mcode_file_delete(repo_dir, "aa_move.txt", ferr, sizeof ferr));
@@ -16197,6 +16206,294 @@ int main(int argc, char **argv) {
         if (old_kt[0]) setenv("MCODE_ANDROID_KEYTOOL", old_kt, 1);
         else unsetenv("MCODE_ANDROID_KEYTOOL");
 #endif
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
+
+    /* Per-project workspace state preservation: open files, active tab, dirty buffers,
+     * editor/diff/file-tree scrolls (>300 frames CUI GC), expanded folders, commit draft,
+     * project search state, thread switching, and background-dirty Quit guard. */
+    {
+        char saved_sel_pid[MCODE_ID_MAX], saved_sel_tid[MCODE_ID_MAX];
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        bool saved_files_exp = h.mcode.store.files_expanded;
+        bool saved_chg_exp = h.mcode.store.changes_expanded;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+
+        char dir_a[MCODE_PATH_MAX], dir_b[MCODE_PATH_MAX], err[256] = "";
+        make_temp_dir(dir_a, sizeof dir_a, "ws-alpha");
+        make_temp_dir(dir_b, sizeof dir_b, "ws-beta");
+        CHECK(mcode_git_init_repo(dir_a, err, sizeof err));
+        CHECK(mcode_git_init_repo(dir_b, err, sizeof err));
+        const char *gname[] = { "git", "config", "user.name", "Test", NULL };
+        const char *gemail[] = { "git", "config", "user.email", "t@t", NULL };
+        run_git(dir_a, gname); run_git(dir_a, gemail);
+        run_git(dir_b, gname); run_git(dir_b, gemail);
+
+        /* Build a 220-line file + nested folder + 30 files for real editor & file-tree scroll */
+        mcode_str long_a, long_b;
+        mcode_str_init(&long_a);
+        mcode_str_init(&long_b);
+        for (int li = 1; li <= 220; ++li) {
+            char line[96];
+            snprintf(line, sizeof line, "int alpha_line_%03d = %d; // ALPHA_MARK\n", li, li);
+            mcode_str_append_cstr(&long_a, line);
+            snprintf(line, sizeof line, "int beta_line_%03d = %d; // BETA_MARK\n", li, li);
+            mcode_str_append_cstr(&long_b, line);
+        }
+        CHECK(mcode_file_write(dir_a, "long_a.c", long_a.data, long_a.len, err, sizeof err));
+        CHECK(mcode_file_write(dir_a, "sub/nested_a.c", "int nested_a = 1;\n", 18, err, sizeof err));
+        CHECK(mcode_file_write(dir_b, "long_b.c", long_b.data, long_b.len, err, sizeof err));
+        CHECK(mcode_file_write(dir_b, "sub/nested_b.c", "int nested_b = 2;\n", 18, err, sizeof err));
+        for (int fi = 0; fi < 30; ++fi) {
+            char rel[32];
+            snprintf(rel, sizeof rel, "z_item_%02d.txt", fi);
+            CHECK(mcode_file_write(dir_a, rel, "x\n", 2, err, sizeof err));
+            CHECK(mcode_file_write(dir_b, rel, "y\n", 2, err, sizeof err));
+        }
+        CHECK(mcode_git_commit_all(dir_a, "init alpha", err, sizeof err));
+        CHECK(mcode_git_commit_all(dir_b, "init beta", err, sizeof err));
+
+        /* Make a modified file in Project A so we also test diff tab preservation */
+        mcode_str_append_cstr(&long_a, "// appended change in alpha\n");
+        CHECK(mcode_file_write(dir_a, "long_a.c", long_a.data, long_a.len, err, sizeof err));
+        mcode_str_free(&long_a);
+        mcode_str_free(&long_b);
+
+        char pa_id[MCODE_ID_MAX] = "", pb_id[MCODE_ID_MAX] = "";
+        char tid_a1[MCODE_ID_MAX] = "", tid_a2[MCODE_ID_MAX] = "", tid_b1[MCODE_ID_MAX] = "";
+        mcode_project *pa = mcode_store_add_project(&h.mcode.store, dir_a, "WS Alpha");
+        if (pa) snprintf(pa_id, sizeof pa_id, "%s", pa->id);
+        mcode_project *pb = mcode_store_add_project(&h.mcode.store, dir_b, "WS Beta");
+        if (pb) snprintf(pb_id, sizeof pb_id, "%s", pb->id);
+        /* Re-fetch after second add_project in case projects[] reallocated. */
+        pa = pa_id[0] ? mcode_store_find_project(&h.mcode.store, pa_id) : NULL;
+        pb = pb_id[0] ? mcode_store_find_project(&h.mcode.store, pb_id) : NULL;
+        CHECK(pa != NULL && pb != NULL);
+        if (pa && pb) {
+            mcode_thread *ta1 = mcode_store_add_thread(&h.mcode.store, pa, "Alpha Thread 1",
+                                                       APP_AGENT_CLAUDE, "", false, pa->path, "main");
+            if (ta1) snprintf(tid_a1, sizeof tid_a1, "%s", ta1->id);
+            mcode_thread *ta2 = mcode_store_add_thread(&h.mcode.store, pa, "Alpha Thread 2",
+                                                       APP_AGENT_CLAUDE, "", false, pa->path, "main");
+            if (ta2) snprintf(tid_a2, sizeof tid_a2, "%s", ta2->id);
+            mcode_thread *tb1 = mcode_store_add_thread(&h.mcode.store, pb, "Beta Thread 1",
+                                                       APP_AGENT_CLAUDE, "", false, pb->path, "main");
+            if (tb1) snprintf(tid_b1, sizeof tid_b1, "%s", tb1->id);
+
+            /* Put Alpha and Beta at top of sidebar so both headers are visible */
+            mcode_ui_promote_project(&h.mcode, pa_id);
+            mcode_ui_promote_project(&h.mcode, pb_id);
+            h.mcode.store.show_sidebar = true;
+            h.mcode.store.show_diff_panel = true;
+            h.mcode.store.show_terminal_panel = false;
+            h.mcode.store.files_expanded = true;
+            h.mcode.store.changes_expanded = false;
+            h.mcode.project_search_open = false;
+            h.mcode.project_search_active = false;
+            cui_scroll_to(h.ui, "sidebar-threads", 0.0f);
+            mcode_ui_select_thread(&h.mcode, tid_a1);
+            step_frames(&h, 4);
+
+            /* 1. Open file + diff tab in Project A, edit file (dirty), scroll editor, expand sub/, scroll file tree */
+            mcode_ui_open_file_preview(&h.mcode, h.ui, dir_a, "long_a.c");
+            if (h.mcode.git_file_count > 0) mcode_ui_open_diff_file(&h.mcode, 0);
+            step_frames(&h, 3);
+            CHECK(h.mcode.tab_count == 2);
+            h.mcode.active_tab = 0;
+            step_frames(&h, 3);
+            CHECK(h.mcode.tabs[0].kind == MCODE_TAB_FILE && !h.mcode.tabs[0].dirty);
+
+            /* Make unsaved edit in long_a.c */
+            cui_push_id_int(h.ui, h.mcode.tabs[0].id);
+            cui_push_id_int(h.ui, h.mcode.tabs[0].reload_gen);
+            cui_rect ed_a = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-editor"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(ed_a.w > 120.0f && ed_a.h > 120.0f);
+            if (ed_a.w > 120.0f && ed_a.h > 120.0f) {
+                click_rect_center(&h, (cui_rect){ ed_a.x + 80.0f, ed_a.y + 18.0f, 2.0f, 2.0f });
+                type_text(&h, "/* ALPHA_UNSAVED */ ");
+                step_frames(&h, 2);
+                CHECK(h.mcode.tabs[0].dirty);
+                /* Scroll long_a.c well down via mouse wheel */
+                cui_input_mouse_move(h.ui, ed_a.x + ed_a.w * 0.5f, ed_a.y + ed_a.h * 0.5f);
+                for (int si = 0; si < 25; ++si) {
+                    cui_input_scroll(h.ui, 0.0f, -3.0f);
+                    step_frame(&h);
+                }
+                step_frames(&h, 2);
+            }
+
+            /* Expand sub/ in Project A file tree and scroll file tree down */
+            int sub_idx_a = mcode_file_tree_find_node(&h.mcode.file_tree, "sub");
+            CHECK(sub_idx_a >= 0);
+            if (sub_idx_a >= 0) mcode_ui_toggle_file_tree_node(&h.mcode, sub_idx_a);
+            step_frames(&h, 3);
+            char exp_sc_a[48];
+            mcode_ui_ws_scroll_id(&h.mcode, "exp-files-scroll", exp_sc_a, sizeof exp_sc_a);
+            cui_scroll_to(h.ui, exp_sc_a, 160.0f);
+            step_frames(&h, 10);
+            cui_rect fv_a_before = cui_get_rect(h.ui, cui_make_id(h.ui, exp_sc_a));
+            cui_rect fl_a_before = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-files-list"));
+            float tree_scroll_a_before = fv_a_before.y - fl_a_before.y;
+            CHECK(tree_scroll_a_before > 40.0f);
+
+            /* Set sidebar commit message & search query in Project A */
+            snprintf(h.mcode.sidebar_commit_msg, sizeof h.mcode.sidebar_commit_msg, "wip: alpha commit");
+            snprintf(h.mcode.project_search_query, sizeof h.mcode.project_search_query, "ALPHA_MARK");
+            snprintf(h.mcode.project_search_root, sizeof h.mcode.project_search_root, "%s", dir_a);
+
+            /* 2. Click Project B header in sidebar -> clean switch, no blocking unsaved modal */
+            cui_push_id(h.ui, pb_id);
+            cui_rect pb_hdr = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            CHECK(pb_hdr.w > 40.0f && pb_hdr.h >= 20.0f);
+            click_rect_center(&h, pb_hdr);
+            step_frames(&h, 4);
+            CHECK(!h.mcode.unsaved_dialog_open);
+            CHECK_STR(h.mcode.store.selected_project_id, pb_id);
+            CHECK(h.mcode.tab_count == 0 && h.mcode.active_tab == -1);
+            CHECK_STR(h.mcode.sidebar_commit_msg, "");
+            CHECK_STR(h.mcode.project_search_query, "");
+            int sub_idx_b = mcode_file_tree_find_node(&h.mcode.file_tree, "sub");
+            CHECK(sub_idx_b >= 0 && !h.mcode.file_tree.nodes[sub_idx_b].expanded);
+
+            /* Open long_b.c in Project B, scroll it, and set B's commit message */
+            mcode_ui_open_file_preview(&h.mcode, h.ui, dir_b, "long_b.c");
+            snprintf(h.mcode.sidebar_commit_msg, sizeof h.mcode.sidebar_commit_msg, "wip: beta commit");
+            step_frames(&h, 3);
+            CHECK(h.mcode.tab_count == 1 && h.mcode.active_tab == 0);
+            cui_push_id_int(h.ui, h.mcode.tabs[0].id);
+            cui_push_id_int(h.ui, h.mcode.tabs[0].reload_gen);
+            cui_rect ed_b = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-editor"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            if (ed_b.w > 120.0f && ed_b.h > 120.0f) {
+                cui_input_mouse_move(h.ui, ed_b.x + ed_b.w * 0.5f, ed_b.y + ed_b.h * 0.5f);
+                for (int si = 0; si < 10; ++si) {
+                    cui_input_scroll(h.ui, 0.0f, -3.0f);
+                    step_frame(&h);
+                }
+            }
+
+            /* Step >300 frames in Project B so CUI's state GC runs and verify Alpha's states stay alive */
+            step_frames(&h, 365);
+
+            /* 3. Quit request while viewing clean Project B STILL warns about Alpha's dirty file! */
+            h.chrome.quit_confirmed = false;
+            CHECK(!app_chrome_request_quit(&h.chrome));
+            CHECK(h.mcode.unsaved_dialog_open && h.mcode.unsaved_action == MCODE_UNSAVED_QUIT);
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.unsaved_dialog_open && !h.chrome.quit_confirmed);
+
+            /* 4. Click Project A header in sidebar -> restores Alpha's open files, active tab, dirty edits, scrolls, tree, commit msg, search */
+            cui_push_id(h.ui, pa_id);
+            cui_rect pa_hdr = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            CHECK(pa_hdr.w > 40.0f && pa_hdr.h >= 20.0f);
+            click_rect_center(&h, pa_hdr);
+            step_frames(&h, 5);
+            CHECK_STR(h.mcode.store.selected_project_id, pa_id);
+            CHECK(h.mcode.tab_count == 2 && h.mcode.active_tab == 0);
+            if (h.mcode.tab_count >= 2) {
+                CHECK(h.mcode.tabs[0].kind == MCODE_TAB_FILE && h.mcode.tabs[0].dirty);
+                CHECK_STR(h.mcode.tabs[0].rel_path, "long_a.c");
+                CHECK(h.mcode.tabs[0].text && strstr(h.mcode.tabs[0].text, "ALPHA_UNSAVED") != NULL);
+                CHECK(h.mcode.tabs[1].kind == MCODE_TAB_DIFF);
+                /* Clicking near the top of the restored editor must land well past line 10 (proving scroll survived >300 frames) */
+                cui_push_id_int(h.ui, h.mcode.tabs[0].id);
+                cui_push_id_int(h.ui, h.mcode.tabs[0].reload_gen);
+                cui_rect ed_a2 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-editor"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(ed_a2.w > 120.0f && ed_a2.h > 120.0f);
+                click_rect_center(&h, (cui_rect){ ed_a2.x + 80.0f, ed_a2.y + 18.0f, 2.0f, 2.0f });
+                step_frames(&h, 2);
+                CHECK(h.mcode.tabs[0].editor_line > 15);
+            }
+            /* File tree expanded folder, file tree scroll, commit msg & search query all restored */
+            sub_idx_a = mcode_file_tree_find_node(&h.mcode.file_tree, "sub");
+            CHECK(sub_idx_a >= 0 && h.mcode.file_tree.nodes[sub_idx_a].expanded);
+            mcode_ui_ws_scroll_id(&h.mcode, "exp-files-scroll", exp_sc_a, sizeof exp_sc_a);
+            cui_rect fv_a_after = cui_get_rect(h.ui, cui_make_id(h.ui, exp_sc_a));
+            cui_rect fl_a_after = cui_get_rect(h.ui, cui_make_id(h.ui, "exp-files-list"));
+            CHECK(fabsf((fv_a_after.y - fl_a_after.y) - tree_scroll_a_before) < 2.0f);
+            CHECK_STR(h.mcode.sidebar_commit_msg, "wip: alpha commit");
+            CHECK_STR(h.mcode.project_search_query, "ALPHA_MARK");
+
+            /* Render visual check screenshots of restored Project A state in Dark and Light themes */
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+            save_screenshot(&h, "ws_state_restored_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "ws_state_restored_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* 5. Switching to another thread in the SAME project keeps tabs in the tab bar and shows Chat */
+            mcode_ui_select_thread(&h.mcode, tid_a2);
+            step_frames(&h, 3);
+            CHECK(h.mcode.tab_count == 2 && h.mcode.active_tab == -1);
+            CHECK(h.mcode.tabs[0].dirty);
+
+            /* 6. Switch back to Project B (click header) -> Beta's file & scroll & commit msg preserved */
+            cui_push_id(h.ui, pb_id);
+            pb_hdr = cui_get_rect(h.ui, cui_make_id(h.ui, "phdr"));
+            cui_pop_id(h.ui);
+            click_rect_center(&h, pb_hdr);
+            step_frames(&h, 4);
+            CHECK(h.mcode.tab_count == 1 && h.mcode.active_tab == 0);
+            if (h.mcode.tab_count == 1) {
+                CHECK_STR(h.mcode.tabs[0].rel_path, "long_b.c");
+                cui_push_id_int(h.ui, h.mcode.tabs[0].id);
+                cui_push_id_int(h.ui, h.mcode.tabs[0].reload_gen);
+                cui_rect ed_b2 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-editor"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                click_rect_center(&h, (cui_rect){ ed_b2.x + 80.0f, ed_b2.y + 18.0f, 2.0f, 2.0f });
+                step_frames(&h, 2);
+                CHECK(h.mcode.tabs[0].editor_line > 5);
+            }
+            CHECK_STR(h.mcode.sidebar_commit_msg, "wip: beta commit");
+
+            /* 7. Save & Quit while in clean Project B saves Alpha's background dirty file to disk */
+            CHECK(!app_chrome_request_quit(&h.chrome));
+            CHECK(h.mcode.unsaved_dialog_open && h.mcode.unsaved_action == MCODE_UNSAVED_QUIT);
+            mcode_ui_finish_unsaved_action(&h.mcode, h.ui, true);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.unsaved_dialog_open && h.chrome.quit_confirmed);
+            check_file_contains(dir_a, "long_a.c", "ALPHA_UNSAVED");
+            h.chrome.quit_confirmed = false;
+
+            /* 8. Removing background Project A does NOT close active Project B's open file */
+            mcode_ui_remove_project(&h.mcode, h.ui, pa_id);
+            step_frames(&h, 3);
+            CHECK(h.mcode.tab_count == 1 && h.mcode.active_tab == 0);
+            CHECK_STR(h.mcode.tabs[0].rel_path, "long_b.c");
+
+            /* Clean up Project B and restore prior UI state */
+            mcode_ui_remove_project(&h.mcode, h.ui, pb_id);
+            step_frames(&h, 3);
+        }
+
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.mcode.store.files_expanded = saved_files_exp;
+        h.mcode.store.changes_expanded = saved_chg_exp;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
         cui_input_mouse_leave(h.ui);
         step_frames(&h, 4);
     }
