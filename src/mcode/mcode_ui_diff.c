@@ -4932,6 +4932,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                         .old_title = old_hdr,
                         .new_title = new_hdr,
                         .current = &cur->diff_change_idx,
+                        .no_fold = true,
                         .ignore_eol = true,
                         .height = -1);
                     cui_pop_id(ui);

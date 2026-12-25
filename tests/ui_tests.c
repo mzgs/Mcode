@@ -16506,6 +16506,163 @@ int main(int argc, char **argv) {
         step_frames(&h, 4);
     }
 
+    /* Changes diff view shows full unfolded file content (no_fold = true) in Split & Inline modes */
+    {
+        char saved_sel_pid[MCODE_ID_MAX], saved_sel_tid[MCODE_ID_MAX];
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        bool saved_chg_exp = h.mcode.store.changes_expanded;
+        bool saved_inline = h.mcode.store.diff_inline_mode;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+
+        char dir_nf[MCODE_PATH_MAX], err[256] = "";
+        make_temp_dir(dir_nf, sizeof dir_nf, "diff-nf");
+        CHECK(mcode_git_init_repo(dir_nf, err, sizeof err));
+        const char *gname[] = { "git", "config", "user.name", "Test", NULL };
+        const char *gemail[] = { "git", "config", "user.email", "t@t", NULL };
+        run_git(dir_nf, gname);
+        run_git(dir_nf, gemail);
+
+        mcode_str v1, v2;
+        mcode_str_init(&v1);
+        mcode_str_init(&v2);
+        for (int li = 1; li <= 40; ++li) {
+            char b1[96], b2[96];
+            snprintf(b1, sizeof b1, "int item_%02d = %d;\n", li, li);
+            if (li == 5 || li == 35) {
+                snprintf(b2, sizeof b2, "int item_%02d = %d; /* updated */\n", li, li * 10);
+            } else {
+                snprintf(b2, sizeof b2, "int item_%02d = %d;\n", li, li);
+            }
+            mcode_str_append_cstr(&v1, b1);
+            mcode_str_append_cstr(&v2, b2);
+        }
+        CHECK(mcode_file_write(dir_nf, "sample.c", v1.data, v1.len, err, sizeof err));
+        const char *ga[] = { "git", "add", ".", NULL };
+        const char *gc[] = { "git", "commit", "-m", "init", NULL };
+        CHECK(run_git(dir_nf, ga) && run_git(dir_nf, gc));
+        CHECK(mcode_file_write(dir_nf, "sample.c", v2.data, v2.len, err, sizeof err));
+        mcode_str_free(&v1);
+        mcode_str_free(&v2);
+
+        mcode_project *p_nf = mcode_store_add_project(&h.mcode.store, dir_nf, "DiffNoFold");
+        CHECK(p_nf != NULL);
+        if (p_nf) {
+            char p_nf_id[MCODE_ID_MAX];
+            snprintf(p_nf_id, sizeof p_nf_id, "%s", p_nf->id);
+            h.mcode.store.show_diff_panel = true;
+            h.mcode.store.changes_expanded = true;
+            h.mcode.store.diff_inline_mode = false;
+            h.mcode.project_search_active = false;
+            h.mcode.emulator_active = false;
+            mcode_ui_select_project(&h.mcode, h.ui, p_nf);
+            mcode_ui_refresh_workspace_git(&h.mcode);
+            step_frames(&h, 4);
+
+            int sample_idx = -1;
+            for (int i = 0; i < h.mcode.git_file_count; ++i) {
+                if (strcmp(h.mcode.git_files[i].path, "sample.c") == 0) {
+                    sample_idx = i;
+                    break;
+                }
+            }
+            CHECK(sample_idx >= 0);
+            if (sample_idx >= 0) {
+                cui_push_id(h.ui, "chg");
+                cui_push_id_int(h.ui, sample_idx);
+                cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(row_r.w > 40.0f && row_r.h >= 18.0f);
+                click_rect_center(&h, row_r);
+                step_frames(&h, 5);
+
+                CHECK(h.mcode.active_tab >= 0 &&
+                      h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_DIFF);
+                if (h.mcode.active_tab >= 0 &&
+                    h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_DIFF) {
+                    mcode_inspector_tab *dt = &h.mcode.tabs[h.mcode.active_tab];
+                    int tab_id = dt->id ? dt->id : 1;
+                    CHECK(dt->diff_change_count == 2);
+
+                    /* Split mode: all 40 lines shown with zero folded rows */
+                    cui_diff_row rows[64];
+                    cui_push_id_int(h.ui, tab_id);
+                    int nrows = cui_diff_view_rows(h.ui, "mcode-diff-view", rows, 0, 64);
+                    cui_pop_id(h.ui);
+                    CHECK(nrows == 40);
+                    int fold_rows = 0;
+                    for (int r = 0; r < nrows && r < 64; ++r) {
+                        if (rows[r].kind == CUI_DIFF_ROW_FOLD) fold_rows++;
+                    }
+                    CHECK(fold_rows == 0);
+                    if (nrows == 40) {
+                        CHECK(rows[0].kind == CUI_DIFF_ROW_SAME && rows[0].old_line == 0 && rows[0].new_line == 0);
+                        CHECK(rows[4].kind == CUI_DIFF_ROW_CHANGED && rows[4].change == 0);
+                        CHECK(rows[19].kind == CUI_DIFF_ROW_SAME && rows[19].old_line == 19 && rows[19].new_line == 19);
+                        CHECK(rows[34].kind == CUI_DIFF_ROW_CHANGED && rows[34].change == 1);
+                        CHECK(rows[39].kind == CUI_DIFF_ROW_SAME && rows[39].old_line == 39 && rows[39].new_line == 39);
+                    }
+
+                    /* Visual screenshots across both Dark and Light themes */
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "diff_nofold_dark.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                    step_frames(&h, 3);
+                    save_screenshot(&h, "diff_nofold_light.png");
+                    h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                    step_frames(&h, 2);
+
+                    /* Inline mode: all 42 rows (38 unchanged + 2 removed + 2 added), zero folds */
+                    h.mcode.store.diff_inline_mode = true;
+                    step_frames(&h, 4);
+                    cui_push_id_int(h.ui, tab_id);
+                    int in_rows = cui_diff_view_rows(h.ui, "mcode-diff-view", rows, 0, 64);
+                    cui_pop_id(h.ui);
+                    CHECK(in_rows == 42);
+                    int in_folds = 0;
+                    for (int r = 0; r < in_rows && r < 64; ++r) {
+                        if (rows[r].kind == CUI_DIFF_ROW_FOLD) in_folds++;
+                    }
+                    CHECK(in_folds == 0);
+
+                    /* Navigating to next change still steps from hunk 0 to hunk 1 */
+                    cui_push_id_int(h.ui, tab_id);
+                    cui_rect dvr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-diff-view"));
+                    cui_pop_id(h.ui);
+                    if (dvr.w > 100.0f && dvr.h > 80.0f) {
+                        click_rect_center(&h, dvr);
+                        step_frames(&h, 2);
+                        press_key(&h, CUI_KEY_DOWN, CUI_MOD_ALT);
+                        step_frames(&h, 3);
+                        CHECK(h.mcode.tabs[h.mcode.active_tab].diff_change_idx == 1);
+                    }
+                }
+            }
+
+            mcode_ui_remove_project(&h.mcode, h.ui, p_nf_id);
+            step_frames(&h, 3);
+        }
+
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.mcode.store.changes_expanded = saved_chg_exp;
+        h.mcode.store.diff_inline_mode = saved_inline;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);
