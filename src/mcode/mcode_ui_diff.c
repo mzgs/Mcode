@@ -1294,6 +1294,25 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
         const char *st_lbl = display_git_status_letter(f->status, f->untracked);
         cui_font name_font = selected ? CUI_FONT_MEDIUM : CUI_FONT_BODY;
         bool show_btns = any_hov && workdir && workdir[0];
+        bool has_add = f->added > 0;
+        bool has_rem = f->removed > 0;
+        bool show_stats = has_add || has_rem;
+        char add_buf[24] = "";
+        char rem_buf[24] = "";
+        float stats_w = 0.0f;
+        if (show_stats) {
+            if (has_add) {
+                snprintf(add_buf, sizeof add_buf, "+%d", f->added);
+                stats_w += ceilf(cui_measure_text(ui, CUI_FONT_MONO, 10.5f * font_scale,
+                                                  add_buf, -1).width * 4.0f) / 4.0f;
+            }
+            if (has_rem) {
+                snprintf(rem_buf, sizeof rem_buf, "-%d", f->removed);
+                if (has_add) stats_w += 3.0f;
+                stats_w += ceilf(cui_measure_text(ui, CUI_FONT_MONO, 10.5f * font_scale,
+                                                  rem_buf, -1).width * 4.0f) / 4.0f;
+            }
+        }
         bool show_dir = (dir_part[0] != '\0');
         if (show_dir && list_w > 0.0f) {
             float btns_w = show_btns ? (want_staged ? 22.0f : 44.0f) : 0.0f;
@@ -1305,7 +1324,8 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
                                                     dir_part, -1).width * 4.0f) / 4.0f;
             /* Hide dir_part when less than CUI's nowrap minimum remains so it never shrinks base_name. */
             float dir_min = fminf(dir_pref, ceilf(11.5f * font_scale * 2.5f * 4.0f) / 4.0f);
-            float avail_w = list_w - btns_w - 44.0f - st_w;
+            float stats_extra = show_stats ? (stats_w + 6.0f) : 0.0f;
+            float avail_w = list_w - btns_w - 44.0f - st_w - stats_extra;
             show_dir = (avail_w >= name_w + 6.0f + dir_min + 0.5f);
         }
 
@@ -1336,31 +1356,42 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
                                                          cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY),
                                                          0.20f),
                              .nowrap = true);
+                    app_chrome_suppress_last_text_tooltip(ui);
                 }
                 if (show_dir) {
                     cui_text(ui, dir_part, .size = 11.5f,
                              .color = CUI_COLOR_TEXT_MUTED,
                              .width = CUI_FILL, .nowrap = true);
+                    app_chrome_suppress_last_text_tooltip(ui);
+                }
+            }
+
+            if (show_stats) {
+                cui_row(ui, .id = "dstats", .gap = 3, .align = CUI_ALIGN_CENTER,
+                        .min_width = stats_w) {
+                    if (has_add) {
+                        cui_text(ui, add_buf, .font = CUI_FONT_MONO, .size = 10.5f,
+                                 .color = color_for_git_status_char(ui, 'A'),
+                                 .tabular = true, .nowrap = true);
+                        app_chrome_suppress_last_text_tooltip(ui);
+                    }
+                    if (has_rem) {
+                        cui_text(ui, rem_buf, .font = CUI_FONT_MONO, .size = 10.5f,
+                                 .color = color_for_git_status_char(ui, 'D'),
+                                 .tabular = true, .nowrap = true);
+                        app_chrome_suppress_last_text_tooltip(ui);
+                    }
                 }
             }
 
             cui_text(ui, st_lbl, .font = CUI_FONT_MEDIUM, .size = 11.5f,
                      .color = color_for_git_status_char(ui, st_lbl[0]),
                      .nowrap = true);
+            app_chrome_suppress_last_text_tooltip(ui);
 
             cui_card_end(ui);
 
             bool rclick = cui_last_hovered(ui) && cui_mouse_clicked(ui, CUI_MOUSE_RIGHT);
-            if (!app->file_ctx_open) {
-                char tip[640];
-                const char *kind_lbl = want_staged ? "Staged" : (f->untracked ? "Untracked" : "Unstaged");
-                if (f->added > 0 || f->removed > 0) {
-                    snprintf(tip, sizeof tip, "%s  (%s · +%d -%d)", f->path, kind_lbl, f->added, f->removed);
-                } else {
-                    snprintf(tip, sizeof tip, "%s  (%s)", f->path, kind_lbl);
-                }
-                cui_tooltip(ui, tip);
-            }
 
             /* Context menu */
             char path_copy[512];

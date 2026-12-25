@@ -13249,6 +13249,7 @@ int main(int argc, char **argv) {
         CHECK(h.mcode.git_file_count == 6);
         float fscale = (cui_theme_get(h.ui)->font_scale > 0.0f)
             ? cui_theme_get(h.ui)->font_scale : 1.0f;
+        int player_idx = -1;
         int playlist_idx = -1;
         int tight_idx = -1;
         int very_long_idx = -1;
@@ -13256,6 +13257,7 @@ int main(int argc, char **argv) {
             const char *p = h.mcode.git_files[i].path;
             const char *slash = strrchr(p, '/');
             const char *base = slash ? slash + 1 : p;
+            if (strcmp(base, "PlayerActivity.kt") == 0) player_idx = i;
             if (strcmp(base, "PlaylistDetailActivity.kt") == 0) playlist_idx = i;
             if (strcmp(base, "AppOpenAdManagerHelper.kt") == 0) tight_idx = i;
             if (strcmp(base, "PlaylistDetailViewModelFactoryImpl.kt") == 0) very_long_idx = i;
@@ -13264,18 +13266,21 @@ int main(int argc, char **argv) {
             cui_push_id_int(h.ui, i);
             cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
             cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_rect ds_r = cui_get_rect(h.ui, cui_make_id(h.ui, "dstats"));
             cui_pop_id(h.ui);
             cui_pop_id(h.ui);
 
             float full_w = ceilf(cui_measure_text(h.ui, CUI_FONT_BODY, 13.0f * fscale,
                                                   base, -1).width * 4.0f) / 4.0f;
             CHECK(row_r.w > 100.0f);
-            CHECK(fn_r.x + fn_r.w <= row_r.x + row_r.w - 10.0f);
-            if (i != very_long_idx) {
+            CHECK(ds_r.w >= 20.0f);
+            CHECK(fn_r.x + fn_r.w <= ds_r.x + 0.5f);
+            CHECK(ds_r.x + ds_r.w <= row_r.x + row_r.w - 10.0f);
+            if (i != tight_idx && i != very_long_idx) {
                 CHECK(fn_r.w >= full_w - 0.5f);
             } else {
-                /* Wider than the sidebar itself: still gets the full available row width (dir hidden). */
-                CHECK(fn_r.w > 180.0f);
+                /* Overlong alongside inline +N -M stats: hides dir_part and uses full remaining width. */
+                CHECK(fn_r.w > 145.0f);
             }
         }
 
@@ -13285,11 +13290,11 @@ int main(int argc, char **argv) {
         h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
         step_frames(&h, 2);
 
-        /* Hovering a row reveals Discard + Stage buttons without truncating the file name */
-        CHECK(playlist_idx >= 0);
-        if (playlist_idx >= 0) {
+        /* Hovering a row reveals Discard + Stage buttons while preserving inline stats and full filename */
+        CHECK(player_idx >= 0);
+        if (player_idx >= 0) {
             cui_push_id(h.ui, "chg");
-            cui_push_id_int(h.ui, playlist_idx);
+            cui_push_id_int(h.ui, player_idx);
             cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
             cui_pop_id(h.ui);
             cui_pop_id(h.ui);
@@ -13297,21 +13302,23 @@ int main(int argc, char **argv) {
             step_frames(&h, 3);
 
             cui_push_id(h.ui, "chg");
-            cui_push_id_int(h.ui, playlist_idx);
+            cui_push_id_int(h.ui, player_idx);
             cui_rect fn_hov = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_rect ds_hov = cui_get_rect(h.ui, cui_make_id(h.ui, "dstats"));
             cui_rect stg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "stgbtn"));
             cui_pop_id(h.ui);
             cui_pop_id(h.ui);
             float full_w = ceilf(cui_measure_text(h.ui, CUI_FONT_BODY, 13.0f * fscale,
-                                                  "PlaylistDetailActivity.kt", -1).width * 4.0f) / 4.0f;
+                                                  "PlayerActivity.kt", -1).width * 4.0f) / 4.0f;
             CHECK(stg_r.w >= 18.0f);
+            CHECK(ds_hov.w >= 20.0f);
             CHECK(fn_hov.w >= full_w - 0.5f);
-            cui_input_mouse_move(h.ui, 10.0f, 10.0f);
+            cui_input_mouse_leave(h.ui);
             step_frames(&h, 2);
         }
 
         /* At minimum right-sidebar width (248px), names that fit stay full and overlong names
-         * hide dir_part and stay clipped cleanly inside the row card without pushing M out. */
+         * hide dir_part and stay clipped cleanly inside the row card without pushing stats or M out. */
         h.mcode.store.diff_ratio = 0.90f;
         step_frames(&h, 4);
         if (playlist_idx >= 0) {
@@ -13319,12 +13326,13 @@ int main(int argc, char **argv) {
             cui_push_id_int(h.ui, playlist_idx);
             cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
             cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_rect ds_r = cui_get_rect(h.ui, cui_make_id(h.ui, "dstats"));
             cui_pop_id(h.ui);
             cui_pop_id(h.ui);
             float full_w = ceilf(cui_measure_text(h.ui, CUI_FONT_BODY, 13.0f * fscale,
                                                   "PlaylistDetailActivity.kt", -1).width * 4.0f) / 4.0f;
             CHECK(fn_r.w >= full_w - 0.5f);
-            CHECK(fn_r.x + fn_r.w <= row_r.x + row_r.w - 10.0f);
+            CHECK(ds_r.w >= 20.0f && ds_r.x + ds_r.w <= row_r.x + row_r.w - 10.0f);
         }
         CHECK(tight_idx >= 0);
         if (tight_idx >= 0) {
@@ -13332,20 +13340,22 @@ int main(int argc, char **argv) {
             cui_push_id_int(h.ui, tight_idx);
             cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
             cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_rect ds_r = cui_get_rect(h.ui, cui_make_id(h.ui, "dstats"));
             cui_pop_id(h.ui);
             cui_pop_id(h.ui);
-            CHECK(fn_r.w > 150.0f);
-            CHECK(fn_r.x + fn_r.w <= row_r.x + row_r.w - 10.0f);
+            CHECK(fn_r.w > 120.0f);
+            CHECK(ds_r.w >= 20.0f && ds_r.x + ds_r.w <= row_r.x + row_r.w - 10.0f);
         }
         if (very_long_idx >= 0) {
             cui_push_id(h.ui, "chg");
             cui_push_id_int(h.ui, very_long_idx);
             cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
             cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_rect ds_r = cui_get_rect(h.ui, cui_make_id(h.ui, "dstats"));
             cui_pop_id(h.ui);
             cui_pop_id(h.ui);
-            CHECK(fn_r.w > 120.0f);
-            CHECK(fn_r.x + fn_r.w <= row_r.x + row_r.w - 10.0f);
+            CHECK(fn_r.w > 110.0f);
+            CHECK(ds_r.w >= 20.0f && ds_r.x + ds_r.w <= row_r.x + row_r.w - 10.0f);
         }
         save_screenshot(&h, "142_changes_full_filenames_narrow_dark.png");
 
@@ -13495,8 +13505,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Interactive test: Hover tooltips on Changes, Commit button, and shortcut buttons adapt to active theme,
-     * while hovering files in the Files panel shows no tooltip (even for truncated filenames). */
+    /* Interactive test: Hover tooltips on buttons adapt to active theme, while hovering files in
+     * Changes and Files panels shows no popover title (and Changes rows show inline +N -M stats). */
     {
         char tt_repo[MCODE_PATH_MAX];
         make_temp_dir(tt_repo, sizeof tt_repo, "tt-repo");
@@ -13508,19 +13518,23 @@ int main(int argc, char **argv) {
             CHECK(run_git(tt_repo, init_argv));
             CHECK(run_git(tt_repo, name_argv));
             CHECK(run_git(tt_repo, email_argv));
-            char f1[MCODE_PATH_MAX], f2[MCODE_PATH_MAX], f3[MCODE_PATH_MAX];
+            char f1[MCODE_PATH_MAX], f2[MCODE_PATH_MAX], f3[MCODE_PATH_MAX], f4[MCODE_PATH_MAX];
             snprintf(f1, sizeof f1, "%s/install-relay.sh", tt_repo);
             snprintf(f2, sizeof f2, "%s/main.c", tt_repo);
             snprintf(f3, sizeof f3, "%s/%s", tt_repo, long_name);
-            write_text_file(f1, "#!/bin/sh\necho relay\n");
-            write_text_file(f2, "int main(void) { return 0; }\n");
+            snprintf(f4, sizeof f4, "%s/added.txt", tt_repo);
+            write_text_file(f1, "#!/bin/sh\necho relay\necho extra\n");
+            write_text_file(f2, "int a = 1;\nint b = 2;\nint main(void) { return a + b; }\n");
             write_text_file(f3, "truncated file row check\n");
             const char *add_argv[] = { "git", "add", ".", NULL };
             const char *commit_argv[] = { "git", "commit", "-m", "init", NULL };
             CHECK(run_git(tt_repo, add_argv));
             CHECK(run_git(tt_repo, commit_argv));
-            /* Modify main.c so Changes list and Commit button are active */
-            write_text_file(f2, "int main(void) { return 42; }\n");
+            /* main.c: +7 -2; install-relay.sh: -1 only; long_name: +1 -1 (truncated in Changes too); added.txt: +3 only */
+            write_text_file(f1, "#!/bin/sh\necho relay\n");
+            write_text_file(f2, "int a = 10;\nint b = 20;\nint c = 3;\nint d = 4;\nint e = 5;\nint f = 6;\nint g = 7;\nint main(void) { return a + b; }\n");
+            write_text_file(f3, "truncated file row updated\n");
+            write_text_file(f4, "one\ntwo\nthree\n");
         }
 
         h.chrome.settings_open = false;
@@ -13551,16 +13565,26 @@ int main(int argc, char **argv) {
         step_frames(&h, 6);
 
         const cui_id k_tooltip_id = 0x7001718u;
-        int chg_idx = -1;
+        int chg_idx = -1, chg_long_idx = -1, chg_add_idx = -1, chg_rem_idx = -1;
         for (int i = 0; i < h.mcode.git_file_count; ++i) {
-            if (!h.mcode.git_files[i].staged && strcmp(h.mcode.git_files[i].path, "main.c") == 0) {
-                chg_idx = i;
-                break;
-            }
+            if (h.mcode.git_files[i].staged) continue;
+            if (strcmp(h.mcode.git_files[i].path, "main.c") == 0) chg_idx = i;
+            if (strcmp(h.mcode.git_files[i].path, long_name) == 0) chg_long_idx = i;
+            if (strcmp(h.mcode.git_files[i].path, "added.txt") == 0) chg_add_idx = i;
+            if (strcmp(h.mcode.git_files[i].path, "install-relay.sh") == 0) chg_rem_idx = i;
         }
-        CHECK(chg_idx >= 0);
+        CHECK(chg_idx >= 0 && chg_long_idx >= 0 && chg_add_idx >= 0 && chg_rem_idx >= 0);
+        if (chg_idx >= 0) {
+            CHECK(h.mcode.git_files[chg_idx].added == 7 && h.mcode.git_files[chg_idx].removed == 2);
+        }
+        if (chg_add_idx >= 0) {
+            CHECK(h.mcode.git_files[chg_add_idx].added == 3 && h.mcode.git_files[chg_add_idx].removed == 0);
+        }
+        if (chg_rem_idx >= 0) {
+            CHECK(h.mcode.git_files[chg_rem_idx].added == 0 && h.mcode.git_files[chg_rem_idx].removed == 1);
+        }
 
-        /* Hover Changes row tooltip across 4 themes and assert SURFACE_RAISED fill + >= 4.5 contrast. */
+        /* Hover Commit button tooltip across 4 themes and assert SURFACE_RAISED fill + >= 4.5 contrast. */
         app_theme_mode tip_themes[] = {
             APP_THEME_TOKYO_NIGHT,
             APP_THEME_DARK,
@@ -13568,26 +13592,21 @@ int main(int argc, char **argv) {
             APP_THEME_SOLARIZED_LIGHT,
         };
         const char *tip_shots[] = {
-            "145_tooltip_change_tokyo_night.png",
-            "146_tooltip_change_dark.png",
-            "147_tooltip_change_light.png",
-            "148_tooltip_change_solarized_light.png",
+            "145_tooltip_commit_tokyo_night.png",
+            "146_tooltip_commit_dark.png",
+            "147_tooltip_commit_light.png",
+            "148_tooltip_commit_solarized_light.png",
         };
-        cui_rect chg_r = { 0 };
-        if (chg_idx >= 0) {
-            cui_push_id(h.ui, "chg");
-            cui_push_id_int(h.ui, chg_idx);
-            chg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
-            cui_pop_id(h.ui);
-            cui_pop_id(h.ui);
-            CHECK(chg_r.w > 60.0f && chg_r.h >= 16.0f);
+        cui_rect commit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit###sc-primary-action"));
+        CHECK(commit_r.w > 60.0f && commit_r.h >= 22.0f);
+        if (commit_r.w > 60.0f) {
             for (size_t ti = 0; ti < sizeof tip_themes / sizeof tip_themes[0]; ++ti) {
                 h.chrome.settings.appearance.theme_mode = tip_themes[ti];
-                cui_input_mouse_move(h.ui, chg_r.x + chg_r.w * 0.5f, chg_r.y + chg_r.h * 0.5f);
+                cui_input_mouse_move(h.ui, commit_r.x + commit_r.w * 0.5f, commit_r.y + commit_r.h * 0.5f);
                 step_frames(&h, 52);
                 cui_rect tip_r = cui_get_rect(h.ui, k_tooltip_id);
                 CHECK(tip_r.w > 60.0f && tip_r.h >= 18.0f);
-                CHECK(tip_r.y + tip_r.h <= chg_r.y + 4.0f);
+                CHECK(tip_r.y + tip_r.h <= commit_r.y + 4.0f);
                 const cui_draw_data *dd = cui_get_draw_data(h.ui);
                 CHECK(dd != NULL);
                 if (dd && tip_r.w > 12.0f && tip_r.h > 10.0f) {
@@ -13608,6 +13627,64 @@ int main(int argc, char **argv) {
             }
         }
 
+        /* Changes rows show inline +N -M stats and NO hover tooltip (even on warm hover or truncated names). */
+        if (chg_idx >= 0 && chg_long_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, chg_idx);
+            cui_rect chg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_rect ds_r = cui_get_rect(h.ui, cui_make_id(h.ui, "dstats"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(chg_r.w > 60.0f && chg_r.h >= 16.0f);
+            CHECK(ds_r.w >= 20.0f && ds_r.h >= 10.0f);
+            CHECK(ds_r.x >= fn_r.x + fn_r.w);
+            CHECK(ds_r.x + ds_r.w <= chg_r.x + chg_r.w - 10.0f);
+
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, chg_long_idx);
+            cui_rect chg_long_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_rect chg_long_ds = cui_get_rect(h.ui, cui_make_id(h.ui, "dstats"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(chg_long_r.w > 60.0f && chg_long_ds.w >= 20.0f);
+            CHECK(chg_long_ds.x + chg_long_ds.w <= chg_long_r.x + chg_long_r.w - 10.0f);
+
+            /* Warm-hover directly from Commit button to truncated Changes row: no tooltip appears. */
+            h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
+            cui_input_mouse_move(h.ui, chg_long_r.x + chg_long_r.w * 0.35f, chg_long_r.y + chg_long_r.h * 0.5f);
+            step_frames(&h, 3);
+            cui_rect warm_tip = cui_get_rect(h.ui, k_tooltip_id);
+            CHECK(warm_tip.w == 0.0f || warm_tip.y + warm_tip.h <= commit_r.y + 8.0f);
+            step_frames(&h, 105);
+            CHECK(cui_get_rect(h.ui, k_tooltip_id).w == 0.0f);
+
+            /* Hover normal Changes row (main.c, +7 -2): no file tooltip, inline stats remain visible. */
+            cui_input_mouse_move(h.ui, chg_r.x + chg_r.w * 0.35f, chg_r.y + chg_r.h * 0.5f);
+            step_frames(&h, 60);
+            CHECK(cui_get_rect(h.ui, k_tooltip_id).w == 0.0f);
+            save_screenshot(&h, "149_changes_hover_no_tooltip_dark.png");
+
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 60);
+            CHECK(cui_get_rect(h.ui, k_tooltip_id).w == 0.0f);
+            save_screenshot(&h, "149b_changes_hover_no_tooltip_light.png");
+
+            /* Hovering the Stage icon button on the Changes row STILL shows its button tooltip. */
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, chg_idx);
+            cui_rect stg_r = cui_get_rect(h.ui, cui_make_id(h.ui, "stgbtn"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(stg_r.w >= 16.0f && stg_r.h >= 16.0f);
+            if (stg_r.w >= 16.0f) {
+                cui_input_mouse_move(h.ui, stg_r.x + stg_r.w * 0.5f, stg_r.y + stg_r.h * 0.5f);
+                step_frames(&h, 52);
+                cui_rect btn_tip = cui_get_rect(h.ui, k_tooltip_id);
+                CHECK(btn_tip.w > 50.0f && btn_tip.h >= 18.0f);
+            }
+        }
+
         /* Hovering normal and truncated files in Files panel must NOT show any tooltip (even on warm hover). */
         {
             cui_push_id(h.ui, "install-relay.sh");
@@ -13620,68 +13697,24 @@ int main(int argc, char **argv) {
             CHECK(long_r.w > 60.0f && long_r.h >= 16.0f);
             CHECK(cui_measure_text(h.ui, CUI_FONT_BODY, 13.0f, long_name, -1).width > long_r.w);
 
-            /* Warm-hover directly from Changes row to truncated file row: tooltip fades out and never re-appears. */
+            /* Warm-hover directly from Stage button to truncated file row: tooltip fades out and never re-appears. */
             h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
             cui_input_mouse_move(h.ui, long_r.x + long_r.w * 0.5f, long_r.y + long_r.h * 0.5f);
-            step_frames(&h, 3);
-            cui_rect warm_tip = cui_get_rect(h.ui, k_tooltip_id);
-            CHECK(warm_tip.w == 0.0f || warm_tip.y + warm_tip.h <= chg_r.y + 8.0f);
-            /* Step past fade-out + 30-frame rect-only GC window + 60-frame GC cadence so k_tooltip_id evicts. */
-            step_frames(&h, 105);
+            step_frames(&h, 108);
             CHECK(cui_get_rect(h.ui, k_tooltip_id).w == 0.0f);
 
             /* Hover normal file row past delay: tooltip stays evicted. */
             cui_input_mouse_move(h.ui, file_r.x + file_r.w * 0.5f, file_r.y + file_r.h * 0.5f);
             step_frames(&h, 60);
             CHECK(cui_get_rect(h.ui, k_tooltip_id).w == 0.0f);
-            save_screenshot(&h, "149_files_hover_no_tooltip_dark.png");
+            save_screenshot(&h, "150_files_hover_no_tooltip_dark.png");
 
             /* Hover truncated file row in Light theme past passive delay: tooltip stays evicted. */
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
             cui_input_mouse_move(h.ui, long_r.x + long_r.w * 0.5f, long_r.y + long_r.h * 0.5f);
             step_frames(&h, 60);
             CHECK(cui_get_rect(h.ui, k_tooltip_id).w == 0.0f);
-            save_screenshot(&h, "149b_files_hover_no_tooltip_light.png");
-        }
-
-        /* Hover Commit button tooltip in Dark & Light */
-        cui_rect commit_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Commit###sc-primary-action"));
-        CHECK(commit_r.w > 60.0f && commit_r.h >= 22.0f);
-        if (commit_r.w > 60.0f) {
-            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
-            cui_input_mouse_move(h.ui, commit_r.x + commit_r.w * 0.5f, commit_r.y + commit_r.h * 0.5f);
-            step_frames(&h, 48);
-            cui_rect tip_r = cui_get_rect(h.ui, k_tooltip_id);
-            CHECK(tip_r.w > 60.0f && tip_r.h >= 18.0f);
-            const cui_draw_data *dd = cui_get_draw_data(h.ui);
-            if (dd && tip_r.w > 12.0f && tip_r.h > 10.0f) {
-                cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
-                int sx = (int)floorf(tip_r.x + tip_r.w * 0.5f);
-                int sy = (int)floorf(tip_r.y + tip_r.h) - 3;
-                const uint8_t *px = h.pixels + ((size_t)sy * (size_t)h.width + (size_t)sx) * 4u;
-                cui_color want = cui_color_of(h.ui, CUI_COLOR_SURFACE_RAISED);
-                CHECK(abs((int)px[0] - (int)want.r) <= 8);
-                CHECK(abs((int)px[1] - (int)want.g) <= 8);
-                CHECK(abs((int)px[2] - (int)want.b) <= 8);
-                CHECK(rect_max_contrast(&h, tip_r) >= 4.5f);
-            }
-            save_screenshot(&h, "150_tooltip_commit_dark.png");
-
-            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
-            step_frames(&h, 6);
-            dd = cui_get_draw_data(h.ui);
-            if (dd && tip_r.w > 12.0f && tip_r.h > 10.0f) {
-                cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
-                int sx = (int)floorf(tip_r.x + tip_r.w * 0.5f);
-                int sy = (int)floorf(tip_r.y + tip_r.h) - 3;
-                const uint8_t *px = h.pixels + ((size_t)sy * (size_t)h.width + (size_t)sx) * 4u;
-                cui_color want = cui_color_of(h.ui, CUI_COLOR_SURFACE_RAISED);
-                CHECK(abs((int)px[0] - (int)want.r) <= 8);
-                CHECK(abs((int)px[1] - (int)want.g) <= 8);
-                CHECK(abs((int)px[2] - (int)want.b) <= 8);
-                CHECK(rect_max_contrast(&h, tip_r) >= 4.5f);
-            }
-            save_screenshot(&h, "151_tooltip_commit_light.png");
+            save_screenshot(&h, "151_files_hover_no_tooltip_light.png");
         }
 
         /* Hover Refresh Changes & Files button (shortcut keycap tooltip) */
