@@ -762,6 +762,108 @@ bool mcode_android_parse_logcat_line(const char *line, mcode_android_log_entry *
     return true;
 }
 
+static bool android_log_is_crash_marker(const mcode_android_log_entry *e) {
+    if (!e) return false;
+    if (e->level == 'F') return true;
+    if (strcmp(e->tag, "AndroidRuntime") == 0 && e->level == 'E') return true;
+    if (strstr(e->msg, "FATAL EXCEPTION") != NULL ||
+        strstr(e->msg, "EXCEPTION CAUGHT") != NULL ||
+        strstr(e->msg, "Unhandled Exception") != NULL ||
+        strstr(e->msg, "Abort message:") != NULL ||
+        strstr(e->msg, "Fatal signal ") != NULL ||
+        strstr(e->msg, "ANR in ") != NULL ||
+        strstr(e->msg, "backtrace:") != NULL) {
+        return true;
+    }
+    return false;
+}
+
+static bool android_log_is_stack_line(const mcode_android_log_entry *e) {
+    if (!e) return false;
+    const char *m = e->msg;
+    while (*m == ' ' || *m == '\t') ++m;
+    return strncmp(m, "at ", 3) == 0 ||
+           strncmp(m, "Caused by:", 10) == 0 ||
+           strncmp(m, "Suppressed:", 11) == 0 ||
+           strncmp(m, "... ", 4) == 0 ||
+           (m[0] == '#' && isdigit((unsigned char)m[1]) && isdigit((unsigned char)m[2]));
+}
+
+bool mcode_android_extract_last_crash(const mcode_android_log_entry *entries, int count,
+                                      char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!entries || count <= 0 || !out || cap < 2) return false;
+
+    int anchor = -1;
+    for (int i = count - 1; i >= 0; --i) {
+        if (android_log_is_crash_marker(&entries[i])) {
+            anchor = i;
+            break;
+        }
+    }
+    if (anchor < 0) {
+        for (int i = count - 1; i >= 0; --i) {
+            if (entries[i].level == 'E' || entries[i].level == 'F') {
+                anchor = i;
+                break;
+            }
+        }
+    }
+    if (anchor < 0) return false;
+
+    const char *anchor_tag = entries[anchor].tag;
+    int start = anchor;
+    while (start > 0 && (anchor - start) < 20) {
+        const mcode_android_log_entry *prev = &entries[start - 1];
+        bool same_tag = anchor_tag[0] && strcmp(prev->tag, anchor_tag) == 0;
+        if (prev->level == 'E' || prev->level == 'F' || same_tag ||
+            android_log_is_crash_marker(prev) || android_log_is_stack_line(prev)) {
+            --start;
+        } else {
+            break;
+        }
+    }
+
+    int end = anchor;
+    while (end + 1 < count && (end - start) < 59) {
+        const mcode_android_log_entry *next = &entries[end + 1];
+        bool same_tag = anchor_tag[0] && strcmp(next->tag, anchor_tag) == 0;
+        if (next->level == 'E' || next->level == 'F' ||
+            (same_tag && (next->level == 'W' || android_log_is_stack_line(next))) ||
+            android_log_is_stack_line(next)) {
+            ++end;
+        } else {
+            break;
+        }
+    }
+
+    size_t pos = 0;
+    for (int i = start; i <= end; ++i) {
+        const mcode_android_log_entry *e = &entries[i];
+        char row[384];
+        int n = snprintf(row, sizeof row, "%s%s%c/%s: %s%s",
+                         e->time_str, e->time_str[0] ? " " : "",
+                         e->level ? e->level : 'E',
+                         e->tag[0] ? e->tag : "-",
+                         e->msg,
+                         (i < end) ? "\n" : "");
+        if (n <= 0) continue;
+        size_t take = (size_t)n;
+        if (pos + take >= cap) {
+            take = mcode_utf8_truncate_len(row, cap - 1 - pos);
+            if (take > 0) {
+                memcpy(out + pos, row, take);
+                pos += take;
+            }
+            break;
+        }
+        memcpy(out + pos, row, take);
+        pos += take;
+    }
+    out[pos] = '\0';
+    return pos > 0;
+}
+
 /* ---- AVD Discovery & Creation (Direct, No avdmanager / Java Required) ---- */
 
 static const mcode_android_device_preset k_avd_presets[] = {

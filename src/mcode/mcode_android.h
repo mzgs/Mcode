@@ -138,6 +138,8 @@ int mcode_android_parse_devices(const char *text, mcode_android_device *out, int
 int mcode_android_parse_avds(const char *text, mcode_android_avd *out, int max_out);
 bool mcode_android_parse_rounded_corners(const char *dumpsys_text, int out_radii[4]);
 bool mcode_android_parse_logcat_line(const char *line, mcode_android_log_entry *out);
+bool mcode_android_extract_last_crash(const mcode_android_log_entry *entries, int count,
+                                      char *out, size_t cap);
 bool mcode_android_decode_screencap(const unsigned char *data, size_t len,
                                     unsigned char **out_rgba,
                                     int *out_frame_w, int *out_frame_h,

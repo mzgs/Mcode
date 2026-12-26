@@ -11240,6 +11240,10 @@ struct mcode_commit_msg_run {
     one_shot_run os;
 };
 
+struct mcode_pr_desc_run {
+    one_shot_run os;
+};
+
 bool mcode_agent_sanitize_title(const char *raw, char *out, size_t cap) {
     if (!out || cap < 2) return false;
     out[0] = '\0';
@@ -11724,6 +11728,166 @@ bool mcode_agent_parse_commit_msg_response(app_agent_kind agent, const char *raw
     mcode_str_init(&text);
     bool ok = extract_one_shot_response_text(agent, raw, len, &text) &&
               mcode_agent_sanitize_commit_msg(mcode_str_cstr(&text), out, cap);
+    mcode_str_free(&text);
+    return ok;
+}
+
+static bool ascii_starts_with_ci(const char *s, const char *prefix) {
+    if (!s || !prefix) return false;
+    while (*prefix) {
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return false;
+        ++s;
+        ++prefix;
+    }
+    return true;
+}
+
+static void strip_ansi_normalize(const char *raw, mcode_str *out) {
+    mcode_str_clear(out);
+    if (!raw) return;
+    const char *p = raw;
+    while (*p) {
+        if ((unsigned char)*p == 0x1b && p[1] == '[') {
+            p += 2;
+            while (*p && !((*p >= '@' && *p <= '~'))) ++p;
+            if (*p) ++p;
+            continue;
+        }
+        if (*p == '\r') {
+            if (p[1] == '\n') { ++p; continue; }
+            ++p;
+            continue;
+        }
+        if (*p == '\n' || *p == '\t' || (unsigned char)*p >= 0x20) {
+            mcode_str_append(out, p, 1);
+        }
+        ++p;
+    }
+}
+
+bool mcode_agent_sanitize_pr_desc(const char *raw,
+                                  char *title_out, size_t title_cap,
+                                  char *body_out, size_t body_cap) {
+    if (title_out && title_cap > 0) title_out[0] = '\0';
+    if (body_out && body_cap > 0) body_out[0] = '\0';
+    if (!raw || !raw[0] || !title_out || title_cap < 4) return false;
+
+    mcode_str norm;
+    mcode_str_init(&norm);
+    strip_ansi_normalize(raw, &norm);
+    const char *s = mcode_str_cstr(&norm);
+
+    /* Unwrap optional outer markdown code fence. */
+    while (*s && (*s == ' ' || *s == '\t' || *s == '\n')) ++s;
+    const char *end = s + strlen(s);
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n')) --end;
+    if ((size_t)(end - s) > 6 && strncmp(s, "```", 3) == 0) {
+        const char *nl = memchr(s, '\n', (size_t)(end - s));
+        if (nl) {
+            s = nl + 1;
+            const char *last_nl = end;
+            while (last_nl > s && last_nl[-1] != '\n') --last_nl;
+            if ((size_t)(end - last_nl) >= 3 && strncmp(last_nl, "```", 3) == 0) {
+                end = last_nl;
+                while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n')) --end;
+            }
+        }
+    }
+
+    const char *title_start = NULL;
+    size_t title_len = 0;
+    const char *body_start = NULL;
+
+    /* Pass 1: look for explicit TITLE: / BODY: markers. */
+    const char *cur = s;
+    while (cur < end) {
+        const char *nl = memchr(cur, '\n', (size_t)(end - cur));
+        const char *line_end = nl ? nl : end;
+        const char *ls = cur;
+        while (ls < line_end && (*ls == ' ' || *ls == '\t' || *ls == '*' || *ls == '#')) ++ls;
+        size_t llen = (size_t)(line_end - ls);
+
+        if (!title_start && llen >= 6 && ascii_starts_with_ci(ls, "title:")) {
+            const char *val = ls + 6;
+            while (val < line_end && (*val == ' ' || *val == '\t' || *val == '*')) ++val;
+            title_start = val;
+            title_len = (size_t)(line_end - val);
+            if (!body_start && nl) body_start = nl + 1;
+        } else if (title_start && llen >= 5 && ascii_starts_with_ci(ls, "body:")) {
+            const char *val = ls + 5;
+            while (val < line_end && (*val == ' ' || *val == '\t' || *val == '*')) ++val;
+            body_start = (val < line_end) ? val : (nl ? nl + 1 : end);
+            break;
+        }
+        cur = nl ? nl + 1 : end;
+    }
+
+    /* Pass 2 fallback: first non-empty line is title, remainder is body. */
+    if (!title_start) {
+        cur = s;
+        while (cur < end) {
+            const char *nl = memchr(cur, '\n', (size_t)(end - cur));
+            const char *line_end = nl ? nl : end;
+            const char *ls = cur;
+            while (ls < line_end && (*ls == ' ' || *ls == '\t')) ++ls;
+            if (ls < line_end) {
+                title_start = ls;
+                title_len = (size_t)(line_end - ls);
+                body_start = nl ? nl + 1 : end;
+                break;
+            }
+            cur = nl ? nl + 1 : end;
+        }
+    }
+
+    if (!title_start || title_len == 0) {
+        mcode_str_free(&norm);
+        return false;
+    }
+
+    char raw_title[256];
+    size_t copy_t = title_len < sizeof raw_title - 1 ? title_len : sizeof raw_title - 1;
+    memcpy(raw_title, title_start, copy_t);
+    raw_title[copy_t] = '\0';
+
+    /* Reuse commit-msg single-line sanitizer for clean title punctuation/quotes. */
+    bool ok = mcode_agent_sanitize_commit_msg(raw_title, title_out, title_cap);
+    if (ok && body_out && body_cap > 1 && body_start && body_start < end) {
+        while (body_start < end && (*body_start == '\n' || *body_start == ' ' || *body_start == '\t')) {
+            if (*body_start != '\n') break;
+            ++body_start;
+        }
+        const char *be = end;
+        while (be > body_start && (be[-1] == '\n' || be[-1] == ' ' || be[-1] == '\t')) --be;
+        /* Strip trailing ``` if body ended with a stray fence. */
+        if ((size_t)(be - body_start) >= 3 && strncmp(be - 3, "```", 3) == 0) {
+            be -= 3;
+            while (be > body_start && (be[-1] == '\n' || be[-1] == ' ' || be[-1] == '\t')) --be;
+        }
+        size_t blen = (size_t)(be - body_start);
+        if (blen >= body_cap) {
+            blen = mcode_utf8_truncate_len(body_start, body_cap - 1);
+        }
+        if (blen > 0) {
+            memcpy(body_out, body_start, blen);
+            body_out[blen] = '\0';
+        }
+    }
+
+    mcode_str_free(&norm);
+    return ok;
+}
+
+bool mcode_agent_parse_pr_desc_response(app_agent_kind agent, const char *raw, size_t len,
+                                        char *title_out, size_t title_cap,
+                                        char *body_out, size_t body_cap) {
+    if (title_out && title_cap > 0) title_out[0] = '\0';
+    if (body_out && body_cap > 0) body_out[0] = '\0';
+    mcode_str text;
+    mcode_str_init(&text);
+    bool ok = extract_one_shot_response_text(agent, raw, len, &text) &&
+              mcode_agent_sanitize_pr_desc(mcode_str_cstr(&text),
+                                           title_out, title_cap, body_out, body_cap);
     mcode_str_free(&text);
     return ok;
 }
@@ -13704,6 +13868,18 @@ static const char k_commit_sys_prompt[] =
     "Reply with ONLY the commit message line: no quotes, no code fences, no markdown, "
     "no prefixes like \"Commit message:\", no trailing period, and no explanation.";
 
+static const char k_pr_desc_sys_prompt[] =
+    "Write a clear Pull Request title and concise markdown description summarizing the provided branch changes. "
+    "Use ONLY the provided context; never run commands, read files, or call any tools. "
+    "Reply in this exact format with no extra commentary or outer code fences:\n"
+    "TITLE: <concise imperative PR title, max 72 characters>\n"
+    "BODY:\n"
+    "## Summary\n"
+    "- <2 to 5 concise bullet points describing what changed and why>\n"
+    "\n"
+    "## Verification\n"
+    "- <short test/check note inferred from the changes, or omit if none>";
+
 mcode_title_run *mcode_agent_start_title_ex(const mcode_thread *thread,
                                             const app_settings *settings,
                                             const mcode_model_catalog *models,
@@ -13875,6 +14051,141 @@ void mcode_agent_commit_msg_destroy(mcode_commit_msg_run *run) {
 }
 
 app_agent_kind mcode_agent_commit_msg_agent(const mcode_commit_msg_run *run) {
+    return run ? run->os.agent : APP_AGENT_CLAUDE;
+}
+
+/* ---- Asynchronous PR title & description generation ---- */
+
+static bool sanitize_pr_desc_packed(const char *raw, char *out, size_t cap) {
+    if (!out || cap < 8) return false;
+    char title[160] = "";
+    char body[2048] = "";
+    if (!mcode_agent_sanitize_pr_desc(raw, title, sizeof title, body, sizeof body)) {
+        return false;
+    }
+    int n = snprintf(out, cap, "%s\x1f%s", title, body);
+    return n > 0;
+}
+
+static bool parse_pr_desc_packed(app_agent_kind agent, const char *raw, size_t len,
+                                 char *out, size_t cap) {
+    if (!out || cap < 8) return false;
+    char title[160] = "";
+    char body[2048] = "";
+    if (!mcode_agent_parse_pr_desc_response(agent, raw, len, title, sizeof title,
+                                            body, sizeof body)) {
+        return false;
+    }
+    int n = snprintf(out, cap, "%s\x1f%s", title, body);
+    return n > 0;
+}
+
+mcode_pr_desc_run *mcode_agent_start_pr_desc_ex(app_agent_kind agent,
+                                                const char *model,
+                                                const char *effort,
+                                                bool explicit_model,
+                                                const mcode_thread *fallback_thread,
+                                                const char *workdir,
+                                                const app_settings *settings,
+                                                const mcode_model_catalog *models,
+                                                mcode_one_shot_pool *pool,
+                                                const char *pr_context) {
+    if (!pr_context || !pr_context[0]) return NULL;
+    if (agent < 0 || agent >= APP_AGENT_COUNT) agent = APP_AGENT_CLAUDE;
+
+    mcode_cli_status status;
+    mcode_agent_detect_clis(settings, &status);
+
+    size_t plen = strlen(pr_context);
+    if (plen > 10240) {
+        plen = 10240;
+        while (plen > 0 && ((unsigned char)pr_context[plen] & 0xC0) == 0x80) --plen;
+    }
+
+    mcode_str prompt;
+    mcode_str_init(&prompt);
+    mcode_str_append_cstr(&prompt, k_pr_desc_sys_prompt);
+    mcode_str_append_cstr(&prompt, "\n\n");
+    mcode_str_append(&prompt, pr_context, plen);
+
+    const char *eff_model = (model && model[0]) ? model : mcode_agent_default_model(settings, agent);
+
+    mcode_pr_desc_run *run = calloc(1, sizeof *run);
+    if (!run) {
+        mcode_str_free(&prompt);
+        return NULL;
+    }
+    bool started = one_shot_start(&run->os, agent, &status, settings, models, pool, fallback_thread,
+                                  eff_model, effort, explicit_model, workdir,
+                                  k_pr_desc_sys_prompt, mcode_str_cstr(&prompt), "60s", 75.0,
+                                  "PR description");
+    mcode_str_free(&prompt);
+    if (!started) {
+        free(run);
+        return NULL;
+    }
+    return run;
+}
+
+mcode_pr_desc_run *mcode_agent_start_pr_desc(app_agent_kind agent,
+                                             const char *model,
+                                             const char *effort,
+                                             bool explicit_model,
+                                             const mcode_thread *fallback_thread,
+                                             const char *workdir,
+                                             const app_settings *settings,
+                                             const mcode_model_catalog *models,
+                                             const char *pr_context) {
+    return mcode_agent_start_pr_desc_ex(agent, model, effort, explicit_model, fallback_thread,
+                                        workdir, settings, models, NULL, pr_context);
+}
+
+bool mcode_agent_poll_pr_desc(mcode_pr_desc_run *run,
+                              char *title_out, size_t title_cap,
+                              char *body_out, size_t body_cap,
+                              bool *out_ok) {
+    if (title_out && title_cap > 0) title_out[0] = '\0';
+    if (body_out && body_cap > 0) body_out[0] = '\0';
+    if (out_ok) *out_ok = false;
+    if (!run) return true;
+
+    enum { PACKED_CAP = 2304 };
+    char *packed = malloc(PACKED_CAP);
+    if (!packed) return false;
+    packed[0] = '\0';
+    bool ok = false;
+    bool done = one_shot_poll_parsed(&run->os, parse_pr_desc_packed, sanitize_pr_desc_packed,
+                                     "PR description", packed, PACKED_CAP, &ok);
+    if (done && ok) {
+        char *sep = strchr(packed, '\x1f');
+        if (sep) {
+            *sep = '\0';
+            if (title_out && title_cap > 0) mcode_utf8_copy(title_out, title_cap, packed);
+            if (body_out && body_cap > 0) mcode_utf8_copy(body_out, body_cap, sep + 1);
+        } else {
+            if (title_out && title_cap > 0) mcode_utf8_copy(title_out, title_cap, packed);
+        }
+        if (out_ok) *out_ok = (title_out && title_out[0] != '\0');
+    }
+    free(packed);
+    return done;
+}
+
+void mcode_agent_pr_desc_stop(mcode_pr_desc_run *run) {
+    if (run) one_shot_stop(&run->os);
+}
+
+void mcode_agent_pr_desc_kill(mcode_pr_desc_run *run) {
+    if (run) one_shot_kill(&run->os);
+}
+
+void mcode_agent_pr_desc_destroy(mcode_pr_desc_run *run) {
+    if (!run) return;
+    one_shot_cleanup(&run->os);
+    free(run);
+}
+
+app_agent_kind mcode_agent_pr_desc_agent(const mcode_pr_desc_run *run) {
     return run ? run->os.agent : APP_AGENT_CLAUDE;
 }
 

@@ -180,6 +180,7 @@ add_library(app_mcode STATIC
     src/mcode/mcode_agent.c
     src/mcode/mcode_android.c
     src/mcode/mcode_android_grpc.c
+    src/mcode/mcode_ios.c
     src/mcode/mcode_cli_updates.c
     src/mcode/mcode_store.c
     src/mcode/mcode_remote_proto.c
@@ -191,6 +192,7 @@ add_library(app_mcode STATIC
     src/mcode/mcode_ui_images.c
     src/mcode/mcode_ui_diff.c
     src/mcode/mcode_ui_android.c
+    src/mcode/mcode_ui_ios.c
     src/mcode/mcode_ui_terminal.c
     src/mcode/mcode_ui_usage.c
     src/mcode/mcode_ui_updates.c

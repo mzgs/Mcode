@@ -11,6 +11,7 @@
 #include "mcode_agent.h"
 #include "mcode_android.h"
 #include "mcode_android_grpc.h"
+#include "mcode_ios.h"
 #include "mcode_cli_updates.h"
 #include "mcode_crypto.h"
 #include "mcode_editor.h"
@@ -10815,7 +10816,342 @@ static void test_fast_commit_msg_and_warm_pool(void) {
 #endif
 }
 
+static void test_pr_desc_context_and_parser(void) {
+    /* 1. Sanitizer & provider parser */
+    char title[160] = "";
+    char body[1024] = "";
+    const char *structured =
+        "```markdown\n"
+        "TITLE: Add AI PR description generator.\n"
+        "BODY:\n"
+        "## Summary\n"
+        "- Collect branch commits and diff against base\n"
+        "- Populate PR modal via warm one-shot pool\n"
+        "```";
+    CHECK(mcode_agent_sanitize_pr_desc(structured, title, sizeof title, body, sizeof body));
+    CHECK_STR(title, "Add AI PR description generator");
+    CHECK(strstr(body, "## Summary") != NULL);
+    CHECK(strstr(body, "warm one-shot pool") != NULL);
+    CHECK(strstr(body, "```") == NULL);
+
+    /* Fallback without TITLE:/BODY: prefixes */
+    title[0] = '\0'; body[0] = '\0';
+    CHECK(mcode_agent_sanitize_pr_desc("feat: wire logcat crash helper\n\n- Adds crash extractor\n",
+                                       title, sizeof title, body, sizeof body));
+    CHECK_STR(title, "feat: wire logcat crash helper");
+    CHECK(strstr(body, "Adds crash extractor") != NULL);
+
+    /* Reject empty */
+    CHECK(!mcode_agent_sanitize_pr_desc("   \n\t ", title, sizeof title, body, sizeof body));
+
+    /* Claude stream-json response parsing */
+    const char *cl_json =
+        "{\"type\":\"result\",\"result\":\"TITLE: Fix retry backoff\\nBODY:\\n- Clamp max retry delay\"}\n";
+    title[0] = '\0'; body[0] = '\0';
+    CHECK(mcode_agent_parse_pr_desc_response(APP_AGENT_CLAUDE, cl_json, strlen(cl_json),
+                                             title, sizeof title, body, sizeof body));
+    CHECK_STR(title, "Fix retry backoff");
+    CHECK(strstr(body, "Clamp max retry delay") != NULL);
+
+    /* 2. Real git repo branch + uncommitted PR context collection */
+    char repo[MCODE_PATH_MAX];
+    make_temp_dir(repo, sizeof repo, "prctx");
+    char err[256] = "";
+    CHECK(mcode_git_init_repo(repo, err, sizeof err));
+
+    int rc = -1;
+    char *out = NULL;
+    const char *cfg_n[] = { "git", "config", "user.name", "Tester", NULL };
+    const char *cfg_e[] = { "git", "config", "user.email", "test@example.com", NULL };
+    CHECK(mcode_proc_run_capture(cfg_n, repo, true, &rc, &out, NULL) && rc == 0);
+    free(out); out = NULL;
+    CHECK(mcode_proc_run_capture(cfg_e, repo, true, &rc, &out, NULL) && rc == 0);
+    free(out); out = NULL;
+
+    CHECK(mcode_file_write(repo, "app.c", "int main(void) { return 0; }\n", 29, err, sizeof err));
+    CHECK(mcode_git_commit_all(repo, "chore: initial commit", err, sizeof err));
+
+    /* Rename initial branch to main if git defaulted to master */
+    const char *br_main[] = { "git", "branch", "-M", "main", NULL };
+    CHECK(mcode_proc_run_capture(br_main, repo, true, &rc, &out, NULL) && rc == 0);
+    free(out); out = NULL;
+
+    CHECK(mcode_git_create_branch(repo, "feat/pr-summary", NULL, err, sizeof err));
+    CHECK(mcode_file_write(repo, "app.c", "int helper(void) { return 42; }\nint main(void) { return helper(); }\n",
+                           68, err, sizeof err));
+    CHECK(mcode_git_commit_all(repo, "feat: add helper function", err, sizeof err));
+    CHECK(mcode_file_write(repo, "README.md", "# PR Summary Test\n", 18, err, sizeof err));
+
+    char *ctx = NULL;
+    CHECK(mcode_git_collect_pr_context(repo, 8192, &ctx) && ctx != NULL);
+    if (ctx) {
+        CHECK(strstr(ctx, "feat/pr-summary") != NULL);
+        CHECK(strstr(ctx, "main") != NULL);
+        CHECK(strstr(ctx, "feat: add helper function") != NULL);
+        CHECK(strstr(ctx, "helper") != NULL);
+        CHECK(strstr(ctx, "README.md") != NULL);
+        free(ctx);
+    }
+
+#ifndef _WIN32
+    /* 3. End-to-end async mcode_agent_start_pr_desc_ex with mock claude CLI */
+    {
+        char mock_cl[MCODE_PATH_MAX];
+        snprintf(mock_cl, sizeof mock_cl, "%s/mock-claude-pr.sh", repo);
+        FILE *f = fopen(mock_cl, "wb");
+        CHECK(f != NULL);
+        if (f) {
+            fprintf(f,
+                    "#!/bin/sh\n"
+                    "printf '{\"type\":\"result\",\"result\":\"TITLE: Add PR summary helper\\\\nBODY:\\\\n## Summary\\\\n- Adds branch diff context\\\\n\"}\\n'\n");
+            fclose(f);
+            chmod(mock_cl, 0755);
+
+            app_settings *st = (app_settings *)calloc(1, sizeof *st);
+            CHECK(st != NULL);
+            if (st) {
+                snprintf(st->mcode.claude_bin, sizeof st->mcode.claude_bin, "%s", mock_cl);
+                mcode_pr_desc_run *run = mcode_agent_start_pr_desc_ex(
+                    APP_AGENT_CLAUDE, "", "low", false, NULL, repo, st, NULL, NULL,
+                    "Branch: feat/pr-summary (base: main)\n+int helper(void);\n");
+                CHECK(run != NULL);
+                if (run) {
+                    char gt[160] = "", gb[1024] = "";
+                    bool ok = false, done = false;
+                    for (int i = 0; i < 400 && !done; ++i) {
+                        usleep(10000);
+                        done = mcode_agent_poll_pr_desc(run, gt, sizeof gt, gb, sizeof gb, &ok);
+                    }
+                    CHECK(done && ok);
+                    CHECK_STR(gt, "Add PR summary helper");
+                    CHECK(strstr(gb, "Adds branch diff context") != NULL);
+                    mcode_agent_pr_desc_destroy(run);
+                }
+                free(st);
+            }
+        }
+    }
+#endif
+}
+
+static void test_android_logcat_crash_extraction(void) {
+    static const char *const k_lines[] = {
+        "12-25 10:00:01.000 I/ActivityManager( 100): Start proc com.demo",
+        "12-25 10:00:02.000 E/OldTag( 100): Transient socket reset",
+        "12-25 10:00:03.000 I/OkHttp( 100): GET /api/v1 200",
+        "12-25 10:00:05.100 E/AndroidRuntime( 200): FATAL EXCEPTION: main",
+        "12-25 10:00:05.101 E/AndroidRuntime( 200): java.lang.NullPointerException: missing token",
+        "12-25 10:00:05.102 E/AndroidRuntime( 200): \tat com.demo.AuthRepo.refresh(AuthRepo.kt:42)",
+        "12-25 10:00:05.103 E/AndroidRuntime( 200): Caused by: java.lang.IllegalStateException: closed",
+        "12-25 10:00:06.000 I/SurfaceFlinger(  50): Vsync tick",
+    };
+    mcode_android_log_entry entries[8];
+    int n = 0;
+    for (size_t i = 0; i < sizeof k_lines / sizeof k_lines[0]; ++i) {
+        CHECK(mcode_android_parse_logcat_line(k_lines[i], &entries[n]));
+        entries[n].seq = (uint64_t)(n + 1);
+        ++n;
+    }
+
+    char crash[4096] = "";
+    CHECK(mcode_android_extract_last_crash(entries, n, crash, sizeof crash));
+    CHECK(strstr(crash, "FATAL EXCEPTION: main") != NULL);
+    CHECK(strstr(crash, "AuthRepo.kt:42") != NULL);
+    CHECK(strstr(crash, "Caused by: java.lang.IllegalStateException") != NULL);
+    CHECK(strstr(crash, "Transient socket reset") == NULL);
+    CHECK(strstr(crash, "SurfaceFlinger") == NULL);
+
+    /* Non-crash info-only logs return false */
+    mcode_android_log_entry ok_entries[2];
+    CHECK(mcode_android_parse_logcat_line("12-25 10:00:01.000 I/App(1): Started", &ok_entries[0]));
+    CHECK(mcode_android_parse_logcat_line("12-25 10:00:02.000 W/App(1): Slow frame", &ok_entries[1]));
+    CHECK(!mcode_android_extract_last_crash(ok_entries, 2, crash, sizeof crash));
+}
+
+static void test_prompt_snippets_store_and_slug(void) {
+    char cmd[64] = "";
+    CHECK(mcode_snippet_slash_cmd("Review Staged Diff", cmd, sizeof cmd));
+    CHECK_STR(cmd, "/review-staged-diff");
+    CHECK(mcode_snippet_slash_cmd("/fix_tests", cmd, sizeof cmd));
+    CHECK_STR(cmd, "/fix_tests");
+    CHECK(mcode_snippet_slash_cmd("  Explain   Crash! ", cmd, sizeof cmd));
+    CHECK_STR(cmd, "/explain-crash");
+    CHECK(!mcode_snippet_slash_cmd("   ///   ", cmd, sizeof cmd));
+
+    char dir[MCODE_PATH_MAX], db[MCODE_PATH_MAX];
+    make_temp_dir(dir, sizeof dir, "snippets");
+    snprintf(db, sizeof db, "%s/mcode.db", dir);
+
+    char pid[MCODE_ID_MAX] = "";
+    char g_id[MCODE_ID_MAX] = "";
+    char p_id[MCODE_ID_MAX] = "";
+    {
+        mcode_store s;
+        mcode_store_init(&s);
+        mcode_project *proj = mcode_store_add_project(&s, dir, "SnipProj");
+        CHECK(proj != NULL);
+        if (proj) snprintf(pid, sizeof pid, "%s", proj->id);
+
+        mcode_prompt_snippet *g = mcode_store_add_snippet(
+            &s, "", "Review Diff", "Check staged diff for edge cases.");
+        mcode_prompt_snippet *ps = mcode_store_add_snippet(
+            &s, pid, "Run CTest", "Run ctest and summarize failures.");
+        CHECK(g != NULL && ps != NULL);
+        if (g) snprintf(g_id, sizeof g_id, "%s", g->id);
+        if (ps) snprintf(p_id, sizeof p_id, "%s", ps->id);
+
+        CHECK(mcode_store_update_snippet(&s, g_id, "", "Review Diff",
+                                         "Check staged diff for bugs and missing tests."));
+        CHECK(mcode_store_save(&s, db));
+        mcode_store_free(&s);
+    }
+
+    {
+        mcode_store s;
+        mcode_store_init(&s);
+        CHECK(mcode_store_load(&s, db));
+        CHECK(s.snippet_count == 2);
+        mcode_prompt_snippet *g = mcode_store_find_snippet(&s, g_id);
+        mcode_prompt_snippet *ps = mcode_store_find_snippet(&s, p_id);
+        CHECK(g != NULL && ps != NULL);
+        if (g) {
+            CHECK_STR(g->project_id, "");
+            CHECK_STR(g->name, "Review Diff");
+            CHECK(strstr(g->body, "missing tests") != NULL);
+        }
+        if (ps) {
+            CHECK_STR(ps->project_id, pid);
+            CHECK_STR(ps->name, "Run CTest");
+        }
+
+        /* Removing project cascades its project-scoped snippets while keeping global ones */
+        CHECK(mcode_store_remove_project(&s, pid));
+        CHECK(s.snippet_count == 1);
+        CHECK(mcode_store_find_snippet(&s, p_id) == NULL);
+        CHECK(mcode_store_find_snippet(&s, g_id) != NULL);
+
+        CHECK(mcode_store_remove_snippet(&s, g_id));
+        CHECK(s.snippet_count == 0);
+        CHECK(mcode_store_save(&s, db));
+        mcode_store_free(&s);
+    }
+}
+
+static void test_ios_simulator_helpers(void) {
+    char rt[MCODE_IOS_RUNTIME_MAX] = "";
+    CHECK(mcode_ios_parse_runtime_label("com.apple.CoreSimulator.SimRuntime.iOS-18-2", rt, sizeof rt));
+    CHECK_STR(rt, "iOS 18.2");
+    CHECK(!mcode_ios_parse_runtime_label("com.apple.CoreSimulator.SimRuntime.watchOS-11-0", rt, sizeof rt));
+    CHECK(!mcode_ios_parse_runtime_label("com.apple.CoreSimulator.SimRuntime.tvOS-18-0", rt, sizeof rt));
+
+    const char *sim_json =
+        "{\"devices\":{"
+        "\"com.apple.CoreSimulator.SimRuntime.iOS-17-5\":["
+        "  {\"udid\":\"11111111-1111-1111-1111-111111111111\",\"name\":\"iPhone 15\",\"state\":\"Shutdown\",\"isAvailable\":true},"
+        "  {\"udid\":\"22222222-2222-2222-2222-222222222222\",\"name\":\"Old Unavail\",\"state\":\"Shutdown\",\"isAvailable\":false}"
+        "],"
+        "\"com.apple.CoreSimulator.SimRuntime.iOS-18-2\":["
+        "  {\"udid\":\"33333333-3333-3333-3333-333333333333\",\"name\":\"iPhone 16 Pro\",\"state\":\"Booted\",\"isAvailable\":true},"
+        "  {\"udid\":\"44444444-4444-4444-4444-444444444444\",\"name\":\"iPhone 16\",\"state\":\"Shutdown\",\"isAvailable\":true}"
+        "],"
+        "\"com.apple.CoreSimulator.SimRuntime.watchOS-11-0\":["
+        "  {\"udid\":\"55555555-5555-5555-5555-555555555555\",\"name\":\"Apple Watch\",\"state\":\"Booted\",\"isAvailable\":true}"
+        "]}}";
+    mcode_ios_device devs[8];
+    int dn = mcode_ios_parse_devices_json(sim_json, strlen(sim_json), devs, 8);
+    CHECK(dn == 3);
+    if (dn == 3) {
+        CHECK_STR(devs[0].name, "iPhone 16 Pro");
+        CHECK(devs[0].state == MCODE_IOS_DEV_BOOTED);
+        CHECK_STR(devs[0].runtime, "iOS 18.2");
+        CHECK_STR(devs[1].name, "iPhone 16");
+        CHECK_STR(devs[1].runtime, "iOS 18.2");
+        CHECK_STR(devs[2].name, "iPhone 15");
+        CHECK_STR(devs[2].runtime, "iOS 17.5");
+    }
+
+    CHECK(mcode_ios_parse_appearance("dark\n") == MCODE_IOS_APPEARANCE_DARK);
+    CHECK(mcode_ios_parse_appearance("  Light  ") == MCODE_IOS_APPEARANCE_LIGHT);
+    CHECK(mcode_ios_parse_appearance("unknown") == MCODE_IOS_APPEARANCE_UNKNOWN);
+
+    /* Log line parser + crash extraction */
+    mcode_ios_log_entry skip_ent;
+    CHECK(!mcode_ios_parse_log_line("Filtering the log data using \"type == 1024\"", &skip_ent));
+    CHECK(!mcode_ios_parse_log_line("Timestamp               Ty Process[PID:TID]", &skip_ent));
+
+    static const char *const k_ios_logs[] = {
+        "2026-12-25 14:22:00.100 Df MyApp[101:202] Launched home screen",
+        "2026-12-25 14:22:01.200 E  MyApp[101:202] Fatal error: Unexpectedly found nil while unwrapping an Optional value",
+        "2026-12-25 14:22:01.201 F  MyApp[101:202] *** Terminating app due to uncaught exception 'NSRangeException'",
+        "2026-12-25 14:22:01.202 E  MyApp[101:202] 0   CoreFoundation 0x00001234 __exceptionPreprocess + 164",
+        "2026-12-25 14:22:03.000 Df SpringBoard[50:60] Idle tick",
+    };
+    mcode_ios_log_entry ilogs[5];
+    int in = 0;
+    for (size_t i = 0; i < sizeof k_ios_logs / sizeof k_ios_logs[0]; ++i) {
+        CHECK(mcode_ios_parse_log_line(k_ios_logs[i], &ilogs[in]));
+        ilogs[in].seq = (uint64_t)(in + 1);
+        ++in;
+    }
+    CHECK(ilogs[0].level == 'I' && strcmp(ilogs[0].process, "MyApp") == 0);
+    CHECK(ilogs[2].level == 'F');
+
+    char icrash[4096] = "";
+    CHECK(mcode_ios_extract_last_crash(ilogs, in, icrash, sizeof icrash));
+    CHECK(strstr(icrash, "Fatal error: Unexpectedly found nil") != NULL);
+    CHECK(strstr(icrash, "NSRangeException") != NULL);
+    CHECK(strstr(icrash, "CoreFoundation") != NULL);
+    CHECK(strstr(icrash, "SpringBoard") == NULL);
+
+    /* Project detection & run command builder across frameworks */
+    char root[MCODE_PATH_MAX];
+    char sub[MCODE_PATH_MAX + 64];
+    char ferr[128] = "";
+    char cmd[512] = "";
+
+    make_temp_dir(root, sizeof root, "ios-flutter");
+    snprintf(sub, sizeof sub, "%s/ios", root);
+#ifdef _WIN32
+    (void)_mkdir(sub);
+    snprintf(sub, sizeof sub, "%s/ios/Runner.xcodeproj", root);
+    (void)_mkdir(sub);
+#else
+    (void)mkdir(sub, 0755);
+    snprintf(sub, sizeof sub, "%s/ios/Runner.xcodeproj", root);
+    (void)mkdir(sub, 0755);
+#endif
+    CHECK(mcode_file_write(root, "pubspec.yaml", "name: demo\n", 11, ferr, sizeof ferr));
+    CHECK(mcode_ios_detect_project(root) == MCODE_IOS_PROJ_FLUTTER);
+    CHECK(mcode_ios_build_run_cmd(root, MCODE_IOS_PROJ_FLUTTER,
+                                  "33333333-3333-3333-3333-333333333333", cmd, sizeof cmd));
+    CHECK_STR(cmd, "flutter run -d '33333333-3333-3333-3333-333333333333'");
+    /* Reject shell metacharacters in UDID and fall back cleanly */
+    CHECK(mcode_ios_build_run_cmd(root, MCODE_IOS_PROJ_FLUTTER, "bad;rm -rf /", cmd, sizeof cmd));
+    CHECK_STR(cmd, "flutter run");
+
+    make_temp_dir(root, sizeof root, "ios-xcode");
+    snprintf(sub, sizeof sub, "%s/DemoApp.xcodeproj", root);
+#ifdef _WIN32
+    (void)_mkdir(sub);
+#else
+    (void)mkdir(sub, 0755);
+#endif
+    CHECK(mcode_ios_detect_project(root) == MCODE_IOS_PROJ_XCODE);
+    CHECK(mcode_ios_build_run_cmd(root, MCODE_IOS_PROJ_XCODE,
+                                  "33333333-3333-3333-3333-333333333333", cmd, sizeof cmd));
+    CHECK(strstr(cmd, "xcodebuild -project 'DemoApp.xcodeproj' -scheme 'DemoApp'") != NULL);
+    CHECK(strstr(cmd, "id=33333333-3333-3333-3333-333333333333") != NULL);
+
+    CHECK(mcode_ios_is_media_path("/tmp/photo.HEIC"));
+    CHECK(mcode_ios_is_media_path("/tmp/clip.mp4"));
+    CHECK(!mcode_ios_is_media_path("/tmp/readme.txt"));
+}
+
 int main(void) {
+    test_pr_desc_context_and_parser();
+    test_android_logcat_crash_extraction();
+    test_prompt_snippets_store_and_slug();
+    test_ios_simulator_helpers();
     test_android_grpc();
     test_android_emulator();
     test_serve_auto_update_cli_and_schedule();

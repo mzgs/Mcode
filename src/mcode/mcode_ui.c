@@ -4,6 +4,7 @@
 
 #include "mcode_ui_internal.h"
 #include "mcode_android.h"
+#include "mcode_ios.h"
 #include "mcode_remote_proto.h"
 #include "mcode_git.h"
 #include "mcode_provider_icons.h"
@@ -937,6 +938,7 @@ void mcode_ui_refresh_workspace_git(mcode_app *app) {
     if (!app) return;
     app->android_project_checked_path[0] = '\0';
     app->android_release_aab_path[0] = '\0';
+    app->ios_project_checked_path[0] = '\0';
     (void)sync_active_workspace(app, false, false, false);
     char norm_root[MCODE_PATH_MAX] = "";
     bool is_git = false;
@@ -4878,6 +4880,7 @@ void mcode_app_shutdown(mcode_app *app) {
     mcode_command_catalog_begin_shutdown(&app->commands);
     mcode_cli_updates_begin_shutdown(&app->cli_updates);
     mcode_ui_android_begin_shutdown(app);
+    mcode_ui_ios_begin_shutdown(app);
     mcode_ui_images_shutdown(app);
     if (app->clone_proc) {
         mcode_proc_stop(app->clone_proc);
@@ -4892,6 +4895,9 @@ void mcode_app_shutdown(mcode_app *app) {
     }
     if (app->commit_gen_run) {
         mcode_agent_commit_msg_kill(app->commit_gen_run);
+    }
+    if (app->pr_gen_run) {
+        mcode_agent_pr_desc_kill(app->pr_gen_run);
     }
     mcode_one_shot_pool_begin_shutdown(app->one_shot_pool);
     for (int i = 0; i < app->store.thread_count; ++i) {
@@ -4935,12 +4941,18 @@ void mcode_app_shutdown(mcode_app *app) {
         app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
         app->commit_gen_workdir[0] = '\0';
     }
+    if (app->pr_gen_run) {
+        mcode_agent_pr_desc_destroy(app->pr_gen_run);
+        app->pr_gen_run = NULL;
+        app->pr_gen_workdir[0] = '\0';
+    }
     mcode_usage_tracker_free(&app->usage);
     mcode_model_catalog_free(&app->models);
     mcode_command_catalog_free(&app->commands);
     free_skill_scan(app);
     mcode_cli_updates_free(&app->cli_updates);
     mcode_ui_android_shutdown(app);
+    mcode_ui_ios_shutdown(app);
 
     /* Reap active agent turns, git ops, and clones sharing a single short grace budget. */
     enum { SHUTDOWN_GRACE_MS = 80 };
@@ -5127,6 +5139,91 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
     free(ctx);
 }
 
+void mcode_ui_cancel_pr_desc_gen(mcode_app *app) {
+    if (!app) return;
+    if (app->pr_gen_run) {
+        mcode_agent_pr_desc_stop(app->pr_gen_run);
+        mcode_agent_pr_desc_destroy(app->pr_gen_run);
+        app->pr_gen_run = NULL;
+    }
+    app->pr_gen_workdir[0] = '\0';
+}
+
+bool mcode_ui_is_generating_pr_desc(const mcode_app *app) {
+    return app && app->pr_gen_run != NULL;
+}
+
+void mcode_ui_start_pr_desc_gen(mcode_app *app, cui_ctx *ui, const char *workdir) {
+    if (!app || !workdir || !workdir[0]) return;
+    if (app->pr_gen_run) mcode_ui_cancel_pr_desc_gen(app);
+
+    /* shortcut: PR description generation reads local git history/diff; add a worker RPC if remote PR gen is needed. */
+    char *ctx = NULL;
+    if (!mcode_git_collect_pr_context(workdir, 10240, &ctx) || !ctx) {
+        free(ctx);
+        if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              "No branch commits or local changes to summarize.",
+                              CUI_TONE_INFO);
+        }
+        return;
+    }
+
+    const app_settings *settings = app_chrome_settings(app->chrome);
+    const mcode_thread *sel = mcode_store_selected_thread(&app->store);
+
+    bool refreshed_clis = false;
+    app_agent_kind configured_tg = APP_AGENT_CLAUDE;
+    if (settings && app_text_gen_to_agent(settings->mcode.text_gen_agent, &configured_tg) &&
+        !app->cli_status.available[configured_tg]) {
+        mcode_agent_detect_clis(settings, &app->cli_status);
+        app->cli_checked_at = mcode_now_mono();
+        refreshed_clis = true;
+    }
+
+    app_agent_kind chosen = APP_AGENT_CLAUDE;
+    char model[APP_MODEL_NAME_MAX] = "";
+    char effort[APP_EFFORT_NAME_MAX] = "";
+    bool explicit_model = false;
+    bool resolved = mcode_agent_resolve_text_gen(settings, &app->cli_status, sel, true,
+                                                 &chosen, model, sizeof model,
+                                                 effort, sizeof effort, &explicit_model);
+    if (!resolved && !refreshed_clis) {
+        mcode_agent_detect_clis(settings, &app->cli_status);
+        app->cli_checked_at = mcode_now_mono();
+        resolved = mcode_agent_resolve_text_gen(settings, &app->cli_status, sel, true,
+                                                &chosen, model, sizeof model,
+                                                effort, sizeof effort, &explicit_model);
+    }
+
+    if (!resolved) {
+        free(ctx);
+        if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              "No AI CLI found (Claude, Codex, or Antigravity) to generate a PR description.",
+                              CUI_TONE_WARNING);
+        }
+        return;
+    }
+
+    mcode_pr_desc_run *run = mcode_agent_start_pr_desc_ex(chosen, model, effort, explicit_model,
+                                                          sel, workdir, settings, &app->models,
+                                                          app->one_shot_pool, ctx);
+    free(ctx);
+    if (!run) {
+        if (ui) {
+            app_chrome_notify(app->chrome, ui,
+                              "Could not start PR description generation.",
+                              CUI_TONE_DANGER);
+        }
+        return;
+    }
+
+    app->pr_gen_run = run;
+    snprintf(app->pr_gen_workdir, sizeof app->pr_gen_workdir, "%s", workdir);
+    if (ui) cui_request_redraw(ui);
+}
+
 static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_count) {
     int running = 0;
     int title_running = 0;
@@ -5308,6 +5405,40 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
             }
         } else {
             commit_gen_running = true;
+        }
+    }
+
+    /* Poll async PR title & description generation */
+    bool pr_gen_running = false;
+    if (app->pr_gen_run) {
+        char gen_title[sizeof app->pr_title] = "";
+        char gen_body[sizeof app->pr_body] = "";
+        bool ok = false;
+        if (mcode_agent_poll_pr_desc(app->pr_gen_run, gen_title, sizeof gen_title,
+                                     gen_body, sizeof gen_body, &ok)) {
+            char gen_wd[MCODE_PATH_MAX];
+            snprintf(gen_wd, sizeof gen_wd, "%s", app->pr_gen_workdir);
+            mcode_agent_pr_desc_destroy(app->pr_gen_run);
+            app->pr_gen_run = NULL;
+            app->pr_gen_workdir[0] = '\0';
+            any_finished = true;
+
+            if (ok && gen_title[0]) {
+                mcode_thread *sel = mcode_store_selected_thread(&app->store);
+                if (app->git_dialog_open && app->git_dialog_is_pr &&
+                    sel && strcmp(sel->workdir, gen_wd) == 0) {
+                    snprintf(app->pr_title, sizeof app->pr_title, "%s", gen_title);
+                    if (gen_body[0]) {
+                        snprintf(app->pr_body, sizeof app->pr_body, "%s", gen_body);
+                    }
+                }
+            } else if (ui) {
+                app_chrome_notify(app->chrome, ui,
+                                  "Could not generate PR title & description.",
+                                  CUI_TONE_WARNING);
+            }
+        } else {
+            pr_gen_running = true;
         }
     }
 
@@ -5672,7 +5803,8 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
 
     if (term_dirty || images_updated) {
         cui_request_redraw(ui);
-    } else if (running > 0 || clone_active || github_active || commit_gen_running || git_op_running ||
+    } else if (running > 0 || clone_active || github_active || commit_gen_running ||
+               pr_gen_running || git_op_running ||
                term_visible_running || images_loading) {
         cui_request_wakeup(ui, 0.033f);
     } else if (title_running > 0 || app->models.loading_agy || app->models.loading_claude ||
@@ -6162,6 +6294,36 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
         if (mcode_ui_active_android_project_kind(app) != MCODE_ANDROID_PROJ_NONE) {
             draw_topbar_android_run_btn(app, ui);
         }
+#ifdef __APPLE__
+        if (mcode_ui_active_ios_project_kind(app) != MCODE_IOS_PROJ_NONE) {
+            bool ios_dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+            bool ios_hover_blocked = mcode_ui_any_modal_open(app) || app->file_ctx_open;
+            cui_id icid = cui_make_id(ui, "tb-ios-run");
+            cui_rect ir = cui_get_rect(ui, icid);
+            cui_vec2 imp = cui_mouse_pos(ui);
+            bool ihov = !ios_hover_blocked && ir.w > 0.0f &&
+                        imp.x >= ir.x && imp.x <= ir.x + ir.w &&
+                        imp.y >= ir.y && imp.y <= ir.y + ir.h;
+            cui_color acc = cui_color_of(ui, CUI_COLOR_INFO);
+            cui_color ibg = ihov ? cui_alpha(acc, ios_dark ? 0.20f : 0.14f)
+                                 : cui_alpha(acc, ios_dark ? 0.12f : 0.08f);
+            cui_color ibdr = cui_alpha(acc, ihov ? (ios_dark ? 0.45f : 0.38f)
+                                                 : (ios_dark ? 0.28f : 0.24f));
+            bool iclk = cui_card_begin(ui, &(cui_card_opts){
+                .id = "tb-ios-run",
+                .dir = CUI_ROW, .align = CUI_ALIGN_CENTER,
+                .height = CUI_PX(26), .pad_x = 8, .pad_y = 0, .gap = 5,
+                .hoverable = true, .radius = 6.0f,
+                .border = 1.0f, .border_color = ibdr, .bg = ibg,
+            });
+            cui_icon(ui, CUI_ICON_PLAY, 11.5f, acc);
+            cui_text(ui, "iOS", .font = CUI_FONT_MEDIUM, .size = 12.0f,
+                     .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+            cui_card_end(ui);
+            if (!ios_hover_blocked) cui_tooltip(ui, "Run App on iOS Simulator");
+            if (iclk && !ios_hover_blocked) mcode_ui_run_ios_app(app, ui);
+        }
+#endif
 
         bool actions_open = cui_popover_is_open(ui, "topbar-actions-pop");
         if (draw_topbar_icon_btn(ui, "tb-actions", TOPBAR_ICON_ACTIONS, actions_open,
@@ -6314,6 +6476,11 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
                             close_actions = true;
                         }
                     }
+                    if (draw_actions_pop_item(ui, "act-snippets", CUI_ICON_BOOKMARK,
+                                              "Prompt Snippets...", NULL, false)) {
+                        mcode_ui_open_snippets_dialog(app, ui, 0, NULL);
+                        close_actions = true;
+                    }
                     cui_separator(ui);
                 }
 
@@ -6322,6 +6489,13 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
                     mcode_ui_open_android_emulator(app, ui);
                     close_actions = true;
                 }
+#ifdef __APPLE__
+                if (draw_actions_pop_item(ui, "act-ios", CUI_ICON_PHONE,
+                                          "iOS Simulator Preview", MCODE_MOD_STR " Shift I", false)) {
+                    mcode_ui_open_ios_simulator(app, ui);
+                    close_actions = true;
+                }
+#endif
                 if (draw_actions_pop_item(ui, "act-palette", CUI_ICON_COMMAND,
                                           "Command Palette...", MCODE_MOD_STR " K", false)) {
                     app->chrome->palette_open = true;
@@ -6353,7 +6527,8 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
         } else {
             snprintf(diff_tip, sizeof diff_tip, "Toggle Changes & Files");
         }
-        bool has_project = (thread != NULL || app->store.project_count > 0 || app->emulator_open);
+        bool has_project = (thread != NULL || app->store.project_count > 0 ||
+                            app->emulator_open || app->ios_open);
         if (draw_topbar_icon_btn(ui, "tb-diff", TOPBAR_ICON_RIGHT_PANEL,
                                  app->store.show_diff_panel && has_project,
                                  diff_tip, MCODE_MOD_STR " D")) {
@@ -7006,7 +7181,7 @@ static void draw_center_workspace_body(mcode_app *app, cui_ctx *ui, mcode_thread
 static void draw_workspace_area(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                                 bool include_left_controls, cui_color sidebar_bg) {
     bool has_project = (thread != NULL || app->store.project_count > 0);
-    if (app->store.show_diff_panel && (has_project || app->emulator_open)) {
+    if (app->store.show_diff_panel && (has_project || app->emulator_open || app->ios_open)) {
         cui_split(ui, "mcode-diff-split", &app->store.diff_ratio,
                   .min_first = 360, .min_second = 248,
                   .width = CUI_FILL, .height = CUI_FILL) {
@@ -7042,6 +7217,7 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
            app->discard_dialog_open ||
            app->unsaved_dialog_open ||
            app->actions_dialog_open ||
+           app->snippets_dialog_open ||
            app->rename_project_open ||
            app->rename_thread_open ||
            app->image_lightbox_open ||
@@ -7051,6 +7227,7 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
            app->remote_proj_modal_open ||
            app->remote_claude_modal_open ||
            mcode_ui_android_has_modal_open(app) ||
+           mcode_ui_ios_has_modal_open(app) ||
            (app->remote && mcode_remote_auth_prompt_get(app->remote)->active) ||
            (app->chrome && (app->chrome->settings_open || app->chrome->palette_open));
 }
@@ -7836,6 +8013,7 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     }
     mcode_ui_images_begin_frame(app, ui);
     mcode_ui_android_poll(app, ui);
+    mcode_ui_ios_poll(app, ui);
     poll_provider_test(app, ui);
     int running_count = 0;
     poll_background_work(app, ui, &running_count);
@@ -8006,6 +8184,10 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
     app_chrome_set_action_checked(app->chrome, "toggle_diff", app->store.show_diff_panel);
     app_chrome_set_action_checked(app->chrome, "toggle_android",
                                   app->store.show_diff_panel && app->emulator_open && app->emulator_active);
+#ifdef __APPLE__
+    app_chrome_set_action_checked(app->chrome, "toggle_ios",
+                                  app->store.show_diff_panel && app->ios_open && app->ios_active);
+#endif
     app_chrome_set_action_checked(app->chrome, "toggle_terminal", app->store.show_terminal_panel);
     app_chrome_set_action_enabled(app->chrome, "commit", thread != NULL);
     app_chrome_set_action_enabled(app->chrome, "create_pr", thread != NULL);
@@ -8216,6 +8398,61 @@ void mcode_app_action_project_actions(cui_ctx *ui, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
     mcode_ui_open_project_actions_for(app, ui, NULL);
+}
+
+void mcode_ui_open_snippets_dialog(mcode_app *app, cui_ctx *ui, int scope, const char *prefill_body) {
+    if (!app) return;
+    mcode_thread *sel = mcode_store_selected_thread(&app->store);
+    const mcode_project *proj = sel ? mcode_store_find_project(&app->store, sel->project_id)
+                                    : (app->store.selected_project_id[0]
+                                           ? mcode_store_find_project(&app->store, app->store.selected_project_id)
+                                           : NULL);
+    bool can_proj = (proj && !mcode_project_is_remote(proj));
+    app->snippets_scope = (scope == 1 && can_proj) ? 1 : 0;
+    app->snippets_edit_id[0] = '\0';
+    app->snippets_name[0] = '\0';
+    if (prefill_body && prefill_body[0]) {
+        mcode_utf8_copy(app->snippets_body, sizeof app->snippets_body, prefill_body);
+    } else {
+        app->snippets_body[0] = '\0';
+    }
+    app->snippets_dialog_open = true;
+    app->snippets_want_focus = true;
+    if (ui) cui_request_redraw(ui);
+}
+
+bool mcode_ui_insert_snippet_into_composer(mcode_app *app, cui_ctx *ui,
+                                           const char *body, bool replace_draft) {
+    if (!app || !body || !body[0]) return false;
+    mcode_thread *t = mcode_store_selected_thread(&app->store);
+    if (!t) return false;
+
+    const char *cur = mcode_str_cstr(&t->composer_draft);
+    if (replace_draft || mcode_ui_str_is_blank(cur)) {
+        mcode_thread_set_composer_draft(t, body);
+    } else {
+        mcode_str combined;
+        mcode_str_init(&combined);
+        mcode_str_append_cstr(&combined, cur);
+        size_t len = combined.len;
+        if (len > 0 && combined.data[len - 1] != '\n') {
+            mcode_str_append_cstr(&combined, "\n");
+        }
+        mcode_str_append_cstr(&combined, body);
+        mcode_thread_set_composer_draft(t, mcode_str_cstr(&combined));
+        mcode_str_free(&combined);
+    }
+    app->active_tab = -1;
+    app->composer_want_focus = true;
+    app->composer_cursor_to_end = true;
+    if (ui) cui_request_redraw(ui);
+    return true;
+}
+
+void mcode_app_action_prompt_snippets(cui_ctx *ui, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (!app) return;
+    mcode_ui_open_snippets_dialog(app, ui, 0, NULL);
 }
 
 void mcode_app_action_open_folder(cui_ctx *ui, void *user) {
@@ -8591,6 +8828,7 @@ void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui) {
     app->project_search_open = true;
     app->project_search_active = true;
     app->emulator_active = false;
+    app->ios_active = false;
     if (ui) cui_request_redraw(ui);
 }
 
@@ -8699,6 +8937,7 @@ void mcode_ui_export_thread_markdown(mcode_app *app, cui_ctx *ui, const mcode_th
 void mcode_app_action_quick_open(cui_ctx *ui, void *user)     { if (user) mcode_ui_open_quick_open((mcode_app *)user, ui); }
 void mcode_app_action_project_search(cui_ctx *ui, void *user) { if (user) mcode_ui_open_project_search((mcode_app *)user, ui); }
 void mcode_app_action_toggle_android(cui_ctx *ui, void *user) { if (user) mcode_ui_toggle_android_emulator((mcode_app *)user, ui); }
+void mcode_app_action_toggle_ios(cui_ctx *ui, void *user)     { if (user) mcode_ui_toggle_ios_simulator((mcode_app *)user, ui); }
 void mcode_app_action_git_tools(cui_ctx *ui, void *user)      { if (user) mcode_ui_open_git_tools((mcode_app *)user, ui, 0); }
 
 void mcode_app_action_find_in_chat(cui_ctx *ui, void *user) {
@@ -8946,6 +9185,13 @@ static void on_palette_android_build_aab(cui_ctx *ui, void *user) {
     if (app) mcode_ui_build_android_aab(app, ui);
 }
 
+#ifdef __APPLE__
+static void on_palette_ios_run(cui_ctx *ui, void *user) {
+    mcode_app *app = (mcode_app *)user;
+    if (app) mcode_ui_run_ios_app(app, ui);
+}
+#endif
+
 void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
     mcode_app *app = (mcode_app *)user;
     if (!app) return;
@@ -8966,6 +9212,17 @@ void mcode_app_palette_provider(app_palette_builder *builder, void *user) {
             .user = app,
         });
     }
+#ifdef __APPLE__
+    if (mcode_ui_active_ios_project_kind(app) != MCODE_IOS_PROJ_NONE) {
+        app_palette_add(builder, &(app_palette_command){
+            .title = "iOS: Run App on Simulator",
+            .icon = CUI_ICON_PLAY,
+            .group = "iOS",
+            .on_trigger = on_palette_ios_run,
+            .user = app,
+        });
+    }
+#endif
 
     if (app->store.project_count > 0) {
         app_palette_add(builder, &(app_palette_command){

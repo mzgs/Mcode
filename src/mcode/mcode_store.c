@@ -110,6 +110,7 @@ void mcode_store_free(mcode_store *store) {
     }
     free(store->threads);
     free(store->projects);
+    free(store->snippets);
     free(store->deleted_thread_ids);
     free(store->deleted_project_ids);
     free(store->collapsed_remote_workers);
@@ -361,8 +362,81 @@ bool mcode_store_remove_project(mcode_store *store, const char *id) {
     }
     store->project_count--;
     if (was_selected) store->selected_project_id[0] = '\0';
+    for (int i = store->snippet_count - 1; i >= 0; --i) {
+        if (strcmp(store->snippets[i].project_id, id) == 0) {
+            if (i + 1 < store->snippet_count) {
+                memmove(&store->snippets[i], &store->snippets[i + 1],
+                        (size_t)(store->snippet_count - i - 1) * sizeof store->snippets[0]);
+            }
+            store->snippet_count--;
+        }
+    }
     store->revision++;
     return true;
+}
+
+static mcode_prompt_snippet *store_append_snippet(mcode_store *store, const char *id,
+                                                  const char *project_id,
+                                                  const char *name, const char *body) {
+    if (!store || !name || !name[0] || !body || !body[0]) return NULL;
+    if (store->snippet_count >= store->snippet_cap) {
+        int new_cap = store->snippet_cap ? store->snippet_cap * 2 : 16;
+        mcode_prompt_snippet *grown = realloc(store->snippets, (size_t)new_cap * sizeof *grown);
+        if (!grown) return NULL;
+        store->snippets = grown;
+        store->snippet_cap = new_cap;
+    }
+    mcode_prompt_snippet *sn = &store->snippets[store->snippet_count++];
+    memset(sn, 0, sizeof *sn);
+    if (id && id[0]) mcode_utf8_copy(sn->id, sizeof sn->id, id);
+    else mcode_gen_id(sn->id, sizeof sn->id, "snip");
+    if (project_id && project_id[0]) mcode_utf8_copy(sn->project_id, sizeof sn->project_id, project_id);
+    mcode_utf8_copy(sn->name, sizeof sn->name, name);
+    mcode_utf8_copy(sn->body, sizeof sn->body, body);
+    return sn;
+}
+
+mcode_prompt_snippet *mcode_store_add_snippet(mcode_store *store, const char *project_id,
+                                              const char *name, const char *body) {
+    mcode_prompt_snippet *sn = store_append_snippet(store, NULL, project_id, name, body);
+    if (sn) store->revision++;
+    return sn;
+}
+
+mcode_prompt_snippet *mcode_store_find_snippet(mcode_store *store, const char *id) {
+    if (!store || !id || !id[0]) return NULL;
+    for (int i = 0; i < store->snippet_count; ++i) {
+        if (strcmp(store->snippets[i].id, id) == 0) return &store->snippets[i];
+    }
+    return NULL;
+}
+
+bool mcode_store_update_snippet(mcode_store *store, const char *id, const char *project_id,
+                                const char *name, const char *body) {
+    mcode_prompt_snippet *sn = mcode_store_find_snippet(store, id);
+    if (!sn || !name || !name[0] || !body || !body[0]) return false;
+    sn->project_id[0] = '\0';
+    if (project_id && project_id[0]) mcode_utf8_copy(sn->project_id, sizeof sn->project_id, project_id);
+    mcode_utf8_copy(sn->name, sizeof sn->name, name);
+    mcode_utf8_copy(sn->body, sizeof sn->body, body);
+    store->revision++;
+    return true;
+}
+
+bool mcode_store_remove_snippet(mcode_store *store, const char *id) {
+    if (!store || !id || !id[0]) return false;
+    for (int i = 0; i < store->snippet_count; ++i) {
+        if (strcmp(store->snippets[i].id, id) == 0) {
+            if (i + 1 < store->snippet_count) {
+                memmove(&store->snippets[i], &store->snippets[i + 1],
+                        (size_t)(store->snippet_count - i - 1) * sizeof store->snippets[0]);
+            }
+            store->snippet_count--;
+            store->revision++;
+            return true;
+        }
+    }
+    return false;
 }
 
 mcode_thread *mcode_store_find_thread(mcode_store *store, const char *id) {
@@ -1074,6 +1148,13 @@ static const char *MCODE_STORE_SCHEMA_SQL =
     "  kind TEXT NOT NULL,"
     "  id TEXT NOT NULL,"
     "  PRIMARY KEY (kind, id)"
+    ");"
+    "CREATE TABLE IF NOT EXISTS prompt_snippets ("
+    "  id TEXT PRIMARY KEY,"
+    "  project_id TEXT NOT NULL DEFAULT '',"
+    "  name TEXT NOT NULL,"
+    "  body TEXT NOT NULL,"
+    "  position INTEGER NOT NULL DEFAULT 0"
     ");";
 
 static void append_text_blocks_from_json(mcode_str *body, const char *blocks_json) {
@@ -2138,6 +2219,7 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
     sqlite3_stmt *st_app = NULL;
     sqlite3_stmt *st_proj = NULL;
     sqlite3_stmt *st_rem_col = NULL;
+    sqlite3_stmt *st_snip = NULL;
     sqlite3_stmt *st_max = NULL;
     sqlite3_stmt *st_proj_thr = NULL;
     sqlite3_stmt *st_settled = NULL;
@@ -2258,6 +2340,28 @@ static bool load_store_from_db(mcode_store *store, const char *path) {
         }
         if (rc != SQLITE_DONE) {
             app_log_error("SQLite read remote_collapsed failed: %s", sqlite3_errmsg(db));
+            goto cleanup;
+        }
+    }
+
+    if (table_exists(db, "prompt_snippets")) {
+        if (sqlite3_prepare_v2(
+                db,
+                "SELECT id, project_id, name, body FROM prompt_snippets ORDER BY position ASC;",
+                -1, &st_snip, NULL) != SQLITE_OK) {
+            app_log_error("SQLite prepare prompt_snippets failed: %s", sqlite3_errmsg(db));
+            goto cleanup;
+        }
+        while ((rc = sqlite3_step(st_snip)) == SQLITE_ROW) {
+            const char *sid = col_text_or(st_snip, 0, "");
+            const char *pid = col_text_or(st_snip, 1, "");
+            const char *sname = col_text_or(st_snip, 2, "");
+            const char *sbody = col_text_or(st_snip, 3, "");
+            if (!sid[0] || !sname[0] || !sbody[0]) continue;
+            (void)store_append_snippet(&tmp, sid, pid, sname, sbody);
+        }
+        if (rc != SQLITE_DONE) {
+            app_log_error("SQLite read prompt_snippets failed: %s", sqlite3_errmsg(db));
             goto cleanup;
         }
     }
@@ -2419,6 +2523,7 @@ cleanup:
     sqlite3_finalize(st_app);
     sqlite3_finalize(st_proj);
     sqlite3_finalize(st_rem_col);
+    sqlite3_finalize(st_snip);
     sqlite3_finalize(st_max);
     sqlite3_finalize(st_proj_thr);
     sqlite3_finalize(st_settled);
@@ -2534,6 +2639,7 @@ bool mcode_store_save(mcode_store *store, const char *path) {
     sqlite3_stmt *st_del_proj = NULL;
     sqlite3_stmt *st_proj = NULL;
     sqlite3_stmt *st_rem_col = NULL;
+    sqlite3_stmt *st_snip = NULL;
     sqlite3_stmt *st_del_proj_thr = NULL;
     sqlite3_stmt *st_del_thr = NULL;
     sqlite3_stmt *st_max_pos = NULL;
@@ -2732,6 +2838,32 @@ bool mcode_store_save(mcode_store *store, const char *path) {
             sqlite3_bind_text(st_rem_col, 2, store->collapsed_remote_projects[i], -1, SQLITE_TRANSIENT);
             if (sqlite3_step(st_rem_col) != SQLITE_DONE) {
                 app_log_error("SQLite save remote project collapse failed: %s", sqlite3_errmsg(db));
+                goto cleanup;
+            }
+        }
+    }
+
+    if (!exec_sql(db, "DELETE FROM prompt_snippets;")) goto cleanup;
+    if (store->snippet_count > 0) {
+        if (sqlite3_prepare_v2(
+                db,
+                "INSERT INTO prompt_snippets (id, project_id, name, body, position)"
+                " VALUES (?1, ?2, ?3, ?4, ?5);",
+                -1, &st_snip, NULL) != SQLITE_OK) {
+            app_log_error("SQLite prepare save prompt_snippets failed: %s", sqlite3_errmsg(db));
+            goto cleanup;
+        }
+        for (int i = 0; i < store->snippet_count; ++i) {
+            const mcode_prompt_snippet *sn = &store->snippets[i];
+            sqlite3_reset(st_snip);
+            sqlite3_clear_bindings(st_snip);
+            sqlite3_bind_text(st_snip, 1, sn->id, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st_snip, 2, sn->project_id, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st_snip, 3, sn->name, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st_snip, 4, sn->body, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(st_snip, 5, i);
+            if (sqlite3_step(st_snip) != SQLITE_DONE) {
+                app_log_error("SQLite save prompt_snippet %s failed: %s", sn->id, sqlite3_errmsg(db));
                 goto cleanup;
             }
         }
@@ -2987,6 +3119,7 @@ cleanup:
     sqlite3_finalize(st_del_proj);
     sqlite3_finalize(st_proj);
     sqlite3_finalize(st_rem_col);
+    sqlite3_finalize(st_snip);
     sqlite3_finalize(st_del_proj_thr);
     sqlite3_finalize(st_del_thr);
     sqlite3_finalize(st_max_pos);

@@ -66,6 +66,12 @@ bool mcode_git_commit_staged(const char *workdir, const char *message,
 bool mcode_git_collect_commit_context(const char *workdir, bool staged_only,
                                       size_t max_bytes, char **out_context);
 
+/* Collect a bounded PR summary context (branch, base branch, branch commit log,
+ * base...HEAD diff stat & patch, plus any uncommitted changes) for AI PR title
+ * and description generation. Caller owns *out_context (freed with free()). */
+bool mcode_git_collect_pr_context(const char *workdir, size_t max_bytes,
+                                  char **out_context);
+
 /* Stage / unstage individual files or all files. */
 bool mcode_git_stage_file(const char *workdir, const char *rel_path,
                           char *err, size_t err_cap);

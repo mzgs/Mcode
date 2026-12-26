@@ -8,6 +8,7 @@
 typedef struct mcode_agent_run mcode_agent_run;
 typedef struct mcode_title_run mcode_title_run;
 typedef struct mcode_commit_msg_run mcode_commit_msg_run;
+typedef struct mcode_pr_desc_run mcode_pr_desc_run;
 typedef struct mcode_one_shot_pool mcode_one_shot_pool;
 
 typedef struct {
@@ -373,6 +374,35 @@ void mcode_agent_commit_msg_kill(mcode_commit_msg_run *run);
 void mcode_agent_commit_msg_destroy(mcode_commit_msg_run *run);
 app_agent_kind mcode_agent_commit_msg_agent(const mcode_commit_msg_run *run);
 
+/* Asynchronous one-shot Pull Request title & description generation from branch/diff context. */
+mcode_pr_desc_run *mcode_agent_start_pr_desc(app_agent_kind agent,
+                                             const char *model,
+                                             const char *effort,
+                                             bool explicit_model,
+                                             const mcode_thread *fallback_thread,
+                                             const char *workdir,
+                                             const app_settings *settings,
+                                             const mcode_model_catalog *models,
+                                             const char *pr_context);
+mcode_pr_desc_run *mcode_agent_start_pr_desc_ex(app_agent_kind agent,
+                                                const char *model,
+                                                const char *effort,
+                                                bool explicit_model,
+                                                const mcode_thread *fallback_thread,
+                                                const char *workdir,
+                                                const app_settings *settings,
+                                                const mcode_model_catalog *models,
+                                                mcode_one_shot_pool *pool,
+                                                const char *pr_context);
+bool mcode_agent_poll_pr_desc(mcode_pr_desc_run *run,
+                              char *title_out, size_t title_cap,
+                              char *body_out, size_t body_cap,
+                              bool *out_ok);
+void mcode_agent_pr_desc_stop(mcode_pr_desc_run *run);
+void mcode_agent_pr_desc_kill(mcode_pr_desc_run *run);
+void mcode_agent_pr_desc_destroy(mcode_pr_desc_run *run);
+app_agent_kind mcode_agent_pr_desc_agent(const mcode_pr_desc_run *run);
+
 /* Pure helpers exposed for unit tests:
  * Resolve provider, model, and optional effort for background text-generation tasks
  * (titles, commit messages). Prefers settings->mcode.text_gen_* when configured and
@@ -407,6 +437,12 @@ double mcode_agent_reserve_agy_launch_slot(double *next_slot, double now, double
 bool mcode_agent_sanitize_commit_msg(const char *raw, char *out, size_t cap);
 bool mcode_agent_parse_commit_msg_response(app_agent_kind agent, const char *raw, size_t len,
                                            char *out, size_t cap);
+bool mcode_agent_sanitize_pr_desc(const char *raw,
+                                  char *title_out, size_t title_cap,
+                                  char *body_out, size_t body_cap);
+bool mcode_agent_parse_pr_desc_response(app_agent_kind agent, const char *raw, size_t len,
+                                        char *title_out, size_t title_cap,
+                                        char *body_out, size_t body_cap);
 
 /* Classify whether a non-zero command exit represents a benign read-only probe
  * (e.g., rg/grep no matches, ls/stat on missing optional files, git status outside a repo).

@@ -59,6 +59,12 @@ struct mcode_android_ui {
     int logcat_min_level; /* 0=V, 1=D, 2=I, 3=W, 4=E */
     char logcat_filter[128];
     bool logcat_follow;
+    bool logcat_scroll_away_seen;
+    bool logcat_bar_dragging;
+    float logcat_prev_scroll_y;
+    float logcat_prev_content_h;
+    float logcat_target_y;
+    bool logcat_target_valid;
     int logcat_scroll_frames;
     mcode_android_log_entry *logcat_cache;
     int logcat_cache_count;
@@ -71,11 +77,16 @@ struct mcode_android_ui {
     float logcat_max_line_w;
     bool logcat_has_sel;
     bool logcat_selecting;
+    bool logcat_want_focus;
     int logcat_sel_mode; /* 1=char, 2=word, 3=line */
     uint64_t logcat_sel_anchor_seq;
     int logcat_sel_anchor_col;
     uint64_t logcat_sel_focus_seq;
     int logcat_sel_focus_col;
+    bool logcat_test_override;
+    mcode_android_log_entry *logcat_test_ring;
+    int logcat_test_count;
+    uint64_t logcat_test_gen;
 
     /* Create AVD modal state */
     bool create_avd_open;
@@ -1468,13 +1479,11 @@ static bool lc_resolve_selection(const mcode_android_ui *au,
     return true;
 }
 
-static bool lc_copy_selection(cui_ctx *ui, const mcode_android_ui *au,
-                              int sr, int sc, int er, int ec) {
-    if (!ui || !au || !au->logcat_cache || !au->logcat_vis_idx) return false;
+static bool lc_collect_selection(const mcode_android_ui *au,
+                                 int sr, int sc, int er, int ec, mcode_str *out) {
+    if (!out || !au || !au->logcat_cache || !au->logcat_vis_idx) return false;
     if (sr < 0 || er >= au->logcat_vis_count || sr > er) return false;
-
-    mcode_str clip;
-    mcode_str_init(&clip);
+    mcode_str_clear(out);
     for (int ri = sr; ri <= er; ++ri) {
         char line[336];
         int len = format_logcat_row(&au->logcat_cache[au->logcat_vis_idx[ri]], line, sizeof line);
@@ -1482,16 +1491,84 @@ static bool lc_copy_selection(cui_ctx *ui, const mcode_android_ui *au,
         int b = (ri == er) ? ec : len;
         if (a < 0) a = 0;
         if (b > len) b = len;
-        if (b > a) mcode_str_append(&clip, line + a, (size_t)(b - a));
-        if (ri < er) mcode_str_append(&clip, "\n", 1);
+        if (b > a) mcode_str_append(out, line + a, (size_t)(b - a));
+        if (ri < er) mcode_str_append(out, "\n", 1);
     }
+    return out->data && out->len > 0;
+}
+
+static bool lc_copy_selection(cui_ctx *ui, const mcode_android_ui *au,
+                              int sr, int sc, int er, int ec) {
+    if (!ui) return false;
+    mcode_str clip;
+    mcode_str_init(&clip);
     bool copied = false;
-    if (clip.data && clip.len > 0) {
+    if (lc_collect_selection(au, sr, sc, er, ec, &clip)) {
         cui_clipboard_set(ui, clip.data);
         copied = true;
     }
     mcode_str_free(&clip);
     return copied;
+}
+
+static bool lc_has_error_or_crash(const mcode_android_ui *au) {
+    if (!au || !au->logcat_cache || au->logcat_cache_count <= 0) return false;
+    for (int i = au->logcat_cache_count - 1; i >= 0; --i) {
+        char lv = au->logcat_cache[i].level;
+        if (lv == 'E' || lv == 'F') return true;
+    }
+    return false;
+}
+
+static bool lc_send_selection_or_visible_to_chat(mcode_app *app, cui_ctx *ui,
+                                                 const mcode_android_ui *au,
+                                                 bool has_sel, int sr, int sc, int er, int ec) {
+    if (!app || !ui || !au) return false;
+    mcode_str text;
+    mcode_str_init(&text);
+    bool ok = false;
+    if (has_sel) {
+        ok = lc_collect_selection(au, sr, sc, er, ec, &text);
+    } else if (au->logcat_cache && au->logcat_vis_idx && au->logcat_vis_count > 0) {
+        int start = au->logcat_vis_count > 60 ? au->logcat_vis_count - 60 : 0;
+        for (int ri = start; ri < au->logcat_vis_count; ++ri) {
+            const mcode_android_log_entry *e = &au->logcat_cache[au->logcat_vis_idx[ri]];
+            char row[384];
+            int rn = snprintf(row, sizeof row, "%s%s%c/%s: %s%s",
+                              e->time_str, e->time_str[0] ? " " : "",
+                              e->level, e->tag[0] ? e->tag : "-", e->msg,
+                              (ri + 1 < au->logcat_vis_count) ? "\n" : "");
+            if (rn > 0) mcode_str_append(&text, row, (size_t)rn);
+        }
+        ok = text.data && text.len > 0;
+    }
+    bool sent = false;
+    if (ok) {
+        sent = mcode_ui_send_snippet_to_chat(app, ui, "Android logcat:", "log",
+                                             text.data, text.len,
+                                             has_sel ? "Sent selected logcat to chat."
+                                                     : "Sent visible logcat to chat.");
+    }
+    mcode_str_free(&text);
+    return sent;
+}
+
+static bool lc_send_last_crash_to_chat(mcode_app *app, cui_ctx *ui,
+                                       const mcode_android_ui *au) {
+    if (!app || !ui || !au || !au->logcat_cache || au->logcat_cache_count <= 0) return false;
+    enum { CRASH_CAP = 16384 };
+    char *buf = (char *)malloc(CRASH_CAP);
+    if (!buf) return false;
+    bool sent = false;
+    if (mcode_android_extract_last_crash(au->logcat_cache, au->logcat_cache_count,
+                                         buf, CRASH_CAP)) {
+        sent = mcode_ui_send_snippet_to_chat(app, ui, "Android crash / error logcat:", "log",
+                                             buf, strlen(buf), "Sent Android crash logcat to chat.");
+    } else if (app->chrome) {
+        app_chrome_notify(app->chrome, ui, "No errors or crashes found in logcat.", CUI_TONE_INFO);
+    }
+    free(buf);
+    return sent;
 }
 
 typedef struct {
@@ -1564,6 +1641,56 @@ static void paint_logcat_canvas(cui_ctx *ui, cui_rect rect, void *user) {
     }
 }
 
+static void lc_reset_follow(mcode_android_ui *au, bool scroll_now) {
+    if (!au) return;
+    au->logcat_follow = true;
+    au->logcat_scroll_away_seen = false;
+    au->logcat_bar_dragging = false;
+    au->logcat_prev_scroll_y = 0.0f;
+    au->logcat_prev_content_h = 0.0f;
+    au->logcat_target_y = 0.0f;
+    au->logcat_target_valid = false;
+    if (scroll_now) au->logcat_scroll_frames = 2;
+}
+
+static void lc_select_all(mcode_android_ui *au) {
+    if (!au || !au->logcat_cache || !au->logcat_vis_idx || au->logcat_vis_count <= 0) return;
+    const mcode_android_log_entry *first_e = &au->logcat_cache[au->logcat_vis_idx[0]];
+    const mcode_android_log_entry *last_e =
+        &au->logcat_cache[au->logcat_vis_idx[au->logcat_vis_count - 1]];
+    char last_line[336];
+    int last_len = format_logcat_row(last_e, last_line, sizeof last_line);
+    au->logcat_sel_anchor_seq = first_e->seq;
+    au->logcat_sel_anchor_col = 0;
+    au->logcat_sel_focus_seq = last_e->seq;
+    au->logcat_sel_focus_col = last_len;
+    au->logcat_has_sel = true;
+    au->logcat_selecting = false;
+}
+
+static bool lc_should_sync_live(const mcode_android_ui *au) {
+    if (!au || !au->logcat_open) return false;
+    return au->logcat_cache_count == 0 ||
+           (au->logcat_follow && !au->logcat_selecting &&
+            !au->logcat_has_sel && !au->logcat_bar_dragging);
+}
+
+static void lc_clear_logcat(mcode_android_ui *au) {
+    if (!au) return;
+    if (au->mgr) mcode_android_clear_logcat(au->mgr);
+    au->logcat_cache_count = 0;
+    au->logcat_vis_count = 0;
+    au->logcat_vis_gen = (uint64_t)-1;
+    if (au->logcat_test_override) {
+        au->logcat_test_count = 0;
+        au->logcat_test_gen++;
+        au->logcat_cache_gen = au->logcat_test_gen;
+    }
+    au->logcat_has_sel = false;
+    au->logcat_selecting = false;
+    lc_reset_follow(au, false);
+}
+
 static void lc_hit_point(cui_ctx *ui, const mcode_android_ui *au, cui_vec2 rel,
                          int *out_row, int *out_col) {
     int ri = (int)floorf((rel.y - LC_PAD_Y) / LC_ROW_H);
@@ -1596,6 +1723,7 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
     int matched_count = au->logcat_vis_count;
     int sel_sr = 0, sel_sc = 0, sel_er = 0, sel_ec = 0;
     bool has_sel = lc_resolve_selection(au, &sel_sr, &sel_sc, &sel_er, &sel_ec);
+    bool has_crash = lc_has_error_or_crash(au);
 
     cui_column(ui, .id = "an-logcat-pane", .width = CUI_FILL, .height = CUI_FILL,
                .bg = bg, .gap = 0) {
@@ -1617,6 +1745,44 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
                                    20.0f, 10.5f, snap->logcat_paused, false, false, hover_blocked,
                                    snap->logcat_paused ? "Resume Logcat" : "Pause Logcat")) {
                 mcode_android_set_logcat_paused(au->mgr, !snap->logcat_paused);
+            }
+            if (draw_ctrl_icon_btn(ui, "an-lc-send-chat", CUI_ICON_MESSAGE_SQUARE,
+                                   20.0f, 10.5f, false, matched_count == 0, false, hover_blocked,
+                                   has_sel ? "Send Selected Logs to Chat" : "Send Visible Logs to Chat")) {
+                (void)lc_send_selection_or_visible_to_chat(app, ui, au, has_sel,
+                                                           sel_sr, sel_sc, sel_er, sel_ec);
+            }
+            {
+                cui_id cr_id = cui_make_id(ui, "an-lc-send-crash");
+                bool cr_hov = has_crash && !hover_blocked && pt_in_rect(cui_get_rect(ui, cr_id), mp);
+                cui_color cr_fg = has_crash
+                    ? cui_color_of(ui, CUI_COLOR_DANGER)
+                    : cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), 0.30f);
+                cui_color cr_bg = cr_hov
+                    ? cui_mix(bg, cui_color_of(ui, CUI_COLOR_DANGER), dark ? 0.20f : 0.12f)
+                    : CUI_RGBA(0x00000001u);
+                bool cr_clk = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "an-lc-send-crash",
+                    .width = CUI_PX(20.0f),
+                    .height = CUI_PX(20.0f),
+                    .pad = 1,
+                    .hoverable = has_crash,
+                    .border = -1.0f,
+                    .radius = 6.0f,
+                    .bg = cr_bg,
+                });
+                cui_box(ui, .width = CUI_FILL, .height = CUI_FILL,
+                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                    cui_icon(ui, CUI_ICON_BUG, 10.5f, cr_fg);
+                }
+                cui_card_end(ui);
+                if (!hover_blocked) {
+                    cui_tooltip(ui, has_crash ? "Send Last Crash / Error to Chat"
+                                              : "No Errors or Crashes in Logcat");
+                }
+                if (cr_clk && has_crash && !hover_blocked) {
+                    (void)lc_send_last_crash_to_chat(app, ui, au);
+                }
             }
             if (draw_ctrl_icon_btn(ui, "an-lc-copy", CUI_ICON_COPY,
                                    20.0f, 10.5f, false, matched_count == 0, false, hover_blocked,
@@ -1646,12 +1812,7 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
             if (draw_ctrl_icon_btn(ui, "an-lc-clear", CUI_ICON_TRASH_2,
                                    20.0f, 10.5f, false, au->logcat_cache_count == 0, false, hover_blocked,
                                    "Clear Logcat")) {
-                mcode_android_clear_logcat(au->mgr);
-                au->logcat_cache_count = 0;
-                au->logcat_vis_count = 0;
-                au->logcat_vis_gen = (uint64_t)-1;
-                au->logcat_has_sel = false;
-                au->logcat_selecting = false;
+                lc_clear_logcat(au);
                 matched_count = 0;
                 has_sel = false;
             }
@@ -1717,7 +1878,7 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
                     if (!hover_blocked) cui_tooltip(ui, k_lvl_tips[li]);
                     if (lclk && !hover_blocked) {
                         au->logcat_min_level = li;
-                        au->logcat_scroll_frames = 2;
+                        lc_reset_follow(au, true);
                     }
                 }
             }
@@ -1726,7 +1887,121 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
         cui_separator(ui);
 
         /* Scrollable, selectable log lines (horizontal scroll isolates sidebar width) */
+        const float lc_at_bottom_px = LC_ROW_H * 1.2f; /* ~20px (~1 line) */
+        const float lc_away_hyst_px = LC_ROW_H * 2.2f; /* ~37px: strictly > at_bottom to prevent bounce */
         cui_rect scroll_r = cui_get_rect(ui, cui_make_id(ui, "an-lc-scroll"));
+        cui_rect canvas_r = cui_get_rect(ui, cui_make_id(ui, "an-lc-canvas"));
+        bool has_scroll_layout = (matched_count > 0 && scroll_r.h > 0.0f && canvas_r.h > 0.0f);
+        float cur_scroll_y = has_scroll_layout ? (scroll_r.y - canvas_r.y) : 0.0f;
+        if (cur_scroll_y < 0.0f) cur_scroll_y = 0.0f;
+        float cur_max_y = has_scroll_layout ? (canvas_r.h - scroll_r.h) : 0.0f;
+        if (cur_max_y < 0.0f) cur_max_y = 0.0f;
+        float dist_bottom = cur_max_y - cur_scroll_y;
+        if (dist_bottom < 0.0f) dist_bottom = 0.0f;
+        /* Subtract single-frame streaming growth so new lines don't hide bottom arrival */
+        float grew = (has_scroll_layout && au->logcat_prev_content_h > 0.0f &&
+                      canvas_r.h > au->logcat_prev_content_h)
+            ? (canvas_r.h - au->logcat_prev_content_h) : 0.0f;
+        float eff_dist_bottom = dist_bottom - grew;
+        if (eff_dist_bottom < 0.0f) eff_dist_bottom = 0.0f;
+
+        cui_vec2 wheel = cui_scroll_delta(ui);
+        bool shift_held = (cui_key_mods(ui) & CUI_MOD_SHIFT) != 0;
+        bool in_scroll = !hover_blocked && pt_in_rect(scroll_r, mp);
+        bool wheel_up = in_scroll && !shift_held && wheel.y > 0.0f;
+        bool wheel_down = in_scroll && !shift_held && wheel.y < 0.0f;
+
+        bool was_bar_dragging = au->logcat_bar_dragging;
+        bool bar_clicked = in_scroll && !app->file_ctx_swallow_left && cur_max_y > 1.0f &&
+                           mp.x >= scroll_r.x + scroll_r.w - 14.0f &&
+                           cui_mouse_clicked(ui, CUI_MOUSE_LEFT);
+        if (bar_clicked) {
+            au->logcat_bar_dragging = true;
+            au->logcat_follow = false;
+            au->logcat_scroll_away_seen = true;
+            au->logcat_scroll_frames = 0;
+        }
+        if (!cui_mouse_down(ui, CUI_MOUSE_LEFT)) {
+            au->logcat_bar_dragging = false;
+        }
+
+        if (!has_scroll_layout || au->logcat_bar_dragging || au->logcat_scroll_frames > 0) {
+            au->logcat_target_valid = false;
+        } else if (wheel_up || wheel_down) {
+            if (!au->logcat_target_valid) {
+                au->logcat_target_y = cur_scroll_y;
+                au->logcat_target_valid = true;
+            }
+            au->logcat_target_y -= wheel.y * 44.0f;
+            if (au->logcat_target_y < 0.0f) au->logcat_target_y = 0.0f;
+            if (au->logcat_target_y > cur_max_y) au->logcat_target_y = cur_max_y;
+        } else if (fabsf(cur_scroll_y - au->logcat_prev_scroll_y) < 0.25f) {
+            au->logcat_target_y = cur_scroll_y;
+            au->logcat_target_valid = true;
+        }
+
+        if (wheel_up && cur_max_y > 1.0f) {
+            au->logcat_follow = false;
+            au->logcat_scroll_away_seen = (eff_dist_bottom > lc_away_hyst_px);
+            au->logcat_scroll_frames = 0;
+        } else if (au->logcat_bar_dragging && !bar_clicked && has_scroll_layout && cur_max_y > 1.0f) {
+            au->logcat_scroll_frames = 0;
+            if (eff_dist_bottom <= lc_at_bottom_px) {
+                au->logcat_follow = true;
+                au->logcat_scroll_away_seen = false;
+                au->logcat_has_sel = false;
+            } else {
+                au->logcat_follow = false;
+                au->logcat_scroll_away_seen = true;
+            }
+        } else if (was_bar_dragging && !au->logcat_bar_dragging &&
+                   has_scroll_layout && cur_max_y > 1.0f) {
+            if (eff_dist_bottom <= lc_at_bottom_px) {
+                au->logcat_follow = true;
+                au->logcat_scroll_away_seen = false;
+                au->logcat_has_sel = false;
+                au->logcat_scroll_frames = 2;
+                cui_request_redraw(ui);
+            } else {
+                au->logcat_follow = false;
+                au->logcat_scroll_away_seen = true;
+                au->logcat_scroll_frames = 0;
+            }
+        } else if (has_scroll_layout && au->logcat_scroll_frames == 0 && cur_max_y > 1.0f) {
+            if (au->logcat_follow && !au->logcat_has_sel) {
+                if (dist_bottom > lc_at_bottom_px &&
+                    au->logcat_prev_content_h > 0.0f &&
+                    canvas_r.h >= au->logcat_prev_content_h - 1.0f &&
+                    cur_scroll_y < au->logcat_prev_scroll_y - 1.0f) {
+                    au->logcat_follow = false;
+                    au->logcat_scroll_away_seen = (eff_dist_bottom > lc_away_hyst_px);
+                }
+            } else if (!au->logcat_selecting) {
+                if (eff_dist_bottom > lc_away_hyst_px) au->logcat_scroll_away_seen = true;
+                float prev_max_y = cur_max_y - grew;
+                if (prev_max_y < 0.0f) prev_max_y = 0.0f;
+                bool target_at_bottom = au->logcat_target_valid &&
+                    au->logcat_target_y >= prev_max_y - lc_at_bottom_px;
+                if ((au->logcat_scroll_away_seen && eff_dist_bottom <= lc_at_bottom_px) ||
+                    (wheel_down && (eff_dist_bottom <= lc_at_bottom_px || target_at_bottom))) {
+                    au->logcat_follow = true;
+                    au->logcat_scroll_away_seen = false;
+                    au->logcat_has_sel = false;
+                    au->logcat_scroll_frames = 2;
+                    cui_request_redraw(ui);
+                }
+            }
+        }
+        if (has_scroll_layout) {
+            au->logcat_prev_scroll_y = cur_scroll_y;
+            au->logcat_prev_content_h = canvas_r.h;
+        }
+        float desired_content_h = matched_count > 0
+            ? (LC_PAD_Y * 2.0f + (float)matched_count * LC_ROW_H) : 0.0f;
+        /* Exact target instead of 1e9f so an upward wheel tick on the next frame is never eaten */
+        float bottom_y = (scroll_r.h > 0.0f && desired_content_h > scroll_r.h)
+            ? (ceilf(desired_content_h - scroll_r.h) + 1.0f) : 0.0f;
+
         cui_scroll(ui, .id = "an-lc-scroll", .width = CUI_FILL, .height = CUI_FILL,
                    .horizontal = true, .fade_edges = true, .fade_color = bg) {
             if (matched_count == 0) {
@@ -1767,10 +2042,22 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
                                                     CUI_PX(content_w), CUI_PX(content_h),
                                                     paint_logcat_canvas, &pd, sizeof pd, &copts);
                 bool interactive = !cs.covered && !hover_blocked;
+                if (au->logcat_want_focus) {
+                    cui_set_focus(ui, cs.id);
+                    au->logcat_want_focus = false;
+                }
                 if (interactive && (cs.hovered || au->logcat_selecting)) {
                     cui_set_cursor(ui, CUI_CURSOR_TEXT);
                 }
-                if (interactive && cs.hovered && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
+                if (!mcode_ui_any_modal_open(app) && !cs.covered && cs.hovered &&
+                    cui_mouse_clicked(ui, CUI_MOUSE_RIGHT)) {
+                    au->logcat_selecting = false;
+                    cui_set_focus(ui, cs.id);
+                    mcode_ui_open_logcat_context_menu(app, ui);
+                    cui_request_redraw(ui);
+                }
+                if (interactive && !app->file_ctx_swallow_left && cs.hovered &&
+                    cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
                     cui_set_focus(ui, cs.id);
                     int ri = 0, col = 0;
                     lc_hit_point(ui, au, cs.mouse, &ri, &col);
@@ -1875,17 +2162,7 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
                     bool primary = (mods & CUI_MOD_PRIMARY) != 0;
                     if (primary && cui_key_pressed(ui, CUI_KEY_A)) {
                         cui_key_consume(ui, CUI_KEY_A);
-                        const mcode_android_log_entry *first_e =
-                            &au->logcat_cache[au->logcat_vis_idx[0]];
-                        const mcode_android_log_entry *last_e =
-                            &au->logcat_cache[au->logcat_vis_idx[matched_count - 1]];
-                        char last_line[336];
-                        int last_len = format_logcat_row(last_e, last_line, sizeof last_line);
-                        au->logcat_sel_anchor_seq = first_e->seq;
-                        au->logcat_sel_anchor_col = 0;
-                        au->logcat_sel_focus_seq = last_e->seq;
-                        au->logcat_sel_focus_col = last_len;
-                        au->logcat_has_sel = true;
+                        lc_select_all(au);
                         cui_request_redraw(ui);
                     }
                     if (primary && cui_key_pressed(ui, CUI_KEY_C)) {
@@ -1893,6 +2170,19 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
                         if (lc_resolve_selection(au, &sr, &sc, &er, &ec)) {
                             cui_key_consume(ui, CUI_KEY_C);
                             (void)lc_copy_selection(ui, au, sr, sc, er, ec);
+                        }
+                    }
+                    if (primary && cui_key_pressed(ui, CUI_KEY_L)) {
+                        cui_key_consume(ui, CUI_KEY_L);
+                        int sr = 0, sc = 0, er = 0, ec = 0;
+                        if (lc_resolve_selection(au, &sr, &sc, &er, &ec)) {
+                            (void)lc_send_selection_or_visible_to_chat(app, ui, au, true,
+                                                                       sr, sc, er, ec);
+                        } else if (has_crash) {
+                            (void)lc_send_last_crash_to_chat(app, ui, au);
+                        } else {
+                            (void)lc_send_selection_or_visible_to_chat(app, ui, au, false,
+                                                                       0, 0, 0, 0);
                         }
                     }
                     if (cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
@@ -1908,9 +2198,17 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
                 }
             }
         }
-        if (au->logcat_scroll_frames > 0) {
-            cui_scroll_to(ui, "an-lc-scroll", 1e9f);
-            au->logcat_scroll_frames--;
+        if (au->logcat_follow && !au->snap.logcat_paused &&
+            !au->logcat_selecting && !au->logcat_bar_dragging && !au->logcat_has_sel) {
+            if (matched_count > 0 && scroll_r.h <= 0.0f) {
+                cui_request_redraw(ui);
+            } else if (au->logcat_scroll_frames > 0 || (has_scroll_layout && dist_bottom > 2.0f)) {
+                cui_scroll_jump(ui, "an-lc-scroll", bottom_y);
+                if (au->logcat_scroll_frames > 0) au->logcat_scroll_frames--;
+                cui_request_redraw(ui);
+            }
+        } else {
+            au->logcat_scroll_frames = 0;
         }
     }
 }
@@ -1927,6 +2225,7 @@ void mcode_ui_open_android_emulator(mcode_app *app, cui_ctx *ui) {
     app->emulator_open = true;
     app->emulator_active = true;
     app->emulator_auto_opened = false;
+    app->ios_active = false;
     app->project_search_active = false;
     app->project_search_restore_focus = 0;
     if (au && au->mgr) {
@@ -2979,20 +3278,44 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             }
         }
 
-        /* Sync logcat ring buffer into UI cache when open (pause sync mid-drag so lines stay still) */
-        if (au->logcat_open && !au->logcat_selecting &&
-            au->snap.logcat_gen != au->logcat_cache_gen) {
-            if (!au->logcat_cache) {
-                au->logcat_cache = (mcode_android_log_entry *)calloc(
-                    MCODE_ANDROID_LOGCAT_CAP, sizeof *au->logcat_cache);
-            }
-            if (au->logcat_cache) {
-                au->logcat_cache_count = mcode_android_copy_logcat(
-                    au->mgr, au->logcat_cache, MCODE_ANDROID_LOGCAT_CAP, &au->logcat_cache_gen);
-                if (au->logcat_follow && !au->snap.logcat_paused && !au->logcat_has_sel) {
-                    au->logcat_scroll_frames = 2;
+        /* Sync logcat ring buffer into UI cache only while following live so scrolled-up
+         * or selected rows never shift or get evicted underneath the user */
+        if (lc_should_sync_live(au)) {
+            if (au->logcat_test_override) {
+                if (au->logcat_test_ring && au->logcat_test_gen != au->logcat_cache_gen) {
+                    if (!au->logcat_cache) {
+                        au->logcat_cache = (mcode_android_log_entry *)calloc(
+                            MCODE_ANDROID_LOGCAT_CAP, sizeof *au->logcat_cache);
+                    }
+                    if (au->logcat_cache) {
+                        int n = au->logcat_test_count;
+                        if (n > MCODE_ANDROID_LOGCAT_CAP) n = MCODE_ANDROID_LOGCAT_CAP;
+                        if (n > 0) {
+                            memcpy(au->logcat_cache, au->logcat_test_ring,
+                                   (size_t)n * sizeof *au->logcat_cache);
+                        }
+                        au->logcat_cache_count = n;
+                        au->logcat_cache_gen = au->logcat_test_gen;
+                        au->logcat_vis_gen = (uint64_t)-1;
+                        if (au->logcat_follow && !au->snap.logcat_paused && !au->logcat_has_sel) {
+                            au->logcat_scroll_frames = 2;
+                        }
+                        cui_request_redraw(ui);
+                    }
                 }
-                cui_request_redraw(ui);
+            } else if (au->snap.logcat_gen != au->logcat_cache_gen) {
+                if (!au->logcat_cache) {
+                    au->logcat_cache = (mcode_android_log_entry *)calloc(
+                        MCODE_ANDROID_LOGCAT_CAP, sizeof *au->logcat_cache);
+                }
+                if (au->logcat_cache) {
+                    au->logcat_cache_count = mcode_android_copy_logcat(
+                        au->mgr, au->logcat_cache, MCODE_ANDROID_LOGCAT_CAP, &au->logcat_cache_gen);
+                    if (au->logcat_follow && !au->snap.logcat_paused && !au->logcat_has_sel) {
+                        au->logcat_scroll_frames = 2;
+                    }
+                    cui_request_redraw(ui);
+                }
             }
         }
 
@@ -3070,6 +3393,8 @@ void mcode_ui_android_shutdown(mcode_app *app) {
     }
     free(au->logcat_cache);
     au->logcat_cache = NULL;
+    free(au->logcat_test_ring);
+    au->logcat_test_ring = NULL;
     free(au->logcat_vis_idx);
     au->logcat_vis_idx = NULL;
     free(au->last_rgba);
@@ -3079,6 +3404,107 @@ void mcode_ui_android_shutdown(mcode_app *app) {
     memset(au->ks_pass, 0, sizeof au->ks_pass);
     memset(au->ks_confirm, 0, sizeof au->ks_confirm);
     free(au);
+}
+
+void mcode_ui_android_set_test_logcat(mcode_app *app, const void *entries_ptr, int count) {
+    if (!app) return;
+    mcode_android_ui *au = ensure_android_ui(app);
+    if (!au) return;
+    const mcode_android_log_entry *entries = (const mcode_android_log_entry *)entries_ptr;
+    if (!entries || count <= 0) {
+        au->logcat_test_override = false;
+        au->logcat_open = false;
+        au->logcat_test_count = 0;
+        au->logcat_cache_count = 0;
+        au->logcat_vis_count = 0;
+        au->logcat_vis_gen = (uint64_t)-1;
+        au->logcat_has_sel = false;
+        au->logcat_selecting = false;
+        lc_reset_follow(au, false);
+        return;
+    }
+    if (!au->logcat_test_ring) {
+        au->logcat_test_ring = (mcode_android_log_entry *)calloc(
+            MCODE_ANDROID_LOGCAT_CAP, sizeof *au->logcat_test_ring);
+    }
+    if (!au->logcat_cache) {
+        au->logcat_cache = (mcode_android_log_entry *)calloc(
+            MCODE_ANDROID_LOGCAT_CAP, sizeof *au->logcat_cache);
+    }
+    if (!au->logcat_test_ring || !au->logcat_cache) return;
+    if (count > MCODE_ANDROID_LOGCAT_CAP) count = MCODE_ANDROID_LOGCAT_CAP;
+    bool was_override = au->logcat_test_override;
+    memcpy(au->logcat_test_ring, entries, (size_t)count * sizeof *au->logcat_test_ring);
+    for (int i = 0; i < count; ++i) {
+        if (au->logcat_test_ring[i].seq == 0) au->logcat_test_ring[i].seq = (uint64_t)(i + 1);
+    }
+    au->logcat_test_count = count;
+    au->logcat_test_gen++;
+    au->logcat_test_override = true;
+    au->logcat_open = true;
+    if (!was_override) {
+        memcpy(au->logcat_cache, au->logcat_test_ring, (size_t)count * sizeof *au->logcat_cache);
+        au->logcat_cache_count = count;
+        au->logcat_cache_gen = au->logcat_test_gen;
+        au->logcat_vis_gen = (uint64_t)-1;
+        au->logcat_has_sel = false;
+        au->logcat_selecting = false;
+        au->logcat_min_level = 0;
+        au->logcat_filter[0] = '\0';
+        lc_reset_follow(au, true);
+    }
+}
+
+bool mcode_ui_android_logcat_ctx_info(const mcode_app *app, bool *out_has_sel,
+                                      bool *out_has_crash, int *out_vis_count,
+                                      int *out_total_count) {
+    if (!app || !app->store.show_diff_panel || !app->emulator_open ||
+        !app->emulator_active || !app->android_ui || !app->android_ui->logcat_open) {
+        return false;
+    }
+    const mcode_android_ui *au = app->android_ui;
+    if (out_has_sel) *out_has_sel = lc_resolve_selection(au, NULL, NULL, NULL, NULL);
+    if (out_has_crash) *out_has_crash = lc_has_error_or_crash(au);
+    if (out_vis_count) *out_vis_count = au->logcat_vis_count;
+    if (out_total_count) *out_total_count = au->logcat_cache_count;
+    return true;
+}
+
+void mcode_ui_android_logcat_ctx_action(mcode_app *app, cui_ctx *ui,
+                                        mcode_logcat_ctx_action action) {
+    if (!app || !ui || !app->android_ui) return;
+    mcode_android_ui *au = app->android_ui;
+    int sr = 0, sc = 0, er = 0, ec = 0;
+    bool has_sel = lc_resolve_selection(au, &sr, &sc, &er, &ec);
+    switch (action) {
+    case MCODE_LOGCAT_CTX_COPY:
+        if (has_sel) (void)lc_copy_selection(ui, au, sr, sc, er, ec);
+        au->logcat_want_focus = true;
+        cui_request_redraw(ui);
+        break;
+    case MCODE_LOGCAT_CTX_SEND_CHAT:
+        (void)lc_send_selection_or_visible_to_chat(app, ui, au, has_sel, sr, sc, er, ec);
+        break;
+    case MCODE_LOGCAT_CTX_SEND_CRASH:
+        (void)lc_send_last_crash_to_chat(app, ui, au);
+        break;
+    case MCODE_LOGCAT_CTX_SELECT_ALL:
+        lc_select_all(au);
+        au->logcat_want_focus = true;
+        cui_request_redraw(ui);
+        break;
+    case MCODE_LOGCAT_CTX_CLEAR_SEL:
+        au->logcat_has_sel = false;
+        au->logcat_selecting = false;
+        if (au->logcat_follow && !au->snap.logcat_paused) au->logcat_scroll_frames = 2;
+        au->logcat_want_focus = true;
+        cui_request_redraw(ui);
+        break;
+    case MCODE_LOGCAT_CTX_CLEAR_LOGCAT:
+        lc_clear_logcat(au);
+        cui_request_redraw(ui);
+        break;
+    }
 }
 
 void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
@@ -3330,6 +3756,8 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                              .align = CUI_TEXT_CENTER);
                 }
             }
+        } else if (au->logcat_test_override && au->logcat_open) {
+            draw_logcat_pane(app, ui, au, hover_blocked);
         } else {
             /* Scrollable empty / AVD quick-launch / missing-SDK view */
             cui_scroll(ui, .id = "an-empty-scroll", .width = CUI_FILL, .height = CUI_FILL,
@@ -3503,7 +3931,7 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                     if (au->logcat_open) {
                         au->logcat_cache_gen = (uint64_t)-1;
                         au->logcat_vis_gen = (uint64_t)-1;
-                        au->logcat_scroll_frames = 2;
+                        lc_reset_follow(au, true);
                     } else {
                         au->logcat_has_sel = false;
                         au->logcat_selecting = false;

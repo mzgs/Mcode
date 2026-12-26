@@ -101,6 +101,14 @@ int main(int argc, char **argv) {
             .on_trigger = mcode_app_action_project_actions,
         },
         {
+            .id = "prompt_snippets",
+            .title = "Prompt Snippets...",
+            .icon = CUI_ICON_BOOKMARK,
+            .group = "Threads",
+            .menu = APP_MENU_EDIT,
+            .on_trigger = mcode_app_action_prompt_snippets,
+        },
+        {
             .id = "commit",
             .title = "Commit Changes...",
             .icon = CUI_ICON_CHECK,
@@ -156,6 +164,17 @@ int main(int argc, char **argv) {
             .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_M },
             .on_trigger = mcode_app_action_toggle_android,
         },
+#ifdef __APPLE__
+        {
+            .id = "toggle_ios",
+            .title = "iOS Simulator Preview",
+            .icon = CUI_ICON_PHONE,
+            .group = "View",
+            .menu = APP_MENU_VIEW,
+            .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_I },
+            .on_trigger = mcode_app_action_toggle_ios,
+        },
+#endif
         {
             .id = "toggle_terminal",
             .title = "Toggle Integrated Terminal",

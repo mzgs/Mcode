@@ -622,3 +622,32 @@ void mcode_thread_queue_clear(mcode_thread *thread) {
     thread->queued_count = 0;
     thread->queued_cap = 0;
 }
+
+bool mcode_snippet_slash_cmd(const char *name, char *out, size_t cap) {
+    if (!out || cap < 3) return false;
+    out[0] = '\0';
+    if (!name || !name[0]) return false;
+
+    const char *p = name;
+    while (*p && (isspace((unsigned char)*p) || *p == '/')) ++p;
+    if (!*p) return false;
+
+    size_t w = 0;
+    out[w++] = '/';
+    bool prev_dash = true;
+    while (*p && w + 1 < cap) {
+        unsigned char c = (unsigned char)*p++;
+        if (isalnum(c) || c == '_') {
+            out[w++] = (char)tolower(c);
+            prev_dash = false;
+        } else if (c == '-' || c == ' ' || c == '\t' || c == '.' || c == ':') {
+            if (!prev_dash) {
+                out[w++] = '-';
+                prev_dash = true;
+            }
+        }
+    }
+    while (w > 1 && out[w - 1] == '-') --w;
+    out[w] = '\0';
+    return w >= 2;
+}

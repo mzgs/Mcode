@@ -10,9 +10,11 @@
 #include <cui/cui.h>
 #include <cui/cui_render.h>
 #include "app_chrome.h"
+#include "mcode_android.h"
 #include "mcode_crypto.h"
 #include "mcode_files.h"
 #include "mcode_git.h"
+#include "mcode_ios.h"
 #include "mcode_proc.h"
 #include "mcode_relay.h"
 #include "mcode_remote.h"
@@ -16659,6 +16661,646 @@ int main(int argc, char **argv) {
         h.mcode.store.changes_expanded = saved_chg_exp;
         h.mcode.store.diff_inline_mode = saved_inline;
         h.chrome.settings.appearance.theme_mode = saved_theme;
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
+
+    /* ====================================================================== */
+    /* PR AI Generate, Android Logcat->Chat, Prompt Snippets & iOS Simulator  */
+    /* ====================================================================== */
+    {
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+        char saved_sel_pid[MCODE_ID_MAX], saved_sel_tid[MCODE_ID_MAX];
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+
+        char feat_dir[MCODE_PATH_MAX];
+        make_temp_dir(feat_dir, sizeof feat_dir, "feat-demo");
+        char ferr[256] = "";
+        CHECK(mcode_git_init_repo(feat_dir, ferr, sizeof ferr));
+        CHECK(mcode_file_write(feat_dir, "hello.c", "int hello(void) { return 1; }\n",
+                               30, ferr, sizeof ferr));
+
+        mcode_project *fp = mcode_ui_add_project_and_open(&h.mcode, h.ui, feat_dir, "FeatDemo");
+        CHECK(fp != NULL);
+        char fp_id[MCODE_ID_MAX] = "";
+        char ft_id[MCODE_ID_MAX] = "";
+        if (fp) {
+            snprintf(fp_id, sizeof fp_id, "%s", fp->id);
+            mcode_thread *ft = mcode_store_add_thread(&h.mcode.store, fp, "Feature Verification",
+                                                      APP_AGENT_CLAUDE, "", false, feat_dir, "main");
+            CHECK(ft != NULL);
+            if (ft) {
+                snprintf(ft_id, sizeof ft_id, "%s", ft->id);
+                mcode_ui_select_thread(&h.mcode, ft_id);
+            }
+        }
+        h.mcode.store.show_sidebar = true;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.show_terminal_panel = false;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 4);
+
+        /* 1. PR Dialog AI Generate button rendering (Dark & Light) */
+        mcode_app_action_create_pr(h.ui, &h.mcode);
+        step_frames(&h, 3);
+        CHECK(h.mcode.git_dialog_open && h.mcode.git_dialog_is_pr);
+        cui_rect pr_gen_r = get_dialog_rect(h.ui, "Push & Create Pull Request", "###git-pr-autogen");
+        CHECK(pr_gen_r.w > 40.0f && pr_gen_r.h > 16.0f);
+        save_screenshot(&h, "190_pr_autogen_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 3);
+        save_screenshot(&h, "191_pr_autogen_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        h.mcode.git_dialog_open = false;
+        step_frames(&h, 3);
+
+        /* 2. Android Logcat Send Crash & Send Selection to Chat */
+        {
+            static const char *const k_lc[] = {
+                "12-25 11:00:01.000 I/ActivityTaskManager( 100): Displayed com.demo/.MainActivity",
+                "12-25 11:00:02.100 W/ComposeUI( 200): Slow recomposition on FeedList",
+                "12-25 11:00:03.200 E/AndroidRuntime( 200): FATAL EXCEPTION: main",
+                "12-25 11:00:03.201 E/AndroidRuntime( 200): java.lang.NullPointerException: token null",
+                "12-25 11:00:03.202 E/AndroidRuntime( 200): \tat com.demo.Session.load(Session.kt:88)",
+            };
+            mcode_android_log_entry ents[5];
+            for (int i = 0; i < 5; ++i) {
+                CHECK(mcode_android_parse_logcat_line(k_lc[i], &ents[i]));
+                ents[i].seq = (uint64_t)(i + 1);
+            }
+            mcode_ui_open_android_emulator(&h.mcode, h.ui);
+            mcode_ui_android_set_test_logcat(&h.mcode, ents, 5);
+            step_frames(&h, 4);
+
+            cui_rect send_chat_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-send-chat"));
+            cui_rect send_crash_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-send-crash"));
+            CHECK(send_chat_r.w >= 16.0f && send_crash_r.w >= 16.0f);
+            save_screenshot(&h, "192_android_logcat_chat_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "193_android_logcat_chat_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            mcode_thread *ft = mcode_store_find_thread(&h.mcode.store, ft_id);
+            CHECK(ft != NULL);
+            if (ft) {
+                mcode_str_clear(&ft->composer_draft);
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-send-crash")));
+                step_frames(&h, 3);
+                const char *d = mcode_str_cstr(&ft->composer_draft);
+                CHECK(strstr(d, "Android crash / error logcat:") != NULL);
+                CHECK(strstr(d, "FATAL EXCEPTION: main") != NULL);
+                CHECK(strstr(d, "Session.kt:88") != NULL);
+
+                /* Drag-select row 0..1 and click Send to Chat */
+                mcode_str_clear(&ft->composer_draft);
+                cui_rect cv_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                CHECK(cv_r.w > 80.0f && cv_r.h > 40.0f);
+                cui_input_mouse_move(h.ui, cv_r.x + 12.0f, cv_r.y + 10.0f);
+                step_frame(&h);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+                step_frame(&h);
+                cui_input_mouse_move(h.ui, cv_r.x + 160.0f, cv_r.y + 28.0f);
+                step_frames(&h, 2);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+                step_frames(&h, 2);
+
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-send-chat")));
+                step_frames(&h, 3);
+                d = mcode_str_cstr(&ft->composer_draft);
+                CHECK(strstr(d, "Android logcat:") != NULL);
+                CHECK(strstr(d, "ActivityTaskManager") != NULL);
+                CHECK(strstr(d, "Session.kt:88") == NULL);
+                mcode_str_clear(&ft->composer_draft);
+
+                /* Right-click selected logcat text -> context menu opens without jump,
+                 * preserves selection, and supports Copy / Send to Chat / Send Last Crash /
+                 * Select All / Clear Selection / Clear Logcat */
+                cui_input_mouse_move(h.ui, cv_r.x + 80.0f, cv_r.y + 18.0f);
+                step_frame(&h);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_RIGHT, true);
+                step_frame(&h);
+                cui_rect lmenu_f1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                cui_input_mouse_button(h.ui, CUI_MOUSE_RIGHT, false);
+                step_frames(&h, 2);
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_LOGCAT);
+                cui_rect lmenu_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                CHECK(lmenu_f1.w > 0.0f && fabsf(lmenu_f1.y - lmenu_r.y) < 0.5f);
+                CHECK(fabsf(lmenu_f1.h - lmenu_r.h) < 0.5f);
+
+                save_screenshot(&h, "203_logcat_ctx_menu_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 2);
+                save_screenshot(&h, "204_logcat_ctx_menu_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Escape closes only the menu while preserving the selection */
+                press_key(&h, CUI_KEY_ESCAPE, 0);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                bool has_sel_after_esc = false;
+                CHECK(mcode_ui_android_logcat_ctx_info(&h.mcode, &has_sel_after_esc, NULL, NULL, NULL));
+                CHECK(has_sel_after_esc);
+
+                /* Left-clicking outside menu dismisses menu without clearing selection */
+                cv_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                right_click_point(&h, cv_r.x + 80.0f, cv_r.y + 18.0f);
+                step_frames(&h, 2);
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_LOGCAT);
+                lmenu_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                float out_x = (lmenu_r.x > 40.0f) ? (lmenu_r.x - 20.0f) : (lmenu_r.x + lmenu_r.w + 20.0f);
+                cui_input_mouse_move(h.ui, out_x, lmenu_r.y + 10.0f);
+                step_frame(&h);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+                step_frame(&h);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                has_sel_after_esc = false;
+                CHECK(mcode_ui_android_logcat_ctx_info(&h.mcode, &has_sel_after_esc, NULL, NULL, NULL));
+                CHECK(has_sel_after_esc);
+
+                /* Copy selected logcat text via context menu */
+                right_click_point(&h, cv_r.x + 80.0f, cv_r.y + 18.0f);
+                step_frames(&h, 2);
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "lc-copy")));
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK(strstr(s_fake_clip_set_buf, "ActivityTaskManager") != NULL);
+                CHECK(strstr(s_fake_clip_set_buf, "Session.kt:88") == NULL);
+
+                /* Send selected logcat text to chat via context menu */
+                mcode_str_clear(&ft->composer_draft);
+                right_click_point(&h, cv_r.x + 80.0f, cv_r.y + 18.0f);
+                step_frames(&h, 2);
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "lc-send-chat")));
+                step_frames(&h, 3);
+                CHECK(!h.mcode.file_ctx_open);
+                d = mcode_str_cstr(&ft->composer_draft);
+                CHECK(strstr(d, "Android logcat:") != NULL);
+                CHECK(strstr(d, "ActivityTaskManager") != NULL);
+                CHECK(strstr(d, "Session.kt:88") == NULL);
+
+                /* Send Last Crash via context menu */
+                mcode_str_clear(&ft->composer_draft);
+                right_click_point(&h, cv_r.x + 80.0f, cv_r.y + 18.0f);
+                step_frames(&h, 2);
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "lc-send-crash")));
+                step_frames(&h, 3);
+                CHECK(!h.mcode.file_ctx_open);
+                d = mcode_str_cstr(&ft->composer_draft);
+                CHECK(strstr(d, "FATAL EXCEPTION: main") != NULL);
+                CHECK(strstr(d, "Session.kt:88") != NULL);
+                mcode_str_clear(&ft->composer_draft);
+
+                /* Select All then Copy copies first and last lines */
+                right_click_point(&h, cv_r.x + 80.0f, cv_r.y + 18.0f);
+                step_frames(&h, 2);
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "lc-selall")));
+                step_frames(&h, 2);
+                right_click_point(&h, cv_r.x + 80.0f, cv_r.y + 18.0f);
+                step_frames(&h, 2);
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "lc-copy")));
+                step_frames(&h, 2);
+                CHECK(strstr(s_fake_clip_set_buf, "ActivityTaskManager") != NULL);
+                CHECK(strstr(s_fake_clip_set_buf, "Session.kt:88") != NULL);
+
+                /* Clear Selection via context menu */
+                right_click_point(&h, cv_r.x + 80.0f, cv_r.y + 18.0f);
+                step_frames(&h, 2);
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "lc-clear-sel")));
+                step_frames(&h, 2);
+                bool has_sel_cleared = true;
+                CHECK(mcode_ui_android_logcat_ctx_info(&h.mcode, &has_sel_cleared, NULL, NULL, NULL));
+                CHECK(!has_sel_cleared);
+
+                /* Clear Logcat via context menu */
+                right_click_point(&h, cv_r.x + 80.0f, cv_r.y + 18.0f);
+                step_frames(&h, 2);
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "lc-clear")));
+                step_frames(&h, 2);
+                int lc_vis_after = -1, lc_tot_after = -1;
+                CHECK(mcode_ui_android_logcat_ctx_info(&h.mcode, NULL, NULL, &lc_vis_after, &lc_tot_after));
+                CHECK(lc_vis_after == 0 && lc_tot_after == 0);
+                s_fake_clip_set_buf[0] = '\0';
+                h.mcode.file_ctx_open = false;
+            }
+
+            /* Manual scroll pauses logcat auto-scroll; returning to bottom resumes it */
+            {
+                mcode_android_log_entry *stream = (mcode_android_log_entry *)calloc(
+                    90, sizeof *stream);
+                CHECK(stream != NULL);
+                if (stream) {
+                    for (int i = 0; i < 60; ++i) {
+                        char raw[128];
+                        snprintf(raw, sizeof raw,
+                                 "12-25 11:01:%02d.000 I/StreamTag( 100): Log line %d",
+                                 i % 60, i);
+                        CHECK(mcode_android_parse_logcat_line(raw, &stream[i]));
+                        stream[i].seq = (uint64_t)(i + 1);
+                    }
+                    mcode_ui_android_set_test_logcat(&h.mcode, NULL, 0);
+                    mcode_ui_android_set_test_logcat(&h.mcode, stream, 60);
+                    step_frames(&h, 5);
+
+                    cui_rect sr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-scroll"));
+                    cui_rect cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                    CHECK(sr.h > 80.0f && cr.h > sr.h + 100.0f);
+                    float dist_init = (cr.y + cr.h) - (sr.y + sr.h);
+                    CHECK(dist_init <= 4.0f);
+
+                    /* Scroll up manually: auto-scroll must stop */
+                    cui_input_mouse_move(h.ui, sr.x + sr.w * 0.5f, sr.y + sr.h * 0.5f);
+                    step_frame(&h);
+                    cui_input_scroll(h.ui, 0.0f, 6.0f);
+                    step_frames(&h, 14);
+                    cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                    float scrolled_y = sr.y - cr.y;
+                    float dist_after_up = (cr.y + cr.h) - (sr.y + sr.h);
+                    CHECK(dist_after_up > 80.0f);
+
+                    /* Append 15 new lines while scrolled up: scroll position and rows stay frozen */
+                    for (int i = 60; i < 75; ++i) {
+                        char raw[128];
+                        snprintf(raw, sizeof raw,
+                                 "12-25 11:02:%02d.000 I/StreamTag( 100): New line %d",
+                                 i % 60, i);
+                        CHECK(mcode_android_parse_logcat_line(raw, &stream[i]));
+                        stream[i].seq = (uint64_t)(i + 1);
+                    }
+                    mcode_ui_android_set_test_logcat(&h.mcode, stream, 75);
+                    step_frames(&h, 5);
+                    cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                    float stayed_y = sr.y - cr.y;
+                    int vis_while_paused = 0;
+                    CHECK(mcode_ui_android_logcat_ctx_info(&h.mcode, NULL, NULL, &vis_while_paused, NULL));
+                    CHECK(fabsf(stayed_y - scrolled_y) <= 2.0f);
+                    CHECK(vis_while_paused == 60);
+
+                    /* Scroll manually back to the bottom: syncs buffered lines and resumes live tail */
+                    cui_input_mouse_move(h.ui, sr.x + sr.w * 0.5f, sr.y + sr.h * 0.5f);
+                    step_frame(&h);
+                    cui_input_scroll(h.ui, 0.0f, -40.0f);
+                    step_frames(&h, 16);
+                    cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                    int vis_after_return = 0;
+                    CHECK(mcode_ui_android_logcat_ctx_info(&h.mcode, NULL, NULL, &vis_after_return, NULL));
+                    float dist_at_bottom = (cr.y + cr.h) - (sr.y + sr.h);
+                    CHECK(vis_after_return == 75);
+                    CHECK(dist_at_bottom <= 4.0f);
+
+                    /* Append 15 more lines: automatically scrolls to the new bottom */
+                    for (int i = 75; i < 90; ++i) {
+                        char raw[128];
+                        snprintf(raw, sizeof raw,
+                                 "12-25 11:03:%02d.000 I/StreamTag( 100): Resumed line %d",
+                                 i % 60, i);
+                        CHECK(mcode_android_parse_logcat_line(raw, &stream[i]));
+                        stream[i].seq = (uint64_t)(i + 1);
+                    }
+                    mcode_ui_android_set_test_logcat(&h.mcode, stream, 90);
+                    step_frames(&h, 5);
+                    cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                    float dist_resumed = (cr.y + cr.h) - (sr.y + sr.h);
+                    CHECK(dist_resumed <= 4.0f);
+
+                    /* Single-click scrollbar track in the middle right after a live update:
+                     * stops follow immediately and stays put even when more lines stream in */
+                    float bar_x = sr.x + sr.w - 6.0f;
+                    mcode_android_log_entry *stream2 = (mcode_android_log_entry *)calloc(
+                        450, sizeof *stream2);
+                    CHECK(stream2 != NULL);
+                    if (stream2) {
+                        memcpy(stream2, stream, 90 * sizeof *stream2);
+                        for (int i = 90; i < 95; ++i) {
+                            char raw[128];
+                            snprintf(raw, sizeof raw,
+                                     "12-25 11:04:%02d.000 I/StreamTag( 100): Pre-click %d",
+                                     i % 60, i);
+                            CHECK(mcode_android_parse_logcat_line(raw, &stream2[i]));
+                            stream2[i].seq = (uint64_t)(i + 1);
+                        }
+                        mcode_ui_android_set_test_logcat(&h.mcode, stream2, 95);
+                        step_frame(&h); /* logcat_scroll_frames is active here */
+                        cui_input_mouse_move(h.ui, bar_x, sr.y + sr.h * 0.45f);
+                        step_frame(&h);
+                        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+                        step_frame(&h);
+                        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+                        step_frames(&h, 4);
+                        cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                        float dist_bar_mid = (cr.y + cr.h) - (sr.y + sr.h);
+                        CHECK(dist_bar_mid > 150.0f);
+
+                        /* Drag scrollbar back down to bottom while new lines arrive */
+                        cui_input_mouse_move(h.ui, bar_x, sr.y + sr.h * 0.45f);
+                        step_frame(&h);
+                        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+                        step_frame(&h);
+                        cui_input_mouse_move(h.ui, bar_x, sr.y + sr.h - 6.0f);
+                        step_frames(&h, 2);
+                        for (int i = 95; i < 105; ++i) {
+                            char raw[128];
+                            snprintf(raw, sizeof raw,
+                                     "12-25 11:04:%02d.000 I/StreamTag( 100): Mid-drag line %d",
+                                     i % 60, i);
+                            CHECK(mcode_android_parse_logcat_line(raw, &stream2[i]));
+                            stream2[i].seq = (uint64_t)(i + 1);
+                        }
+                        mcode_ui_android_set_test_logcat(&h.mcode, stream2, 105);
+                        step_frames(&h, 2);
+                        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+                        step_frames(&h, 5);
+                        cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                        float dist_bar_bottom = (cr.y + cr.h) - (sr.y + sr.h);
+                        CHECK(dist_bar_bottom <= 4.0f);
+
+                        /* Stream more lines after release: stays glued to bottom live */
+                        for (int i = 105; i < 120; ++i) {
+                            char raw[128];
+                            snprintf(raw, sizeof raw,
+                                     "12-25 11:05:%02d.000 I/StreamTag( 100): Live tail %d",
+                                     i % 60, i);
+                            CHECK(mcode_android_parse_logcat_line(raw, &stream2[i]));
+                            stream2[i].seq = (uint64_t)(i + 1);
+                        }
+                        mcode_ui_android_set_test_logcat(&h.mcode, stream2, 120);
+                        step_frames(&h, 4);
+                        cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                        float dist_live = (cr.y + cr.h) - (sr.y + sr.h);
+                        CHECK(dist_live <= 4.0f);
+
+                        /* Select text in the visible viewport -> ring stays frozen ->
+                         * Escape clears selection and catches up to live bottom */
+                        cui_input_mouse_move(h.ui, sr.x + 24.0f, sr.y + 24.0f);
+                        step_frame(&h);
+                        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+                        step_frame(&h);
+                        cui_input_mouse_move(h.ui, sr.x + 140.0f, sr.y + 24.0f);
+                        step_frames(&h, 2);
+                        cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+                        step_frames(&h, 2);
+                        for (int i = 120; i < 135; ++i) {
+                            char raw[128];
+                            snprintf(raw, sizeof raw,
+                                     "12-25 11:06:%02d.000 I/StreamTag( 100): Sel hold %d",
+                                     i % 60, i);
+                            CHECK(mcode_android_parse_logcat_line(raw, &stream2[i]));
+                            stream2[i].seq = (uint64_t)(i + 1);
+                        }
+                        mcode_ui_android_set_test_logcat(&h.mcode, stream2, 135);
+                        step_frames(&h, 4);
+                        int vis_sel_hold = 0;
+                        CHECK(mcode_ui_android_logcat_ctx_info(&h.mcode, NULL, NULL, &vis_sel_hold, NULL));
+                        CHECK(vis_sel_hold == 120);
+
+                        /* Wheel down at bottom clears selection, catches up, and resumes live */
+                        cui_input_mouse_move(h.ui, sr.x + sr.w * 0.5f, sr.y + sr.h * 0.5f);
+                        step_frame(&h);
+                        cui_input_scroll(h.ui, 0.0f, -4.0f);
+                        step_frames(&h, 5);
+                        int vis_post_sel = 0;
+                        CHECK(mcode_ui_android_logcat_ctx_info(&h.mcode, NULL, NULL, &vis_post_sel, NULL));
+                        CHECK(vis_post_sel == 135);
+                        cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                        CHECK((cr.y + cr.h) - (sr.y + sr.h) <= 4.0f);
+
+                        /* Full 400-line ring eviction test: fill 400 lines, scroll up on the
+                         * very next frame after live jump (no 1e9f eaten scroll), then evict
+                         * 50 oldest lines from the ring -> rows in middle stay completely frozen
+                         * until scrolling back to bottom */
+                        for (int i = 0; i < 450; ++i) {
+                            char raw[128];
+                            snprintf(raw, sizeof raw,
+                                     "12-25 11:09:%02d.000 I/RingTag( 100): RingLine_%04d",
+                                     i % 60, i + 1);
+                            CHECK(mcode_android_parse_logcat_line(raw, &stream2[i]));
+                            stream2[i].seq = (uint64_t)(i + 1);
+                        }
+                        mcode_ui_android_set_test_logcat(&h.mcode, stream2, 400);
+                        step_frames(&h, 2); /* live jump just ran */
+                        cui_input_mouse_move(h.ui, sr.x + sr.w * 0.5f, sr.y + sr.h * 0.5f);
+                        step_frame(&h);
+                        cui_input_scroll(h.ui, 0.0f, 30.0f);
+                        step_frames(&h, 14);
+                        cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                        float mid_y = sr.y - cr.y;
+                        CHECK((cr.y + cr.h) - (sr.y + sr.h) > 500.0f);
+
+                        /* Evict 50 oldest lines in ring (entries 51..450) while user is in middle */
+                        mcode_ui_android_set_test_logcat(&h.mcode, stream2 + 50, 400);
+                        step_frames(&h, 6);
+                        cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                        CHECK(fabsf((sr.y - cr.y) - mid_y) <= 2.0f);
+                        /* Verify frozen snapshot still contains RingLine_0001..0400 (NOT shifted!) */
+                        s_fake_clip_set_buf[0] = '\0';
+                        mcode_ui_android_logcat_ctx_action(&h.mcode, h.ui, MCODE_LOGCAT_CTX_SELECT_ALL);
+                        mcode_ui_android_logcat_ctx_action(&h.mcode, h.ui, MCODE_LOGCAT_CTX_COPY);
+                        CHECK(strstr(s_fake_clip_set_buf, "RingLine_0001") != NULL);
+                        CHECK(strstr(s_fake_clip_set_buf, "RingLine_0450") == NULL);
+                        mcode_ui_android_logcat_ctx_action(&h.mcode, h.ui, MCODE_LOGCAT_CTX_CLEAR_SEL);
+                        step_frames(&h, 2);
+
+                        /* Scroll back to bottom: immediately syncs RingLine_0051..0450 and tails live */
+                        cui_input_mouse_move(h.ui, sr.x + sr.w * 0.5f, sr.y + sr.h * 0.5f);
+                        step_frame(&h);
+                        cui_input_scroll(h.ui, 0.0f, -60.0f);
+                        step_frames(&h, 16);
+                        cr = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-canvas"));
+                        CHECK((cr.y + cr.h) - (sr.y + sr.h) <= 4.0f);
+                        s_fake_clip_set_buf[0] = '\0';
+                        mcode_ui_android_logcat_ctx_action(&h.mcode, h.ui, MCODE_LOGCAT_CTX_SELECT_ALL);
+                        mcode_ui_android_logcat_ctx_action(&h.mcode, h.ui, MCODE_LOGCAT_CTX_COPY);
+                        CHECK(strstr(s_fake_clip_set_buf, "RingLine_0051") != NULL);
+                        CHECK(strstr(s_fake_clip_set_buf, "RingLine_0001") == NULL);
+                        mcode_ui_android_logcat_ctx_action(&h.mcode, h.ui, MCODE_LOGCAT_CTX_CLEAR_SEL);
+                        if (ft) {
+                            mcode_str_clear(&ft->composer_draft);
+                            mcode_ui_android_logcat_ctx_action(&h.mcode, h.ui, MCODE_LOGCAT_CTX_SEND_CHAT);
+                            CHECK(strstr(mcode_str_cstr(&ft->composer_draft), "RingLine_0450") != NULL);
+                            mcode_str_clear(&ft->composer_draft);
+                        }
+                        s_fake_clip_set_buf[0] = '\0';
+                        free(stream2);
+                    }
+
+                    free(stream);
+                }
+            }
+
+            mcode_ui_android_set_test_logcat(&h.mcode, NULL, 0);
+            h.mcode.emulator_open = false;
+            h.mcode.emulator_active = false;
+            step_frames(&h, 3);
+        }
+
+        /* 3. Prompt Snippets Dialog, Composer Popover, and '/' Slash Autocomplete */
+        {
+            int before_snips = h.mcode.store.snippet_count;
+            mcode_app_action_prompt_snippets(h.ui, &h.mcode);
+            step_frames(&h, 3);
+            CHECK(h.mcode.snippets_dialog_open);
+
+            snprintf(h.mcode.snippets_name, sizeof h.mcode.snippets_name, "Review Staged Diff");
+            snprintf(h.mcode.snippets_body, sizeof h.mcode.snippets_body,
+                     "Review my staged changes for bugs, edge cases, and missing tests.");
+            step_frames(&h, 2);
+            cui_rect save_btn_r = get_dialog_rect(h.ui, "Prompt Snippets", "###snip-save-btn");
+            CHECK(save_btn_r.w > 40.0f && save_btn_r.h > 18.0f);
+            click_rect_center(&h, save_btn_r);
+            step_frames(&h, 3);
+            CHECK(h.mcode.store.snippet_count == before_snips + 1);
+            char added_snip_id[MCODE_ID_MAX] = "";
+            if (h.mcode.store.snippet_count > 0) {
+                snprintf(added_snip_id, sizeof added_snip_id, "%s",
+                         h.mcode.store.snippets[h.mcode.store.snippet_count - 1].id);
+            }
+
+            save_screenshot(&h, "194_snippets_dialog_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "195_snippets_dialog_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            h.mcode.snippets_dialog_open = false;
+            step_frames(&h, 3);
+
+            /* Open composer toolbar Snippets popover and click to insert */
+            cui_rect snip_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "cmp-snippets-btn"));
+            CHECK(snip_btn_r.w >= 24.0f && snip_btn_r.h >= 24.0f);
+            click_rect_center(&h, snip_btn_r);
+            step_frames(&h, 3);
+            CHECK(cui_popover_is_open(h.ui, "prompt-snippets-pop"));
+            save_screenshot(&h, "196_snippets_popover_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "197_snippets_popover_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            cui_push_id_int(h.ui, (int)cui_make_id(h.ui, "prompt-snippets-pop"));
+            cui_push_id(h.ui, added_snip_id);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "snip-pop-row"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(row_r.w > 80.0f && row_r.h > 20.0f);
+            click_rect_center(&h, row_r);
+            step_frames(&h, 3);
+
+            mcode_thread *ft = mcode_store_find_thread(&h.mcode.store, ft_id);
+            CHECK(ft != NULL);
+            if (ft) {
+                CHECK(strstr(mcode_str_cstr(&ft->composer_draft), "staged changes for bugs") != NULL);
+                /* Now test '/' slash autocomplete expansion for the snippet */
+                mcode_thread_set_composer_draft(ft, "/rev");
+                mcode_ui_focus_composer(&h.mcode, h.ui);
+                step_frames(&h, 3);
+                CHECK(h.mcode.chat_autocomplete_open);
+                save_screenshot(&h, "198_snippets_slash_ac_dark.png");
+                press_key(&h, CUI_KEY_ENTER, 0);
+                step_frames(&h, 3);
+                CHECK_STR(mcode_str_cstr(&ft->composer_draft),
+                          "Review my staged changes for bugs, edge cases, and missing tests.");
+                CHECK(!mcode_thread_is_running(ft));
+                mcode_str_clear(&ft->composer_draft);
+            }
+            cui_popover_close(h.ui, "prompt-snippets-pop");
+            if (added_snip_id[0]) mcode_store_remove_snippet(&h.mcode.store, added_snip_id);
+            step_frames(&h, 2);
+        }
+
+        /* 4. iOS Simulator Panel (Booted + Logs + Crash->Chat & Device List views) */
+        {
+            mcode_ios_snapshot isnap;
+            memset(&isnap, 0, sizeof isnap);
+            isnap.has_simctl = true;
+            isnap.device_count = 2;
+            snprintf(isnap.devices[0].udid, sizeof isnap.devices[0].udid, "IOS-SIM-16PRO");
+            snprintf(isnap.devices[0].name, sizeof isnap.devices[0].name, "iPhone 16 Pro");
+            snprintf(isnap.devices[0].runtime, sizeof isnap.devices[0].runtime, "iOS 18.2");
+            isnap.devices[0].state = MCODE_IOS_DEV_SHUTDOWN;
+            isnap.devices[0].is_available = true;
+            snprintf(isnap.devices[1].udid, sizeof isnap.devices[1].udid, "IOS-SIM-16");
+            snprintf(isnap.devices[1].name, sizeof isnap.devices[1].name, "iPhone 16");
+            snprintf(isnap.devices[1].runtime, sizeof isnap.devices[1].runtime, "iOS 18.2");
+            isnap.devices[1].state = MCODE_IOS_DEV_SHUTDOWN;
+            isnap.devices[1].is_available = true;
+            snprintf(isnap.selected_udid, sizeof isnap.selected_udid, "IOS-SIM-16PRO");
+
+            mcode_ui_open_ios_simulator(&h.mcode, h.ui);
+            mcode_ui_ios_set_test_state(&h.mcode, &isnap, NULL, 0);
+            step_frames(&h, 4);
+            CHECK(h.mcode.ios_open && h.mcode.ios_active);
+            save_screenshot(&h, "199_ios_sim_list_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "200_ios_sim_list_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+
+            /* Connected + live simulator log stream with crash */
+            isnap.devices[0].state = MCODE_IOS_DEV_BOOTED;
+            isnap.connected = true;
+            isnap.appearance = MCODE_IOS_APPEARANCE_DARK;
+            mcode_ios_log_entry ilogs[3];
+            CHECK(mcode_ios_parse_log_line("2026-12-25 14:30:00.100 Df DemoApp[401:900] Scene active", &ilogs[0]));
+            CHECK(mcode_ios_parse_log_line("2026-12-25 14:30:01.200 E  DemoApp[401:900] Fatal error: Index out of range", &ilogs[1]));
+            CHECK(mcode_ios_parse_log_line("2026-12-25 14:30:01.201 F  DemoApp[401:900] *** Terminating app due to Swift trap", &ilogs[2]));
+            for (int i = 0; i < 3; ++i) ilogs[i].seq = (uint64_t)(i + 1);
+
+            mcode_ui_ios_set_test_state(&h.mcode, &isnap, ilogs, 3);
+            step_frames(&h, 4);
+            cui_rect ios_crash_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-log-send-crash"));
+            cui_rect ios_ctrl_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-controls"));
+            CHECK(ios_crash_r.w >= 16.0f && ios_crash_r.h >= 16.0f);
+            CHECK(ios_ctrl_r.w > 120.0f && ios_ctrl_r.h >= 34.0f);
+            if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+            step_frames(&h, 3);
+            save_screenshot(&h, "201_ios_sim_logs_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "202_ios_sim_logs_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            mcode_thread *ft = mcode_store_find_thread(&h.mcode.store, ft_id);
+            if (ft) {
+                mcode_str_clear(&ft->composer_draft);
+                click_rect_center(&h, ios_crash_r);
+                step_frames(&h, 3);
+                const char *d = mcode_str_cstr(&ft->composer_draft);
+                CHECK(strstr(d, "iOS Simulator crash / error:") != NULL);
+                CHECK(strstr(d, "Index out of range") != NULL);
+                mcode_str_clear(&ft->composer_draft);
+            }
+
+            mcode_ui_ios_set_test_state(&h.mcode, NULL, NULL, 0);
+            h.mcode.ios_open = false;
+            h.mcode.ios_active = false;
+            h.mcode.ios_auto_opened = false;
+            step_frames(&h, 3);
+        }
+
+        /* Clean up temporary thread & project cleanly so session state is untouched */
+        if (ft_id[0]) mcode_ui_delete_thread(&h.mcode, h.ui, ft_id);
+        if (fp_id[0]) mcode_ui_remove_project(&h.mcode, h.ui, fp_id);
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        h.chrome.last_notify_message[0] = '\0';
         cui_input_mouse_leave(h.ui);
         step_frames(&h, 4);
     }

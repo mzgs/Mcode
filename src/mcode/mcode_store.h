@@ -42,6 +42,10 @@ typedef struct {
     int thread_count;
     int thread_cap;
 
+    mcode_prompt_snippet *snippets;
+    int snippet_count;
+    int snippet_cap;
+
     char selected_project_id[MCODE_ID_MAX]; /* "" = All Projects */
     char selected_thread_id[MCODE_ID_MAX];
     char default_project_dir[MCODE_PATH_MAX];
@@ -148,5 +152,13 @@ mcode_thread *mcode_store_fork_thread(mcode_store *store, const mcode_thread *sr
 bool mcode_store_truncate_turns(mcode_thread *thread, int keep_turns);
 /* Export a thread transcript to Markdown (caller frees returned buffer). */
 char *mcode_store_export_thread_markdown(const mcode_thread *thread, const mcode_project *proj);
+
+/* Global (project_id == "" or NULL) and per-project reusable prompt snippets. */
+mcode_prompt_snippet *mcode_store_add_snippet(mcode_store *store, const char *project_id,
+                                              const char *name, const char *body);
+mcode_prompt_snippet *mcode_store_find_snippet(mcode_store *store, const char *id);
+bool mcode_store_update_snippet(mcode_store *store, const char *id, const char *project_id,
+                                const char *name, const char *body);
+bool mcode_store_remove_snippet(mcode_store *store, const char *id);
 
 #endif

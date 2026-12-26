@@ -8,6 +8,9 @@ static bool is_agent_busy(const mcode_app *app, app_agent_kind agent) {
     if (app->commit_gen_run && mcode_agent_commit_msg_agent(app->commit_gen_run) == agent) {
         return true;
     }
+    if (app->pr_gen_run && mcode_agent_pr_desc_agent(app->pr_gen_run) == agent) {
+        return true;
+    }
     for (int i = 0; i < app->store.thread_count; ++i) {
         const mcode_thread *t = &app->store.threads[i];
         if ((t->active_run != NULL && t->agent == agent) ||

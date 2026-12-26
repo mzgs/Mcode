@@ -3038,6 +3038,165 @@ bool mcode_git_collect_commit_context(const char *workdir, bool staged_only,
     return true;
 }
 
+static bool git_ref_exists(const char *workdir, const char *ref) {
+    if (!workdir || !ref || !ref[0]) return false;
+    const char *argv[] = {
+        "git", "--no-optional-locks", "rev-parse", "--verify", "--quiet", ref, NULL
+    };
+    int rc = -1;
+    char *out = NULL;
+    bool ok = mcode_proc_run_capture(argv, workdir, false, &rc, &out, NULL) && rc == 0;
+    free(out);
+    return ok;
+}
+
+static void git_detect_local_base_ref(const char *workdir, const char *cur_branch,
+                                      char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+
+    const char *argv_sym[] = {
+        "git", "--no-optional-locks", "symbolic-ref", "--quiet", "--short",
+        "refs/remotes/origin/HEAD", NULL
+    };
+    int rc = -1;
+    char *text = NULL;
+    if (mcode_proc_run_capture(argv_sym, workdir, false, &rc, &text, NULL) &&
+        rc == 0 && text) {
+        trim_trailing(text);
+        if (text[0]) {
+            const char *short_br = (strncmp(text, "origin/", 7) == 0) ? (text + 7) : text;
+            if ((!cur_branch || strcmp(short_br, cur_branch) != 0) &&
+                git_ref_exists(workdir, text)) {
+                snprintf(out, cap, "%s", text);
+            }
+        }
+    }
+    free(text);
+    if (out[0]) return;
+
+    static const char *const k_cands[] = { "origin/main", "origin/master", "main", "master" };
+    for (size_t i = 0; i < sizeof k_cands / sizeof k_cands[0]; ++i) {
+        const char *short_br = (strncmp(k_cands[i], "origin/", 7) == 0)
+            ? (k_cands[i] + 7) : k_cands[i];
+        if (cur_branch && cur_branch[0] && strcmp(short_br, cur_branch) == 0) continue;
+        if (git_ref_exists(workdir, k_cands[i])) {
+            snprintf(out, cap, "%s", k_cands[i]);
+            return;
+        }
+    }
+}
+
+bool mcode_git_collect_pr_context(const char *workdir, size_t max_bytes,
+                                  char **out_context) {
+    if (out_context) *out_context = NULL;
+    if (!workdir || !workdir[0] || !out_context) return false;
+    if (max_bytes < 512) max_bytes = 10240;
+
+    bool is_repo = false;
+    char branch[MCODE_BRANCH_MAX] = "";
+    char remote[512] = "";
+    if (!mcode_git_inspect_repo(workdir, &is_repo, branch, sizeof branch, remote, sizeof remote) ||
+        !is_repo) {
+        return false;
+    }
+
+    char base_ref[MCODE_BRANCH_MAX] = "";
+    git_detect_local_base_ref(workdir, branch, base_ref, sizeof base_ref);
+
+    mcode_str ctx;
+    mcode_str_init(&ctx);
+    bool has_content = false;
+
+    char hdr[320];
+    if (branch[0] && base_ref[0]) {
+        snprintf(hdr, sizeof hdr, "Branch: %s (base: %s)\n", branch, base_ref);
+    } else if (branch[0]) {
+        snprintf(hdr, sizeof hdr, "Branch: %s\n", branch);
+    } else {
+        snprintf(hdr, sizeof hdr, "Branch: HEAD\n");
+    }
+    mcode_str_append_cstr(&ctx, hdr);
+
+    int rc = -1;
+    char *out = NULL;
+
+    if (base_ref[0]) {
+        char log_range[MCODE_BRANCH_MAX + 16];
+        snprintf(log_range, sizeof log_range, "%s..HEAD", base_ref);
+        const char *argv_log[] = {
+            "git", "--no-optional-locks", "log", log_range,
+            "--no-color", "--stat", "--pretty=format:%h %s%n%b", NULL
+        };
+        if (mcode_proc_run_capture(argv_log, workdir, false, &rc, &out, NULL) &&
+            rc == 0 && out && out[0]) {
+            trim_trailing(out);
+            if (out[0]) {
+                has_content = true;
+                append_capped_section(&ctx, "\nBranch commits:\n", out, 2200, max_bytes);
+            }
+        }
+        free(out);
+        out = NULL;
+
+        char diff_range[MCODE_BRANCH_MAX + 16];
+        snprintf(diff_range, sizeof diff_range, "%s...HEAD", base_ref);
+        const char *argv_diff[] = {
+            "git", "--no-optional-locks", "diff", diff_range,
+            "--no-color", "--no-ext-diff", "--stat", "--patch", "--unified=2", NULL
+        };
+        if (mcode_proc_run_capture(argv_diff, workdir, false, &rc, &out, NULL) &&
+            rc == 0 && out && out[0]) {
+            size_t diff_cap = (max_bytes > 2400) ? (max_bytes - 1600) : max_bytes;
+            append_stat_and_patch(&ctx, out, "\nBranch diff stat:\n", 1400,
+                                  "\nBranch diff:\n", diff_cap, false, &has_content);
+        }
+        free(out);
+        out = NULL;
+    }
+
+    /* Include uncommitted working-tree changes if present (or when on the base branch). */
+    size_t wt_budget = (ctx.len + 256 < max_bytes) ? (max_bytes - ctx.len - 64) : 0;
+    if (wt_budget >= 512) {
+        char *wt_ctx = NULL;
+        if (mcode_git_collect_commit_context(workdir, false, wt_budget, &wt_ctx) && wt_ctx) {
+            has_content = true;
+            append_capped_section(&ctx, "\nUncommitted changes:\n", wt_ctx, wt_budget, max_bytes);
+        }
+        free(wt_ctx);
+    }
+
+    /* Fallback: if no base diff and clean working tree, summarize HEAD commit. */
+    if (!has_content) {
+        const char *argv_show[] = {
+            "git", "--no-optional-locks", "show", "-n", "1", "--no-color",
+            "--no-ext-diff", "--stat", "--patch", "--unified=2", "HEAD", NULL
+        };
+        if (mcode_proc_run_capture(argv_show, workdir, false, &rc, &out, NULL) &&
+            rc == 0 && out && out[0]) {
+            trim_trailing(out);
+            if (out[0]) {
+                has_content = true;
+                append_capped_section(&ctx, "\nLatest commit:\n", out,
+                                      max_bytes > ctx.len ? max_bytes - ctx.len : 0, max_bytes);
+            }
+        }
+        free(out);
+        out = NULL;
+    }
+
+    if (!has_content || ctx.len == 0) {
+        mcode_str_free(&ctx);
+        return false;
+    }
+
+    char *res = strdup(mcode_str_cstr(&ctx));
+    mcode_str_free(&ctx);
+    if (!res) return false;
+    *out_context = res;
+    return true;
+}
+
 static bool git_run_ok(const char *workdir, const char *const *argv,
                        const char *const *fallback_argv,
                        char *err, size_t err_cap, const char *fallback_err) {

@@ -2205,11 +2205,14 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
 
     bool search_open = app->project_search_open;
     bool emu_open = app->emulator_open;
-    bool search_active = search_open && app->project_search_active && !app->emulator_active;
-    bool emu_active = emu_open && app->emulator_active;
-    bool files_active = !search_active && !emu_active;
-    bool compact = search_open && emu_open;
-    float tab_px = compact ? 6.0f : 7.0f;
+    bool ios_open = app->ios_open;
+    bool ios_active = ios_open && app->ios_active;
+    bool emu_active = emu_open && app->emulator_active && !ios_active;
+    bool search_active = search_open && app->project_search_active && !emu_active && !ios_active;
+    bool files_active = !search_active && !emu_active && !ios_active;
+    int extra_tabs = (search_open ? 1 : 0) + (emu_open ? 1 : 0) + (ios_open ? 1 : 0);
+    bool compact = extra_tabs >= 2;
+    float tab_px = compact ? 5.0f : 7.0f;
     float tab_gap = compact ? 4.0f : 5.0f;
     cui_color act_bdr = dark ? cui_color_of(ui, CUI_COLOR_BORDER) : cui_alpha(fg, 0.12f);
 
@@ -2244,6 +2247,7 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
         if (ft_clk && !hover_blocked) {
             app->project_search_active = false;
             app->emulator_active = false;
+            app->ios_active = false;
             app->project_search_restore_focus = 0;
         }
 
@@ -2285,6 +2289,7 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
                 if (st_clk && !hover_blocked) {
                     app->project_search_active = true;
                     app->emulator_active = false;
+                    app->ios_active = false;
                     app->project_search_want_focus = true;
                 }
                 if (draw_mini_icon_btn(ui, "rs-tab-search-x", CUI_ICON_X, 20.0f, 11.0f, 4.0f,
@@ -2362,6 +2367,65 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
                 app->emulator_open = false;
                 app->emulator_active = false;
                 app->emulator_auto_opened = false;
+            }
+        }
+
+        /* Closeable iOS Simulator tab (macOS) */
+        if (ios_open) {
+            cui_id it_id = cui_make_id(ui, "rs-tab-ios");
+            cui_id ix_id = cui_make_id(ui, "rs-tab-ios-x");
+            bool it_hov = !hover_blocked && rect_contains(cui_get_rect(ui, it_id), mp);
+            bool ix_hov = !hover_blocked && rect_contains(cui_get_rect(ui, ix_id), mp);
+            bool close_ios = false;
+            bool ios_live = mcode_ui_ios_is_connected(app);
+            cui_row(ui, .gap = 0, .radius = 6.0f, .align = CUI_ALIGN_CENTER,
+                    .border = ios_active ? 1.0f : 0.0f,
+                    .border_color = act_bdr,
+                    .bg = ios_active
+                        ? cui_color_of(ui, CUI_COLOR_SURFACE)
+                        : ((it_hov || ix_hov) ? right_hover_bg(ui, dark ? 0.08f : 0.05f)
+                                              : CUI_RGBA(0x00000001u))) {
+                bool it_clk = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "rs-tab-ios",
+                    .dir = CUI_ROW,
+                    .align = CUI_ALIGN_CENTER,
+                    .pad_x = tab_px,
+                    .pad_y = 4,
+                    .gap = tab_gap,
+                    .hoverable = true,
+                    .border = -1.0f,
+                    .radius = 6.0f,
+                    .bg = CUI_RGBA(0x00000001u),
+                });
+                bool it_hot = cui_last_hovered(ui);
+                mcode_ui_draw_smartphone_icon(ui, "rs-tab-ios-ic", 13.0f,
+                                              ios_live ? CUI_COLOR_SUCCESS
+                                                       : (ios_active ? CUI_COLOR_FOREGROUND
+                                                                     : CUI_COLOR_TEXT_MUTED));
+                cui_text(ui, "iOS",
+                         .font = ios_active ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                         .size = 12.0f,
+                         .color = ios_active ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
+                         .nowrap = true);
+                cui_card_end(ui);
+                if (it_clk && !hover_blocked && !app->ios_active) {
+                    mcode_ui_open_ios_simulator(app, ui);
+                }
+                if (draw_mini_icon_btn(ui, "rs-tab-ios-x", CUI_ICON_X, 20.0f, 11.0f, 4.0f,
+                                       ix_hov, right_hover_bg(ui, dark ? 0.14f : 0.10f),
+                                       CUI_COLOR_FOREGROUND, hover_blocked ? NULL : "Close iOS Tab") &&
+                    !hover_blocked) {
+                    close_ios = true;
+                }
+                if (!hover_blocked && (it_hot || cui_last_hovered(ui)) &&
+                    cui_mouse_clicked(ui, CUI_MOUSE_MIDDLE)) {
+                    close_ios = true;
+                }
+            }
+            if (close_ios) {
+                app->ios_open = false;
+                app->ios_active = false;
+                app->ios_auto_opened = false;
             }
         }
     }
@@ -2857,7 +2921,7 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
                              (app->git_file_count > 0 || app->file_tree.count > 0);
 
     cui_color bg = right_sidebar_bg(ui);
-    bool show_tabs = app->project_search_open || app->emulator_open;
+    bool show_tabs = app->project_search_open || app->emulator_open || app->ios_open;
 
     cui_column(ui, .width = CUI_FILL, .height = CUI_FILL, .bg = bg, .gap = 0) {
         if (show_tabs) {
@@ -2865,7 +2929,9 @@ void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
             cui_separator(ui);
         }
 
-        if (app->emulator_open && app->emulator_active) {
+        if (app->ios_open && app->ios_active) {
+            mcode_ui_draw_ios(app, ui);
+        } else if (app->emulator_open && app->emulator_active) {
             mcode_ui_draw_android(app, ui);
         } else if (rem_legacy || ((rem_offline || rem_connecting) && !has_cached_remote)) {
             const char *wname = (act_thread && act_thread->remote_worker_name[0]) ? act_thread->remote_worker_name
@@ -3170,6 +3236,13 @@ void mcode_ui_open_terminal_context_menu(mcode_app *app, cui_ctx *ui,
              project_id ? project_id : "");
 }
 
+void mcode_ui_open_logcat_context_menu(mcode_app *app, cui_ctx *ui) {
+    if (!app || !ui) return;
+    open_file_context_menu(app, ui, MCODE_FILE_CTX_LOGCAT, 0,
+                           false, false, false, false, false, false,
+                           "", "");
+}
+
 static void join_ctx_path(char *out, size_t cap, const char *workdir, const char *rel_path) {
     if (!out || cap == 0) return;
     if (!workdir || !workdir[0]) {
@@ -3286,6 +3359,10 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     int tab_ctx_idx = -1;
     bool tab_ctx_has_path = false;
     bool tab_ctx_can_reveal = false;
+    bool lc_has_sel = false;
+    bool lc_has_crash = false;
+    int lc_vis_count = 0;
+    int lc_total_count = 0;
     if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR) {
         editor_ctx_tab = find_inspector_tab_by_id(app, app->file_ctx_index);
         if (!editor_ctx_tab) {
@@ -3317,6 +3394,12 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                      : (t->kind == MCODE_TAB_DIFF ? (strcmp(t->diff_status, "D") == 0) : true);
         tab_ctx_has_path = is_file_or_diff && has_rel;
         tab_ctx_can_reveal = tab_ctx_has_path && !deleted && !ctx_remote;
+    } else if (app->file_ctx_kind == MCODE_FILE_CTX_LOGCAT) {
+        if (!mcode_ui_android_logcat_ctx_info(app, &lc_has_sel, &lc_has_crash,
+                                              &lc_vis_count, &lc_total_count)) {
+            app->file_ctx_open = false;
+            return;
+        }
     }
 
     bool tree_matches_wd = has_workdir && app->file_tree.root_path[0] &&
@@ -3386,6 +3469,9 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_TAB) {
         item_count = 3 + (tab_ctx_can_reveal ? 1 : 0) + (tab_ctx_has_path ? 2 : 0);
         sep_count = (tab_ctx_can_reveal || tab_ctx_has_path) ? 1 : 0;
+    } else if (app->file_ctx_kind == MCODE_FILE_CTX_LOGCAT) {
+        item_count = 3 + (lc_has_crash ? 1 : 0) + (lc_has_sel ? 1 : 0) + 1;
+        sep_count = 1;
     }
 
     float w = context_menu_width();
@@ -4052,6 +4138,41 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 close_now = true;
                             }
                         }
+                    }
+                } else if (app->file_ctx_kind == MCODE_FILE_CTX_LOGCAT) {
+                    if (draw_context_menu_item(ui, "lc-copy", CUI_ICON_COPY,
+                                               "Copy", !lc_has_sel)) {
+                        mcode_ui_android_logcat_ctx_action(app, ui, MCODE_LOGCAT_CTX_COPY);
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "lc-send-chat", CUI_ICON_MESSAGE_SQUARE,
+                                               lc_has_sel ? "Send to Chat" : "Send Logs to Chat",
+                                               lc_vis_count <= 0)) {
+                        mcode_ui_android_logcat_ctx_action(app, ui, MCODE_LOGCAT_CTX_SEND_CHAT);
+                        close_now = true;
+                    }
+                    if (lc_has_crash &&
+                        draw_context_menu_item(ui, "lc-send-crash", CUI_ICON_BUG,
+                                               "Send Last Crash", false)) {
+                        mcode_ui_android_logcat_ctx_action(app, ui, MCODE_LOGCAT_CTX_SEND_CRASH);
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "lc-selall", CUI_ICON_SQUARE_CHECK,
+                                               "Select All", lc_vis_count <= 0)) {
+                        mcode_ui_android_logcat_ctx_action(app, ui, MCODE_LOGCAT_CTX_SELECT_ALL);
+                        close_now = true;
+                    }
+                    draw_context_menu_sep(ui);
+                    if (lc_has_sel &&
+                        draw_context_menu_item(ui, "lc-clear-sel", CUI_ICON_X,
+                                               "Clear Selection", false)) {
+                        mcode_ui_android_logcat_ctx_action(app, ui, MCODE_LOGCAT_CTX_CLEAR_SEL);
+                        close_now = true;
+                    }
+                    if (draw_context_menu_item(ui, "lc-clear", CUI_ICON_TRASH_2,
+                                               "Clear Logcat", lc_total_count <= 0)) {
+                        mcode_ui_android_logcat_ctx_action(app, ui, MCODE_LOGCAT_CTX_CLEAR_LOGCAT);
+                        close_now = true;
                     }
                 }
             }

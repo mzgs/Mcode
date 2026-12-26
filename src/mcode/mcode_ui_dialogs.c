@@ -1059,10 +1059,39 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
             }
 
             if (app->git_dialog_is_pr) {
-                cui_input(ui, "git-pr-title", app->pr_title, sizeof app->pr_title,
-                          .label = "Pull Request title", .width = CUI_FILL);
+                const mcode_project *tp = mcode_store_find_project(&app->store, t->project_id);
+                bool pr_is_rem = mcode_thread_is_remote(t) || mcode_project_is_remote(tp);
+                bool pr_gen = mcode_ui_is_generating_pr_desc(app);
+                bool can_pr_gen = !pr_is_rem && t->workdir[0] != '\0';
+                cui_column(ui, .width = CUI_FILL, .gap = 6) {
+                    cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER, .gap = 6) {
+                        cui_label(ui, "Pull Request title");
+                        cui_spacer(ui);
+                        if (pr_gen) {
+                            cui_spinner(ui, 12.0f);
+                            if (cui_button(ui, "Cancel###git-pr-autogen",
+                                           .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                                           .tooltip = "Cancel PR description generation")) {
+                                mcode_ui_cancel_pr_desc_gen(app);
+                            }
+                        } else {
+                            if (cui_button(ui, "Generate###git-pr-autogen",
+                                           .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                                           .icon = CUI_ICON_SPARKLES,
+                                           .disabled = !can_pr_gen,
+                                           .tooltip = can_pr_gen
+                                               ? "Generate PR title & description from branch commits and diff"
+                                               : "AI PR generation requires a local Git repository")) {
+                                mcode_ui_start_pr_desc_gen(app, ui, t->workdir);
+                            }
+                        }
+                    }
+                    cui_input(ui, "git-pr-title", app->pr_title, sizeof app->pr_title,
+                              .placeholder = "Brief summary of this pull request...",
+                              .width = CUI_FILL);
+                }
                 cui_textarea(ui, "git-pr-body", app->pr_body, sizeof app->pr_body,
-                             .label = "Description", .height = 96, .width = CUI_FILL);
+                             .label = "Description", .height = 128, .width = CUI_FILL);
             }
         }
 
@@ -1223,6 +1252,9 @@ static void draw_git_dialog(mcode_app *app, cui_ctx *ui) {
     if (!app->git_dialog_open &&
         app->commit_gen_run && app->commit_gen_target == MCODE_COMMIT_GEN_DIALOG) {
         mcode_ui_cancel_commit_msg_gen(app);
+    }
+    if (!app->git_dialog_open && app->pr_gen_run) {
+        mcode_ui_cancel_pr_desc_gen(app);
     }
 }
 
@@ -2355,6 +2387,206 @@ void mcode_ui_draw_quick_open(mcode_app *app, cui_ctx *ui) {
     }
 }
 
+static void draw_snippets_dialog(mcode_app *app, cui_ctx *ui) {
+    mcode_thread *sel = mcode_store_selected_thread(&app->store);
+    const mcode_project *proj = sel ? mcode_store_find_project(&app->store, sel->project_id)
+                                    : (app->store.selected_project_id[0]
+                                           ? mcode_store_find_project(&app->store, app->store.selected_project_id)
+                                           : NULL);
+    bool has_local_proj = (proj && !mcode_project_is_remote(proj));
+    if (app->snippets_scope == 1 && !has_local_proj) app->snippets_scope = 0;
+
+    const char *active_proj_id = (app->snippets_scope == 1 && has_local_proj) ? proj->id : "";
+
+    cui_dialog(ui, "Prompt Snippets", &app->snippets_dialog_open,
+               .description = "Save reusable prompts globally or per project. Trigger with / in chat or the bookmark button.",
+               .width = 560) {
+        cui_column(ui, .width = CUI_FILL, .gap = 10) {
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                static const char *const k_scope_labels[2] = { "Global", "This Project" };
+                int sc = app->snippets_scope;
+                cui_push_disabled(ui, !has_local_proj);
+                if (cui_segmented(ui, "snip-scope-seg", k_scope_labels, 2, &sc,
+                                  .size = CUI_SIZE_SM)) {
+                    app->snippets_scope = (sc == 1 && has_local_proj) ? 1 : 0;
+                    app->snippets_edit_id[0] = '\0';
+                    active_proj_id = (app->snippets_scope == 1 && has_local_proj) ? proj->id : "";
+                }
+                cui_pop_disabled(ui);
+                if (app->snippets_scope == 1 && has_local_proj) {
+                    cui_badge(ui, proj->name, .icon = CUI_ICON_FOLDER, .size = CUI_SIZE_SM);
+                }
+                cui_spacer(ui);
+            }
+
+            cui_column(ui, .id = "snippets-list-scroll", .width = CUI_FILL,
+                       .max_height = 190.0f, .scroll_y = true, .gap = 6) {
+                char delete_id[MCODE_ID_MAX] = "";
+                char insert_body[MCODE_SNIPPET_BODY_MAX] = "";
+                int listed = 0;
+                for (int i = 0; i < app->store.snippet_count; ++i) {
+                    const mcode_prompt_snippet *sn = &app->store.snippets[i];
+                    if (strcmp(sn->project_id, active_proj_id) != 0) continue;
+                    listed++;
+
+                    char trig[MCODE_SNIPPET_NAME_MAX + 4] = "";
+                    mcode_snippet_slash_cmd(sn->name, trig, sizeof trig);
+                    bool editing = (app->snippets_edit_id[0] &&
+                                    strcmp(app->snippets_edit_id, sn->id) == 0);
+
+                    cui_push_id(ui, sn->id);
+                    cui_card(ui, .width = CUI_FILL, .muted = !editing, .pad_x = 10, .pad_y = 8,
+                             .radius = 8, .gap = 4,
+                             .border = editing ? 1.0f : 0.0f,
+                             .border_color = editing ? CUI_COLOR_ACCENT : CUI_COLOR_BORDER) {
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                            cui_text(ui, sn->name, .font = CUI_FONT_MEDIUM, .size = 12.5f,
+                                     .nowrap = true);
+                            if (trig[0]) {
+                                cui_text(ui, trig, .font = CUI_FONT_MONO, .size = 11.5f,
+                                         .color = CUI_COLOR_ACCENT, .nowrap = true);
+                            }
+                            cui_spacer(ui);
+                            if (sel) {
+                                if (cui_button(ui, "Insert", .variant = CUI_BUTTON_GHOST,
+                                               .size = CUI_SIZE_SM, .icon = CUI_ICON_ARROW_RIGHT,
+                                               .tooltip = "Insert into composer")) {
+                                    snprintf(insert_body, sizeof insert_body, "%s", sn->body);
+                                }
+                            }
+                            if (cui_icon_button(ui, CUI_ICON_PENCIL, .size = CUI_SIZE_SM,
+                                                .variant = CUI_BUTTON_GHOST,
+                                                .tooltip = "Edit snippet")) {
+                                snprintf(app->snippets_edit_id, sizeof app->snippets_edit_id,
+                                         "%s", sn->id);
+                                snprintf(app->snippets_name, sizeof app->snippets_name,
+                                         "%s", sn->name);
+                                snprintf(app->snippets_body, sizeof app->snippets_body,
+                                         "%s", sn->body);
+                                app->snippets_want_focus = true;
+                            }
+                            if (cui_icon_button(ui, CUI_ICON_TRASH_2, .size = CUI_SIZE_SM,
+                                                .variant = CUI_BUTTON_GHOST,
+                                                .tooltip = "Delete snippet")) {
+                                snprintf(delete_id, sizeof delete_id, "%s", sn->id);
+                            }
+                        }
+                        char preview[180];
+                        size_t pw = 0;
+                        bool prev_sp = true;
+                        for (const char *p = sn->body; *p && pw + 1 < sizeof preview; ++p) {
+                            unsigned char c = (unsigned char)*p;
+                            if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+                                if (!prev_sp) { preview[pw++] = ' '; prev_sp = true; }
+                            } else {
+                                preview[pw++] = (char)c;
+                                prev_sp = false;
+                            }
+                        }
+                        while (pw > 0 && preview[pw - 1] == ' ') --pw;
+                        preview[pw] = '\0';
+                        cui_text(ui, preview, .size = 11.5f, .color = CUI_COLOR_TEXT_SECONDARY,
+                                 .width = CUI_FILL, .nowrap = true);
+                    }
+                    cui_pop_id(ui);
+                }
+                if (listed == 0) {
+                    cui_box(ui, .width = CUI_FILL, .pad = 16, .align = CUI_ALIGN_CENTER) {
+                        cui_text(ui, app->snippets_scope == 1
+                                     ? "No project snippets yet. Add one below."
+                                     : "No global snippets yet. Add one below.",
+                                 .size = 12.0f, .color = CUI_COLOR_TEXT_MUTED,
+                                 .align = CUI_TEXT_CENTER);
+                    }
+                }
+                if (delete_id[0]) {
+                    if (strcmp(app->snippets_edit_id, delete_id) == 0) {
+                        app->snippets_edit_id[0] = '\0';
+                        app->snippets_name[0] = '\0';
+                        app->snippets_body[0] = '\0';
+                    }
+                    if (mcode_store_remove_snippet(&app->store, delete_id)) {
+                        mcode_ui_mark_dirty(app);
+                    }
+                }
+                if (insert_body[0]) {
+                    mcode_ui_insert_snippet_into_composer(app, ui, insert_body, false);
+                    app->snippets_dialog_open = false;
+                }
+            }
+
+            cui_separator(ui);
+            bool is_editing = (app->snippets_edit_id[0] != '\0');
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_text(ui, is_editing ? "Edit Snippet" : "New Snippet",
+                         .font = CUI_FONT_MEDIUM, .size = 12.5f);
+                char live_trig[MCODE_SNIPPET_NAME_MAX + 4] = "";
+                if (mcode_snippet_slash_cmd(app->snippets_name, live_trig, sizeof live_trig)) {
+                    cui_text(ui, live_trig, .font = CUI_FONT_MONO, .size = 11.5f,
+                             .color = CUI_COLOR_ACCENT, .nowrap = true);
+                }
+                cui_spacer(ui);
+                if (is_editing) {
+                    if (cui_button(ui, "Cancel Edit", .variant = CUI_BUTTON_GHOST,
+                                   .size = CUI_SIZE_SM)) {
+                        app->snippets_edit_id[0] = '\0';
+                        app->snippets_name[0] = '\0';
+                        app->snippets_body[0] = '\0';
+                    }
+                }
+            }
+
+            cui_input(ui, "snip-name-input", app->snippets_name, sizeof app->snippets_name,
+                      .label = "Name / Trigger",
+                      .placeholder = "Review Staged Diff",
+                      .width = CUI_FILL);
+            if (app->snippets_want_focus) {
+                cui_id nid = cui_last_id(ui);
+                if (nid != 0) cui_set_focus(ui, nid);
+                app->snippets_want_focus = false;
+            }
+            cui_textarea(ui, "snip-body-input", app->snippets_body, sizeof app->snippets_body,
+                         .label = "Prompt text",
+                         .placeholder = "Review my staged diff for bugs, edge cases, and missing tests...",
+                         .height = 96, .width = CUI_FILL);
+
+            bool can_save = !mcode_ui_str_is_blank(app->snippets_name) &&
+                            !mcode_ui_str_is_blank(app->snippets_body);
+            cui_row(ui, .width = CUI_FILL, .justify = CUI_JUSTIFY_END, .gap = 8) {
+                if (cui_button(ui, is_editing ? "Save Snippet###snip-save-btn"
+                                              : "Add Snippet###snip-save-btn",
+                               .variant = CUI_BUTTON_PRIMARY,
+                               .icon = is_editing ? CUI_ICON_CHECK : CUI_ICON_PLUS,
+                               .disabled = !can_save)) {
+                    if (is_editing) {
+                        if (mcode_store_update_snippet(&app->store, app->snippets_edit_id,
+                                                       active_proj_id,
+                                                       app->snippets_name, app->snippets_body)) {
+                            mcode_ui_mark_dirty(app);
+                            app->snippets_edit_id[0] = '\0';
+                            app->snippets_name[0] = '\0';
+                            app->snippets_body[0] = '\0';
+                        }
+                    } else {
+                        if (mcode_store_add_snippet(&app->store, active_proj_id,
+                                                    app->snippets_name, app->snippets_body)) {
+                            mcode_ui_mark_dirty(app);
+                            app->snippets_name[0] = '\0';
+                            app->snippets_body[0] = '\0';
+                        }
+                    }
+                }
+            }
+        }
+
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "Done", .variant = CUI_BUTTON_SECONDARY)) {
+                app->snippets_dialog_open = false;
+            }
+        }
+    }
+}
+
 void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui) {
     draw_project_dialog(app, ui);
     draw_rename_project_dialog(app, ui);
@@ -2363,10 +2595,12 @@ void mcode_ui_draw_dialogs(mcode_app *app, cui_ctx *ui) {
     draw_provider_test_dialog(app, ui);
     draw_git_dialog(app, ui);
     draw_project_actions_dialog(app, ui);
+    draw_snippets_dialog(app, ui);
     draw_discard_dialog(app, ui);
     draw_unsaved_changes_dialog(app, ui);
     draw_image_lightbox_dialog(app, ui);
     draw_git_tools_dialog(app, ui);
     draw_fs_modal_dialog(app, ui);
     mcode_ui_android_draw_dialogs(app, ui);
+    mcode_ui_ios_draw_dialogs(app, ui);
 }

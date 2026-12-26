@@ -226,6 +226,7 @@ typedef enum {
     MCODE_FILE_CTX_EDITOR,
     MCODE_FILE_CTX_TERM,
     MCODE_FILE_CTX_TAB,
+    MCODE_FILE_CTX_LOGCAT,
 } mcode_file_ctx_kind;
 
 typedef enum {
@@ -275,6 +276,7 @@ typedef struct {
 
 typedef struct mcode_provider_test_setup mcode_provider_test_setup;
 typedef struct mcode_android_ui mcode_android_ui;
+typedef struct mcode_ios_ui mcode_ios_ui;
 
 typedef struct {
     app_chrome *chrome;
@@ -494,6 +496,13 @@ typedef struct {
     int android_project_kind; /* mcode_android_project_kind */
     char android_release_aab_path[MCODE_PATH_MAX];
     mcode_android_ui *android_ui;
+    bool ios_open;
+    bool ios_active;
+    bool ios_auto_opened;
+    char ios_project_checked_path[MCODE_PATH_MAX];
+    char ios_tab_synced_path[MCODE_PATH_MAX];
+    int ios_project_kind; /* mcode_ios_project_kind */
+    mcode_ios_ui *ios_ui;
     bool project_search_want_focus;
     bool project_search_show_replace;
     bool project_search_show_filters;
@@ -610,6 +619,8 @@ typedef struct {
     char sidebar_commit_msg[512];
     bool sidebar_commit_want_focus;
     mcode_commit_msg_run *commit_gen_run;
+    mcode_pr_desc_run *pr_gen_run;
+    char pr_gen_workdir[MCODE_PATH_MAX];
     mcode_one_shot_pool *one_shot_pool;
     mcode_commit_gen_target commit_gen_target;
     char commit_gen_workdir[MCODE_PATH_MAX];
@@ -668,6 +679,15 @@ typedef struct {
     char qa_new_name[64];
     char qa_new_cmd[MCODE_CMD_MAX];
 
+    /* Prompt Snippets management dialog & composer popover filter */
+    bool snippets_dialog_open;
+    bool snippets_want_focus;
+    int snippets_scope; /* 0 = Global, 1 = Current Project */
+    char snippets_edit_id[MCODE_ID_MAX];
+    char snippets_name[MCODE_SNIPPET_NAME_MAX];
+    char snippets_body[MCODE_SNIPPET_BODY_MAX];
+    char snippets_pop_filter[96];
+
     /* Multi-tab integrated terminal (Better-C-UI cui::vterm) */
     mcode_term_tab terms[MCODE_MAX_TERM_TABS];
     int term_count;
@@ -722,11 +742,13 @@ void mcode_app_action_new_thread(cui_ctx *ui, void *user);
 void mcode_app_action_toggle_sidebar(cui_ctx *ui, void *user);
 void mcode_app_action_toggle_diff(cui_ctx *ui, void *user);
 void mcode_app_action_toggle_android(cui_ctx *ui, void *user);
+void mcode_app_action_toggle_ios(cui_ctx *ui, void *user);
 void mcode_app_action_toggle_terminal(cui_ctx *ui, void *user);
 void mcode_app_action_commit(cui_ctx *ui, void *user);
 void mcode_app_action_create_pr(cui_ctx *ui, void *user);
 void mcode_app_action_refresh_diff(cui_ctx *ui, void *user);
 void mcode_app_action_project_actions(cui_ctx *ui, void *user);
+void mcode_app_action_prompt_snippets(cui_ctx *ui, void *user);
 void mcode_app_action_open_folder(cui_ctx *ui, void *user);
 void mcode_app_action_open_in_editor(cui_ctx *ui, void *user);
 void mcode_app_action_quick_open(cui_ctx *ui, void *user);

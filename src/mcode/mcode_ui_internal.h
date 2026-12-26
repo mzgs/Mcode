@@ -108,6 +108,32 @@ void mcode_ui_android_draw_dialogs(mcode_app *app, cui_ctx *ui);
 void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui);
 void mcode_ui_android_begin_shutdown(mcode_app *app);
 void mcode_ui_android_shutdown(mcode_app *app);
+void mcode_ui_android_set_test_logcat(mcode_app *app, const void *entries, int count);
+typedef enum {
+    MCODE_LOGCAT_CTX_COPY = 1,
+    MCODE_LOGCAT_CTX_SEND_CHAT,
+    MCODE_LOGCAT_CTX_SEND_CRASH,
+    MCODE_LOGCAT_CTX_SELECT_ALL,
+    MCODE_LOGCAT_CTX_CLEAR_SEL,
+    MCODE_LOGCAT_CTX_CLEAR_LOGCAT,
+} mcode_logcat_ctx_action;
+bool mcode_ui_android_logcat_ctx_info(const mcode_app *app, bool *out_has_sel,
+                                      bool *out_has_crash, int *out_vis_count,
+                                      int *out_total_count);
+void mcode_ui_android_logcat_ctx_action(mcode_app *app, cui_ctx *ui,
+                                        mcode_logcat_ctx_action action);
+void mcode_ui_open_ios_simulator(mcode_app *app, cui_ctx *ui);
+void mcode_ui_toggle_ios_simulator(mcode_app *app, cui_ctx *ui);
+int mcode_ui_active_ios_project_kind(mcode_app *app);
+void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui);
+bool mcode_ui_ios_is_connected(const mcode_app *app);
+bool mcode_ui_ios_has_modal_open(const mcode_app *app);
+void mcode_ui_ios_draw_dialogs(mcode_app *app, cui_ctx *ui);
+void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui);
+void mcode_ui_ios_begin_shutdown(mcode_app *app);
+void mcode_ui_ios_shutdown(mcode_app *app);
+void mcode_ui_ios_set_test_state(mcode_app *app, const void *snap_ptr,
+                                 const void *logs_ptr, int log_count);
 void mcode_ui_fork_thread(mcode_app *app, cui_ctx *ui, const char *thread_id, int up_to_turn);
 void mcode_ui_rewind_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
                           int turn_idx, bool restore_checkpoint);
@@ -139,6 +165,9 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
                                    bool staged_only, mcode_commit_gen_target target);
 void mcode_ui_cancel_commit_msg_gen(mcode_app *app);
 bool mcode_ui_is_generating_commit_msg(const mcode_app *app, mcode_commit_gen_target target);
+void mcode_ui_start_pr_desc_gen(mcode_app *app, cui_ctx *ui, const char *workdir);
+void mcode_ui_cancel_pr_desc_gen(mcode_app *app);
+bool mcode_ui_is_generating_pr_desc(const mcode_app *app);
 int mcode_ui_draw_commit_msg_input(mcode_app *app, cui_ctx *ui, const char *id,
                                    char *buf, size_t cap, const char *placeholder,
                                    cui_control_size size, float font_size,
@@ -156,6 +185,8 @@ mcode_project *mcode_ui_add_project_and_open(mcode_app *app, cui_ctx *ui,
 void mcode_ui_remove_project(mcode_app *app, cui_ctx *ui, const char *project_id);
 void mcode_ui_init_project_git(mcode_app *app, cui_ctx *ui, mcode_project *proj);
 void mcode_ui_open_project_actions_for(mcode_app *app, cui_ctx *ui, const char *project_id);
+void mcode_ui_open_snippets_dialog(mcode_app *app, cui_ctx *ui, int scope, const char *prefill_body);
+bool mcode_ui_insert_snippet_into_composer(mcode_app *app, cui_ctx *ui, const char *body, bool replace_draft);
 void mcode_ui_open_rename_project(mcode_app *app, const mcode_project *proj);
 void mcode_ui_open_rename_thread(mcode_app *app, const mcode_thread *thread);
 bool mcode_ui_start_clone(mcode_app *app, cui_ctx *ui, const char *url,
@@ -290,6 +321,7 @@ void mcode_ui_draw_chat(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_diff(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui);
+void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_smartphone_icon(cui_ctx *ui, const char *id, float size, cui_color color);
 typedef bool (*mcode_open_url_fn)(const char *url, void *user);
 void mcode_ui_set_test_open_url(mcode_open_url_fn fn, void *user);
@@ -311,6 +343,7 @@ bool mcode_ui_open_remote_image_context_menu(mcode_app *app, cui_ctx *ui,
                                              const char *label);
 void mcode_ui_open_terminal_context_menu(mcode_app *app, cui_ctx *ui,
                                          const char *cwd, const char *project_id);
+void mcode_ui_open_logcat_context_menu(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *thread);

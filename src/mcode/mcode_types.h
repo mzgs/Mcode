@@ -16,6 +16,8 @@ enum {
     MCODE_CMD_MAX = 512,
     MCODE_SESSION_MAX = 192,
     MCODE_MAX_QUICK_ACTIONS = 16,
+    MCODE_SNIPPET_NAME_MAX = 64,
+    MCODE_SNIPPET_BODY_MAX = 2048,
     MCODE_COMPOSER_MAX = 131072,
     MCODE_MAX_PROMPT_IMAGES = 20,
 };
@@ -56,6 +58,13 @@ typedef struct {
     char name[64];
     char command[MCODE_CMD_MAX];
 } mcode_quick_action;
+
+typedef struct {
+    char id[MCODE_ID_MAX];
+    char project_id[MCODE_ID_MAX]; /* "" = Global, else project ID */
+    char name[MCODE_SNIPPET_NAME_MAX];
+    char body[MCODE_SNIPPET_BODY_MAX];
+} mcode_prompt_snippet;
 
 typedef struct {
     char id[MCODE_ID_MAX];
@@ -444,6 +453,8 @@ void mcode_turn_free(mcode_turn *turn);
 void mcode_thread_free(mcode_thread *thread);
 /* Copy text into thread->composer_draft, UTF-8-safely clamped to MCODE_COMPOSER_MAX - 1 bytes. */
 bool mcode_thread_set_composer_draft(mcode_thread *thread, const char *text);
+/* Derive a normalized slash-command trigger (e.g. "/review-diff") from a snippet name. */
+bool mcode_snippet_slash_cmd(const char *name, char *out, size_t cap);
 
 static inline bool mcode_project_is_remote(const mcode_project *p) {
     return p && p->remote_worker_id[0] != '\0';

@@ -4235,7 +4235,215 @@ static void autocomplete_close(mcode_app *app) {
 typedef struct {
     int idx;
     int score;
+    bool is_snippet;
 } slash_ac_cand;
+
+static void snippet_single_line_preview(const char *body, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!body) return;
+    size_t w = 0;
+    bool prev_sp = true;
+    for (const char *p = body; *p && w + 1 < cap; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!prev_sp) {
+                out[w++] = ' ';
+                prev_sp = true;
+            }
+        } else {
+            out[w++] = (char)c;
+            prev_sp = false;
+        }
+    }
+    while (w > 0 && out[w - 1] == ' ') --w;
+    out[w] = '\0';
+}
+
+static bool snippet_applies_to_thread(const mcode_prompt_snippet *sn, const mcode_thread *thread) {
+    if (!sn || !sn->name[0] || !sn->body[0]) return false;
+    if (!sn->project_id[0]) return true;
+    return thread && thread->project_id[0] && strcmp(sn->project_id, thread->project_id) == 0;
+}
+
+static int score_snippet_slash_cmd(const mcode_prompt_snippet *sn,
+                                   const char *draft_lc, size_t len, int order_idx) {
+    if (!sn || !sn->name[0] || !sn->body[0]) return 0;
+    char cmd[MCODE_SNIPPET_NAME_MAX + 4];
+    if (!mcode_snippet_slash_cmd(sn->name, cmd, sizeof cmd)) return 0;
+    int proj_boost = sn->project_id[0] ? 400 : 0;
+    if (len == 1) {
+        return 11000 + proj_boost - order_idx;
+    }
+    size_t clen = strlen(cmd);
+    if (strcmp(cmd, draft_lc) == 0) {
+        return 21000 + proj_boost - order_idx;
+    }
+    if (strncmp(cmd, draft_lc, len) == 0) {
+        return 15000 + proj_boost - (int)clen * 2 - order_idx;
+    }
+    if (mcode_ui_contains_icase(cmd, draft_lc) || mcode_ui_contains_icase(sn->name, draft_lc + 1)) {
+        return 8500 + proj_boost - (int)clen - order_idx;
+    }
+    if (mcode_ui_contains_icase(sn->body, draft_lc + 1)) {
+        return 3200 + proj_boost - order_idx;
+    }
+    return 0;
+}
+
+static void draw_thread_snippets_selector(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
+                                          cui_placement pop_place) {
+    if (!app || !ui || !thread) return;
+    bool open = cui_popover_is_open(ui, "prompt-snippets-pop");
+    cui_vec2 mp = cui_mouse_pos(ui);
+    cui_id bid = cui_make_id(ui, "cmp-snippets-btn");
+    cui_rect br = cui_get_rect(ui, bid);
+    bool hov = br.w > 0.0f && mp.x >= br.x && mp.x <= br.x + br.w &&
+               mp.y >= br.y && mp.y <= br.y + br.h;
+    cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
+    cui_color bg = (open || hov)
+        ? cui_alpha(fg, 0.08f)
+        : CUI_RGBA(0x00000001u);
+
+    bool clk = cui_card_begin(ui, &(cui_card_opts){
+        .id = "cmp-snippets-btn",
+        .dir = CUI_ROW,
+        .align = CUI_ALIGN_CENTER,
+        .width = CUI_PX(30),
+        .height = CUI_PX(30),
+        .pad = 1,
+        .gap = 0,
+        .hoverable = true,
+        .border = -1.0f,
+        .radius = 9,
+        .bg = bg,
+    });
+    cui_row(ui, .width = CUI_FILL, .justify = CUI_JUSTIFY_CENTER, .align = CUI_ALIGN_CENTER) {
+        cui_icon(ui, CUI_ICON_BOOKMARK, 14, open ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_MUTED);
+    }
+    cui_card_end(ui);
+    cui_tooltip(ui, "Prompt Snippets (or type / in composer)");
+    if (clk) {
+        app->snippets_pop_filter[0] = '\0';
+        cui_popover_toggle(ui, "prompt-snippets-pop");
+    }
+
+    bool close_pop = false;
+    cui_popover(ui, "prompt-snippets-pop", .placement = pop_place, .width = 336, .pad = 1, .gap = 0) {
+        int applicable = 0;
+        for (int i = 0; i < app->store.snippet_count; ++i) {
+            if (snippet_applies_to_thread(&app->store.snippets[i], thread)) applicable++;
+        }
+
+        cui_column(ui, .width = CUI_FILL, .gap = 0) {
+            cui_row(ui, .width = CUI_FILL, .pad_x = 12, .pad_y = 9, .gap = 8,
+                    .align = CUI_ALIGN_CENTER) {
+                cui_icon(ui, CUI_ICON_BOOKMARK, 13.5f, CUI_COLOR_TEXT_SECONDARY);
+                cui_text(ui, "Prompt Snippets", .font = CUI_FONT_MEDIUM, .size = 12.5f,
+                         .width = CUI_FILL, .nowrap = true);
+                if (cui_button(ui, "Manage###snip-pop-manage", .variant = CUI_BUTTON_GHOST,
+                               .size = CUI_SIZE_SM)) {
+                    mcode_ui_open_snippets_dialog(app, ui, 0, NULL);
+                    close_pop = true;
+                }
+            }
+            if (applicable > 5) {
+                cui_box(ui, .width = CUI_FILL, .pad_x = 10, .pad_bottom = 8) {
+                    cui_input(ui, "snip-pop-filter", app->snippets_pop_filter,
+                              sizeof app->snippets_pop_filter,
+                              .placeholder = "Filter snippets...",
+                              .size = CUI_SIZE_SM, .clearable = true, .width = CUI_FILL);
+                }
+            }
+            cui_separator(ui);
+
+            cui_column(ui, .id = "snip-pop-list", .width = CUI_FILL,
+                       .max_height = 240.0f, .scroll_y = true, .pad = 6, .gap = 2) {
+                int shown = 0;
+                for (int pass = 0; pass < 2; ++pass) {
+                    bool want_proj = (pass == 0);
+                    for (int i = 0; i < app->store.snippet_count; ++i) {
+                        const mcode_prompt_snippet *sn = &app->store.snippets[i];
+                        if (!snippet_applies_to_thread(sn, thread)) continue;
+                        bool is_proj = (sn->project_id[0] != '\0');
+                        if (is_proj != want_proj) continue;
+                        if (app->snippets_pop_filter[0] &&
+                            !mcode_ui_contains_icase(sn->name, app->snippets_pop_filter) &&
+                            !mcode_ui_contains_icase(sn->body, app->snippets_pop_filter)) {
+                            continue;
+                        }
+                        char trig[MCODE_SNIPPET_NAME_MAX + 4] = "";
+                        mcode_snippet_slash_cmd(sn->name, trig, sizeof trig);
+                        char preview[128] = "";
+                        snippet_single_line_preview(sn->body, preview, sizeof preview);
+
+                        cui_push_id(ui, sn->id);
+                        bool row_clk = cui_card_begin(ui, &(cui_card_opts){
+                            .id = "snip-pop-row",
+                            .dir = CUI_COLUMN,
+                            .width = CUI_FILL,
+                            .pad_x = 8,
+                            .pad_y = 6,
+                            .gap = 2,
+                            .hoverable = true,
+                            .border = -1.0f,
+                            .radius = 6.0f,
+                            .bg = CUI_RGBA(0x00000001u),
+                        });
+                        cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                            cui_text(ui, sn->name, .font = CUI_FONT_MEDIUM, .size = 12.0f,
+                                     .nowrap = true);
+                            if (trig[0]) {
+                                cui_text(ui, trig, .font = CUI_FONT_MONO, .size = 11.0f,
+                                         .color = CUI_COLOR_ACCENT, .nowrap = true);
+                            }
+                            cui_spacer(ui);
+                            if (is_proj) {
+                                cui_badge(ui, "Project", .size = CUI_SIZE_SM);
+                            }
+                        }
+                        if (preview[0]) {
+                            cui_text(ui, preview, .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                     .width = CUI_FILL, .nowrap = true);
+                        }
+                        cui_card_end(ui);
+                        cui_pop_id(ui);
+                        if (row_clk) {
+                            mcode_ui_insert_snippet_into_composer(app, ui, sn->body, false);
+                            close_pop = true;
+                        }
+                        shown++;
+                    }
+                }
+                if (shown == 0) {
+                    cui_box(ui, .width = CUI_FILL, .pad = 12, .align = CUI_ALIGN_CENTER) {
+                        cui_text(ui, applicable == 0
+                                     ? "No prompt snippets yet. Create reusable templates to insert or trigger with /."
+                                     : "No snippets match the filter.",
+                                 .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED,
+                                 .align = CUI_TEXT_CENTER);
+                    }
+                }
+            }
+
+            const char *cur_draft = mcode_str_cstr(&thread->composer_draft);
+            if (!mcode_ui_str_is_blank(cur_draft)) {
+                cui_separator(ui);
+                cui_row(ui, .width = CUI_FILL, .pad = 6, .justify = CUI_JUSTIFY_END) {
+                    if (cui_button(ui, "Save Draft as Snippet###snip-pop-save-draft",
+                                   .variant = CUI_BUTTON_SECONDARY, .size = CUI_SIZE_SM,
+                                   .icon = CUI_ICON_PLUS, .full_width = true)) {
+                        mcode_ui_open_snippets_dialog(app, ui, 0, cur_draft);
+                        close_pop = true;
+                    }
+                }
+            }
+        }
+    }
+    if (close_pop) {
+        cui_popover_close(ui, "prompt-snippets-pop");
+    }
+}
 
 static int score_provider_slash_cmd(const mcode_provider_cmd *pc,
                                     const char *draft_lc, size_t len, int order_idx) {
@@ -4466,7 +4674,21 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
 
         pcmds = app->commands.items[agent];
         pcnt = app->commands.count[agent];
-        if (pcnt == 0) {
+
+        char draft_lc[MCODE_CMD_NAME_MAX];
+        for (size_t k = 0; k < len; ++k) draft_lc[k] = (char)tolower((unsigned char)draft[k]);
+        draft_lc[len] = '\0';
+
+        for (int i = 0; i < pcnt && show < MCODE_MAX_PROVIDER_COMMANDS; ++i) {
+            int sc = score_provider_slash_cmd(&pcmds[i], draft_lc, len, i);
+            if (sc > 0) slash_cands[show++] = (slash_ac_cand){ i, sc, false };
+        }
+        for (int i = 0; i < app->store.snippet_count && show < MCODE_MAX_PROVIDER_COMMANDS; ++i) {
+            if (!snippet_applies_to_thread(&app->store.snippets[i], thread)) continue;
+            int sc = score_snippet_slash_cmd(&app->store.snippets[i], draft_lc, len, i);
+            if (sc > 0) slash_cands[show++] = (slash_ac_cand){ i, sc, true };
+        }
+        if (show == 0 && pcnt == 0) {
             bool is_loading = app->commands.loading[agent] || app->commands.launch_pending[agent];
             autocomplete_close(app);
             if (is_loading) {
@@ -4483,15 +4705,6 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
                 }
             }
             return false;
-        }
-
-        char draft_lc[MCODE_CMD_NAME_MAX];
-        for (size_t k = 0; k < len; ++k) draft_lc[k] = (char)tolower((unsigned char)draft[k]);
-        draft_lc[len] = '\0';
-
-        for (int i = 0; i < pcnt && show < MCODE_MAX_PROVIDER_COMMANDS; ++i) {
-            int sc = score_provider_slash_cmd(&pcmds[i], draft_lc, len, i);
-            if (sc > 0) slash_cands[show++] = (slash_ac_cand){ i, sc };
         }
         if (show > 1) {
             qsort(slash_cands, (size_t)show, sizeof slash_cands[0], cmp_slash_ac_cand);
@@ -4622,17 +4835,30 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
                 .bg = sel ? sel_bg : CUI_RGBA(0x00000001u),
             });
             if (is_slash) {
-                const mcode_provider_cmd *pc = &pcmds[slash_cands[i].idx];
-                cui_text(ui, pc->cmd, .font = CUI_FONT_MONO, .size = 12.0f,
-                         .color = CUI_COLOR_ACCENT, .nowrap = true);
-                if (pc->arg_hint[0]) {
-                    char short_hint[36];
-                    format_short_arg_hint(pc->arg_hint, short_hint, sizeof short_hint);
-                    cui_text(ui, short_hint, .font = CUI_FONT_MONO, .size = 11.0f,
-                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                if (slash_cands[i].is_snippet) {
+                    const mcode_prompt_snippet *sn = &app->store.snippets[slash_cands[i].idx];
+                    char trig[MCODE_SNIPPET_NAME_MAX + 4] = "";
+                    mcode_snippet_slash_cmd(sn->name, trig, sizeof trig);
+                    char preview[128] = "";
+                    snippet_single_line_preview(sn->body, preview, sizeof preview);
+                    cui_text(ui, trig[0] ? trig : sn->name, .font = CUI_FONT_MONO, .size = 12.0f,
+                             .color = CUI_COLOR_ACCENT, .nowrap = true);
+                    cui_badge(ui, sn->project_id[0] ? "Project" : "Snippet", .size = CUI_SIZE_SM);
+                    cui_text(ui, preview, .size = 12.0f, .color = CUI_COLOR_TEXT_SECONDARY,
+                             .width = CUI_FILL, .nowrap = true);
+                } else {
+                    const mcode_provider_cmd *pc = &pcmds[slash_cands[i].idx];
+                    cui_text(ui, pc->cmd, .font = CUI_FONT_MONO, .size = 12.0f,
+                             .color = CUI_COLOR_ACCENT, .nowrap = true);
+                    if (pc->arg_hint[0]) {
+                        char short_hint[36];
+                        format_short_arg_hint(pc->arg_hint, short_hint, sizeof short_hint);
+                        cui_text(ui, short_hint, .font = CUI_FONT_MONO, .size = 11.0f,
+                                 .color = CUI_COLOR_TEXT_MUTED, .nowrap = true);
+                    }
+                    cui_text(ui, pc->desc, .size = 12.0f, .color = CUI_COLOR_TEXT_SECONDARY,
+                             .width = CUI_FILL, .nowrap = true);
                 }
-                cui_text(ui, pc->desc, .size = 12.0f, .color = CUI_COLOR_TEXT_SECONDARY,
-                         .width = CUI_FILL, .nowrap = true);
             } else {
                 const char *fpath = app->cached_project_files[items[i]];
                 cui_icon(ui, mcode_image_has_supported_ext(fpath) ? CUI_ICON_IMAGE : CUI_ICON_FILE_TEXT,
@@ -4668,7 +4894,12 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
 
     if (is_slash) {
         int cidx = slash_cands[picked_slot].idx;
-        if (cidx >= 0 && cidx < pcnt) {
+        if (slash_cands[picked_slot].is_snippet) {
+            if (cidx >= 0 && cidx < app->store.snippet_count) {
+                mcode_thread_set_composer_draft(thread, app->store.snippets[cidx].body);
+                app->composer_cursor_to_end = true;
+            }
+        } else if (cidx >= 0 && cidx < pcnt) {
             char cmd_copy[MCODE_CMD_NAME_MAX];
             snprintf(cmd_copy, sizeof cmd_copy, "%s", pcmds[cidx].cmd);
             if (clicked || accept_enter) {
@@ -4744,6 +4975,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
         snprintf(app->last_composer_thread_id, sizeof app->last_composer_thread_id, "%s", thread->id);
         cui_popover_close(ui, "model-picker-pop");
         cui_popover_close(ui, "perm-mode-pop");
+        cui_popover_close(ui, "prompt-snippets-pop");
     }
 
     bool busy = mcode_thread_is_running(thread);
@@ -5021,6 +5253,7 @@ static void draw_thread_composer(mcode_app *app, cui_ctx *ui, mcode_thread *thre
                 .gap = 4, .align = CUI_ALIGN_CENTER, .clip = true) {
             draw_thread_model_selector(app, ui, thread, busy, pop_place);
             draw_thread_permission_selector(app, ui, thread, busy, pop_place);
+            draw_thread_snippets_selector(app, ui, thread, pop_place);
             cui_spacer(ui);
             mcode_ui_draw_composer_usage_ring(
                 app, ui, thread,
