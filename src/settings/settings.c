@@ -618,6 +618,11 @@ bool app_settings_load(app_settings *settings, const char *override) {
             loaded.mcode.project_collapse_caret_only = yyjson_get_bool(pcc);
             applied = true;
         }
+        yyjson_val *counts = yyjson_obj_get(mcode, "always_show_change_counts");
+        if (yyjson_is_bool(counts)) {
+            loaded.mcode.always_show_change_counts = yyjson_get_bool(counts);
+            applied = true;
+        }
         if (json_int_in_range(yyjson_obj_get(mcode, "sidebar_max_threads"),
                               APP_SIDEBAR_MAX_THREADS_MIN, APP_SIDEBAR_MAX_THREADS_MAX,
                               &loaded.mcode.sidebar_max_threads)) {
@@ -887,6 +892,7 @@ bool app_settings_save(const app_settings *settings, const char *override) {
         yyjson_mut_obj_add_bool(doc, mcode, "notify_sound", settings->mcode.notify_sound) &&
         yyjson_mut_obj_add_bool(doc, mcode, "keep_awake_while_running", settings->mcode.keep_awake_while_running) &&
         yyjson_mut_obj_add_bool(doc, mcode, "project_collapse_caret_only", settings->mcode.project_collapse_caret_only) &&
+        yyjson_mut_obj_add_bool(doc, mcode, "always_show_change_counts", settings->mcode.always_show_change_counts) &&
         yyjson_mut_obj_add_int(doc, mcode, "sidebar_max_threads", app_settings_sidebar_max_threads(settings)) &&
         yyjson_mut_obj_add_val(doc, mcode, "status_bar_providers", sbp) &&
         yyjson_mut_obj_add_str(doc, mcode, "claude_bin", settings->mcode.claude_bin) &&

@@ -55,6 +55,13 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
         changed = true;
     }
 
+    if (cui_switch(ui, "Always show line counts in Changes",
+                   &chrome->settings.mcode.always_show_change_counts,
+                   .description = "When off, hover over the header or a file to see lines added and removed.")) {
+        cui_request_redraw(ui);
+        changed = true;
+    }
+
     setting_row_begin(ui, "Threads per project", compact, true);
     double max_threads = (double)app_settings_sidebar_max_threads(&chrome->settings);
     if (cui_number(ui, "sidebar-max-threads", &max_threads,

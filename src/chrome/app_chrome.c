@@ -28,6 +28,7 @@ static const app_settings k_default_settings = {
         .notify_sound = true,
         .keep_awake_while_running = false,
         .project_collapse_caret_only = false,
+        .always_show_change_counts = false,
         .sidebar_max_threads = APP_SIDEBAR_MAX_THREADS_DEFAULT,
         .status_bar_providers = {
             [APP_AGENT_CLAUDE] = true,

@@ -6179,6 +6179,18 @@ int main(int argc, char **argv) {
                 CHECK(app_settings_load(&saved_cc, settings_path));
                 CHECK(saved_cc.mcode.project_collapse_caret_only);
 
+                cui_push_id_int(h.ui, (int)dlg_id);
+                cui_rect counts_r = cui_get_rect(
+                    h.ui, cui_make_id(h.ui, "Always show line counts in Changes") ^ 0x5D17C002u);
+                cui_pop_id(h.ui);
+                CHECK(counts_r.w > 100.0f && counts_r.h >= 20.0f);
+                CHECK(!h.chrome.settings.mcode.always_show_change_counts);
+                click_rect_center(&h, counts_r);
+                step_frames(&h, 3);
+                CHECK(h.chrome.settings.mcode.always_show_change_counts);
+                CHECK(app_settings_load(&saved_cc, settings_path));
+                CHECK(saved_cc.mcode.always_show_change_counts);
+
                 /* Capture Settings -> General screenshots in dark and light themes */
                 cui_input_mouse_move(h.ui, 40.0f, 40.0f);
                 h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
@@ -6187,6 +6199,11 @@ int main(int argc, char **argv) {
                 h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
                 step_frames(&h, 3);
                 save_screenshot(&h, "57_settings_caret_only_light.png");
+                press_key(&h, CUI_KEY_SPACE, 0);
+                step_frames(&h, 2);
+                CHECK(!h.chrome.settings.mcode.always_show_change_counts);
+                CHECK(app_settings_load(&saved_cc, settings_path));
+                CHECK(!saved_cc.mcode.always_show_change_counts);
                 h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
                 step_frames(&h, 2);
             }
@@ -13366,13 +13383,25 @@ int main(int argc, char **argv) {
             cui_push_id(h.ui, "chg");
             cui_push_id_int(h.ui, very_long_idx);
             cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
-            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_id name_id = cui_make_id(h.ui, "fname");
+            cui_id stats_id = cui_make_id(h.ui, "dstats");
+            cui_rect fn_r = cui_get_rect(h.ui, name_id);
             cui_pop_id(h.ui);
             cui_pop_id(h.ui);
             /* The clipped name gets all the space up to the status letter at rest. */
             CHECK(row_r.x + row_r.w - (fn_r.x + fn_r.w) < 32.0f);
             CHECK(fn_r.w > 110.0f);
             CHECK(fn_r.x + fn_r.w <= row_r.x + row_r.w - 10.0f);
+
+            h.chrome.settings.mcode.always_show_change_counts = true;
+            step_frames(&h, 3);
+            cui_rect stats = cui_get_rect(h.ui, stats_id);
+            CHECK(stats.w >= 20.0f && stats.x + stats.w <= row_r.x + row_r.w - 10.0f);
+            CHECK(cui_get_rect(h.ui, name_id).w <= fn_r.w - stats.w);
+            save_screenshot(&h, "142_changes_always_show_counts.png");
+            h.chrome.settings.mcode.always_show_change_counts = false;
+            step_frames(&h, 3);
+            CHECK(fabsf(cui_get_rect(h.ui, name_id).w - fn_r.w) < 0.5f);
         }
         save_screenshot(&h, "142_changes_full_filenames_narrow_dark.png");
 
@@ -13743,8 +13772,8 @@ int main(int argc, char **argv) {
         /* Hover Refresh Changes & Files button (shortcut keycap tooltip) */
         cui_rect branch_r = cui_get_rect(h.ui, cui_make_id(h.ui, "###sc-branch-btn"));
         if (branch_r.w > 20.0f && branch_r.h >= 20.0f) {
-            /* Row layout: [branch btn] gap(4) [history 24px] gap(4) [refresh 24px] */
-            float ref_x = branch_r.x + branch_r.w + 4.0f + 24.0f + 4.0f + 12.0f;
+            /* Row layout: [branch btn] gap(2) [history 24px] gap(2) [refresh 24px] */
+            float ref_x = branch_r.x + branch_r.w + 2.0f + 24.0f + 2.0f + 12.0f;
             float ref_y = branch_r.y + branch_r.h * 0.5f;
             h.chrome.settings.appearance.theme_mode = APP_THEME_TOKYO_NIGHT;
             cui_input_mouse_move(h.ui, ref_x, ref_y);

@@ -661,15 +661,20 @@ static void draw_diff_line_stats(cui_ctx *ui, int added, int removed) {
     }
 }
 
+static bool always_show_change_counts(const mcode_app *app) {
+    return app->chrome && app_chrome_settings(app->chrome)->mcode.always_show_change_counts;
+}
+
 static void draw_right_sidebar_top_header(mcode_app *app, cui_ctx *ui) {
     const char *branch = (app->git_sync.valid && app->git_sync.branch[0])
         ? app->git_sync.branch : NULL;
     cui_row(ui, .id = "changes-header", .width = CUI_FILL, .pad_left = 12, .pad_right = 8,
-            .pad_top = 6, .pad_bottom = 0, .gap = 4, .align = CUI_ALIGN_CENTER) {
+            .pad_top = 6, .pad_bottom = 0, .gap = 2, .align = CUI_ALIGN_CENTER) {
         cui_text(ui, "Changes", .font = CUI_FONT_MEDIUM, .size = 14.0f,
                  .color = CUI_COLOR_FOREGROUND, .nowrap = true);
-        if (rect_contains(cui_get_rect(ui, cui_make_id(ui, "changes-header")), cui_mouse_pos(ui)) &&
-            app->git_file_count > 0 && (app->git_total_added > 0 || app->git_total_removed > 0)) {
+        bool hovered = rect_contains(cui_get_rect(ui, cui_make_id(ui, "changes-header")), cui_mouse_pos(ui));
+        if ((hovered || always_show_change_counts(app)) && app->git_file_count > 0 &&
+            (app->git_total_added > 0 || app->git_total_removed > 0)) {
             draw_diff_line_stats(ui, app->git_total_added, app->git_total_removed);
         }
         cui_spacer(ui);
@@ -1255,6 +1260,7 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
     float font_scale = (cui_theme_get(ui)->font_scale > 0.0f)
         ? cui_theme_get(ui)->font_scale : 1.0f;
     bool mutated = false;
+    bool always_counts = always_show_change_counts(app);
 
     for (int i = 0; i < app->git_file_count; ++i) {
         const mcode_diff_file *f = &app->git_files[i];
@@ -1295,7 +1301,7 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
         bool show_btns = row_hov && workdir && workdir[0];
         bool has_add = f->added > 0;
         bool has_rem = f->removed > 0;
-        bool show_stats = row_hov && (has_add || has_rem);
+        bool show_stats = (row_hov || always_counts) && (has_add || has_rem);
         char add_buf[24] = "";
         char rem_buf[24] = "";
         float stats_w = 0.0f;

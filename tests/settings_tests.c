@@ -59,6 +59,7 @@ int main(void) {
     s.mcode.notify_sound = false;
     s.mcode.keep_awake_while_running = true;
     s.mcode.project_collapse_caret_only = true;
+    s.mcode.always_show_change_counts = true;
     s.mcode.sidebar_max_threads = 7;
     s.mcode.status_bar_providers[APP_AGENT_CLAUDE] = true;
     s.mcode.status_bar_providers[APP_AGENT_CODEX] = false;
@@ -108,6 +109,7 @@ int main(void) {
     CHECK(!loaded.mcode.notify_sound);
     CHECK(loaded.mcode.keep_awake_while_running);
     CHECK(loaded.mcode.project_collapse_caret_only);
+    CHECK(loaded.mcode.always_show_change_counts);
     CHECK(loaded.mcode.sidebar_max_threads == 7);
     CHECK(loaded.mcode.status_bar_providers[APP_AGENT_CLAUDE]);
     CHECK(!loaded.mcode.status_bar_providers[APP_AGENT_CODEX]);
@@ -425,6 +427,7 @@ int main(void) {
         CHECK(def_load.mcode.default_agent == APP_AGENT_AGY);
         CHECK(!def_load.mcode.keep_awake_while_running);
         CHECK(!def_load.mcode.project_collapse_caret_only);
+        CHECK(!def_load.mcode.always_show_change_counts);
         CHECK(def_load.mcode.sidebar_max_threads == APP_SIDEBAR_MAX_THREADS_DEFAULT);
         CHECK(def_load.appearance.theme_mode == APP_THEME_NORD);
 
