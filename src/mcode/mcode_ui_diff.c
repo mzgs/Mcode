@@ -664,12 +664,12 @@ static void draw_diff_line_stats(cui_ctx *ui, int added, int removed) {
 static void draw_right_sidebar_top_header(mcode_app *app, cui_ctx *ui) {
     const char *branch = (app->git_sync.valid && app->git_sync.branch[0])
         ? app->git_sync.branch : NULL;
-    cui_row(ui, .width = CUI_FILL, .pad_left = 12, .pad_right = 8,
+    cui_row(ui, .id = "changes-header", .width = CUI_FILL, .pad_left = 12, .pad_right = 8,
             .pad_top = 6, .pad_bottom = 0, .gap = 4, .align = CUI_ALIGN_CENTER) {
         cui_text(ui, "Changes", .font = CUI_FONT_MEDIUM, .size = 14.0f,
                  .color = CUI_COLOR_FOREGROUND, .nowrap = true);
-        if (app->git_file_count > 0 &&
-            (app->git_total_added > 0 || app->git_total_removed > 0)) {
+        if (rect_contains(cui_get_rect(ui, cui_make_id(ui, "changes-header")), cui_mouse_pos(ui)) &&
+            app->git_file_count > 0 && (app->git_total_added > 0 || app->git_total_removed > 0)) {
             draw_diff_line_stats(ui, app->git_total_added, app->git_total_removed);
         }
         cui_spacer(ui);
@@ -1275,28 +1275,27 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
         cui_push_id(ui, want_staged ? "stg" : "chg");
         cui_push_id_int(ui, i);
         cui_vec2 mp = cui_mouse_pos(ui);
-        cui_id row_id = cui_make_id(ui, "row");
+        cui_id row_id = cui_make_id(ui, "change-line");
         cui_id btn_id = cui_make_id(ui, "stgbtn");
         cui_id disc_id = cui_make_id(ui, "discbtn");
         bool row_hov = rect_contains(cui_get_rect(ui, row_id), mp);
         bool btn_hov = rect_contains(cui_get_rect(ui, btn_id), mp);
         bool disc_hov = !want_staged && rect_contains(cui_get_rect(ui, disc_id), mp);
-        bool any_hov = row_hov || btn_hov || disc_hov;
 
         cui_color sel_tint = app_theme_has_accent(ui)
             ? cui_color_of(ui, CUI_COLOR_ACCENT)
             : cui_color_of(ui, CUI_COLOR_INFO);
         cui_color row_bg = selected
             ? cui_mix(mcode_ui_chrome_bg(ui), sel_tint, dark ? 0.20f : 0.14f)
-            : (any_hov ? right_hover_bg(ui, dark ? 0.065f : 0.045f)
+            : (row_hov ? right_hover_bg(ui, dark ? 0.065f : 0.045f)
                        : CUI_RGBA(0x00000001u));
 
         const char *st_lbl = display_git_status_letter(f->status, f->untracked);
         cui_font name_font = selected ? CUI_FONT_MEDIUM : CUI_FONT_BODY;
-        bool show_btns = any_hov && workdir && workdir[0];
+        bool show_btns = row_hov && workdir && workdir[0];
         bool has_add = f->added > 0;
         bool has_rem = f->removed > 0;
-        bool show_stats = has_add || has_rem;
+        bool show_stats = row_hov && (has_add || has_rem);
         char add_buf[24] = "";
         char rem_buf[24] = "";
         float stats_w = 0.0f;
@@ -1329,7 +1328,7 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
             show_dir = (avail_w >= name_w + 6.0f + dir_min + 0.5f);
         }
 
-        cui_row(ui, .width = CUI_FILL, .gap = 2, .align = CUI_ALIGN_CENTER) {
+        cui_row(ui, .id = "change-line", .width = CUI_FILL, .gap = 2, .align = CUI_ALIGN_CENTER) {
             bool clicked = cui_card_begin(ui, &(cui_card_opts){
                 .id = "row",
                 .dir = CUI_ROW,
@@ -1407,7 +1406,7 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
                                        workdir, path_copy);
             }
 
-            if (any_hov && workdir && workdir[0]) {
+            if (show_btns) {
                 cui_color btn_bg = right_hover_bg(ui, dark ? 0.14f : 0.10f);
                 if (!want_staged &&
                     draw_mini_icon_btn(ui, "discbtn", CUI_ICON_UNDO_2, 20.0f, 11.5f, 4.0f,
