@@ -17402,6 +17402,96 @@ int main(int argc, char **argv) {
         step_frames(&h, 4);
     }
 
+    /* Chat response filename link color under default CUI_ACCENT_NEUTRAL (dark & light) */
+    {
+        char saved_sel_pid[64] = "", saved_sel_tid[64] = "";
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+        cui_accent saved_accent = h.chrome.settings.appearance.accent;
+
+        mcode_project *p0 = mcode_store_find_project_by_path(&h.mcode.store, repo_dir);
+        char fn_tid[64] = "";
+        mcode_thread *ft = p0 ? mcode_store_add_thread(&h.mcode.store, p0, "Chat Filename Colors",
+                                                       APP_AGENT_CLAUDE, "", false, p0->path, "main") : NULL;
+        CHECK(ft != NULL);
+        if (ft) {
+            snprintf(fn_tid, sizeof fn_tid, "%s", ft->id);
+            ft->is_draft = false;
+            mcode_turn *tr = mcode_thread_add_turn(ft, "Summarize updated files.");
+            if (tr) {
+                tr->running = false;
+                mcode_block *b0 = mcode_turn_add_block(tr, MCODE_BLOCK_TEXT);
+                if (b0) {
+                    mcode_str_set(&b0->text,
+                        "Updated [src/z_target_needle.c](src/z_target_needle.c) and "
+                        "[`src/main.c:2`](src/main.c:2) while leaving `FINDME_MARKER` plain.");
+                }
+            }
+
+            h.chrome.settings.appearance.accent = CUI_ACCENT_NEUTRAL;
+            mcode_ui_select_thread(&h.mcode, fn_tid);
+            h.mcode.active_tab = -1;
+            h.mcode.store.show_diff_panel = false;
+            h.mcode.store.show_terminal_panel = false;
+
+            const app_theme_mode modes[2] = { APP_THEME_DARK, APP_THEME_LIGHT };
+            const char *shots[2] = { "203_chat_filename_colors_dark.png", "204_chat_filename_colors_light.png" };
+            for (int mi = 0; mi < 2; ++mi) {
+                h.chrome.settings.appearance.theme_mode = modes[mi];
+                step_frames(&h, 16);
+                CHECK(!cui_needs_redraw(h.ui));
+
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, fn_tid);
+                cui_push_id_int(h.ui, 0);
+                cui_rect md_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(md_r.w > 200.0f && md_r.h > 14.0f);
+
+                const cui_draw_data *dd = cui_get_draw_data(h.ui);
+                CHECK(dd != NULL);
+                if (dd) {
+                    cui_sw_render(h.sw, dd, h.pixels, h.width, h.height, h.width * 4, CUI_SW_RGBA);
+                    int x0 = (int)md_r.x; if (x0 < 0) x0 = 0;
+                    int y0 = (int)md_r.y; if (y0 < 0) y0 = 0;
+                    int x1 = (int)(md_r.x + md_r.w); if (x1 > h.width) x1 = h.width;
+                    int y1 = (int)(md_r.y + md_r.h); if (y1 > h.height) y1 = h.height;
+                    int colored_px = 0;
+                    for (int py = y0; py < y1; ++py) {
+                        for (int px = x0; px < x1; ++px) {
+                            const uint8_t *p = &h.pixels[(py * h.width + px) * 4];
+                            if ((int)p[2] - (int)p[0] > 35 && p[2] > 110) ++colored_px;
+                        }
+                    }
+                    CHECK(colored_px >= 20);
+                }
+                if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+                save_screenshot(&h, shots[mi]);
+            }
+        }
+
+        if (fn_tid[0]) mcode_ui_delete_thread(&h.mcode, h.ui, fn_tid);
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        h.chrome.settings.appearance.accent = saved_accent;
+        h.chrome.last_notify_message[0] = '\0';
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

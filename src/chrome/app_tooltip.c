@@ -132,3 +132,27 @@ void chrome_render_tooltip(cui_ctx *ui) {
     }
     cui__float_end(ui);
 }
+
+cui_markdown_result app_chrome_markdown_ex(cui_ctx *ui, const char *id,
+                                           const char *text,
+                                           const cui_markdown_opts *opts,
+                                           cui_color link_color) {
+    cui_markdown_result empty = { .task_offset = -1 };
+    if (!ui) return empty;
+    /* shortcut: pinned CUI forces neutral-accent markdown links to FOREGROUND;
+     * replace with a CUI markdown link_color option if CUI adds one. */
+    cui_accent prev_accent = ui->accent;
+    cui_color prev_strong = ui->theme.colors[CUI_TOKEN_ACCENT_STRONG];
+    bool override_link = cui__color_set(link_color) &&
+                         (!opts || !cui__color_set(opts->color));
+    if (override_link) {
+        ui->accent = CUI_ACCENT_BLUE;
+        ui->theme.colors[CUI_TOKEN_ACCENT_STRONG] = cui_color_of(ui, link_color);
+    }
+    cui_markdown_result res = cui_markdown_ex(ui, id, text, opts);
+    if (override_link) {
+        ui->accent = prev_accent;
+        ui->theme.colors[CUI_TOKEN_ACCENT_STRONG] = prev_strong;
+    }
+    return res;
+}

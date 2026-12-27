@@ -205,5 +205,9 @@ bool app_chrome_request_quit(app_chrome *chrome);
 void app_chrome_force_quit(app_chrome *chrome);
 const app_settings *app_chrome_settings(const app_chrome *chrome);
 void app_chrome_suppress_last_text_tooltip(cui_ctx *ui);
+cui_markdown_result app_chrome_markdown_ex(cui_ctx *ui, const char *id,
+                                           const char *text,
+                                           const cui_markdown_opts *opts,
+                                           cui_color link_color);
 
 #endif

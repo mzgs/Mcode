@@ -885,10 +885,15 @@ static void draw_markdown_slice(mcode_app *app, cui_ctx *ui, const mcode_thread 
     cui_size md_width = (!has_md_rect && fallback_md_w > 0.0f)
         ? CUI_PX(fallback_md_w)
         : CUI_FILL;
-    cui_markdown_result mr = cui_markdown(ui, id, txt,
-                                          .length = (int)len,
-                                          .width = md_width,
-                                          .streaming = streaming);
+    cui_color link_col = (cui_get_accent(ui) != CUI_ACCENT_NEUTRAL)
+        ? cui_color_of(ui, CUI_COLOR_ACCENT_STRONG)
+        : cui_color_of(ui, CUI_COLOR_INFO);
+    cui_markdown_opts md_opts = {
+        .length = (int)len,
+        .width = md_width,
+        .streaming = streaming,
+    };
+    cui_markdown_result mr = app_chrome_markdown_ex(ui, id, txt, &md_opts, link_col);
     if (!has_md_rect && fallback_md_w > 0.0f) {
         cui_request_redraw(ui);
     }
