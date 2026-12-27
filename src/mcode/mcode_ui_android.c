@@ -367,7 +367,11 @@ static bool draw_ctrl_icon_btn(cui_ctx *ui, const char *id, const char *icon,
     });
     cui_box(ui, .width = CUI_FILL, .height = CUI_FILL,
             .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-        cui_icon(ui, icon, icon_sz, fg);
+        if (icon) {
+            cui_icon(ui, icon, icon_sz, fg);
+        } else {
+            cui_spinner(ui, icon_sz);
+        }
     }
     cui_card_end(ui);
     if (tooltip && !hover_blocked) cui_tooltip(ui, tooltip);
@@ -2468,6 +2472,11 @@ bool mcode_ui_android_is_connected(const mcode_app *app) {
     return app->android_ui->snap.connected;
 }
 
+bool mcode_ui_android_is_stopping(const mcode_app *app) {
+    if (!app || !app->android_ui) return false;
+    return app->android_ui->snap.stopping;
+}
+
 bool mcode_ui_android_has_modal_open(const mcode_app *app) {
     if (!app || !app->android_ui) return false;
     return app->android_ui->create_avd_open || app->android_ui->aab_dialog_open;
@@ -3606,11 +3615,17 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
 
             draw_device_picker_popover(app, ui, au);
 
-            if (sel_dev && sel_dev->is_emulator && sel_dev->state == MCODE_ANDROID_DEV_ONLINE) {
-                if (draw_ctrl_icon_btn(ui, "an-btn-stop", CUI_ICON_SQUARE, 24.0f, 11.0f,
-                                       false, false, true, hover_blocked,
-                                       "Stop Emulator")) {
+            bool stopping_sel = sel_dev && snap->stopping &&
+                                strcmp(snap->stopping_serial, sel_dev->serial) == 0;
+            if (sel_dev && sel_dev->is_emulator &&
+                (sel_dev->state == MCODE_ANDROID_DEV_ONLINE || stopping_sel)) {
+                if (draw_ctrl_icon_btn(ui, "an-btn-stop",
+                                       stopping_sel ? NULL : CUI_ICON_SQUARE,
+                                       24.0f, stopping_sel ? 12.0f : 11.0f,
+                                       false, stopping_sel, !stopping_sel, hover_blocked,
+                                       stopping_sel ? "Stopping Emulator..." : "Stop Emulator")) {
                     mcode_android_stop_emulator(au->mgr, sel_dev->serial);
+                    cui_request_redraw(ui);
                 }
             } else if (!snap->launching && !sel_dev && snap->avd_count > 0) {
                 if (draw_ctrl_icon_btn(ui, "an-btn-quick-start", CUI_ICON_PLAY, 24.0f, 11.5f,

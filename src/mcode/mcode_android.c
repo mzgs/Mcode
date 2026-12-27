@@ -119,6 +119,9 @@ struct mcode_android_mgr {
     bool launching;
     char launching_avd[MCODE_ANDROID_NAME_MAX];
     double launch_started_at;
+    bool stopping;
+    char stopping_serial[MCODE_ANDROID_SERIAL_MAX];
+    double stop_started_at;
     bool connected;
     bool using_grpc;
     int grpc_port;
@@ -1796,6 +1799,26 @@ static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
         }
     }
 
+    /* Clear stopping state once the target emulator disconnects or times out */
+    if (mgr->stopping) {
+        bool still_present = false;
+        for (int i = 0; i < mgr->device_count; ++i) {
+            if (strcmp(mgr->devices[i].serial, mgr->stopping_serial) == 0) {
+                still_present = true;
+                break;
+            }
+        }
+        if (!still_present) {
+            mgr->stopping = false;
+            mgr->stopping_serial[0] = '\0';
+        } else if ((mcode_now_mono() - mgr->stop_started_at) > 30.0) {
+            mgr->stopping = false;
+            mgr->stopping_serial[0] = '\0';
+            snprintf(mgr->error, sizeof mgr->error,
+                     "Timed out waiting for emulator to stop.");
+        }
+    }
+
     /* Validate current selection or auto-pick the first online device */
     int sel_idx = -1;
     if (mgr->selected_serial[0]) {
@@ -2120,7 +2143,8 @@ static bool run_grpc_screenshot_loop(mcode_android_mgr *mgr, const char *serial,
 
     mcode_mutex_lock(&mgr->mu);
     if (mgr->shutdown || !mgr->active || mgr->paused ||
-        strcmp(mgr->selected_serial, serial) != 0) {
+        strcmp(mgr->selected_serial, serial) != 0 ||
+        (mgr->stopping && strcmp(mgr->stopping_serial, serial) == 0)) {
         mcode_mutex_unlock(&mgr->mu);
         mcode_android_grpc_close(conn);
         return true;
@@ -2158,7 +2182,8 @@ static bool run_grpc_screenshot_loop(mcode_android_mgr *mgr, const char *serial,
     for (;;) {
         mcode_mutex_lock(&mgr->mu);
         bool stop = mgr->shutdown || !mgr->active || mgr->paused ||
-                    mgr->device_switched || strcmp(mgr->selected_serial, serial) != 0;
+                    mgr->device_switched || strcmp(mgr->selected_serial, serial) != 0 ||
+                    (mgr->stopping && strcmp(mgr->stopping_serial, serial) == 0);
         bool need_lc = mgr->logcat_dirty || mgr->logcat_exited;
         int cur_hw = mgr->viewport_hint_w;
         int cur_hh = mgr->viewport_hint_h;
@@ -2227,7 +2252,8 @@ static void *capture_thread_main(void *arg) {
 
     for (;;) {
         mcode_mutex_lock(&mgr->mu);
-        while (!mgr->shutdown && !mgr->active && !mgr->refresh_requested && !mgr->logcat_dirty) {
+        while (!mgr->shutdown && !mgr->active && !mgr->refresh_requested &&
+               !mgr->logcat_dirty && !mgr->stopping) {
             (void)mcode_cond_timedwait_ms(&mgr->cond, &mgr->mu, 500);
         }
         if (mgr->shutdown) {
@@ -2235,14 +2261,16 @@ static void *capture_thread_main(void *arg) {
             break;
         }
         bool need_lc_pre = mgr->logcat_dirty || mgr->logcat_exited;
-        if (!mgr->active && !mgr->refresh_requested) {
+        if (!mgr->active && !mgr->refresh_requested && !mgr->stopping) {
             mcode_mutex_unlock(&mgr->mu);
             if (need_lc_pre) sync_logcat_stream(mgr);
             continue;
         }
 
         double now = mcode_now_mono();
-        double discover_interval = mgr->launching ? 1.0 : (mgr->connected ? 4.0 : 2.5);
+        double discover_interval = mgr->stopping ? 0.5
+                                                 : (mgr->launching ? 1.0
+                                                                   : (mgr->connected ? 4.0 : 2.5));
         bool need_discover = mgr->refresh_requested ||
                              mgr->last_discover_at <= 0.0 ||
                              (now - mgr->last_discover_at) >= discover_interval;
@@ -2251,8 +2279,10 @@ static void *capture_thread_main(void *arg) {
             mgr->refreshing = true;
         }
 
+        bool stopping_sel = mgr->stopping && mgr->selected_serial[0] != '\0' &&
+                            strcmp(mgr->stopping_serial, mgr->selected_serial) == 0;
         bool can_capture = mgr->active && !mgr->paused && mgr->has_adb && mgr->connected &&
-                           mgr->selected_serial[0] != '\0';
+                           mgr->selected_serial[0] != '\0' && !stopping_sel;
         char adb_path[1024] = "";
         char serial[MCODE_ANDROID_SERIAL_MAX] = "";
         int grpc_port = 0;
@@ -2276,8 +2306,11 @@ static void *capture_thread_main(void *arg) {
             refresh_devices_and_avds(mgr);
             /* Re-evaluate capture eligibility immediately after discovery */
             mcode_mutex_lock(&mgr->mu);
+            bool stopping_now = mgr->stopping && mgr->selected_serial[0] != '\0' &&
+                                strcmp(mgr->stopping_serial, mgr->selected_serial) == 0;
             can_capture = !mgr->shutdown && mgr->active && !mgr->paused &&
-                          mgr->has_adb && mgr->connected && mgr->selected_serial[0] != '\0';
+                          mgr->has_adb && mgr->connected && mgr->selected_serial[0] != '\0' &&
+                          !stopping_now;
             if (can_capture) {
                 snprintf(adb_path, sizeof adb_path, "%s", mgr->adb_path);
                 snprintf(serial, sizeof serial, "%s", mgr->selected_serial);
@@ -2390,7 +2423,7 @@ static void *capture_thread_main(void *arg) {
             }
         } else {
             mcode_mutex_lock(&mgr->mu);
-            sleep_ms = mgr->launching ? 400 : 500;
+            sleep_ms = (mgr->launching || mgr->stopping) ? 350 : 500;
             mcode_mutex_unlock(&mgr->mu);
         }
 
@@ -5862,13 +5895,40 @@ void mcode_android_touch_up(mcode_android_mgr *mgr, int x, int y) {
 
 void mcode_android_stop_emulator(mcode_android_mgr *mgr, const char *serial) {
     if (!mgr) return;
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown || !mgr->has_adb) {
+        mcode_mutex_unlock(&mgr->mu);
+        return;
+    }
+    char target[MCODE_ANDROID_SERIAL_MAX] = "";
+    if (serial && serial[0]) {
+        snprintf(target, sizeof target, "%s", serial);
+    } else if (mgr->connected && mgr->selected_serial[0]) {
+        snprintf(target, sizeof target, "%s", mgr->selected_serial);
+    }
+    if (!target[0] || (mgr->stopping && strcmp(mgr->stopping_serial, target) == 0)) {
+        mcode_mutex_unlock(&mgr->mu);
+        return;
+    }
+    mgr->stopping = true;
+    snprintf(mgr->stopping_serial, sizeof mgr->stopping_serial, "%s", target);
+    mgr->stop_started_at = mcode_now_mono();
+
     android_cmd cmd;
     memset(&cmd, 0, sizeof cmd);
     cmd.kind = ANDROID_CMD_STOP_EMU;
-    if (serial && serial[0]) {
-        snprintf(cmd.serial, sizeof cmd.serial, "%s", serial);
+    snprintf(cmd.serial, sizeof cmd.serial, "%s", target);
+    if (mgr->input_count >= ANDROID_INPUT_QUEUE_CAP) {
+        mgr->input_head = (mgr->input_head + 1) % ANDROID_INPUT_QUEUE_CAP;
+        mgr->input_count--;
     }
-    enqueue_cmd(mgr, &cmd);
+    int tail = (mgr->input_head + mgr->input_count) % ANDROID_INPUT_QUEUE_CAP;
+    mgr->input_q[tail] = cmd;
+    mgr->input_count++;
+    mcode_cond_broadcast(&mgr->input_cond);
+    mcode_cond_broadcast(&mgr->cond);
+    mcode_mutex_unlock(&mgr->mu);
+    wake_ui(mgr);
 }
 
 void mcode_android_clear_error(mcode_android_mgr *mgr) {
@@ -7739,6 +7799,8 @@ void mcode_android_get_snapshot(mcode_android_mgr *mgr, mcode_android_snapshot *
     out->refreshing = mgr->refreshing;
     out->launching = mgr->launching;
     snprintf(out->launching_avd, sizeof out->launching_avd, "%s", mgr->launching_avd);
+    out->stopping = mgr->stopping;
+    snprintf(out->stopping_serial, sizeof out->stopping_serial, "%s", mgr->stopping_serial);
     out->paused = mgr->paused;
     out->connected = mgr->connected;
     out->using_grpc = mgr->using_grpc;

@@ -102,6 +102,7 @@ bool mcode_ui_android_is_starting_run(const mcode_app *app);
 void mcode_ui_run_android_debug(mcode_app *app, cui_ctx *ui);
 void mcode_ui_build_android_aab(mcode_app *app, cui_ctx *ui);
 bool mcode_ui_android_is_connected(const mcode_app *app);
+bool mcode_ui_android_is_stopping(const mcode_app *app);
 bool mcode_ui_android_has_modal_open(const mcode_app *app);
 bool mcode_ui_android_install_apk(mcode_app *app, cui_ctx *ui, const char *apk_path);
 void mcode_ui_android_draw_dialogs(mcode_app *app, cui_ctx *ui);

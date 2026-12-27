@@ -14900,6 +14900,70 @@ int main(int argc, char **argv) {
         cui_rect vp_after_lc = cui_get_rect(h.ui, cui_make_id(h.ui, "an-viewport"));
         CHECK(vp_after_lc.h > vp_with_lc.h + 60.0f);
 
+        /* Clicking Stop Emulator shows a loading spinner on the button until the emulator exits */
+        {
+            CHECK(mcode_ui_android_is_connected(&h.mcode));
+            CHECK(!mcode_ui_android_is_stopping(&h.mcode));
+            remove(log_path);
+            cui_rect stop_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-stop"));
+            CHECK(stop_r.w >= 20.0f && stop_r.h >= 20.0f);
+            click_rect_center(&h, stop_r);
+            step_frames(&h, 2);
+            CHECK(mcode_ui_android_is_stopping(&h.mcode));
+            CHECK(cui_needs_redraw(h.ui));
+            /* Second click while stopping is ignored (no duplicate emu kill) */
+            click_rect_center(&h, stop_r);
+            step_frames(&h, 2);
+            CHECK(mcode_ui_android_is_stopping(&h.mcode));
+            save_screenshot(&h, "135j_android_stopping_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "135k_android_stopping_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            bool saw_emu_kill = false;
+            int kill_count = 0;
+            for (int i = 0; i < 120; ++i) {
+                step_frame(&h);
+                FILE *lf = fopen(log_path, "rb");
+                if (lf) {
+                    char lbuf[4096] = "";
+                    size_t ln = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                    lbuf[ln] = '\0';
+                    fclose(lf);
+                    const char *p = lbuf;
+                    kill_count = 0;
+                    while ((p = strstr(p, "emu kill")) != NULL) {
+                        kill_count++;
+                        p += 8;
+                    }
+                    if (kill_count > 0) {
+                        saw_emu_kill = true;
+                        break;
+                    }
+                }
+                ui_sleep_ms(20);
+            }
+            CHECK(saw_emu_kill);
+            CHECK(kill_count == 1);
+            CHECK(mcode_ui_android_is_stopping(&h.mcode));
+
+            /* Once the emulator disconnects from adb devices, stopping clears cleanly */
+            remove(mode_path);
+            bool stop_cleared = false;
+            for (int i = 0; i < 200; ++i) {
+                step_frame(&h);
+                if (!mcode_ui_android_is_stopping(&h.mcode) &&
+                    !mcode_ui_android_is_connected(&h.mcode)) {
+                    stop_cleared = true;
+                    break;
+                }
+                ui_sleep_ms(20);
+            }
+            CHECK(stop_cleared);
+        }
+
         /* Close Android tab via its tab X button, then verify Cmd+Shift+M re-opens & toggles closed */
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x")));
         step_frames(&h, 2);

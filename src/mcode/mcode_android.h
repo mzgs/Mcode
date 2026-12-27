@@ -78,6 +78,8 @@ typedef struct {
     bool refreshing;
     bool launching;
     char launching_avd[MCODE_ANDROID_NAME_MAX];
+    bool stopping;
+    char stopping_serial[MCODE_ANDROID_SERIAL_MAX];
     bool paused;
     bool connected;
     bool using_grpc;
