@@ -4882,6 +4882,7 @@ void mcode_app_shutdown(mcode_app *app) {
     mcode_ui_android_begin_shutdown(app);
     mcode_ui_ios_begin_shutdown(app);
     mcode_ui_images_shutdown(app);
+    mcode_ui_file_icons_reset();
     if (app->clone_proc) {
         mcode_proc_stop(app->clone_proc);
     }

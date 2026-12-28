@@ -17492,6 +17492,183 @@ int main(int argc, char **argv) {
         step_frames(&h, 4);
     }
 
+    /* Material Icon Theme file icon resolution & visual verification (dark & light) */
+    {
+        struct {
+            const char *path;
+            const char *dark_name;
+            const char *light_name;
+        } cases[] = {
+            { "app/src/Routes/AdminRoutes.php",   "php",            "php" },
+            { "C:\\app\\index.PHP",               "php",            "php" },
+            { "views/home.blade.php",             "laravel",        "laravel" },
+            { "app/templates/app_reports.twig",   "twig",           "twig" },
+            { "db.sql",                           "database",       "database" },
+            { "prisma/schema.prisma",             "prisma",         "prisma" },
+            { "composer.lock",                    "lock",           "lock" },
+            { "package-lock.json",                "lock",           "lock" },
+            { "pnpm-lock.yaml",                   "lock",           "lock" },
+            { "go.sum",                           "lock",           "lock" },
+            { "package.json",                     "nodejs",         "nodejs" },
+            { "composer.json",                    "json",           "json" },
+            { ".eslintrc.json",                   "eslint",         "eslint" },
+            { "tsconfig.json",                    "tsconfig",       "tsconfig" },
+            { "vite.config.ts",                   "vite",           "vite" },
+            { "next.config.mjs",                  "next",           "next_light" },
+            { "tailwind.config.js",               "tailwindcss",    "tailwindcss" },
+            { "Cargo.toml",                       "toml",           "toml_light" },
+            { "template.jinja2",                  "jinja",          "jinja_light" },
+            { "pnpm-workspace.yaml",              "pnpm",           "pnpm_light" },
+            { "bunfig.toml",                      "bun",            "bun_light" },
+            { "policy.hcl",                       "hcl",            "hcl_light" },
+            { ".gitignore",                       "git",            "git" },
+            { ".htaccess",                        "settings",       "settings" },
+            { ".env",                             "tune",           "tune" },
+            { ".env.local",                       "tune",           "tune" },
+            { "cert.pem",                         "key",            "key" },
+            { "Dockerfile",                       "docker",         "docker" },
+            { "Dockerfile.prod",                  "docker",         "docker" },
+            { "docker-compose.yml",               "docker",         "docker" },
+            { "LICENSE",                          "license",        "license" },
+            { "LICENSE.md",                       "license",        "license" },
+            { "README.md",                        "readme",         "readme" },
+            { "AGENTS.md",                        "markdown",       "markdown" },
+            { "styles.css",                       "css",            "css" },
+            { "theme.scss",                       "sass",           "sass" },
+            { "App.jsx",                          "react",          "react" },
+            { "App.tsx",                          "react_ts",       "react_ts" },
+            { "types.d.ts",                       "typescript-def", "typescript-def" },
+            { "App.vue",                          "vue",            "vue" },
+            { "App.svelte",                       "svelte",         "svelte" },
+            { "index.astro",                      "astro",          "astro" },
+            { "Main.java",                        "java",           "java" },
+            { "App.kt",                           "kotlin",         "kotlin" },
+            { "View.swift",                       "swift",          "swift" },
+            { "Program.cs",                       "csharp",         "csharp" },
+            { "app.rb",                           "ruby",           "ruby" },
+            { "Gemfile",                          "gemfile",        "gemfile" },
+            { "main.dart",                        "dart",           "dart" },
+            { "mix.exs",                          "elixir",         "elixir" },
+            { "init.lua",                         "lua",            "lua" },
+            { "build.zig",                        "zig",            "zig" },
+            { "query.graphql",                    "graphql",        "graphql" },
+            { "data.csv",                         "table",          "table" },
+            { "report.pdf",                       "pdf",            "pdf" },
+            { "notebook.ipynb",                   "jupyter",        "jupyter" },
+            { "demo.mp4",                         "video",          "video" },
+            { "track.mp3",                        "audio",          "audio" },
+            { "Inter.woff2",                      "font",           "font" },
+            { "release.zip",                      "zip",            "zip" },
+            { "deploy.tf",                        "terraform",      "terraform" },
+            { "shader.wgsl",                      "shader",         "shader" },
+            { ".zshrc",                           "console",        "console" },
+            { "run.ps1",                          "powershell",     "powershell" },
+            { "CLAUDE.md",                        "claude",         "claude" },
+            { "copilot-instructions.md",          "copilot",        "copilot_light" },
+            { ".cursorrules",                     "cursor",         "cursor_light" },
+            { "GEMINI.md",                        "gemini",         "gemini" },
+            { "Button.stories.tsx",               "storybook",      "storybook" },
+            { "Button.test.tsx",                  "test-jsx",       "test-jsx" },
+            { "auth.spec.ts",                     "test-ts",        "test-ts" },
+            { "utils.test.js",                    "test-js",        "test-js" },
+            { "vitest.config.ts",                 "vitest",         "vitest" },
+            { "playwright.config.ts",             "playwright",     "playwright" },
+            { "turbo.json",                       "turborepo",      "turborepo_light" },
+            { "deno.json",                        "deno",           "deno_light" },
+            { "vercel.json",                      "vercel",         "vercel_light" },
+            { "netlify.toml",                     "netlify",        "netlify_light" },
+            { "openapi.yaml",                     "openapi",        "openapi_light" },
+            { "remix.config.js",                  "remix",          "remix_light" },
+            { "phpunit.xml",                      "phpunit",        "phpunit" },
+            { "phpstan.neon",                     "phpstan",        "phpstan" },
+            { "uv.lock",                          "uv",             "uv" },
+            { "ruff.toml",                        "ruff",           "ruff" },
+            { "AndroidManifest.xml",              "android",        "android" },
+            { "Fastfile",                         "fastlane",       "fastlane" },
+            { "Justfile",                         "just",           "just" },
+            { "CHANGELOG.md",                     "changelog",      "changelog" },
+            { "diagram.mmd",                      "mermaid",        "mermaid" },
+            { "design.fig",                       "figma",          "figma" },
+            { "scene.glb",                        "3d",             "3d" },
+            { "cert.crt",                         "certificate",    "certificate" },
+            { "unknown.xyz",                      "document",       "document" },
+        };
+
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            CHECK_STR(mcode_ui_resolve_file_icon_name(cases[i].path, true), cases[i].dark_name);
+            CHECK_STR(mcode_ui_resolve_file_icon_name(cases[i].path, false), cases[i].light_name);
+        }
+
+        /* Visual screenshot of right sidebar Changes + Files with Material file icons */
+        char saved_sel_pid[MCODE_ID_MAX] = "", saved_sel_tid[MCODE_ID_MAX] = "";
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+
+        char icon_dir[MCODE_PATH_MAX];
+        make_temp_dir(icon_dir, sizeof icon_dir, "icon-demo");
+        char ierr[256] = "";
+        CHECK(mcode_git_init_repo(icon_dir, ierr, sizeof ierr));
+        const char *demo_files[] = {
+            ".env.local", ".gitignore", ".htaccess", "AdminRoutes.php",
+            "App.kt", "App.vue", "Cargo.toml", "Dockerfile", "LICENSE",
+            "Main.java", "README.md", "View.swift", "app_reports.twig",
+            "composer.json", "composer.lock", "data.csv", "db.sql",
+            "index.php", "report.pdf", "styles.css", "theme.scss"
+        };
+        for (size_t fi = 0; fi < sizeof(demo_files) / sizeof(demo_files[0]); ++fi) {
+            CHECK(mcode_file_write(icon_dir, demo_files[fi], "demo\n", 5, ierr, sizeof ierr));
+        }
+
+        mcode_project *ip = mcode_ui_add_project_and_open(&h.mcode, h.ui, icon_dir, "IconDemo");
+        CHECK(ip != NULL);
+        char ip_id[MCODE_ID_MAX] = "";
+        if (ip) {
+            snprintf(ip_id, sizeof ip_id, "%s", ip->id);
+            h.mcode.store.show_sidebar = false;
+            h.mcode.store.show_diff_panel = true;
+            h.mcode.store.show_terminal_panel = false;
+            h.mcode.active_tab = -1;
+            for (int w = 0; w < 40 && h.mcode.git_file_count == 0; ++w) {
+                step_frames(&h, 1);
+                ui_sleep_ms(15);
+            }
+            const app_theme_mode modes[2] = { APP_THEME_DARK, APP_THEME_LIGHT };
+            const char *shots[2] = { "205_common_file_icons_dark.png", "206_common_file_icons_light.png" };
+            for (int mi = 0; mi < 2; ++mi) {
+                h.chrome.settings.appearance.theme_mode = modes[mi];
+                step_frames(&h, 12);
+                if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+                step_frames(&h, 2);
+                save_screenshot(&h, shots[mi]);
+            }
+            /* Remove all threads belonging to the temporary project before removing the project */
+            for (int ti = h.mcode.store.thread_count - 1; ti >= 0; --ti) {
+                if (strcmp(h.mcode.store.threads[ti].project_id, ip_id) == 0) {
+                    char tid[MCODE_ID_MAX];
+                    snprintf(tid, sizeof tid, "%s", h.mcode.store.threads[ti].id);
+                    mcode_ui_delete_thread(&h.mcode, h.ui, tid);
+                }
+            }
+            mcode_ui_remove_project(&h.mcode, h.ui, ip_id);
+        }
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        h.chrome.last_notify_message[0] = '\0';
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

@@ -101,6 +101,12 @@ struct mcode_ios_mgr {
     mcode_proc *active_capture_proc;
     mcode_proc *active_op_proc;
 
+    /* Simulators / Simulator.app opened by Mcode (closed via detached process on shutdown) */
+    char opened_udids[MCODE_IOS_MAX_DEVICES][MCODE_IOS_UDID_MAX];
+    int opened_udid_count;
+    uint64_t opened_gen;
+    bool opened_sim_app;
+
     /* Live simulator log stream */
     bool log_enabled;
     bool log_paused;
@@ -749,6 +755,203 @@ static void ios_wake_ui_locked(mcode_ios_mgr *mgr) {
     }
 }
 
+typedef struct {
+    mcode_str buf;
+    mcode_mutex mu;
+    mcode_cond cond;
+    bool merge_stderr;
+    size_t max_bytes;
+    bool done;
+    int exit_code;
+} ios_proc_ctx;
+
+static void ios_proc_on_bytes(const char *data, size_t len, bool is_stderr, void *user) {
+    ios_proc_ctx *ctx = (ios_proc_ctx *)user;
+    if (is_stderr && !ctx->merge_stderr) return;
+    mcode_mutex_lock(&ctx->mu);
+    if (ctx->max_bytes == 0 || ctx->buf.len < ctx->max_bytes) {
+        size_t take = len;
+        if (ctx->max_bytes > 0 && take > ctx->max_bytes - ctx->buf.len) {
+            take = ctx->max_bytes - ctx->buf.len;
+        }
+        if (take > 0) mcode_str_append(&ctx->buf, data, take);
+    }
+    mcode_mutex_unlock(&ctx->mu);
+}
+
+static void ios_proc_on_exit(int exit_code, bool killed, void *user) {
+    (void)killed;
+    ios_proc_ctx *ctx = (ios_proc_ctx *)user;
+    mcode_mutex_lock(&ctx->mu);
+    ctx->exit_code = exit_code;
+    ctx->done = true;
+    mcode_cond_broadcast(&ctx->cond);
+    mcode_mutex_unlock(&ctx->mu);
+}
+
+static bool ios_run_proc_cancellable(mcode_ios_mgr *mgr, bool is_capture_slot,
+                                     const char *const *argv, bool merge_stderr,
+                                     int timeout_ms, int *out_exit, char **out_buf) {
+    if (out_exit) *out_exit = -1;
+    if (out_buf) *out_buf = NULL;
+    if (!mgr || !argv || !argv[0] || !argv[0][0]) return false;
+
+    ios_proc_ctx ctx;
+    mcode_str_init(&ctx.buf);
+    mcode_mutex_init(&ctx.mu);
+    mcode_cond_init(&ctx.cond);
+    ctx.merge_stderr = merge_stderr;
+    ctx.max_bytes = 4u * 1024u * 1024u;
+    ctx.done = false;
+    ctx.exit_code = -1;
+
+    mcode_proc *proc = mcode_proc_spawn(&(mcode_proc_desc){
+        .argv = argv,
+        .merge_stderr = merge_stderr,
+        .on_bytes = ios_proc_on_bytes,
+        .on_exit = ios_proc_on_exit,
+        .user = &ctx,
+    });
+    if (!proc) {
+        mcode_cond_destroy(&ctx.cond);
+        mcode_mutex_destroy(&ctx.mu);
+        mcode_str_free(&ctx.buf);
+        return false;
+    }
+
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown) {
+        mcode_mutex_unlock(&mgr->mu);
+        mcode_proc_kill(proc);
+        mcode_proc_destroy_timeout(proc, 0);
+        mcode_cond_destroy(&ctx.cond);
+        mcode_mutex_destroy(&ctx.mu);
+        mcode_str_free(&ctx.buf);
+        return false;
+    }
+    if (is_capture_slot) mgr->active_capture_proc = proc;
+    else mgr->active_op_proc = proc;
+    mcode_mutex_unlock(&mgr->mu);
+
+    bool timed_out = false;
+    bool cancelled = false;
+    double deadline = timeout_ms > 0 ? (mcode_now_mono() + (double)timeout_ms * 1e-3) : 0.0;
+    mcode_mutex_lock(&ctx.mu);
+    while (!ctx.done) {
+        mcode_mutex_lock(&mgr->mu);
+        cancelled = mgr->shutdown;
+        mcode_mutex_unlock(&mgr->mu);
+        if (cancelled) break;
+
+        int wms = 150;
+        if (timeout_ms > 0) {
+            double rem = deadline - mcode_now_mono();
+            if (rem <= 0.0) {
+                timed_out = true;
+                break;
+            }
+            int r = (int)(rem * 1000.0);
+            if (r < 1) r = 1;
+            if (r < wms) wms = r;
+        }
+        (void)mcode_cond_timedwait_ms(&ctx.cond, &ctx.mu, wms);
+    }
+    mcode_mutex_unlock(&ctx.mu);
+
+    if (timed_out || cancelled) mcode_proc_kill(proc);
+
+    mcode_mutex_lock(&mgr->mu);
+    if (is_capture_slot && mgr->active_capture_proc == proc) mgr->active_capture_proc = NULL;
+    if (!is_capture_slot && mgr->active_op_proc == proc) mgr->active_op_proc = NULL;
+    mcode_mutex_unlock(&mgr->mu);
+
+    mcode_proc_destroy_timeout(proc, 0);
+    mcode_cond_destroy(&ctx.cond);
+    mcode_mutex_destroy(&ctx.mu);
+
+    if (out_exit) *out_exit = (timed_out || cancelled) ? -1 : ctx.exit_code;
+    if (out_buf) {
+        *out_buf = ctx.buf.data ? ctx.buf.data : strdup("");
+        ctx.buf.data = NULL;
+    } else {
+        mcode_str_free(&ctx.buf);
+    }
+    return !timed_out && !cancelled;
+}
+
+static bool ios_resolve_tools_cancellable(mcode_ios_mgr *mgr, bool is_capture_slot,
+                                          char *xcrun_out, size_t xcrun_cap) {
+    if (xcrun_out && xcrun_cap > 0) xcrun_out[0] = '\0';
+    const char *ov = getenv("MCODE_IOS_XCRUN_BIN");
+    if (ov && ov[0] && ios_path_is_file(ov)) {
+        const char *argv[] = { ov, "--find", "simctl", NULL };
+        int rc = -1;
+        char *out = NULL;
+        bool ok = ios_run_proc_cancellable(mgr, is_capture_slot, argv, false, 4000, &rc, &out) &&
+                  rc == 0 && out && out[0];
+        free(out);
+        if (ok) {
+            if (xcrun_out && xcrun_cap > 0) snprintf(xcrun_out, xcrun_cap, "%s", ov);
+            return true;
+        }
+        return false;
+    }
+#ifdef __APPLE__
+    const char *cand = ios_path_is_file("/usr/bin/xcrun") ? "/usr/bin/xcrun" : "xcrun";
+    const char *argv[] = { cand, "--find", "simctl", NULL };
+    int rc = -1;
+    char *out = NULL;
+    bool ok = ios_run_proc_cancellable(mgr, is_capture_slot, argv, false, 4000, &rc, &out) &&
+              rc == 0 && out && out[0];
+    free(out);
+    if (ok) {
+        if (xcrun_out && xcrun_cap > 0) snprintf(xcrun_out, xcrun_cap, "%s", cand);
+        return true;
+    }
+#else
+    (void)mgr;
+    (void)is_capture_slot;
+#endif
+    return false;
+}
+
+static void ios_track_opened_udid_locked(mcode_ios_mgr *mgr, const char *udid) {
+    if (!mgr || !udid || !udid[0]) return;
+    mgr->opened_gen++;
+    for (int i = 0; i < mgr->opened_udid_count; ++i) {
+        if (strcmp(mgr->opened_udids[i], udid) == 0) return;
+    }
+    if (mgr->opened_udid_count < MCODE_IOS_MAX_DEVICES) {
+        snprintf(mgr->opened_udids[mgr->opened_udid_count++],
+                 MCODE_IOS_UDID_MAX, "%s", udid);
+    }
+}
+
+static void ios_untrack_opened_udid_locked(mcode_ios_mgr *mgr, const char *udid) {
+    if (!mgr || !udid || !udid[0]) return;
+    for (int i = 0; i < mgr->opened_udid_count; ++i) {
+        if (strcmp(mgr->opened_udids[i], udid) == 0) {
+            for (int j = i + 1; j < mgr->opened_udid_count; ++j) {
+                memcpy(mgr->opened_udids[j - 1], mgr->opened_udids[j], MCODE_IOS_UDID_MAX);
+            }
+            mgr->opened_udid_count--;
+            return;
+        }
+    }
+}
+
+static bool ios_has_pending_boot_locked(const mcode_ios_mgr *mgr, const char *udid) {
+    if (!mgr || !udid || !udid[0]) return false;
+    for (int i = 0; i < mgr->op_count; ++i) {
+        int slot = (mgr->op_head + i) % IOS_CMD_QUEUE_CAP;
+        if (mgr->op_q[slot].kind == IOS_OP_BOOT &&
+            strcmp(mgr->op_q[slot].udid, udid) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint64_t ios_hash_rgba(const unsigned char *rgba, int w, int h) {
     if (!rgba || w <= 0 || h <= 0) return 0;
     size_t total = (size_t)w * (size_t)h * 4;
@@ -903,8 +1106,12 @@ static void ios_sync_log_stream(mcode_ios_mgr *mgr, const char *xcrun,
 }
 
 static void ios_discover(mcode_ios_mgr *mgr) {
+    mcode_mutex_lock(&mgr->mu);
+    uint64_t start_opened_gen = mgr->opened_gen;
+    mcode_mutex_unlock(&mgr->mu);
+
     char xcrun[1024] = "";
-    bool has = mcode_ios_resolve_tools(xcrun, sizeof xcrun);
+    bool has = ios_resolve_tools_cancellable(mgr, true, xcrun, sizeof xcrun);
 
     mcode_ios_device devs[MCODE_IOS_MAX_DEVICES];
     int dev_count = 0;
@@ -912,18 +1119,38 @@ static void ios_discover(mcode_ios_mgr *mgr) {
         const char *argv[] = { xcrun, "simctl", "list", "devices", "available", "-j", NULL };
         int rc = -1;
         char *out = NULL;
-        if (mcode_proc_run_capture(argv, NULL, false, &rc, &out, NULL) && rc == 0 && out) {
+        if (ios_run_proc_cancellable(mgr, true, argv, false, 8000, &rc, &out) && rc == 0 && out) {
             dev_count = mcode_ios_parse_devices_json(out, strlen(out), devs, MCODE_IOS_MAX_DEVICES);
         }
         free(out);
     }
 
     mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown) {
+        mcode_mutex_unlock(&mgr->mu);
+        return;
+    }
     mgr->has_simctl = has;
     snprintf(mgr->xcrun_path, sizeof mgr->xcrun_path, "%s", xcrun);
     mgr->device_count = dev_count;
     if (dev_count > 0) {
         memcpy(mgr->devices, devs, (size_t)dev_count * sizeof devs[0]);
+    }
+
+    /* Drop tracked UDIDs that were shut down externally (only if no boot ran concurrently) */
+    if (!mgr->booting && !mgr->active_op_proc && mgr->opened_gen == start_opened_gen) {
+        for (int oi = mgr->opened_udid_count - 1; oi >= 0; --oi) {
+            const char *u = mgr->opened_udids[oi];
+            if (ios_has_pending_boot_locked(mgr, u)) continue;
+            for (int di = 0; di < dev_count; ++di) {
+                if (strcmp(mgr->devices[di].udid, u) == 0) {
+                    if (mgr->devices[di].state == MCODE_IOS_DEV_SHUTDOWN) {
+                        ios_untrack_opened_udid_locked(mgr, u);
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     /* Preserve selected UDID if still present, else prefer first Booted device, else first device. */
@@ -973,7 +1200,7 @@ static void ios_capture_frame(mcode_ios_mgr *mgr, const char *xcrun, const char 
     };
     int rc = -1;
     char *out = NULL;
-    bool ok = mcode_proc_run_capture(argv, NULL, false, &rc, &out, NULL) && rc == 0;
+    bool ok = ios_run_proc_cancellable(mgr, true, argv, false, 4000, &rc, &out) && rc == 0;
     free(out);
     if (!ok) return;
 
@@ -1023,7 +1250,7 @@ static void ios_query_appearance(mcode_ios_mgr *mgr, const char *xcrun, const ch
     const char *argv[] = { xcrun, "simctl", "ui", udid, "appearance", NULL };
     int rc = -1;
     char *out = NULL;
-    if (mcode_proc_run_capture(argv, NULL, false, &rc, &out, NULL) && rc == 0 && out) {
+    if (ios_run_proc_cancellable(mgr, true, argv, false, 4000, &rc, &out) && rc == 0 && out) {
         mcode_ios_appearance app = mcode_ios_parse_appearance(out);
         mcode_mutex_lock(&mgr->mu);
         if (strcmp(mgr->selected_udid, udid) == 0) {
@@ -1144,41 +1371,65 @@ static void *ios_op_worker(void *arg) {
         mcode_ios_appearance cur_app = mgr->appearance;
         mcode_mutex_unlock(&mgr->mu);
 
-        if (!xcrun[0]) (void)mcode_ios_resolve_tools(xcrun, sizeof xcrun);
+        if (!xcrun[0]) {
+            if (ios_resolve_tools_cancellable(mgr, false, xcrun, sizeof xcrun) && xcrun[0]) {
+                mcode_mutex_lock(&mgr->mu);
+                if (!mgr->xcrun_path[0]) {
+                    snprintf(mgr->xcrun_path, sizeof mgr->xcrun_path, "%s", xcrun);
+                    mgr->has_simctl = true;
+                }
+                mcode_mutex_unlock(&mgr->mu);
+            }
+        }
 
         int rc = -1;
         char *out = NULL;
         bool ok = false;
 
         if (op.kind == IOS_OP_BOOT && xcrun[0] && op.udid[0]) {
-            const char *argv[] = { xcrun, "simctl", "boot", op.udid, NULL };
-            ok = mcode_proc_run_capture(argv, NULL, true, &rc, &out, NULL) &&
-                 (rc == 0 || (out && strstr(out, "Unable to boot device in current state: Booted")));
-            if (ok) {
-                ios_set_status(mgr, true, "Simulator booted.");
-            } else {
-                mcode_mutex_lock(&mgr->mu);
-                mgr->booting = false;
-                mgr->booting_name[0] = '\0';
-                mcode_mutex_unlock(&mgr->mu);
-                ios_set_status(mgr, false, (out && out[0]) ? out : "Could not boot iOS Simulator.");
-            }
             mcode_mutex_lock(&mgr->mu);
-            mgr->refresh_requested = true;
-            mcode_cond_broadcast(&mgr->cond);
+            bool abort_now = mgr->shutdown;
+            if (!abort_now) ios_track_opened_udid_locked(mgr, op.udid);
             mcode_mutex_unlock(&mgr->mu);
+
+            if (!abort_now) {
+                const char *argv[] = { xcrun, "simctl", "boot", op.udid, NULL };
+                bool ran = ios_run_proc_cancellable(mgr, false, argv, true, 60000, &rc, &out);
+                bool already_booted = (out && strstr(out, "Unable to boot device in current state: Booted") != NULL);
+                ok = ran && (rc == 0 || already_booted);
+                mcode_mutex_lock(&mgr->mu);
+                bool shutting_down = mgr->shutdown;
+                if (already_booted || (!ok && !shutting_down)) {
+                    ios_untrack_opened_udid_locked(mgr, op.udid);
+                }
+                if (!ok) {
+                    mgr->booting = false;
+                    mgr->booting_name[0] = '\0';
+                }
+                mgr->refresh_requested = true;
+                mcode_cond_broadcast(&mgr->cond);
+                mcode_mutex_unlock(&mgr->mu);
+                if (!shutting_down) {
+                    ios_set_status(mgr, ok, ok ? "Simulator booted."
+                                               : ((out && out[0]) ? out : "Could not boot iOS Simulator."));
+                }
+            }
         } else if (op.kind == IOS_OP_SHUTDOWN && xcrun[0] && op.udid[0]) {
             const char *argv[] = { xcrun, "simctl", "shutdown", op.udid, NULL };
-            ok = mcode_proc_run_capture(argv, NULL, true, &rc, &out, NULL) && rc == 0;
-            ios_set_status(mgr, ok, ok ? "Simulator shut down." : "Could not shut down simulator.");
+            ok = ios_run_proc_cancellable(mgr, false, argv, true, 30000, &rc, &out) && rc == 0;
             mcode_mutex_lock(&mgr->mu);
+            if (ok) ios_untrack_opened_udid_locked(mgr, op.udid);
+            bool shutting_down = mgr->shutdown;
             mgr->refresh_requested = true;
             mcode_cond_broadcast(&mgr->cond);
             mcode_mutex_unlock(&mgr->mu);
+            if (!shutting_down) {
+                ios_set_status(mgr, ok, ok ? "Simulator shut down." : "Could not shut down simulator.");
+            }
         } else if (op.kind == IOS_OP_TOGGLE_APPEARANCE && xcrun[0] && op.udid[0]) {
             const char *next = (cur_app == MCODE_IOS_APPEARANCE_DARK) ? "light" : "dark";
             const char *argv[] = { xcrun, "simctl", "ui", op.udid, "appearance", next, NULL };
-            ok = mcode_proc_run_capture(argv, NULL, true, &rc, &out, NULL) && rc == 0;
+            ok = ios_run_proc_cancellable(mgr, false, argv, true, 10000, &rc, &out) && rc == 0;
             if (ok) {
                 mcode_mutex_lock(&mgr->mu);
                 mgr->appearance = (strcmp(next, "dark") == 0)
@@ -1192,17 +1443,38 @@ static void *ios_op_worker(void *arg) {
             }
         } else if (op.kind == IOS_OP_OPEN_SIM_APP) {
 #ifdef __APPLE__
-            const char *argv[] = { "/usr/bin/open", "-a", "Simulator", NULL };
-            ok = mcode_proc_run_capture(argv, NULL, true, &rc, &out, NULL) && rc == 0;
+            bool already_running = false;
+            const char *pgrep_argv[] = { "/usr/bin/pgrep", "-x", "Simulator", NULL };
+            int prc = -1;
+            if (ios_run_proc_cancellable(mgr, false, pgrep_argv, false, 1500, &prc, NULL) && prc == 0) {
+                already_running = true;
+            }
+            bool marked_here = false;
+            mcode_mutex_lock(&mgr->mu);
+            bool abort_now = mgr->shutdown;
+            if (!abort_now && !already_running && !mgr->opened_sim_app) {
+                mgr->opened_sim_app = true;
+                marked_here = true;
+            }
+            mcode_mutex_unlock(&mgr->mu);
+            if (!abort_now) {
+                const char *argv[] = { "/usr/bin/open", "-a", "Simulator", NULL };
+                ok = ios_run_proc_cancellable(mgr, false, argv, true, 10000, &rc, &out) && rc == 0;
+                if (!ok && marked_here) {
+                    mcode_mutex_lock(&mgr->mu);
+                    if (!mgr->shutdown) mgr->opened_sim_app = false;
+                    mcode_mutex_unlock(&mgr->mu);
+                }
+            }
 #endif
             ios_set_status(mgr, ok, ok ? "Opened Simulator.app." : "Could not open Simulator.app.");
         } else if (op.kind == IOS_OP_OPEN_URL && xcrun[0] && op.udid[0] && op.arg[0]) {
             const char *argv[] = { xcrun, "simctl", "openurl", op.udid, op.arg, NULL };
-            ok = mcode_proc_run_capture(argv, NULL, true, &rc, &out, NULL) && rc == 0;
+            ok = ios_run_proc_cancellable(mgr, false, argv, true, 10000, &rc, &out) && rc == 0;
             ios_set_status(mgr, ok, ok ? "Opened URL in Simulator." : "Could not open URL in Simulator.");
         } else if (op.kind == IOS_OP_INSTALL_APP && xcrun[0] && op.udid[0] && op.arg[0]) {
             const char *argv[] = { xcrun, "simctl", "install", op.udid, op.arg, NULL };
-            ok = mcode_proc_run_capture(argv, NULL, true, &rc, &out, NULL) && rc == 0;
+            ok = ios_run_proc_cancellable(mgr, false, argv, true, 60000, &rc, &out) && rc == 0;
             ios_set_status(mgr, ok, ok ? "Installed .app bundle on Simulator."
                                        : "Could not install .app bundle.");
         } else if (op.kind == IOS_OP_ADD_MEDIA && xcrun[0] && op.udid[0] && op.media_count > 0) {
@@ -1216,7 +1488,7 @@ static void *ios_op_worker(void *arg) {
                 argv[ai++] = op.media_paths[mi];
             }
             argv[ai] = NULL;
-            ok = mcode_proc_run_capture(argv, NULL, true, &rc, &out, NULL) && rc == 0;
+            ok = ios_run_proc_cancellable(mgr, false, argv, true, 30000, &rc, &out) && rc == 0;
             ios_set_status(mgr, ok, ok ? "Added media to Simulator Photos."
                                        : "Could not add media to Simulator.");
         }
@@ -1268,15 +1540,89 @@ void mcode_ios_set_wakeup(mcode_ios_mgr *mgr, void *native_win, const char *back
     mcode_mutex_unlock(&mgr->mu);
 }
 
+static void ios_launch_detached_shutdown(const char *xcrun,
+                                         char udids[MCODE_IOS_MAX_DEVICES][MCODE_IOS_UDID_MAX],
+                                         int udid_count, bool close_sim_app) {
+    if (udid_count <= 0 && !close_sim_app) return;
+#ifndef _WIN32
+    char xcrun_buf[1024] = "";
+    if (xcrun && xcrun[0]) {
+        snprintf(xcrun_buf, sizeof xcrun_buf, "%s", xcrun);
+    } else {
+        const char *ov = getenv("MCODE_IOS_XCRUN_BIN");
+        if (ov && ov[0] && ios_path_is_file(ov)) {
+            snprintf(xcrun_buf, sizeof xcrun_buf, "%s", ov);
+        }
+#ifdef __APPLE__
+        else if (ios_path_is_file("/usr/bin/xcrun")) {
+            snprintf(xcrun_buf, sizeof xcrun_buf, "/usr/bin/xcrun");
+        }
+#endif
+    }
+
+    if (!close_sim_app && udid_count == 1 && xcrun_buf[0]) {
+        const char *argv[] = { xcrun_buf, "simctl", "shutdown", udids[0], NULL };
+        (void)mcode_proc_launch_detached(argv, NULL, NULL, 0);
+        return;
+    }
+
+    static const char *const k_ios_stop_script =
+        "xcrun=\"$1\"; quit_app=\"$2\"; shift 2\n"
+        "if [ -n \"$xcrun\" ]; then\n"
+        "  for u in \"$@\"; do\n"
+        "    \"$xcrun\" simctl shutdown \"$u\" >/dev/null 2>&1 || true\n"
+        "  done\n"
+        "fi\n"
+        "if [ \"$quit_app\" = \"1\" ] && [ -x /usr/bin/osascript ]; then\n"
+        "  /usr/bin/osascript -e 'tell application \"Simulator\" to quit' >/dev/null 2>&1 || true\n"
+        "fi\n";
+    const char *argv[MCODE_IOS_MAX_DEVICES + 7];
+    int ai = 0;
+    argv[ai++] = "/bin/sh";
+    argv[ai++] = "-c";
+    argv[ai++] = k_ios_stop_script;
+    argv[ai++] = "mcode-ios-stop";
+    argv[ai++] = xcrun_buf;
+    argv[ai++] = close_sim_app ? "1" : "0";
+    for (int i = 0; i < udid_count && i < MCODE_IOS_MAX_DEVICES; ++i) {
+        argv[ai++] = udids[i];
+    }
+    argv[ai] = NULL;
+    (void)mcode_proc_launch_detached(argv, NULL, NULL, 0);
+#else
+    (void)xcrun;
+    (void)udids;
+    (void)udid_count;
+    (void)close_sim_app;
+#endif
+}
+
 void mcode_ios_begin_shutdown(mcode_ios_mgr *mgr) {
     if (!mgr) return;
+    char xcrun[1024] = "";
+    char udids[MCODE_IOS_MAX_DEVICES][MCODE_IOS_UDID_MAX];
+    int udid_count = 0;
+    bool close_sim_app = false;
+
     mcode_mutex_lock(&mgr->mu);
     mgr->shutdown = true;
-    mcode_proc *lp = mgr->log_proc;
+    mgr->active = false;
+    if (mgr->active_capture_proc) mcode_proc_kill(mgr->active_capture_proc);
+    if (mgr->active_op_proc) mcode_proc_kill(mgr->active_op_proc);
+    if (mgr->log_proc) mcode_proc_kill(mgr->log_proc);
+    snprintf(xcrun, sizeof xcrun, "%s", mgr->xcrun_path);
+    udid_count = mgr->opened_udid_count;
+    if (udid_count > 0) {
+        memcpy(udids, mgr->opened_udids, (size_t)udid_count * sizeof udids[0]);
+    }
+    mgr->opened_udid_count = 0;
+    close_sim_app = mgr->opened_sim_app;
+    mgr->opened_sim_app = false;
     mcode_cond_broadcast(&mgr->cond);
     mcode_cond_broadcast(&mgr->op_cond);
     mcode_mutex_unlock(&mgr->mu);
-    if (lp) mcode_proc_kill(lp);
+
+    ios_launch_detached_shutdown(xcrun, udids, udid_count, close_sim_app);
 }
 
 void mcode_ios_destroy(mcode_ios_mgr *mgr) {
@@ -1352,12 +1698,22 @@ bool mcode_ios_boot_device(mcode_ios_mgr *mgr, const char *udid) {
     snprintf(op.udid, sizeof op.udid, "%s", udid);
 
     mcode_mutex_lock(&mgr->mu);
-    snprintf(mgr->selected_udid, sizeof mgr->selected_udid, "%s", udid);
+    if (strcmp(mgr->selected_udid, udid) != 0) {
+        snprintf(mgr->selected_udid, sizeof mgr->selected_udid, "%s", udid);
+        mgr->device_switched = true;
+        mgr->connected = false;
+        mgr->has_frame = false;
+        mgr->frame_hash = 0;
+        mgr->frame_gen++;
+        mgr->appearance = MCODE_IOS_APPEARANCE_UNKNOWN;
+        mgr->appearance_queried_udid[0] = '\0';
+    }
     mgr->booting = true;
     mgr->booting_name[0] = '\0';
     for (int i = 0; i < mgr->device_count; ++i) {
         if (strcmp(mgr->devices[i].udid, udid) == 0) {
             snprintf(mgr->booting_name, sizeof mgr->booting_name, "%s", mgr->devices[i].name);
+            mgr->connected = (mgr->devices[i].state == MCODE_IOS_DEV_BOOTED);
             break;
         }
     }

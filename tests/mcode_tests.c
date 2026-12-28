@@ -11147,11 +11147,332 @@ static void test_ios_simulator_helpers(void) {
     CHECK(!mcode_ios_is_media_path("/tmp/readme.txt"));
 }
 
+static void test_emulator_and_ios_detached_shutdown(void) {
+#ifndef _WIN32
+    /* 1. Android: detached shutdown closes Mcode-launched emulator without blocking destroy,
+     *    and leaves externally-running emulators untouched. */
+    {
+        char old_adb[1024] = "", old_emu[1024] = "", old_gdir[1024] = "";
+        const char *ea = getenv("MCODE_ANDROID_ADB");
+        const char *ee = getenv("MCODE_ANDROID_EMULATOR");
+        const char *eg = getenv("MCODE_ANDROID_GRPC_DIR");
+        if (ea) snprintf(old_adb, sizeof old_adb, "%s", ea);
+        if (ee) snprintf(old_emu, sizeof old_emu, "%s", ee);
+        if (eg) snprintf(old_gdir, sizeof old_gdir, "%s", eg);
+
+        char tdir[MCODE_PATH_MAX];
+        make_temp_dir(tdir, sizeof tdir, "emushut");
+        char adb_path[MCODE_PATH_MAX + 32];
+        char emu_path[MCODE_PATH_MAX + 32];
+        char log_path[MCODE_PATH_MAX + 32];
+        char pid_path[MCODE_PATH_MAX + 32];
+        char gdir[MCODE_PATH_MAX + 32];
+        snprintf(adb_path, sizeof adb_path, "%s/adb", tdir);
+        snprintf(emu_path, sizeof emu_path, "%s/emulator", tdir);
+        snprintf(log_path, sizeof log_path, "%s/log.txt", tdir);
+        snprintf(pid_path, sizeof pid_path, "%s/emu.pid", tdir);
+        snprintf(gdir, sizeof gdir, "%s/g", tdir);
+        (void)mkdir(gdir, 0755);
+
+        FILE *af = fopen(adb_path, "wb");
+        CHECK(af != NULL);
+        if (af) {
+            fprintf(af,
+                    "#!/bin/sh\n"
+                    "if [ \"$1\" = \"devices\" ]; then\n"
+                    "  printf 'List of devices attached\\n'\n"
+                    "  printf 'emulator-5556\\tdevice model:External\\n'\n"
+                    "  if [ -f '%s' ]; then\n"
+                    "    printf 'emulator-5554\\tdevice model:CloseTest\\n'\n"
+                    "  fi\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = \"-s\" ] && [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ]; then\n"
+                    "  if [ \"$2\" = \"emulator-5554\" ]; then\n"
+                    "    printf 'Pixel_CloseTest\\nOK\\n'\n"
+                    "  else\n"
+                    "    printf 'Pixel_External\\nOK\\n'\n"
+                    "  fi\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = \"-s\" ] && [ \"$3\" = \"emu\" ] && [ \"$4\" = \"kill\" ]; then\n"
+                    "  echo \"adb-emu-kill $2\" >> '%s'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 0\n",
+                    pid_path, log_path);
+            fclose(af);
+            (void)chmod(adb_path, 0755);
+        }
+
+        /* Mock emulator sleeps 0.5s after SIGTERM to prove mcode_android_destroy does NOT wait. */
+        FILE *ef = fopen(emu_path, "wb");
+        CHECK(ef != NULL);
+        if (ef) {
+            fprintf(ef,
+                    "#!/bin/sh\n"
+                    "if [ \"$1\" = \"-list-avds\" ]; then\n"
+                    "  printf 'Pixel_CloseTest\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exec >/dev/null 2>&1\n"
+                    "echo \"$$\" > '%s'\n"
+                    "trap 'echo emu-term >> \"%s\"; sleep 0.5; echo emu-done >> \"%s\"; exit 0' TERM\n"
+                    "while :; do sleep 0.1; done\n",
+                    pid_path, log_path, log_path);
+            fclose(ef);
+            (void)chmod(emu_path, 0755);
+        }
+
+        android_test_setenv("MCODE_ANDROID_ADB", adb_path);
+        android_test_setenv("MCODE_ANDROID_EMULATOR", emu_path);
+        android_test_setenv("MCODE_ANDROID_GRPC_DIR", gdir);
+
+        /* External-only session: destroying manager must NOT kill emulator-5556 */
+        mcode_android_mgr *ext_mgr = mcode_android_create();
+        CHECK(ext_mgr != NULL);
+        if (ext_mgr) {
+            mcode_android_set_active(ext_mgr, true);
+            mcode_android_refresh(ext_mgr);
+            mcode_android_snapshot *snap = (mcode_android_snapshot *)calloc(1, sizeof *snap);
+            CHECK(snap != NULL);
+            for (int i = 0; i < 120 && snap; ++i) {
+                mcode_android_get_snapshot(ext_mgr, snap);
+                if (snap->discover_gen > 0 && snap->device_count >= 1) break;
+                remote_test_sleep_ms(20);
+            }
+            CHECK(snap && snap->device_count == 1);
+            free(snap);
+            mcode_android_destroy(ext_mgr);
+            remote_test_sleep_ms(120);
+            char log_txt[4096] = "";
+            read_small_file(log_path, log_txt, sizeof log_txt);
+            CHECK(strstr(log_txt, "emulator-5556") == NULL);
+        }
+
+        /* Launched-emulator session: destroy returns immediately & detached helper stops it */
+        mcode_android_mgr *mgr = mcode_android_create();
+        CHECK(mgr != NULL);
+        if (mgr) {
+            mcode_android_set_active(mgr, true);
+            mcode_android_refresh(mgr);
+            mcode_android_snapshot *snap = (mcode_android_snapshot *)calloc(1, sizeof *snap);
+            CHECK(snap != NULL);
+            for (int i = 0; i < 120 && snap; ++i) {
+                mcode_android_get_snapshot(mgr, snap);
+                if (snap->discover_gen > 0 && snap->has_emulator) break;
+                remote_test_sleep_ms(20);
+            }
+            CHECK(snap && snap->has_emulator);
+
+            mcode_android_launch_avd(mgr, "Pixel_CloseTest");
+            /* Wait until mock emulator starts and discovery matches emulator-5554 */
+            bool matched = false;
+            for (int i = 0; i < 150 && snap; ++i) {
+                mcode_android_get_snapshot(mgr, snap);
+                if (!snap->launching && strcmp(snap->selected_serial, "emulator-5554") == 0) {
+                    matched = true;
+                    break;
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(matched);
+            free(snap);
+
+            double t0 = mcode_now_mono();
+            mcode_android_destroy(mgr);
+            double elapsed = mcode_now_mono() - t0;
+            CHECK(elapsed < 0.40);
+
+            /* Wait for detached shutdown process to finish killing emulator-5554 */
+            bool saw_adb_kill = false, saw_emu_done = false, saw_ext_kill = false;
+            for (int i = 0; i < 120; ++i) {
+                char log_txt[4096] = "";
+                read_small_file(log_path, log_txt, sizeof log_txt);
+                if (log_txt[0]) {
+                    saw_adb_kill = strstr(log_txt, "adb-emu-kill emulator-5554") != NULL;
+                    saw_emu_done = strstr(log_txt, "emu-done") != NULL;
+                    saw_ext_kill = strstr(log_txt, "emulator-5556") != NULL;
+                    if (saw_adb_kill && saw_emu_done) break;
+                }
+                remote_test_sleep_ms(30);
+            }
+            CHECK(saw_adb_kill);
+            CHECK(saw_emu_done);
+            CHECK(!saw_ext_kill);
+        }
+
+        android_test_setenv("MCODE_ANDROID_ADB", old_adb[0] ? old_adb : NULL);
+        android_test_setenv("MCODE_ANDROID_EMULATOR", old_emu[0] ? old_emu : NULL);
+        android_test_setenv("MCODE_ANDROID_GRPC_DIR", old_gdir[0] ? old_gdir : NULL);
+    }
+
+    /* 2. iOS Simulator: detached shutdown closes only simulators Mcode booted, without blocking,
+     *    and cancels an in-flight slow boot immediately on destroy. */
+    {
+        char old_xcrun[1024] = "";
+        const char *ex = getenv("MCODE_IOS_XCRUN_BIN");
+        if (ex) snprintf(old_xcrun, sizeof old_xcrun, "%s", ex);
+
+        char tdir[MCODE_PATH_MAX];
+        make_temp_dir(tdir, sizeof tdir, "iosshut");
+        char xcrun_path[MCODE_PATH_MAX + 32];
+        char log_path[MCODE_PATH_MAX + 32];
+        char state_path[MCODE_PATH_MAX + 32];
+        snprintf(xcrun_path, sizeof xcrun_path, "%s/xcrun", tdir);
+        snprintf(log_path, sizeof log_path, "%s/log.txt", tdir);
+        snprintf(state_path, sizeof state_path, "%s/booted.flag", tdir);
+
+        FILE *xf = fopen(xcrun_path, "wb");
+        CHECK(xf != NULL);
+        if (xf) {
+            fprintf(xf,
+                    "#!/bin/sh\n"
+                    "if [ \"$1\" = \"--find\" ] && [ \"$2\" = \"simctl\" ]; then\n"
+                    "  echo '/mock/simctl'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ]; then\n"
+                    "  st='Shutdown'\n"
+                    "  [ -f '%s' ] && st='Booted'\n"
+                    "  printf '{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-18-2\":["
+                    "{\"udid\":\"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA\",\"name\":\"iPhone Ext\",\"state\":\"Booted\",\"isAvailable\":true},"
+                    "{\"udid\":\"BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB\",\"name\":\"iPhone Opened\",\"state\":\"%%s\",\"isAvailable\":true},"
+                    "{\"udid\":\"CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC\",\"name\":\"iPhone Slow\",\"state\":\"Shutdown\",\"isAvailable\":true}"
+                    "]}}\\n' \"$st\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"boot\" ]; then\n"
+                    "  echo \"boot $3\" >> '%s'\n"
+                    "  if [ \"$3\" = \"CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC\" ]; then\n"
+                    "    sleep 10\n"
+                    "    exit 0\n"
+                    "  fi\n"
+                    "  touch '%s'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"shutdown\" ]; then\n"
+                    "  sleep 0.45\n"
+                    "  rm -f '%s'\n"
+                    "  echo \"shutdown $3\" >> '%s'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 0\n",
+                    state_path, log_path, state_path, state_path, log_path);
+            fclose(xf);
+            (void)chmod(xcrun_path, 0755);
+        }
+
+        android_test_setenv("MCODE_IOS_XCRUN_BIN", xcrun_path);
+
+        /* 2a. Boot simulator BBBB, then destroy -> instant exit & detached shutdown of BBBB only */
+        mcode_ios_mgr *imgr = mcode_ios_create();
+        CHECK(imgr != NULL);
+        if (imgr) {
+            mcode_ios_set_active(imgr, true);
+            mcode_ios_refresh(imgr);
+            mcode_ios_snapshot *isnap = (mcode_ios_snapshot *)calloc(1, sizeof *isnap);
+            CHECK(isnap != NULL);
+            for (int i = 0; i < 120 && isnap; ++i) {
+                mcode_ios_get_snapshot(imgr, isnap);
+                if (isnap->discover_gen > 0 && isnap->device_count == 3) break;
+                remote_test_sleep_ms(20);
+            }
+            CHECK(isnap && isnap->device_count == 3);
+
+            CHECK(mcode_ios_boot_device(imgr, "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"));
+            bool booted = false;
+            for (int i = 0; i < 120 && isnap; ++i) {
+                mcode_ios_get_snapshot(imgr, isnap);
+                if (isnap->connected &&
+                    strcmp(isnap->selected_udid, "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB") == 0) {
+                    booted = true;
+                    break;
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(booted);
+            free(isnap);
+
+            double t0 = mcode_now_mono();
+            mcode_ios_destroy(imgr);
+            double elapsed = mcode_now_mono() - t0;
+            /* shutdown mock sleeps 0.45s, so returning < 0.35s proves non-blocking detached close */
+            CHECK(elapsed < 0.35);
+
+            bool saw_shut_b = false, saw_shut_a = false;
+            for (int i = 0; i < 100; ++i) {
+                char log_txt[4096] = "";
+                read_small_file(log_path, log_txt, sizeof log_txt);
+                if (log_txt[0]) {
+                    saw_shut_b = strstr(log_txt, "shutdown BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB") != NULL;
+                    saw_shut_a = strstr(log_txt, "shutdown AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA") != NULL;
+                    if (saw_shut_b) break;
+                }
+                remote_test_sleep_ms(30);
+            }
+            CHECK(saw_shut_b);
+            CHECK(!saw_shut_a);
+        }
+
+        /* 2b. Slow in-flight simctl boot (10s) is cancelled immediately and still triggers detached shutdown */
+        (void)unlink(log_path);
+        mcode_ios_mgr *imgr2 = mcode_ios_create();
+        CHECK(imgr2 != NULL);
+        if (imgr2) {
+            mcode_ios_set_active(imgr2, true);
+            mcode_ios_refresh(imgr2);
+            mcode_ios_snapshot *isnap = (mcode_ios_snapshot *)calloc(1, sizeof *isnap);
+            for (int i = 0; i < 120 && isnap; ++i) {
+                mcode_ios_get_snapshot(imgr2, isnap);
+                if (isnap->discover_gen > 0 && isnap->has_simctl) break;
+                remote_test_sleep_ms(20);
+            }
+            free(isnap);
+
+            CHECK(mcode_ios_boot_device(imgr2, "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC"));
+            /* Wait until mock xcrun has actually started the slow boot */
+            bool started = false;
+            for (int i = 0; i < 100; ++i) {
+                char log_txt[4096] = "";
+                read_small_file(log_path, log_txt, sizeof log_txt);
+                if (log_txt[0]) {
+                    started = strstr(log_txt, "boot CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC") != NULL;
+                    if (started) break;
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(started);
+
+            double t0 = mcode_now_mono();
+            mcode_ios_destroy(imgr2);
+            double elapsed = mcode_now_mono() - t0;
+            CHECK(elapsed < 0.35);
+
+            bool saw_shut_c = false;
+            for (int i = 0; i < 100; ++i) {
+                char log_txt[4096] = "";
+                read_small_file(log_path, log_txt, sizeof log_txt);
+                if (log_txt[0]) {
+                    saw_shut_c = strstr(log_txt, "shutdown CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC") != NULL;
+                    if (saw_shut_c) break;
+                }
+                remote_test_sleep_ms(30);
+            }
+            CHECK(saw_shut_c);
+        }
+
+        android_test_setenv("MCODE_IOS_XCRUN_BIN", old_xcrun[0] ? old_xcrun : NULL);
+    }
+#endif
+}
+
 int main(void) {
     test_pr_desc_context_and_parser();
     test_android_logcat_crash_extraction();
     test_prompt_snippets_store_and_slug();
     test_ios_simulator_helpers();
+    test_emulator_and_ios_detached_shutdown();
     test_android_grpc();
     test_android_emulator();
     test_serve_auto_update_cli_and_schedule();

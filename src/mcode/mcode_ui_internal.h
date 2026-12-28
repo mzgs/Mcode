@@ -248,6 +248,8 @@ bool mcode_ui_str_is_blank(const char *s);
 bool mcode_ui_score_path_match(const char *path, const char *query, int *out_score);
 void mcode_ui_split_path_dir_base(const char *path, char *dir_out, size_t dir_cap,
                                   const char **base_out);
+const char *mcode_ui_resolve_file_icon_name(const char *filename, bool dark);
+void mcode_ui_file_icons_reset(void);
 void mcode_ui_draw_file_type_icon(cui_ctx *ui, const char *filename, bool muted);
 void mcode_ui_draw_project_badge(cui_ctx *ui, const char *name, float size);
 void mcode_ui_draw_provider_icon(mcode_app *app, cui_ctx *ui, app_agent_kind agent,

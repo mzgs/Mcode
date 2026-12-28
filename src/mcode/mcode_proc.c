@@ -811,6 +811,7 @@ struct mcode_proc {
     bool running;
     bool stop_requested;
     bool abort_io;
+    bool detached;
 };
 
 static bool is_executable_file(const char *path) {
@@ -1169,16 +1170,36 @@ static void *proc_reader_main(void *arg) {
     proc->stderr_fd = -1;
 
     while (!reaped && proc->pid > 0) {
-        pid_t w = waitpid(proc->pid, &status, 0);
+        mcode_mutex_lock(&proc->mu);
+        bool is_detached = proc->detached;
+        mcode_mutex_unlock(&proc->mu);
+        if (is_detached) return NULL;
+
+        pid_t w = waitpid(proc->pid, &status, WNOHANG);
         if (w == proc->pid) {
             reaped = true;
             have_status = true;
         } else if (w < 0 && errno == EINTR) {
             continue;
-        } else {
+        } else if (w < 0) {
             break;
+        } else if (fd_wake >= 0) {
+            struct pollfd wp = { .fd = fd_wake, .events = POLLIN, .revents = 0 };
+            if (poll(&wp, 1, 20) > 0) {
+                char discard[64];
+                while (read(fd_wake, discard, sizeof discard) > 0) {}
+            }
+        } else {
+            (void)poll(NULL, 0, 10);
         }
     }
+
+    mcode_mutex_lock(&proc->mu);
+    if (proc->detached) {
+        mcode_mutex_unlock(&proc->mu);
+        return NULL;
+    }
+    mcode_mutex_unlock(&proc->mu);
 
     int exit_code = -1;
     bool killed = false;
@@ -1526,6 +1547,23 @@ void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms) {
 
 void mcode_proc_destroy(mcode_proc *proc) {
     mcode_proc_destroy_timeout(proc, 150);
+}
+
+int64_t mcode_proc_detach(mcode_proc *proc) {
+    if (!proc) return 0;
+    mcode_mutex_lock(&proc->mu);
+    pid_t pid = proc->running ? proc->pid : -1;
+    proc->abort_io = true;
+    proc->detached = true;
+    mcode_mutex_unlock(&proc->mu);
+    proc_wake(proc);
+    mcode_proc_close_stdin(proc);
+    if (proc->thread_started) {
+        mcode_thread_join(proc->thread);
+        proc->thread_started = false;
+    }
+    proc_free_resources(proc);
+    return pid > 0 ? (int64_t)pid : 0;
 }
 
 bool mcode_proc_launch_detached(const char *const *argv, const char *cwd,

@@ -3,9 +3,14 @@
 #endif
 
 #include "mcode_ui_internal.h"
+#include "mcode_file_icons.h"
 #include "mcode_files.h"
 #include "mcode_git.h"
 #include "platform.h"
+
+/* Built-in PNG decoder from Better-C-UI (stb_image, linked statically in cui::cui). */
+extern unsigned char *cui__png_decode(const unsigned char *data, int len, int *w, int *h);
+extern void cui__png_free(unsigned char *px);
 #include <ctype.h>
 #include <limits.h>
 #include <math.h>
@@ -57,6 +62,8 @@ static bool draw_mini_icon_btn(cui_ctx *ui, const char *id, const char *icon,
 static const char *path_basename(const char *path) {
     if (!path) return "";
     const char *slash = strrchr(path, '/');
+    const char *bslash = strrchr(path, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
     return slash ? slash + 1 : path;
 }
 
@@ -99,118 +106,720 @@ static cui_color color_for_git_status_char(cui_ctx *ui, char c) {
     }
 }
 
-static bool ext_eq(const char *ext, const char *want) {
-    if (!ext || !want) return false;
-    while (*ext && *want) {
-        if (tolower((unsigned char)*ext) != tolower((unsigned char)*want)) return false;
-        ++ext;
-        ++want;
+static bool str_eq_ci(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        ++a;
+        ++b;
     }
-    return *ext == '\0' && *want == '\0';
+    return *a == '\0' && *b == '\0';
 }
 
-/* Crisp VS Code-inspired file type icon using pure CUI primitives. */
+static bool str_starts_ci(const char *s, const char *prefix) {
+    if (!s || !prefix) return false;
+    while (*prefix) {
+        if (!*s || tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return false;
+        ++s;
+        ++prefix;
+    }
+    return true;
+}
+
+static bool str_ends_ci(const char *s, const char *suffix) {
+    if (!s || !suffix) return false;
+    size_t sl = strlen(s), sufl = strlen(suffix);
+    if (sl < sufl) return false;
+    return str_eq_ci(s + (sl - sufl), suffix);
+}
+
+typedef struct {
+    const char *ext;
+    mcode_file_icon_id icon;
+} file_ext_icon_rule;
+
+static const file_ext_icon_rule k_file_ext_rules[] = {
+    /* C / C++ / Objective-C */
+    { "c",   MCODE_FICON_C },
+    { "h",   MCODE_FICON_H },
+    { "hpp", MCODE_FICON_HPP },
+    { "hh",  MCODE_FICON_HPP },
+    { "hxx", MCODE_FICON_HPP },
+    { "inl", MCODE_FICON_HPP },
+    { "cpp", MCODE_FICON_CPP },
+    { "cc",  MCODE_FICON_CPP },
+    { "cxx", MCODE_FICON_CPP },
+    { "m",   MCODE_FICON_OBJECTIVE_C },
+    { "mm",  MCODE_FICON_OBJECTIVE_CPP },
+
+    /* JavaScript / TypeScript */
+    { "js",  MCODE_FICON_JAVASCRIPT },
+    { "mjs", MCODE_FICON_JAVASCRIPT },
+    { "cjs", MCODE_FICON_JAVASCRIPT },
+    { "jsx", MCODE_FICON_REACT },
+    { "ts",  MCODE_FICON_TYPESCRIPT },
+    { "mts", MCODE_FICON_TYPESCRIPT },
+    { "cts", MCODE_FICON_TYPESCRIPT },
+    { "tsx", MCODE_FICON_REACT_TS },
+
+    /* Web frameworks, markup & templates */
+    { "vue",        MCODE_FICON_VUE },
+    { "svelte",     MCODE_FICON_SVELTE },
+    { "astro",      MCODE_FICON_ASTRO },
+    { "html",       MCODE_FICON_HTML },
+    { "htm",        MCODE_FICON_HTML },
+    { "xhtml",      MCODE_FICON_HTML },
+    { "twig",       MCODE_FICON_TWIG },
+    { "hbs",        MCODE_FICON_HANDLEBARS },
+    { "handlebars", MCODE_FICON_HANDLEBARS },
+    { "mustache",   MCODE_FICON_HANDLEBARS },
+    { "ejs",        MCODE_FICON_EJS },
+    { "pug",        MCODE_FICON_PUG },
+    { "jade",       MCODE_FICON_PUG },
+    { "liquid",     MCODE_FICON_LIQUID },
+    { "jinja",      MCODE_FICON_JINJA },
+    { "jinja2",     MCODE_FICON_JINJA },
+    { "j2",         MCODE_FICON_JINJA },
+    { "njk",        MCODE_FICON_JINJA },
+    { "haml",       MCODE_FICON_HAML },
+    { "slim",       MCODE_FICON_HAML },
+
+    /* Stylesheets */
+    { "css",  MCODE_FICON_CSS },
+    { "pcss", MCODE_FICON_CSS },
+    { "scss", MCODE_FICON_SASS },
+    { "sass", MCODE_FICON_SASS },
+    { "less", MCODE_FICON_LESS },
+    { "styl", MCODE_FICON_STYLUS },
+
+    /* PHP */
+    { "php",   MCODE_FICON_PHP },
+    { "phtml", MCODE_FICON_PHP },
+    { "phps",  MCODE_FICON_PHP },
+
+    /* Python & Notebooks */
+    { "py",    MCODE_FICON_PYTHON },
+    { "pyi",   MCODE_FICON_PYTHON },
+    { "pyw",   MCODE_FICON_PYTHON },
+    { "ipynb", MCODE_FICON_JUPYTER },
+
+    /* Rust / Go / Zig */
+    { "rs",  MCODE_FICON_RUST },
+    { "go",  MCODE_FICON_GO },
+    { "zig", MCODE_FICON_ZIG },
+    { "zon", MCODE_FICON_ZIG },
+
+    /* JVM / Mobile */
+    { "java",   MCODE_FICON_JAVA },
+    { "kt",     MCODE_FICON_KOTLIN },
+    { "kts",    MCODE_FICON_KOTLIN },
+    { "scala",  MCODE_FICON_SCALA },
+    { "sc",     MCODE_FICON_SCALA },
+    { "groovy", MCODE_FICON_GROOVY },
+    { "gradle", MCODE_FICON_GRADLE },
+    { "swift",  MCODE_FICON_SWIFT },
+    { "dart",   MCODE_FICON_DART },
+
+    /* .NET */
+    { "cs",     MCODE_FICON_CSHARP },
+    { "csx",    MCODE_FICON_CSHARP },
+    { "fs",     MCODE_FICON_FSHARP },
+    { "fsi",    MCODE_FICON_FSHARP },
+    { "fsx",    MCODE_FICON_FSHARP },
+    { "vb",     MCODE_FICON_VISUALSTUDIO },
+    { "sln",    MCODE_FICON_VISUALSTUDIO },
+    { "csproj", MCODE_FICON_VISUALSTUDIO },
+    { "vbproj", MCODE_FICON_VISUALSTUDIO },
+    { "fsproj", MCODE_FICON_VISUALSTUDIO },
+
+    /* Ruby / Elixir / Erlang / Lua / Perl / R / Functional / Misc */
+    { "rb",      MCODE_FICON_RUBY },
+    { "erb",     MCODE_FICON_RUBY },
+    { "rake",    MCODE_FICON_RUBY },
+    { "gemspec", MCODE_FICON_RUBY },
+    { "ex",      MCODE_FICON_ELIXIR },
+    { "exs",     MCODE_FICON_ELIXIR },
+    { "eex",     MCODE_FICON_ELIXIR },
+    { "heex",    MCODE_FICON_ELIXIR },
+    { "erl",     MCODE_FICON_ERLANG },
+    { "hrl",     MCODE_FICON_ERLANG },
+    { "lua",     MCODE_FICON_LUA },
+    { "pl",      MCODE_FICON_PERL },
+    { "pm",      MCODE_FICON_PERL },
+    { "r",       MCODE_FICON_R },
+    { "rmd",     MCODE_FICON_R },
+    { "hs",      MCODE_FICON_HASKELL },
+    { "lhs",     MCODE_FICON_HASKELL },
+    { "ml",      MCODE_FICON_OCAML },
+    { "mli",     MCODE_FICON_OCAML },
+    { "clj",     MCODE_FICON_CLOJURE },
+    { "cljs",    MCODE_FICON_CLOJURE },
+    { "cljc",    MCODE_FICON_CLOJURE },
+    { "edn",     MCODE_FICON_CLOJURE },
+    { "jl",      MCODE_FICON_JULIA },
+    { "nix",     MCODE_FICON_NIX },
+    { "sol",     MCODE_FICON_SOLIDITY },
+
+    /* SQL / Databases / Schemas / APIs */
+    { "sql",     MCODE_FICON_DATABASE },
+    { "psql",    MCODE_FICON_DATABASE },
+    { "mysql",   MCODE_FICON_DATABASE },
+    { "sqlite",  MCODE_FICON_DATABASE },
+    { "sqlite3", MCODE_FICON_DATABASE },
+    { "db",      MCODE_FICON_DATABASE },
+    { "mdb",     MCODE_FICON_DATABASE },
+    { "prisma",  MCODE_FICON_PRISMA },
+    { "graphql", MCODE_FICON_GRAPHQL },
+    { "gql",     MCODE_FICON_GRAPHQL },
+    { "proto",   MCODE_FICON_PROTO },
+    { "http",    MCODE_FICON_HTTP },
+    { "rest",    MCODE_FICON_HTTP },
+
+    /* JSON / Structured & Tabular Data */
+    { "json",        MCODE_FICON_JSON },
+    { "jsonc",       MCODE_FICON_JSON },
+    { "json5",       MCODE_FICON_JSON },
+    { "jsonl",       MCODE_FICON_JSON },
+    { "ndjson",      MCODE_FICON_JSON },
+    { "geojson",     MCODE_FICON_JSON },
+    { "webmanifest", MCODE_FICON_JSON },
+    { "csv",         MCODE_FICON_TABLE },
+    { "tsv",         MCODE_FICON_TABLE },
+    { "xls",         MCODE_FICON_TABLE },
+    { "xlsx",        MCODE_FICON_TABLE },
+    { "ods",         MCODE_FICON_TABLE },
+    { "parquet",     MCODE_FICON_TABLE },
+
+    /* Docs & Text */
+    { "md",       MCODE_FICON_MARKDOWN },
+    { "markdown", MCODE_FICON_MARKDOWN },
+    { "rst",      MCODE_FICON_MARKDOWN },
+    { "org",      MCODE_FICON_MARKDOWN },
+    { "mdx",      MCODE_FICON_MDX },
+    { "adoc",     MCODE_FICON_ASCIIDOC },
+    { "asciidoc", MCODE_FICON_ASCIIDOC },
+    { "tex",      MCODE_FICON_TEX },
+    { "bib",      MCODE_FICON_TEX },
+    { "pdf",      MCODE_FICON_PDF },
+    { "doc",      MCODE_FICON_WORD },
+    { "docx",     MCODE_FICON_WORD },
+    { "odt",      MCODE_FICON_WORD },
+    { "ppt",      MCODE_FICON_POWERPOINT },
+    { "pptx",     MCODE_FICON_POWERPOINT },
+    { "odp",      MCODE_FICON_POWERPOINT },
+    { "log",      MCODE_FICON_LOG },
+    { "todo",     MCODE_FICON_TODO },
+    { "mmd",      MCODE_FICON_MERMAID },
+    { "mermaid",  MCODE_FICON_MERMAID },
+    { "excalidraw", MCODE_FICON_EXCALIDRAW },
+    { "gmi",      MCODE_FICON_GEMINI },
+    { "txt",      MCODE_FICON_DOCUMENT },
+    { "rtf",      MCODE_FICON_DOCUMENT },
+
+    /* Shell & Scripts */
+    { "sh",   MCODE_FICON_CONSOLE },
+    { "zsh",  MCODE_FICON_CONSOLE },
+    { "bash", MCODE_FICON_CONSOLE },
+    { "fish", MCODE_FICON_CONSOLE },
+    { "ksh",  MCODE_FICON_CONSOLE },
+    { "csh",  MCODE_FICON_CONSOLE },
+    { "bat",  MCODE_FICON_CONSOLE },
+    { "cmd",  MCODE_FICON_CONSOLE },
+    { "ps1",  MCODE_FICON_POWERSHELL },
+    { "psm1", MCODE_FICON_POWERSHELL },
+    { "psd1", MCODE_FICON_POWERSHELL },
+
+    /* Testing, Extra Languages, Game Engines & Editors */
+    { "feature",        MCODE_FICON_CUCUMBER },
+    { "features",       MCODE_FICON_CUCUMBER },
+    { "nim",            MCODE_FICON_NIM },
+    { "nims",           MCODE_FICON_NIM },
+    { "nimble",         MCODE_FICON_NIM },
+    { "gleam",          MCODE_FICON_GLEAM },
+    { "unity",          MCODE_FICON_UNITY },
+    { "prefab",         MCODE_FICON_UNITY },
+    { "mat",            MCODE_FICON_UNITY },
+    { "asset",          MCODE_FICON_UNITY },
+    { "meta",           MCODE_FICON_UNITY },
+    { "gd",             MCODE_FICON_GODOT },
+    { "tscn",           MCODE_FICON_GODOT },
+    { "tres",           MCODE_FICON_GODOT },
+    { "gdshader",       MCODE_FICON_GODOT },
+    { "blend",          MCODE_FICON_BLENDER },
+    { "fbx",            MCODE_FICON_3D },
+    { "gltf",           MCODE_FICON_3D },
+    { "glb",            MCODE_FICON_3D },
+    { "stl",            MCODE_FICON_3D },
+    { "dae",            MCODE_FICON_3D },
+    { "usdz",           MCODE_FICON_3D },
+    { "usd",            MCODE_FICON_3D },
+    { "ply",            MCODE_FICON_3D },
+    { "vim",            MCODE_FICON_VIM },
+    { "code-workspace", MCODE_FICON_VSCODE },
+    { "vsix",           MCODE_FICON_VSCODE },
+
+    /* Build, Containers, Config & Secrets */
+    { "cmake",       MCODE_FICON_CMAKE },
+    { "mk",          MCODE_FICON_MAKEFILE },
+    { "mak",         MCODE_FICON_MAKEFILE },
+    { "just",        MCODE_FICON_JUST },
+    { "bazel",       MCODE_FICON_BAZEL },
+    { "bzl",         MCODE_FICON_BAZEL },
+    { "dockerfile",  MCODE_FICON_DOCKER },
+    { "jenkinsfile", MCODE_FICON_JENKINS },
+    { "lock",        MCODE_FICON_LOCK },
+    { "env",         MCODE_FICON_TUNE },
+    { "pem",         MCODE_FICON_KEY },
+    { "key",         MCODE_FICON_KEY },
+    { "pub",         MCODE_FICON_KEY },
+    { "jks",         MCODE_FICON_KEY },
+    { "keystore",    MCODE_FICON_KEY },
+    { "crt",         MCODE_FICON_CERTIFICATE },
+    { "cer",         MCODE_FICON_CERTIFICATE },
+    { "pfx",         MCODE_FICON_CERTIFICATE },
+    { "p12",         MCODE_FICON_CERTIFICATE },
+    { "der",         MCODE_FICON_CERTIFICATE },
+    { "diff",        MCODE_FICON_DIFF },
+    { "patch",       MCODE_FICON_DIFF },
+    { "yaml",        MCODE_FICON_YAML },
+    { "yml",         MCODE_FICON_YAML },
+    { "toml",        MCODE_FICON_TOML },
+    { "xml",         MCODE_FICON_XML },
+    { "xsd",         MCODE_FICON_XML },
+    { "xsl",         MCODE_FICON_XML },
+    { "xaml",        MCODE_FICON_XML },
+    { "props",       MCODE_FICON_XML },
+    { "targets",     MCODE_FICON_XML },
+    { "plist",       MCODE_FICON_XML },
+    { "tf",          MCODE_FICON_TERRAFORM },
+    { "tfvars",      MCODE_FICON_TERRAFORM },
+    { "hcl",         MCODE_FICON_HCL },
+    { "nginx",       MCODE_FICON_NGINX },
+    { "ini",         MCODE_FICON_SETTINGS },
+    { "cfg",         MCODE_FICON_SETTINGS },
+    { "conf",        MCODE_FICON_SETTINGS },
+    { "config",      MCODE_FICON_SETTINGS },
+    { "properties",  MCODE_FICON_SETTINGS },
+    { "in",          MCODE_FICON_SETTINGS },
+    { "rc",          MCODE_FICON_SETTINGS },
+    { "desktop",     MCODE_FICON_SETTINGS },
+    { "service",     MCODE_FICON_SETTINGS },
+
+    /* Media, Design & Fonts */
+    { "svg",    MCODE_FICON_SVG },
+    { "fig",    MCODE_FICON_FIGMA },
+    { "png",    MCODE_FICON_IMAGE },
+    { "jpg",    MCODE_FICON_IMAGE },
+    { "jpeg",   MCODE_FICON_IMAGE },
+    { "gif",    MCODE_FICON_IMAGE },
+    { "icns",   MCODE_FICON_IMAGE },
+    { "ico",    MCODE_FICON_IMAGE },
+    { "webp",   MCODE_FICON_IMAGE },
+    { "bmp",    MCODE_FICON_IMAGE },
+    { "tif",    MCODE_FICON_IMAGE },
+    { "tiff",   MCODE_FICON_IMAGE },
+    { "avif",   MCODE_FICON_IMAGE },
+    { "heic",   MCODE_FICON_IMAGE },
+    { "heif",   MCODE_FICON_IMAGE },
+    { "psd",    MCODE_FICON_IMAGE },
+    { "ai",     MCODE_FICON_IMAGE },
+    { "sketch", MCODE_FICON_IMAGE },
+    { "mp4",    MCODE_FICON_VIDEO },
+    { "mov",    MCODE_FICON_VIDEO },
+    { "webm",   MCODE_FICON_VIDEO },
+    { "mkv",    MCODE_FICON_VIDEO },
+    { "avi",    MCODE_FICON_VIDEO },
+    { "m4v",    MCODE_FICON_VIDEO },
+    { "flv",    MCODE_FICON_VIDEO },
+    { "wmv",    MCODE_FICON_VIDEO },
+    { "mp3",    MCODE_FICON_AUDIO },
+    { "wav",    MCODE_FICON_AUDIO },
+    { "ogg",    MCODE_FICON_AUDIO },
+    { "flac",   MCODE_FICON_AUDIO },
+    { "m4a",    MCODE_FICON_AUDIO },
+    { "aac",    MCODE_FICON_AUDIO },
+    { "opus",   MCODE_FICON_AUDIO },
+    { "wma",    MCODE_FICON_AUDIO },
+    { "mid",    MCODE_FICON_AUDIO },
+    { "midi",   MCODE_FICON_AUDIO },
+    { "ttf",    MCODE_FICON_FONT },
+    { "otf",    MCODE_FICON_FONT },
+    { "woff",   MCODE_FICON_FONT },
+    { "woff2",  MCODE_FICON_FONT },
+    { "eot",    MCODE_FICON_FONT },
+
+    /* Archives, Packages, Binaries & Shaders/Low-level */
+    { "zip",   MCODE_FICON_ZIP },
+    { "tar",   MCODE_FICON_ZIP },
+    { "gz",    MCODE_FICON_ZIP },
+    { "tgz",   MCODE_FICON_ZIP },
+    { "bz2",   MCODE_FICON_ZIP },
+    { "xz",    MCODE_FICON_ZIP },
+    { "7z",    MCODE_FICON_ZIP },
+    { "rar",   MCODE_FICON_ZIP },
+    { "zst",   MCODE_FICON_ZIP },
+    { "dmg",   MCODE_FICON_ZIP },
+    { "iso",   MCODE_FICON_ZIP },
+    { "a",     MCODE_FICON_LIB },
+    { "o",     MCODE_FICON_LIB },
+    { "obj",   MCODE_FICON_LIB },
+    { "so",    MCODE_FICON_LIB },
+    { "dylib", MCODE_FICON_LIB },
+    { "dll",   MCODE_FICON_LIB },
+    { "lib",   MCODE_FICON_LIB },
+    { "jar",   MCODE_FICON_LIB },
+    { "war",   MCODE_FICON_LIB },
+    { "class", MCODE_FICON_LIB },
+    { "pyc",   MCODE_FICON_LIB },
+    { "whl",   MCODE_FICON_LIB },
+    { "apk",   MCODE_FICON_ANDROID },
+    { "aab",   MCODE_FICON_ANDROID },
+    { "dex",   MCODE_FICON_ANDROID },
+    { "smali", MCODE_FICON_ANDROID },
+    { "exe",   MCODE_FICON_EXE },
+    { "msi",   MCODE_FICON_EXE },
+    { "bin",   MCODE_FICON_EXE },
+    { "ipa",   MCODE_FICON_EXE },
+    { "deb",   MCODE_FICON_EXE },
+    { "rpm",   MCODE_FICON_EXE },
+    { "pkg",   MCODE_FICON_EXE },
+    { "asm",   MCODE_FICON_ASSEMBLY },
+    { "s",     MCODE_FICON_ASSEMBLY },
+    { "glsl",  MCODE_FICON_SHADER },
+    { "vert",  MCODE_FICON_SHADER },
+    { "frag",  MCODE_FICON_SHADER },
+    { "comp",  MCODE_FICON_SHADER },
+    { "geom",  MCODE_FICON_SHADER },
+    { "wgsl",  MCODE_FICON_SHADER },
+    { "hlsl",  MCODE_FICON_SHADER },
+    { "metal", MCODE_FICON_SHADER },
+    { "spv",   MCODE_FICON_SHADER },
+    { "wasm",  MCODE_FICON_WEBASSEMBLY },
+};
+
+static mcode_file_icon_id apply_light_variant(mcode_file_icon_id id, bool dark) {
+    if (dark) return id;
+    switch (id) {
+    case MCODE_FICON_TOML:      return MCODE_FICON_TOML_LIGHT;
+    case MCODE_FICON_JINJA:     return MCODE_FICON_JINJA_LIGHT;
+    case MCODE_FICON_PNPM:      return MCODE_FICON_PNPM_LIGHT;
+    case MCODE_FICON_BUN:       return MCODE_FICON_BUN_LIGHT;
+    case MCODE_FICON_NEXT:      return MCODE_FICON_NEXT_LIGHT;
+    case MCODE_FICON_HCL:       return MCODE_FICON_HCL_LIGHT;
+    case MCODE_FICON_COPILOT:   return MCODE_FICON_COPILOT_LIGHT;
+    case MCODE_FICON_CURSOR:    return MCODE_FICON_CURSOR_LIGHT;
+    case MCODE_FICON_REMIX:     return MCODE_FICON_REMIX_LIGHT;
+    case MCODE_FICON_TURBOREPO: return MCODE_FICON_TURBOREPO_LIGHT;
+    case MCODE_FICON_DENO:      return MCODE_FICON_DENO_LIGHT;
+    case MCODE_FICON_VERCEL:    return MCODE_FICON_VERCEL_LIGHT;
+    case MCODE_FICON_NETLIFY:   return MCODE_FICON_NETLIFY_LIGHT;
+    case MCODE_FICON_OPENAPI:   return MCODE_FICON_OPENAPI_LIGHT;
+    default:                    return id;
+    }
+}
+
+static mcode_file_icon_id resolve_file_icon_id(const char *filename, bool dark) {
+    const char *base = path_basename(filename);
+    mcode_file_icon_id id = MCODE_FICON_DOCUMENT;
+
+    /* Special filenames, prefixes, and compound suffixes (checked before extension). */
+    if (str_eq_ci(base, "CLAUDE.md") || str_eq_ci(base, "CLAUDE.local.md")) {
+        id = MCODE_FICON_CLAUDE;
+    } else if (str_eq_ci(base, "GEMINI.md")) {
+        id = MCODE_FICON_GEMINI;
+    } else if (str_eq_ci(base, "copilot-instructions.md")) {
+        id = MCODE_FICON_COPILOT;
+    } else if (str_eq_ci(base, ".cursorrules") || str_eq_ci(base, ".cursorignore") ||
+               str_eq_ci(base, ".cursorindexingignore")) {
+        id = MCODE_FICON_CURSOR;
+    } else if (str_eq_ci(base, "poetry.lock") || str_eq_ci(base, "poetry.toml")) {
+        id = MCODE_FICON_POETRY;
+    } else if (str_eq_ci(base, "uv.lock") || str_eq_ci(base, "uv.toml")) {
+        id = MCODE_FICON_UV;
+    } else if (str_eq_ci(base, "ruff.toml") || str_eq_ci(base, ".ruff.toml")) {
+        id = MCODE_FICON_RUFF;
+    } else if (str_eq_ci(base, "deno.json") || str_eq_ci(base, "deno.jsonc") ||
+               str_eq_ci(base, "deno.lock")) {
+        id = MCODE_FICON_DENO;
+    } else if (str_eq_ci(base, "package-lock.json") || str_eq_ci(base, "pnpm-lock.yaml") ||
+               str_eq_ci(base, "bun.lockb") || str_eq_ci(base, "go.sum") ||
+               str_eq_ci(base, "Package.resolved") || str_eq_ci(base, "gradle.lockfile")) {
+        id = MCODE_FICON_LOCK;
+    } else if (str_eq_ci(base, "package.json") || str_eq_ci(base, ".nvmrc") ||
+               str_eq_ci(base, ".node-version")) {
+        id = MCODE_FICON_NODEJS;
+    } else if (str_eq_ci(base, ".npmrc") || str_eq_ci(base, ".npmignore")) {
+        id = MCODE_FICON_NPM;
+    } else if (str_eq_ci(base, ".yarnrc") || str_eq_ci(base, ".yarnrc.yml")) {
+        id = MCODE_FICON_YARN;
+    } else if (str_eq_ci(base, "pnpm-workspace.yaml") || str_eq_ci(base, ".pnpmfile.cjs")) {
+        id = MCODE_FICON_PNPM;
+    } else if (str_eq_ci(base, "bunfig.toml")) {
+        id = MCODE_FICON_BUN;
+    } else if (str_starts_ci(base, ".eslintrc") || str_starts_ci(base, "eslint.config.")) {
+        id = MCODE_FICON_ESLINT;
+    } else if (str_starts_ci(base, ".prettierrc") || str_starts_ci(base, "prettier.config.") ||
+               str_eq_ci(base, ".prettierignore")) {
+        id = MCODE_FICON_PRETTIER;
+    } else if (str_starts_ci(base, "vite.config.")) {
+        id = MCODE_FICON_VITE;
+    } else if (str_starts_ci(base, "webpack.config.")) {
+        id = MCODE_FICON_WEBPACK;
+    } else if (str_starts_ci(base, "tailwind.config.")) {
+        id = MCODE_FICON_TAILWINDCSS;
+    } else if (str_starts_ci(base, "next.config.")) {
+        id = MCODE_FICON_NEXT;
+    } else if (str_starts_ci(base, "nuxt.config.") || str_eq_ci(base, ".nuxtignore")) {
+        id = MCODE_FICON_NUXT;
+    } else if (str_starts_ci(base, "remix.config.")) {
+        id = MCODE_FICON_REMIX;
+    } else if (str_eq_ci(base, "angular.json") || str_eq_ci(base, ".angular-cli.json")) {
+        id = MCODE_FICON_ANGULAR;
+    } else if (str_eq_ci(base, ".babelrc") || str_starts_ci(base, ".babelrc.") ||
+               str_starts_ci(base, "babel.config.")) {
+        id = MCODE_FICON_BABEL;
+    } else if (str_starts_ci(base, "rollup.config.")) {
+        id = MCODE_FICON_ROLLUP;
+    } else if (str_eq_ci(base, "turbo.json")) {
+        id = MCODE_FICON_TURBOREPO;
+    } else if (str_eq_ci(base, "nx.json")) {
+        id = MCODE_FICON_NX;
+    } else if (str_starts_ci(base, "postcss.config.") || str_starts_ci(base, ".postcssrc")) {
+        id = MCODE_FICON_POSTCSS;
+    } else if (str_eq_ci(base, "biome.json") || str_eq_ci(base, "biome.jsonc")) {
+        id = MCODE_FICON_BIOME;
+    } else if (str_starts_ci(base, ".huskyrc")) {
+        id = MCODE_FICON_HUSKY;
+    } else if (str_starts_ci(base, ".commitlintrc") || str_starts_ci(base, "commitlint.config.")) {
+        id = MCODE_FICON_COMMITLINT;
+    } else if (str_eq_ci(base, "tauri.conf.json") ||
+               (str_starts_ci(base, "tauri.") && str_ends_ci(base, ".conf.json"))) {
+        id = MCODE_FICON_TAURI;
+    } else if (str_starts_ci(base, "jest.config.") || str_starts_ci(base, "jest.setup.")) {
+        id = MCODE_FICON_JEST;
+    } else if (str_starts_ci(base, "vitest.config.")) {
+        id = MCODE_FICON_VITEST;
+    } else if (str_starts_ci(base, "cypress.config.") || str_eq_ci(base, "cypress.json")) {
+        id = MCODE_FICON_CYPRESS;
+    } else if (str_starts_ci(base, "playwright.config.")) {
+        id = MCODE_FICON_PLAYWRIGHT;
+    } else if (str_starts_ci(base, "drizzle.config.")) {
+        id = MCODE_FICON_DRIZZLE;
+    } else if (str_eq_ci(base, "tsconfig.json") || str_eq_ci(base, "jsconfig.json") ||
+               (str_starts_ci(base, "tsconfig.") && str_ends_ci(base, ".json"))) {
+        id = MCODE_FICON_TSCONFIG;
+    } else if (str_eq_ci(base, "vercel.json") || str_eq_ci(base, ".vercelignore")) {
+        id = MCODE_FICON_VERCEL;
+    } else if (str_eq_ci(base, "netlify.toml") || str_eq_ci(base, "_redirects") ||
+               str_eq_ci(base, "_headers")) {
+        id = MCODE_FICON_NETLIFY;
+    } else if (str_eq_ci(base, "firebase.json") || str_eq_ci(base, ".firebaserc") ||
+               str_eq_ci(base, "firestore.rules") || str_eq_ci(base, "firestore.indexes.json")) {
+        id = MCODE_FICON_FIREBASE;
+    } else if (str_eq_ci(base, "wrangler.toml") || str_eq_ci(base, "wrangler.json") ||
+               str_eq_ci(base, "wrangler.jsonc")) {
+        id = MCODE_FICON_CLOUDFLARE;
+    } else if (str_eq_ci(base, "kustomization.yaml") || str_eq_ci(base, "kustomization.yml") ||
+               str_eq_ci(base, "kubeconfig")) {
+        id = MCODE_FICON_KUBERNETES;
+    } else if (str_eq_ci(base, "Chart.yaml") || str_eq_ci(base, "Chart.lock") ||
+               str_eq_ci(base, "values.yaml") || str_eq_ci(base, ".helmignore")) {
+        id = MCODE_FICON_HELM;
+    } else if (str_eq_ci(base, "Vagrantfile")) {
+        id = MCODE_FICON_VAGRANT;
+    } else if (str_eq_ci(base, ".gitlab-ci.yml")) {
+        id = MCODE_FICON_GITLAB;
+    } else if (str_eq_ci(base, "Jenkinsfile") || str_starts_ci(base, "Jenkinsfile.")) {
+        id = MCODE_FICON_JENKINS;
+    } else if (str_eq_ci(base, "dependabot.yml") || str_eq_ci(base, "dependabot.yaml")) {
+        id = MCODE_FICON_DEPENDABOT;
+    } else if (str_eq_ci(base, "renovate.json") || str_eq_ci(base, "renovate.json5") ||
+               str_starts_ci(base, ".renovaterc")) {
+        id = MCODE_FICON_RENOVATE;
+    } else if (str_eq_ci(base, "phpunit.xml") || str_eq_ci(base, "phpunit.xml.dist")) {
+        id = MCODE_FICON_PHPUNIT;
+    } else if (str_eq_ci(base, "phpstan.neon") || str_eq_ci(base, "phpstan.neon.dist")) {
+        id = MCODE_FICON_PHPSTAN;
+    } else if (str_eq_ci(base, ".php-cs-fixer.php") || str_eq_ci(base, ".php-cs-fixer.dist.php")) {
+        id = MCODE_FICON_PHP_CS_FIXER;
+    } else if (str_eq_ci(base, "pom.xml") || str_eq_ci(base, "mvnw") || str_eq_ci(base, "mvnw.cmd")) {
+        id = MCODE_FICON_MAVEN;
+    } else if (str_eq_ci(base, "AndroidManifest.xml")) {
+        id = MCODE_FICON_ANDROID;
+    } else if (str_eq_ci(base, "Fastfile") || str_eq_ci(base, "Appfile") ||
+               str_eq_ci(base, "Deliverfile") || str_eq_ci(base, "Gymfile") ||
+               str_eq_ci(base, "Matchfile") || str_eq_ci(base, "Scanfile")) {
+        id = MCODE_FICON_FASTLANE;
+    } else if (str_eq_ci(base, "Justfile") || str_eq_ci(base, ".justfile")) {
+        id = MCODE_FICON_JUST;
+    } else if (str_eq_ci(base, "Taskfile.yml") || str_eq_ci(base, "Taskfile.yaml") ||
+               str_eq_ci(base, "Taskfile.dist.yml")) {
+        id = MCODE_FICON_TASKFILE;
+    } else if (str_eq_ci(base, "project.godot")) {
+        id = MCODE_FICON_GODOT;
+    } else if (str_eq_ci(base, "swagger.json") || str_eq_ci(base, "swagger.yaml") ||
+               str_eq_ci(base, "swagger.yml")) {
+        id = MCODE_FICON_SWAGGER;
+    } else if (str_eq_ci(base, "openapi.json") || str_eq_ci(base, "openapi.yaml") ||
+               str_eq_ci(base, "openapi.yml")) {
+        id = MCODE_FICON_OPENAPI;
+    } else if (str_eq_ci(base, "favicon.ico") || str_eq_ci(base, "favicon.png") ||
+               str_eq_ci(base, "favicon.svg")) {
+        id = MCODE_FICON_FAVICON;
+    } else if (str_eq_ci(base, ".vimrc") || str_eq_ci(base, ".gvimrc") || str_eq_ci(base, ".exrc")) {
+        id = MCODE_FICON_VIM;
+    } else if (str_eq_ci(base, ".vscodeignore")) {
+        id = MCODE_FICON_VSCODE;
+    } else if (str_eq_ci(base, ".editorconfig")) {
+        id = MCODE_FICON_EDITORCONFIG;
+    } else if (str_eq_ci(base, ".gitignore") || str_eq_ci(base, ".gitattributes") ||
+               str_eq_ci(base, ".gitmodules") || str_eq_ci(base, ".gitkeep") ||
+               str_eq_ci(base, ".gitconfig") || str_eq_ci(base, ".mailmap")) {
+        id = MCODE_FICON_GIT;
+    } else if (str_eq_ci(base, ".env") || str_starts_ci(base, ".env.")) {
+        id = MCODE_FICON_TUNE;
+    } else if (str_eq_ci(base, "Dockerfile") || str_starts_ci(base, "Dockerfile.") ||
+               str_eq_ci(base, "Containerfile") || str_starts_ci(base, "Containerfile.") ||
+               str_eq_ci(base, ".dockerignore") || str_starts_ci(base, "docker-compose") ||
+               str_eq_ci(base, "compose.yml") || str_eq_ci(base, "compose.yaml")) {
+        id = MCODE_FICON_DOCKER;
+    } else if (str_eq_ci(base, "CMakeLists.txt")) {
+        id = MCODE_FICON_CMAKE;
+    } else if (str_eq_ci(base, "Makefile") || str_eq_ci(base, "GNUmakefile") ||
+               str_eq_ci(base, "Procfile")) {
+        id = MCODE_FICON_MAKEFILE;
+    } else if (str_eq_ci(base, "BUILD") || str_eq_ci(base, "BUILD.bazel") ||
+               str_eq_ci(base, "WORKSPACE") || str_eq_ci(base, "WORKSPACE.bazel")) {
+        id = MCODE_FICON_BAZEL;
+    } else if (str_eq_ci(base, "meson.build") || str_eq_ci(base, "meson_options.txt")) {
+        id = MCODE_FICON_MESON;
+    } else if (str_eq_ci(base, "go.mod")) {
+        id = MCODE_FICON_GO_MOD;
+    } else if (str_eq_ci(base, "gradlew") || str_eq_ci(base, "gradlew.bat")) {
+        id = MCODE_FICON_GRADLE;
+    } else if (str_eq_ci(base, "nginx.conf")) {
+        id = MCODE_FICON_NGINX;
+    } else if (str_eq_ci(base, "Gemfile")) {
+        id = MCODE_FICON_GEMFILE;
+    } else if (str_eq_ci(base, "Rakefile") || str_eq_ci(base, "Podfile") ||
+               str_eq_ci(base, "Brewfile")) {
+        id = MCODE_FICON_RUBY;
+    } else if (str_eq_ci(base, "README") || str_starts_ci(base, "README.")) {
+        id = MCODE_FICON_README;
+    } else if (str_eq_ci(base, "CHANGELOG") || str_starts_ci(base, "CHANGELOG.") ||
+               str_eq_ci(base, "CHANGES.md") || str_eq_ci(base, "HISTORY.md")) {
+        id = MCODE_FICON_CHANGELOG;
+    } else if (str_eq_ci(base, "CONTRIBUTING") || str_starts_ci(base, "CONTRIBUTING.")) {
+        id = MCODE_FICON_CONTRIBUTING;
+    } else if (str_eq_ci(base, "TODO") || str_starts_ci(base, "TODO.")) {
+        id = MCODE_FICON_TODO;
+    } else if (str_eq_ci(base, "CODEOWNERS")) {
+        id = MCODE_FICON_CODEOWNERS;
+    } else if (str_eq_ci(base, "LICENSE") || str_starts_ci(base, "LICENSE.") ||
+               str_eq_ci(base, "LICENCE") || str_starts_ci(base, "LICENCE.") ||
+               str_eq_ci(base, "COPYING") || str_starts_ci(base, "COPYING.")) {
+        id = MCODE_FICON_LICENSE;
+    } else if (str_eq_ci(base, ".bashrc") || str_eq_ci(base, ".bash_profile") ||
+               str_eq_ci(base, ".bash_logout") || str_eq_ci(base, ".zshrc") ||
+               str_eq_ci(base, ".zprofile") || str_eq_ci(base, ".zshenv") ||
+               str_eq_ci(base, ".profile")) {
+        id = MCODE_FICON_CONSOLE;
+    } else if (str_ends_ci(base, ".stories.js") || str_ends_ci(base, ".stories.jsx") ||
+               str_ends_ci(base, ".stories.ts") || str_ends_ci(base, ".stories.tsx") ||
+               str_ends_ci(base, ".stories.mdx")) {
+        id = MCODE_FICON_STORYBOOK;
+    } else if (str_ends_ci(base, ".test.jsx") || str_ends_ci(base, ".spec.jsx") ||
+               str_ends_ci(base, ".test.tsx") || str_ends_ci(base, ".spec.tsx")) {
+        id = MCODE_FICON_TEST_JSX;
+    } else if (str_ends_ci(base, ".test.ts") || str_ends_ci(base, ".spec.ts") ||
+               str_ends_ci(base, ".test.mts") || str_ends_ci(base, ".spec.mts") ||
+               str_ends_ci(base, ".test.cts") || str_ends_ci(base, ".spec.cts")) {
+        id = MCODE_FICON_TEST_TS;
+    } else if (str_ends_ci(base, ".test.js") || str_ends_ci(base, ".spec.js") ||
+               str_ends_ci(base, ".test.mjs") || str_ends_ci(base, ".spec.mjs") ||
+               str_ends_ci(base, ".test.cjs") || str_ends_ci(base, ".spec.cjs")) {
+        id = MCODE_FICON_TEST_JS;
+    } else if (str_ends_ci(base, ".blade.php")) {
+        id = MCODE_FICON_LARAVEL;
+    } else if (str_ends_ci(base, ".d.ts") || str_ends_ci(base, ".d.mts") ||
+               str_ends_ci(base, ".d.cts")) {
+        id = MCODE_FICON_TYPESCRIPT_DEF;
+    } else {
+        const char *dot = strrchr(base, '.');
+        const char *ext = (dot && dot > base && dot[1]) ? dot + 1 : NULL;
+        bool matched = false;
+        if (ext) {
+            int c0 = tolower((unsigned char)ext[0]);
+            for (size_t i = 0; i < sizeof(k_file_ext_rules) / sizeof(k_file_ext_rules[0]); ++i) {
+                const file_ext_icon_rule *r = &k_file_ext_rules[i];
+                if ((unsigned char)r->ext[0] == (unsigned char)c0 && str_eq_ci(ext, r->ext)) {
+                    id = r->icon;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched && base[0] == '.') {
+            id = MCODE_FICON_SETTINGS;
+        }
+    }
+
+    return apply_light_variant(id, dark);
+}
+
+const char *mcode_ui_resolve_file_icon_name(const char *filename, bool dark) {
+    mcode_file_icon_id id = resolve_file_icon_id(filename, dark);
+    return k_mcode_file_icon_spans[id].name;
+}
+
+static cui_ctx *s_file_icon_ui = NULL;
+static cui_texture s_file_icon_tex[MCODE_FICON_COUNT];
+static bool s_file_icon_tried[MCODE_FICON_COUNT];
+
+void mcode_ui_file_icons_reset(void) {
+    s_file_icon_ui = NULL;
+    memset(s_file_icon_tex, 0, sizeof s_file_icon_tex);
+    memset(s_file_icon_tried, 0, sizeof s_file_icon_tried);
+}
+
+static cui_texture ensure_file_icon_texture(cui_ctx *ui, mcode_file_icon_id id) {
+    if (!ui || id < 0 || id >= MCODE_FICON_COUNT) return 0;
+    if (s_file_icon_ui != ui) {
+        mcode_ui_file_icons_reset();
+        s_file_icon_ui = ui;
+    }
+    if (!s_file_icon_tried[id]) {
+        s_file_icon_tried[id] = true;
+        const mcode_file_icon_span *sp = &k_mcode_file_icon_spans[id];
+        int w = 0, h = 0;
+        unsigned char *px = cui__png_decode(k_mcode_file_icons_png + sp->offset,
+                                            (int)sp->size, &w, &h);
+        if (px) {
+            if (w > 0 && h > 0) {
+                s_file_icon_tex[id] = cui_image_create(ui, w, h, px);
+            }
+            cui__png_free(px);
+        }
+    }
+    return s_file_icon_tex[id];
+}
+
+/* Material Icon Theme file icon rendered from embedded 32x32 RGBA PNGs. */
 void mcode_ui_draw_file_type_icon(cui_ctx *ui, const char *filename, bool muted) {
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
-    const char *base = path_basename(filename);
-    const char *ext = strrchr(base, '.');
-    if (ext && ext[1]) ext++;
-    else ext = NULL;
-
-    const char *glyph = NULL;
-    const char *icon = CUI_ICON_FILE_TEXT;
-    cui_color col = cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY);
-    float glyph_size = 11.5f;
-
-    if (strcmp(base, "CMakeLists.txt") == 0 || ext_eq(ext, "cmake")) {
-        icon = CUI_ICON_LAYERS;
-        col = dark ? CUI_RGBA(0x4ea8f5ffu) : CUI_RGBA(0x2563ebffu);
-    } else if (strcmp(base, "Makefile") == 0 || ext_eq(ext, "mk")) {
-        icon = CUI_ICON_SETTINGS;
-        col = dark ? CUI_RGBA(0xe5a54bffu) : CUI_RGBA(0xb45309ffu);
-    } else if (ext_eq(ext, "c")) {
-        glyph = "C";
-        col = dark ? CUI_RGBA(0x3b9effffu) : CUI_RGBA(0x1d6fd6ffu);
-    } else if (ext_eq(ext, "h") || ext_eq(ext, "hpp") || ext_eq(ext, "hh")) {
-        glyph = "h";
-        col = dark ? CUI_RGBA(0x6ea8feffu) : CUI_RGBA(0x4f46e5ffu);
-    } else if (ext_eq(ext, "cpp") || ext_eq(ext, "cc") || ext_eq(ext, "cxx") || ext_eq(ext, "mm")) {
-        glyph = "C+";
-        glyph_size = 9.5f;
-        col = dark ? CUI_RGBA(0x3b9effffu) : CUI_RGBA(0x1d6fd6ffu);
-    } else if (ext_eq(ext, "m")) {
-        glyph = "m";
-        col = dark ? CUI_RGBA(0x38bdf8ffu) : CUI_RGBA(0x0284c7ffu);
-    } else if (ext_eq(ext, "js") || ext_eq(ext, "mjs") || ext_eq(ext, "cjs") || ext_eq(ext, "jsx")) {
-        glyph = "JS";
-        glyph_size = 9.5f;
-        col = dark ? CUI_RGBA(0xf5d042ffu) : CUI_RGBA(0xca8a04ffu);
-    } else if (ext_eq(ext, "ts") || ext_eq(ext, "tsx") || ext_eq(ext, "mts")) {
-        glyph = "TS";
-        glyph_size = 9.5f;
-        col = dark ? CUI_RGBA(0x4b9ceeffu) : CUI_RGBA(0x2563ebffu);
-    } else if (ext_eq(ext, "py")) {
-        glyph = "PY";
-        glyph_size = 9.5f;
-        col = dark ? CUI_RGBA(0x52c472ffu) : CUI_RGBA(0x16a34affu);
-    } else if (ext_eq(ext, "rs")) {
-        glyph = "RS";
-        glyph_size = 9.5f;
-        col = dark ? CUI_RGBA(0xef8555ffu) : CUI_RGBA(0xc2410cffu);
-    } else if (ext_eq(ext, "go")) {
-        glyph = "GO";
-        glyph_size = 9.5f;
-        col = dark ? CUI_RGBA(0x38bdf8ffu) : CUI_RGBA(0x0284c7ffu);
-    } else if (ext_eq(ext, "json")) {
-        glyph = "{}";
-        glyph_size = 10.0f;
-        col = dark ? CUI_RGBA(0xeab308ffu) : CUI_RGBA(0xa16207ffu);
-    } else if (ext_eq(ext, "md") || ext_eq(ext, "markdown")) {
-        icon = CUI_ICON_FILE_TEXT;
-        col = dark ? CUI_RGBA(0x60a5faffu) : CUI_RGBA(0x2563ebffu);
-    } else if (ext_eq(ext, "sh") || ext_eq(ext, "zsh") || ext_eq(ext, "bash")) {
-        icon = CUI_ICON_SQUARE_TERMINAL;
-        col = dark ? CUI_RGBA(0x4ade80ffu) : CUI_RGBA(0x16a34affu);
-    } else if (ext_eq(ext, "png") || ext_eq(ext, "jpg") || ext_eq(ext, "jpeg") ||
-               ext_eq(ext, "gif") || ext_eq(ext, "svg") || ext_eq(ext, "icns") ||
-               ext_eq(ext, "ico") || ext_eq(ext, "webp")) {
-        icon = CUI_ICON_IMAGE;
-        col = dark ? CUI_RGBA(0xc084fcffu) : CUI_RGBA(0x9333eaffu);
-    } else if (ext_eq(ext, "a") || ext_eq(ext, "o") || ext_eq(ext, "so") ||
-               ext_eq(ext, "dylib") || ext_eq(ext, "dll") || ext_eq(ext, "lib")) {
-        icon = CUI_ICON_PACKAGE;
-        col = dark ? CUI_RGBA(0x84cc16ffu) : CUI_RGBA(0x4d7c0fffu);
-    } else if (ext_eq(ext, "yaml") || ext_eq(ext, "yml") || ext_eq(ext, "toml") ||
-               ext_eq(ext, "plist") || ext_eq(ext, "xml") || ext_eq(ext, "in") ||
-               ext_eq(ext, "rc") || ext_eq(ext, "desktop")) {
-        icon = CUI_ICON_SETTINGS;
-        col = dark ? CUI_RGBA(0xa78bfaffu) : CUI_RGBA(0x7c3aedffu);
-    } else if (ext_eq(ext, "html") || ext_eq(ext, "htm") || ext_eq(ext, "css")) {
-        icon = CUI_ICON_CODE;
-        col = dark ? CUI_RGBA(0xfb923cffu) : CUI_RGBA(0xea580cffu);
-    } else if (ext_eq(ext, "txt") || ext_eq(ext, "log")) {
-        icon = CUI_ICON_FILE_TEXT;
-        col = cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY);
-    } else if (base[0] == '.') {
-        icon = CUI_ICON_SETTINGS;
-        col = cui_color_of(ui, CUI_COLOR_TEXT_MUTED);
-    } else {
-        icon = CUI_ICON_FILE;
-        col = cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY);
-    }
-
-    if (muted) {
-        col = cui_alpha(col, dark ? 0.58f : 0.62f);
-    }
+    mcode_file_icon_id id = resolve_file_icon_id(filename, dark);
+    cui_texture tex = ensure_file_icon_texture(ui, id);
+    cui_color tint = muted ? cui_alpha(CUI_RGBA(0xffffffffu), dark ? 0.55f : 0.60f)
+                           : CUI_RGBA(0xffffffffu);
 
     cui_box(ui, .width = CUI_PX(16), .height = CUI_PX(16),
             .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-        if (glyph) {
-            cui_text(ui, glyph, .font = CUI_FONT_MONO, .size = glyph_size,
-                     .color = col, .nowrap = true);
-            app_chrome_suppress_last_text_tooltip(ui);
+        if (tex) {
+            cui_image(ui, tex, .width = CUI_PX(15), .height = CUI_PX(15), .tint = tint);
         } else {
-            cui_icon(ui, icon, 13.5f, col);
+            cui_color fb = cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY);
+            if (muted) fb = cui_alpha(fb, dark ? 0.55f : 0.60f);
+            cui_icon(ui, CUI_ICON_FILE, 13.5f, fb);
         }
     }
 }

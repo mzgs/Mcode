@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef struct mcode_proc mcode_proc;
 
@@ -43,6 +44,12 @@ void mcode_proc_destroy(mcode_proc *proc);
 
 /* Destroy with an explicit graceful-SIGTERM wait budget in ms (0 = immediate SIGKILL). */
 void mcode_proc_destroy_timeout(mcode_proc *proc, int grace_ms);
+
+#ifndef _WIN32
+/* Stop monitoring a subprocess without killing or waiting for it, freeing proc.
+ * Returns the OS PID (> 0) if the child was still running when detached, else 0. */
+int64_t mcode_proc_detach(mcode_proc *proc);
+#endif
 
 /* Run a command synchronously and capture stdout (and optionally stderr) with optional env overrides.
  * Returns true if the process ran; *out_exit receives exit code.

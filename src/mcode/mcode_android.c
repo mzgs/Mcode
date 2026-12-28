@@ -22,6 +22,7 @@
 #else
 #include <dirent.h>
 #include <errno.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -73,6 +74,7 @@ typedef struct {
 typedef struct {
     mcode_android_mgr *mgr;
     char avd_name[MCODE_ANDROID_NAME_MAX];
+    char serial[MCODE_ANDROID_SERIAL_MAX];
     int grpc_port;
     mcode_proc *proc;
     bool exited;
@@ -1775,6 +1777,28 @@ static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
         if (old_p) mcode_proc_destroy_timeout(old_p, 0);
         free(slot);
         mcode_mutex_lock(&mgr->mu);
+    }
+
+    /* Record ADB serials for live Mcode-launched emulators so detached shutdown can use adb emu kill */
+    for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
+        launched_emu_slot *slot = mgr->launched[i];
+        if (!slot || slot->exited || slot->serial[0] || !slot->avd_name[0]) continue;
+        for (int j = 0; j < mgr->device_count; ++j) {
+            const mcode_android_device *d = &mgr->devices[j];
+            if (!d->is_emulator || !d->serial[0] || !d->avd_name[0]) continue;
+            if (strcmp(d->avd_name, slot->avd_name) != 0) continue;
+            bool claimed = false;
+            for (int k = 0; k < ANDROID_MAX_LAUNCHED_EMUS; ++k) {
+                if (mgr->launched[k] && strcmp(mgr->launched[k]->serial, d->serial) == 0) {
+                    claimed = true;
+                    break;
+                }
+            }
+            if (!claimed) {
+                snprintf(slot->serial, sizeof slot->serial, "%s", d->serial);
+                break;
+            }
+        }
     }
 
     /* Auto-match a newly booted emulator if we launched an AVD */
@@ -5548,8 +5572,83 @@ void mcode_android_set_wakeup(mcode_android_mgr *mgr, void *native_win, const ch
     mcode_mutex_unlock(&mgr->mu);
 }
 
+/* Fire-and-forget teardown for emulators Mcode launched so Mcode exits immediately. */
+static void android_stop_launched_slots(launched_emu_slot **slots, int count,
+                                        const char *adb_path) {
+    if (!slots || count <= 0) return;
+    for (int i = 0; i < count; ++i) {
+        launched_emu_slot *slot = slots[i];
+        if (!slot) continue;
+        slots[i] = NULL;
+#ifndef _WIN32
+        int64_t pid = slot->proc ? mcode_proc_detach(slot->proc) : 0;
+        slot->proc = NULL;
+        if (pid > 0) {
+            char pid_str[32];
+            snprintf(pid_str, sizeof pid_str, "%lld", (long long)pid);
+            static const char *const k_stop_script =
+                "pid=\"$1\"; adb=\"$2\"; ser=\"$3\"\n"
+                "if [ -n \"$adb\" ] && [ -n \"$ser\" ]; then\n"
+                "  \"$adb\" -s \"$ser\" emu kill >/dev/null 2>&1 || true\n"
+                "fi\n"
+                "if [ -n \"$pid\" ] && [ \"$pid\" -gt 0 ] 2>/dev/null; then\n"
+                "  kill -TERM -- \"-$pid\" \"$pid\" >/dev/null 2>&1 || true\n"
+                "  i=0\n"
+                "  while [ \"$i\" -lt 40 ]; do\n"
+                "    kill -0 \"$pid\" >/dev/null 2>&1 || exit 0\n"
+                "    sleep 0.2\n"
+                "    i=$((i + 1))\n"
+                "  done\n"
+                "  kill -KILL -- \"-$pid\" \"$pid\" >/dev/null 2>&1 || true\n"
+                "fi\n";
+            const char *argv[] = {
+                "/bin/sh", "-c", k_stop_script, "mcode-emu-stop",
+                pid_str, adb_path ? adb_path : "", slot->serial, NULL
+            };
+            if (!mcode_proc_launch_detached(argv, NULL, NULL, 0)) {
+                kill(-(pid_t)pid, SIGTERM);
+                kill((pid_t)pid, SIGTERM);
+            }
+        }
+#else
+        if (slot->proc) {
+            mcode_proc_kill(slot->proc);
+            mcode_proc_destroy_timeout(slot->proc, 0);
+            slot->proc = NULL;
+        }
+#endif
+        free(slot);
+    }
+}
+
+static int android_take_launched_slots_locked(mcode_android_mgr *mgr,
+                                              launched_emu_slot **out_slots) {
+    int count = 0;
+    for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
+        launched_emu_slot *slot = mgr->launched[i];
+        if (!slot) continue;
+        mgr->launched[i] = NULL;
+        if (!slot->serial[0] && slot->avd_name[0]) {
+            for (int j = 0; j < mgr->device_count; ++j) {
+                const mcode_android_device *d = &mgr->devices[j];
+                if (d->is_emulator && d->serial[0] && d->avd_name[0] &&
+                    strcmp(d->avd_name, slot->avd_name) == 0) {
+                    snprintf(slot->serial, sizeof slot->serial, "%s", d->serial);
+                    break;
+                }
+            }
+        }
+        out_slots[count++] = slot;
+    }
+    return count;
+}
+
 void mcode_android_begin_shutdown(mcode_android_mgr *mgr) {
     if (!mgr) return;
+    launched_emu_slot *to_stop[ANDROID_MAX_LAUNCHED_EMUS];
+    int stop_count = 0;
+    char adb_path[1024] = "";
+
     mcode_mutex_lock(&mgr->mu);
     mgr->shutdown = true;
     mgr->active = false;
@@ -5565,14 +5664,13 @@ void mcode_android_begin_shutdown(mcode_android_mgr *mgr) {
     if (mgr->logcat_proc) mcode_proc_kill(mgr->logcat_proc);
     if (mgr->active_grpc_stream) mcode_android_grpc_abort(mgr->active_grpc_stream);
     if (mgr->active_grpc_input) mcode_android_grpc_abort(mgr->active_grpc_input);
-    for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
-        if (mgr->launched[i] && mgr->launched[i]->proc) {
-            mcode_proc_stop(mgr->launched[i]->proc);
-        }
-    }
+    snprintf(adb_path, sizeof adb_path, "%s", mgr->adb_path);
+    stop_count = android_take_launched_slots_locked(mgr, to_stop);
     mcode_cond_broadcast(&mgr->cond);
     mcode_cond_broadcast(&mgr->input_cond);
     mcode_mutex_unlock(&mgr->mu);
+
+    android_stop_launched_slots(to_stop, stop_count, adb_path);
 }
 
 void mcode_android_destroy(mcode_android_mgr *mgr) {
@@ -5606,15 +5704,11 @@ void mcode_android_destroy(mcode_android_mgr *mgr) {
     if (mgr->logcat_proc) {
         mcode_proc *lp = mgr->logcat_proc;
         mgr->logcat_proc = NULL;
-        mcode_proc_destroy_timeout(lp, 500);
+        mcode_proc_destroy_timeout(lp, 0);
     }
-    for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
-        launched_emu_slot *slot = mgr->launched[i];
-        if (!slot) continue;
-        mgr->launched[i] = NULL;
-        if (slot->proc) mcode_proc_destroy_timeout(slot->proc, 1200);
-        free(slot);
-    }
+    launched_emu_slot *leftover[ANDROID_MAX_LAUNCHED_EMUS];
+    int leftover_count = android_take_launched_slots_locked(mgr, leftover);
+    android_stop_launched_slots(leftover, leftover_count, mgr->adb_path);
     free(mgr->logcat_ring);
     mcode_str_free(&mgr->logcat_partial);
     free(mgr->frame_rgba);
@@ -5738,6 +5832,10 @@ void mcode_android_launch_avd(mcode_android_mgr *mgr, const char *avd_name) {
 
     char emu_path[1024] = "";
     mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown) {
+        mcode_mutex_unlock(&mgr->mu);
+        return;
+    }
     if (!mgr->has_emulator || !mgr->emulator_path[0]) {
         snprintf(mgr->error, sizeof mgr->error, "Android emulator binary not found.");
         mcode_mutex_unlock(&mgr->mu);
@@ -5814,6 +5912,29 @@ void mcode_android_launch_avd(mcode_android_mgr *mgr, const char *avd_name) {
     }
 
     mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown) {
+        char adb_copy[1024];
+        snprintf(adb_copy, sizeof adb_copy, "%s", mgr->adb_path);
+        mcode_mutex_unlock(&mgr->mu);
+        launched_emu_slot *one[1] = { slot };
+        android_stop_launched_slots(one, 1, adb_copy);
+        return;
+    }
+    /* Re-find free slot under lock in case another call raced while unlocked. */
+    free_idx = -1;
+    for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
+        if (!mgr->launched[i]) { free_idx = i; break; }
+    }
+    if (free_idx < 0) {
+        char adb_copy[1024];
+        snprintf(adb_copy, sizeof adb_copy, "%s", mgr->adb_path);
+        snprintf(mgr->error, sizeof mgr->error, "Too many emulators launched from Mcode.");
+        mcode_mutex_unlock(&mgr->mu);
+        launched_emu_slot *one[1] = { slot };
+        android_stop_launched_slots(one, 1, adb_copy);
+        wake_ui(mgr);
+        return;
+    }
     mgr->launched[free_idx] = slot;
     mgr->launching = true;
     snprintf(mgr->launching_avd, sizeof mgr->launching_avd, "%s", avd_name);

@@ -4866,8 +4866,7 @@ static bool draw_composer_autocomplete(mcode_app *app, cui_ctx *ui, mcode_thread
                 }
             } else {
                 const char *fpath = app->cached_project_files[items[i]];
-                cui_icon(ui, mcode_image_has_supported_ext(fpath) ? CUI_ICON_IMAGE : CUI_ICON_FILE_TEXT,
-                         12, CUI_COLOR_TEXT_SECONDARY);
+                mcode_ui_draw_file_type_icon(ui, fpath, false);
                 cui_text(ui, fpath, .font = CUI_FONT_MONO, .size = 12.0f,
                          .color = sel ? CUI_COLOR_FOREGROUND : CUI_COLOR_TEXT_SECONDARY,
                          .width = CUI_FILL, .nowrap = true);
