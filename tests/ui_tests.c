@@ -17674,6 +17674,127 @@ int main(int argc, char **argv) {
         step_frames(&h, 4);
     }
 
+    /* Local thread immediate send: Enter clears composer, shows turn on next frame, requests redraw */
+    {
+        char saved_sel_pid[64] = "", saved_sel_tid[64] = "";
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+        app_busy_submit_mode saved_busy_mode = h.chrome.settings.mcode.busy_submit_mode;
+        char saved_claude_bin[sizeof h.chrome.settings.mcode.claude_bin];
+        snprintf(saved_claude_bin, sizeof saved_claude_bin, "%s", h.chrome.settings.mcode.claude_bin);
+
+        char fast_cli[MCODE_PATH_MAX];
+#ifdef _WIN32
+        snprintf(fast_cli, sizeof fast_cli, "%s/mock-fast-claude.cmd", tmp_base);
+        write_text_file(fast_cli, "@more >nul\r\n");
+#else
+        snprintf(fast_cli, sizeof fast_cli, "%s/mock-fast-claude.sh", tmp_base);
+        write_text_file(fast_cli, "#!/bin/sh\nwhile IFS= read -r _; do :; done\n");
+        (void)chmod(fast_cli, 0755);
+#endif
+        snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
+                 "%s", fast_cli);
+        h.chrome.settings.mcode.busy_submit_mode = APP_BUSY_SUBMIT_STEER;
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+
+        mcode_project *p0 = mcode_store_find_project_by_path(&h.mcode.store, repo_dir);
+        bool saved_p0_collapsed = p0 ? p0->collapsed : false;
+        mcode_thread *lt = p0 ? mcode_store_add_thread(&h.mcode.store, p0, "New thread",
+                                                       APP_AGENT_CLAUDE, "", false, p0->path, "main") : NULL;
+        CHECK(lt != NULL);
+        char lt_id[MCODE_ID_MAX] = "";
+        if (lt) {
+            snprintf(lt_id, sizeof lt_id, "%s", lt->id);
+            lt->is_draft = true;
+            mcode_ui_select_thread(&h.mcode, lt_id);
+            h.mcode.active_tab = -1;
+            h.mcode.store.show_sidebar = true;
+            h.mcode.store.show_diff_panel = false;
+            h.mcode.store.show_terminal_panel = false;
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 3);
+
+            mcode_thread_set_composer_draft(lt, "Send immediately without lag");
+            mcode_ui_focus_composer(&h.mcode, h.ui);
+            step_frames(&h, 2);
+
+            /* Press Enter: must add turn, clear composer, and request immediate redraw (no 0.53s wait). */
+            press_key(&h, CUI_KEY_ENTER, 0);
+            CHECK(cui_needs_redraw(h.ui));
+            CHECK(lt->turn_count == 1);
+            CHECK(!lt->is_draft);
+            CHECK(lt->active_run != NULL);
+            CHECK(lt->turns[0].running);
+            CHECK_STR(mcode_str_cstr(&lt->composer_draft), "");
+
+            /* Very next frame renders the transcript & new user turn box immediately. */
+            step_frames(&h, 2);
+            cui_push_id(h.ui, "thread-transcript");
+            cui_push_id(h.ui, lt->id);
+            cui_push_id_int(h.ui, 0);
+            cui_rect turn0_r = cui_get_rect(h.ui, cui_make_id(h.ui, "turn-box"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(turn0_r.w > 120.0f && turn0_r.h > 20.0f);
+
+            save_screenshot(&h, "207_local_instant_send_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 3);
+            save_screenshot(&h, "208_local_instant_send_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Async Git checkpoint completes in the background and populates turn->checkpoint_tree. */
+            for (int w = 0; w < 200 && !lt->turns[0].checkpoint_tree[0]; ++w) {
+                step_frames(&h, 1);
+                ui_sleep_ms(15);
+            }
+            CHECK(strlen(lt->turns[0].checkpoint_tree) >= 40);
+
+            /* Local steer while running also requests immediate redraw. */
+            mcode_thread_set_composer_draft(lt, "Redirect immediately");
+            mcode_ui_focus_composer(&h.mcode, h.ui);
+            step_frames(&h, 2);
+            press_key(&h, CUI_KEY_ENTER, 0);
+            CHECK(cui_needs_redraw(h.ui));
+            CHECK_STR(mcode_str_cstr(&lt->composer_draft), "");
+
+            if (lt->active_run) {
+                mcode_agent_destroy_timeout(lt->active_run, 200);
+                lt->active_run = NULL;
+            }
+            if (lt->title_run) {
+                mcode_agent_title_destroy(lt->title_run);
+                lt->title_run = NULL;
+            }
+            mcode_ui_delete_thread(&h.mcode, h.ui, lt_id);
+        }
+        p0 = mcode_store_find_project_by_path(&h.mcode.store, repo_dir);
+        if (p0) p0->collapsed = saved_p0_collapsed;
+
+        snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin,
+                 "%s", saved_claude_bin);
+        h.chrome.settings.mcode.busy_submit_mode = saved_busy_mode;
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        h.chrome.last_notify_message[0] = '\0';
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

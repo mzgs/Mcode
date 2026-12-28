@@ -11467,7 +11467,109 @@ static void test_emulator_and_ios_detached_shutdown(void) {
 #endif
 }
 
+static void test_async_agent_launch_checkpoint_steer_stop(void) {
+#ifndef _WIN32
+    char repo[MCODE_PATH_MAX], err[256] = "";
+    make_temp_dir(repo, sizeof repo, "async-launch");
+    if (!mcode_git_init_repo(repo, err, sizeof err)) return;
+
+    int rc = 0;
+    const char *cfg_name[] = { "git", "config", "user.name", "Mcode Test", NULL };
+    const char *cfg_mail[] = { "git", "config", "user.email", "test@mcode.local", NULL };
+    const char *cfg_crlf[] = { "git", "config", "core.autocrlf", "false", NULL };
+    (void)mcode_proc_run_capture(cfg_name, repo, true, &rc, NULL, NULL);
+    (void)mcode_proc_run_capture(cfg_mail, repo, true, &rc, NULL, NULL);
+    (void)mcode_proc_run_capture(cfg_crlf, repo, true, &rc, NULL, NULL);
+    CHECK(mcode_file_write(repo, "note.txt", "before\n", 7, err, sizeof err));
+    CHECK(mcode_git_commit_all(repo, "init", err, sizeof err));
+    CHECK(mcode_file_write(repo, "note.txt", "dirty-before\n", 13, err, sizeof err));
+
+    char bin[MCODE_PATH_MAX], log_file[MCODE_PATH_MAX];
+    snprintf(bin, sizeof bin, "%s/mock_claude_async.sh", repo);
+    snprintf(log_file, sizeof log_file, "%s/stdin.log", repo);
+    FILE *bf = fopen(bin, "wb");
+    CHECK(bf != NULL);
+    if (bf) {
+        fprintf(bf,
+                "#!/bin/sh\n"
+                "printf 'mutated-by-agent\\n' > '%s/note.txt'\n"
+                "cnt=0\n"
+                "while IFS= read -r line; do\n"
+                "  printf '%%s\\n' \"$line\" >> '%s'\n"
+                "  cnt=$((cnt + 1))\n"
+                "  if [ \"$cnt\" -eq 1 ]; then\n"
+                "    printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess_async_1\"}\\n'\n"
+                "    printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"first reply\"}]}}\\n'\n"
+                "  fi\n"
+                "  if [ \"$cnt\" -ge 2 ]; then\n"
+                "    printf '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"steered reply\"}]}}\\n'\n"
+                "    printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}\\n'\n"
+                "    break\n"
+                "  fi\n"
+                "done\n",
+                repo, log_file);
+        fclose(bf);
+    }
+    CHECK(chmod(bin, 0755) == 0);
+
+    app_settings st;
+    memset(&st, 0, sizeof st);
+    snprintf(st.mcode.claude_bin, sizeof st.mcode.claude_bin, "%s", bin);
+
+    mcode_thread t;
+    memset(&t, 0, sizeof t);
+    snprintf(t.id, sizeof t.id, "thr_async_1");
+    snprintf(t.workdir, sizeof t.workdir, "%s", repo);
+    t.agent = APP_AGENT_CLAUDE;
+    t.perm_mode = MCODE_PERM_FULL_ACCESS;
+
+    /* 1. Async launch returns immediately with running turn; mid-launch steer buffers in FIFO order
+     *    and checkpoint captures the pre-mutation working tree before the agent runs. */
+    mcode_agent_run *run = mcode_agent_start_async(&t, &st, NULL, NULL,
+                                                   "Initial prompt", NULL, 0, true,
+                                                   err, sizeof err);
+    CHECK(run != NULL);
+    CHECK(t.active_run == run);
+    CHECK(t.turn_count == 1 && t.turns[0].running);
+    if (run) {
+        mcode_steer_result sres = mcode_agent_steer(run, &t, NULL, "Mid-launch steer", NULL, 0);
+        CHECK(sres == MCODE_STEER_INJECTED);
+        poll_agent_run_to_completion(run, &t);
+        t.active_run = NULL;
+    }
+    CHECK(t.turn_count == 1 && !t.turns[0].running && !t.turns[0].failed);
+    CHECK(strlen(t.turns[0].checkpoint_tree) >= 40);
+
+    char stdin_logged[8192];
+    read_small_file(log_file, stdin_logged, sizeof stdin_logged);
+    {
+        const char *p1 = strstr(stdin_logged, "Initial prompt");
+        const char *p2 = strstr(stdin_logged, "Mid-launch steer");
+        CHECK(p1 != NULL && p2 != NULL && p1 < p2);
+    }
+
+    /* Agent mutated note.txt; restoring the async checkpoint must recover pre-mutation content. */
+    check_file_eq(repo, "note.txt", "mutated-by-agent\n");
+    CHECK(mcode_git_restore_tree(repo, t.turns[0].checkpoint_tree, err, sizeof err));
+    check_file_eq(repo, "note.txt", "dirty-before\n");
+
+    /* 2. Stopping an async run immediately during launch finishes cleanly without hanging. */
+    mcode_agent_run *run2 = mcode_agent_start_async(&t, &st, NULL, NULL,
+                                                    "Cancel during launch", NULL, 0, true,
+                                                    err, sizeof err);
+    CHECK(run2 != NULL);
+    if (run2) {
+        mcode_agent_stop(run2);
+        poll_agent_run_to_completion(run2, &t);
+        t.active_run = NULL;
+    }
+    CHECK(t.turn_count == 2 && !t.turns[1].running);
+    mcode_thread_free(&t);
+#endif
+}
+
 int main(void) {
+    test_async_agent_launch_checkpoint_steer_stop();
     test_pr_desc_context_and_parser();
     test_android_logcat_crash_extraction();
     test_prompt_snippets_store_and_slug();

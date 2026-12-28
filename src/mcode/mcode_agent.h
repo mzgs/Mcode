@@ -253,6 +253,16 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
                                       const char *const *images, int image_count,
                                       char *err, size_t err_cap);
 
+/* Like mcode_agent_start_ex, but runs optional pre-turn Git checkpoint capture and
+ * subprocess spawn on a background thread so the UI shows the sent turn immediately. */
+mcode_agent_run *mcode_agent_start_async(mcode_thread *thread, const app_settings *settings,
+                                         const mcode_project *project,
+                                         const mcode_command_catalog *commands,
+                                         const char *prompt,
+                                         const char *const *images, int image_count,
+                                         bool capture_git_checkpoint,
+                                         char *err, size_t err_cap);
+
 /* Poll queued streaming events from `run` into `thread` on the UI thread.
  * Returns true if any new state arrived (or the run completed).
  * If `usage` or `commands` is non-NULL, live provider rate-limit / command events are merged into it.

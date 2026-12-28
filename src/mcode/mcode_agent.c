@@ -225,6 +225,18 @@ struct mcode_agent_run {
     run_write_item *write_head;
     run_write_item *write_tail;
 
+    /* Optional background pre-turn Git checkpoint + subprocess launch (protected by mu) */
+    mcode_thread_handle launch_thread;
+    bool launch_started;
+    bool launch_pending;
+    bool launch_cancel;
+    bool launch_capture_ckpt;
+    char **launch_argv;
+    char **launch_env;
+    char *launch_bin;
+    char captured_ckpt[65];
+    bool has_captured_ckpt;
+
     /* Thread-safe event queue */
     mcode_mutex mu;
     agent_ev *head;
@@ -9912,12 +9924,200 @@ bool mcode_agent_format_prior_context(const mcode_thread *thread, size_t max_byt
     return wrote_any;
 }
 
-mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *settings,
-                                      const mcode_project *project,
-                                      const mcode_command_catalog *commands,
-                                      const char *prompt,
-                                      const char *const *images, int image_count,
-                                      char *err, size_t err_cap) {
+static void agent_free_strv(char **v) {
+    if (!v) return;
+    for (size_t i = 0; v[i]; ++i) free(v[i]);
+    free(v);
+}
+
+static char **agent_dup_strv(const char *const *v, int count) {
+    if (!v || count <= 0) return NULL;
+    char **out = calloc((size_t)count + 1, sizeof *out);
+    if (!out) return NULL;
+    for (int i = 0; i < count; ++i) {
+        out[i] = strdup(v[i] ? v[i] : "");
+        if (!out[i]) {
+            agent_free_strv(out);
+            return NULL;
+        }
+    }
+    return out;
+}
+
+static void *agent_launch_thread_main(void *arg) {
+    mcode_agent_run *run = (mcode_agent_run *)arg;
+    if (!run) return NULL;
+
+    /* Capture pre-turn Git tree checkpoint BEFORE spawning the agent so the
+     * snapshot always reflects the clean pre-turn working tree. */
+    if (run->launch_capture_ckpt && run->init_cwd[0]) {
+        char ckpt[65] = "";
+        if (mcode_git_capture_tree(run->init_cwd, ckpt, sizeof ckpt) && ckpt[0]) {
+            mcode_mutex_lock(&run->mu);
+            snprintf(run->captured_ckpt, sizeof run->captured_ckpt, "%s", ckpt);
+            run->has_captured_ckpt = true;
+            mcode_mutex_unlock(&run->mu);
+        }
+    }
+
+    mcode_mutex_lock(&run->mu);
+    bool cancelled = run->stop_requested || run->launch_cancel;
+    bool emit_stopped = cancelled && !run->launch_cancel;
+    if (cancelled) {
+        run->launch_pending = false;
+        mcode_mutex_unlock(&run->mu);
+        if (emit_stopped) {
+            agent_ev *ev = calloc(1, sizeof *ev);
+            if (ev) {
+                ev->kind = EV_DONE;
+                ev->flag = true;
+                push_ev(run, ev);
+            }
+        }
+        mcode_mutex_lock(&run->mu);
+        run->finished = true;
+        mcode_mutex_unlock(&run->mu);
+        return NULL;
+    }
+
+    /* Hold run->mu across mcode_proc_spawn so on_proc_bytes/on_proc_exit
+     * always observe run->proc != NULL. */
+    run->proc = mcode_proc_spawn(&(mcode_proc_desc){
+        .argv = (const char *const *)run->launch_argv,
+        .cwd = run->init_cwd[0] ? run->init_cwd : NULL,
+        .env = (run->launch_env && run->launch_env[0]) ? (const char *const *)run->launch_env : NULL,
+        .merge_stderr = false,
+        .open_stdin = true,
+        .on_bytes = on_proc_bytes,
+        .on_exit = on_proc_exit,
+        .user = run,
+    });
+    mcode_proc *proc = run->proc;
+    bool stop_now = run->stop_requested || run->launch_cancel;
+    if (!proc) {
+        run->launch_pending = false;
+    }
+    mcode_mutex_unlock(&run->mu);
+
+    if (!proc) {
+        char msg[MCODE_PATH_MAX + 32];
+        snprintf(msg, sizeof msg, "Failed to spawn %s.",
+                 (run->launch_bin && run->launch_bin[0]) ? run->launch_bin : "agent");
+        emit_simple(run, EV_ERROR, msg);
+        emit_simple(run, EV_STATUS, "Launch failed");
+        agent_ev *ev = calloc(1, sizeof *ev);
+        if (ev) {
+            ev->kind = EV_DONE;
+            ev->int_a = 1;
+            push_ev(run, ev);
+        }
+        mcode_mutex_lock(&run->mu);
+        run->finished = true;
+        mcode_mutex_unlock(&run->mu);
+        return NULL;
+    }
+
+    if (stop_now) {
+        mcode_mutex_lock(&run->mu);
+        run->launch_pending = false;
+        mcode_mutex_unlock(&run->mu);
+        mcode_proc_stop(proc);
+        return NULL;
+    }
+
+    if (run->proto == AGENT_PROTO_CLAUDE_CTL) {
+        char init_uuid[40] = "";
+        mcode_mutex_lock(&run->mu);
+        claude_make_uuid_locked(run, init_uuid);
+        mcode_mutex_unlock(&run->mu);
+
+        claude_ctl_send_user_msg(run, init_uuid, NULL,
+                                 run->init_prompt ? run->init_prompt : "",
+                                 (const char *const *)run->init_images.items,
+                                 run->init_images.count);
+
+        agent_steer_payload *queued = NULL;
+        int qcount = 0;
+        mcode_mutex_lock(&run->mu);
+        run->rpc_prompt_sent = true;
+        run->launch_pending = false;
+        if (!run->stop_requested && !run->launch_cancel && !run->finished &&
+            run->pending_live_steer_count > 0) {
+            queued = run->pending_live_steers;
+            qcount = run->pending_live_steer_count;
+            run->pending_live_steers = NULL;
+            run->pending_live_steer_count = 0;
+            run->pending_live_steer_cap = 0;
+        }
+        mcode_mutex_unlock(&run->mu);
+
+        for (int i = 0; i < qcount; ++i) {
+            char suuid[40] = "";
+            bool ok_reg = false;
+            mcode_mutex_lock(&run->mu);
+            if (!run->rpc_turn_done && !run->finished && !run->stop_requested) {
+                if (run->claude_steer_count >= run->claude_steer_cap) {
+                    int nc = run->claude_steer_cap ? run->claude_steer_cap * 2 : 4;
+                    claude_live_steer *grown = realloc(run->claude_steers, (size_t)nc * sizeof *grown);
+                    if (grown) {
+                        run->claude_steers = grown;
+                        run->claude_steer_cap = nc;
+                    }
+                }
+                if (run->claude_steer_count < run->claude_steer_cap) {
+                    char *dup = strdup(queued[i].text ? queued[i].text : "");
+                    if (dup) {
+                        claude_make_uuid_locked(run, suuid);
+                        claude_live_steer *s = &run->claude_steers[run->claude_steer_count++];
+                        snprintf(s->uuid, sizeof s->uuid, "%s", suuid);
+                        s->text = dup;
+                        mcode_image_list_init(&s->images);
+                        if (queued[i].images.count > 0) {
+                            mcode_image_list_copy(&s->images, &queued[i].images);
+                        }
+                        s->started = false;
+                        s->completed = false;
+                        ok_reg = true;
+                    }
+                }
+            }
+            mcode_mutex_unlock(&run->mu);
+            if (ok_reg) {
+                (void)claude_ctl_send_user_msg(run, suuid, "next",
+                                               queued[i].text ? queued[i].text : "",
+                                               (const char *const *)queued[i].images.items,
+                                               queued[i].images.count);
+            }
+            steer_payload_free(&queued[i]);
+        }
+        free(queued);
+    } else if (run->proto == AGENT_PROTO_CODEX_RPC) {
+        mcode_mutex_lock(&run->mu);
+        run->launch_pending = false;
+        mcode_mutex_unlock(&run->mu);
+        codex_rpc_send_initialize(run);
+    } else if (run->proto == AGENT_PROTO_AGY_ACP) {
+        agy_note_immediate_launch(mcode_now_mono());
+        mcode_mutex_lock(&run->mu);
+        run->launch_pending = false;
+        mcode_mutex_unlock(&run->mu);
+        agy_acp_send_initialize(run);
+    } else {
+        mcode_mutex_lock(&run->mu);
+        run->launch_pending = false;
+        mcode_mutex_unlock(&run->mu);
+    }
+
+    return NULL;
+}
+
+static mcode_agent_run *agent_start_internal(mcode_thread *thread, const app_settings *settings,
+                                             const mcode_project *project,
+                                             const mcode_command_catalog *commands,
+                                             const char *prompt,
+                                             const char *const *images, int image_count,
+                                             bool async_launch, bool capture_git_checkpoint,
+                                             char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';
     bool has_text = (prompt && prompt[0]);
     bool has_imgs = (images && image_count > 0);
@@ -10284,6 +10484,60 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     memset(&thread->pending_approval, 0, sizeof thread->pending_approval);
     memset(&thread->pending_question, 0, sizeof thread->pending_question);
 
+    if (async_launch) {
+        run->launch_argv = agent_dup_strv(argv, n);
+        run->launch_env = env_count > 0 ? agent_dup_strv(env_ptrs, env_count) : NULL;
+        run->launch_bin = dup_or_null(bin);
+        run->launch_capture_ckpt = capture_git_checkpoint;
+        mcode_str_free(&merged_inst);
+        for (int i = 0; i < env_count; ++i) free(env_owned[i]);
+        for (int i = 0; i < codex_mcp_count; ++i) free(codex_mcp_owned[i]);
+
+        if (!run->launch_argv || (env_count > 0 && !run->launch_env)) {
+            turn->running = false;
+            turn->failed = true;
+            snprintf(thread->status_text, sizeof thread->status_text, "Launch failed");
+            if (err && err_cap) snprintf(err, err_cap, "Out of memory starting %s.", bin);
+            agent_free_strv(run->launch_argv);
+            agent_free_strv(run->launch_env);
+            free(run->launch_bin);
+            free(run->codex_action_arg);
+            free(run->init_prompt);
+            free(run->fallback_prompt);
+            mcode_image_list_free(&run->init_images);
+            mcode_cond_destroy(&run->write_cond);
+            mcode_mutex_destroy(&run->mu);
+            free(run);
+            return NULL;
+        }
+
+        mcode_mutex_lock(&run->mu);
+        run->launch_pending = true;
+        mcode_mutex_unlock(&run->mu);
+
+        if (!mcode_thread_create(&run->launch_thread, agent_launch_thread_main, run)) {
+            turn->running = false;
+            turn->failed = true;
+            snprintf(thread->status_text, sizeof thread->status_text, "Launch failed");
+            if (err && err_cap) snprintf(err, err_cap, "Failed to start launch thread for %s.", bin);
+            agent_free_strv(run->launch_argv);
+            agent_free_strv(run->launch_env);
+            free(run->launch_bin);
+            free(run->codex_action_arg);
+            free(run->init_prompt);
+            free(run->fallback_prompt);
+            mcode_image_list_free(&run->init_images);
+            mcode_cond_destroy(&run->write_cond);
+            mcode_mutex_destroy(&run->mu);
+            free(run);
+            return NULL;
+        }
+        run->launch_started = true;
+        thread->active_run = run;
+        app_log_info("Started %s turn in %s", mcode_agent_label(thread->agent), thread->workdir);
+        return run;
+    }
+
     mcode_mutex_lock(&run->mu);
     run->proc = mcode_proc_spawn(&(mcode_proc_desc){
         .argv = argv,
@@ -10337,6 +10591,27 @@ mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *
     return run;
 }
 
+mcode_agent_run *mcode_agent_start_ex(mcode_thread *thread, const app_settings *settings,
+                                      const mcode_project *project,
+                                      const mcode_command_catalog *commands,
+                                      const char *prompt,
+                                      const char *const *images, int image_count,
+                                      char *err, size_t err_cap) {
+    return agent_start_internal(thread, settings, project, commands, prompt,
+                                images, image_count, false, false, err, err_cap);
+}
+
+mcode_agent_run *mcode_agent_start_async(mcode_thread *thread, const app_settings *settings,
+                                         const mcode_project *project,
+                                         const mcode_command_catalog *commands,
+                                         const char *prompt,
+                                         const char *const *images, int image_count,
+                                         bool capture_git_checkpoint,
+                                         char *err, size_t err_cap) {
+    return agent_start_internal(thread, settings, project, commands, prompt,
+                                images, image_count, true, capture_git_checkpoint, err, err_cap);
+}
+
 static bool claude_ctl_send_interrupt(mcode_agent_run *run) {
     if (!run || !run->proc) return false;
     int64_t rpc_id = 0;
@@ -10370,11 +10645,17 @@ bool mcode_agent_poll(mcode_agent_run *run, mcode_thread *thread,
 
     bool escalate_stop = false;
     bool close_claude_stdin = false;
+    char ckpt_copy[65] = "";
     mcode_mutex_lock(&run->mu);
+    if (run->has_captured_ckpt) {
+        snprintf(ckpt_copy, sizeof ckpt_copy, "%s", run->captured_ckpt);
+        run->has_captured_ckpt = false;
+    }
     agent_ev *list = run->head;
     run->head = NULL;
     run->tail = NULL;
     bool finished = run->finished;
+    mcode_proc *proc = run->proc;
     if (!finished && run->interrupt_requested_at > 0.0 &&
         (mcode_now_mono() - run->interrupt_requested_at) > 2.5) {
         run->interrupt_requested_at = -1.0;
@@ -10388,14 +10669,18 @@ bool mcode_agent_poll(mcode_agent_run *run, mcode_thread *thread,
     }
     mcode_mutex_unlock(&run->mu);
 
-    if (escalate_stop && run->proc) {
-        mcode_proc_stop(run->proc);
-    } else if (close_claude_stdin && run->proc) {
-        mcode_proc_close_stdin(run->proc);
+    if (escalate_stop && proc) {
+        mcode_proc_stop(proc);
+    } else if (close_claude_stdin && proc) {
+        mcode_proc_close_stdin(proc);
     }
 
     bool changed = false;
     mcode_turn *turn = &thread->turns[thread->turn_count - 1];
+    if (ckpt_copy[0] && !turn->checkpoint_tree[0]) {
+        snprintf(turn->checkpoint_tree, sizeof turn->checkpoint_tree, "%s", ckpt_copy);
+        changed = true;
+    }
     while (list) {
         agent_ev *next = list->next;
         apply_event(thread, turn, usage, commands, list);
@@ -10414,10 +10699,12 @@ bool mcode_agent_poll(mcode_agent_run *run, mcode_thread *thread,
 }
 
 void mcode_agent_stop(mcode_agent_run *run) {
-    if (!run || !run->proc) return;
+    if (!run) return;
     mcode_mutex_lock(&run->mu);
     run->stop_requested = true;
+    mcode_proc *proc = run->proc;
     mcode_mutex_unlock(&run->mu);
+    if (!proc) return;
     if (run->proto == AGENT_PROTO_CODEX_RPC) {
         codex_rpc_send_turn_interrupt(run);
     } else if (run->proto == AGENT_PROTO_CLAUDE_CTL) {
@@ -10425,7 +10712,7 @@ void mcode_agent_stop(mcode_agent_run *run) {
     } else if (run->proto == AGENT_PROTO_AGY_ACP) {
         agy_acp_send_cancel(run);
     }
-    mcode_proc_stop(run->proc);
+    mcode_proc_stop(proc);
 }
 
 bool mcode_agent_supports_live_steer(const mcode_agent_run *run) {
@@ -10466,17 +10753,21 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
                                      const char *const *images, int image_count) {
     bool has_text = (message && message[0]);
     bool has_imgs = (images && image_count > 0);
-    if (!run || !run->proc || (!has_text && !has_imgs)) return MCODE_STEER_FAILED;
+    if (!run || (!has_text && !has_imgs)) return MCODE_STEER_FAILED;
     if (!message) message = "";
 
     bool has_approval = false;
     bool has_question = false;
     bool already_done = false;
+    bool has_proc_or_launching = false;
     mcode_mutex_lock(&run->mu);
+    has_proc_or_launching = (run->proc != NULL || run->launch_pending);
     has_approval = (run->approval_head != NULL);
     has_question = run->question_pending;
     already_done = run->rpc_turn_done || run->finished;
     mcode_mutex_unlock(&run->mu);
+
+    if (!has_proc_or_launching) return MCODE_STEER_FAILED;
 
     if (already_done) {
         return MCODE_STEER_INTERRUPTING;
@@ -10554,12 +10845,23 @@ mcode_steer_result mcode_agent_steer(mcode_agent_run *run, mcode_thread *thread,
 
     if (run->proto == AGENT_PROTO_CLAUDE_CTL) {
         char steer_uuid[40] = "";
+        bool buffered = false;
         bool oom = false;
 
         mcode_mutex_lock(&run->mu);
         if (run->rpc_turn_done || run->finished) {
             mcode_mutex_unlock(&run->mu);
             return MCODE_STEER_INTERRUPTING;
+        }
+        if (!run->rpc_prompt_sent && run->launch_pending) {
+            if (buffer_live_steer_locked(run, message, NULL, images, image_count, NULL, NULL)) {
+                buffered = true;
+            } else {
+                oom = true;
+            }
+            mcode_mutex_unlock(&run->mu);
+            if (buffered) return MCODE_STEER_INJECTED;
+            return MCODE_STEER_FAILED;
         }
         if (run->claude_steer_count >= run->claude_steer_cap) {
             int nc = run->claude_steer_cap ? run->claude_steer_cap * 2 : 4;
@@ -11106,6 +11408,19 @@ bool mcode_agent_respond_question(mcode_agent_run *run, mcode_thread *thread, bo
 
 void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms) {
     if (!run) return;
+    /* Join any in-flight background launch thread before tearing down writer/proc. */
+    mcode_mutex_lock(&run->mu);
+    bool has_launcher = run->launch_started;
+    run->launch_cancel = true;
+    run->stop_requested = true;
+    mcode_mutex_unlock(&run->mu);
+    if (has_launcher) {
+        mcode_thread_join(run->launch_thread);
+        mcode_mutex_lock(&run->mu);
+        run->launch_started = false;
+        run->launch_pending = false;
+        mcode_mutex_unlock(&run->mu);
+    }
     /* Stop any async stdin writer before destroying run->proc so it never uses freed proc. */
     mcode_mutex_lock(&run->mu);
     bool has_writer = run->writer_started;
@@ -11175,6 +11490,9 @@ void mcode_agent_destroy_timeout(mcode_agent_run *run, int grace_ms) {
         ev_free(cur);
         cur = next;
     }
+    agent_free_strv(run->launch_argv);
+    agent_free_strv(run->launch_env);
+    free(run->launch_bin);
     free(run->codex_action_arg);
     free(run->init_prompt);
     free(run->fallback_prompt);

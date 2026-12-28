@@ -3640,22 +3640,25 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     thread->stop_requested = false;
     thread->queue_paused = false;
 
-    /* Capture non-destructive Git tree checkpoint before the turn mutates files */
+    /* Capture non-destructive Git tree checkpoint before the turn mutates files
+     * (runs off the UI thread before spawning the agent so Enter renders immediately). */
     char ckpt_tree[sizeof thread->turns[0].checkpoint_tree] = "";
+    bool want_async_ckpt = false;
     if (starting_commit) {
         snprintf(ckpt_tree, sizeof ckpt_tree, "%s", starting_commit);
     } else if (thread->workdir[0]) {
         mcode_project *cp = mcode_store_find_project(&app->store, thread->project_id);
         if (!cp || cp->is_git_repo || thread->is_worktree) {
-            (void)mcode_git_capture_tree(thread->workdir, ckpt_tree, sizeof ckpt_tree);
+            want_async_ckpt = true;
         }
     }
 
     char err[256] = "";
     const app_settings *settings = app_chrome_settings(app->chrome);
     const mcode_project *proj_cfg = mcode_store_find_project(&app->store, thread->project_id);
-    if (!mcode_agent_start_ex(thread, settings, proj_cfg, &app->commands,
-                              prompt, images, image_count, err, sizeof err)) {
+    if (!mcode_agent_start_async(thread, settings, proj_cfg, &app->commands,
+                                 prompt, images, image_count, want_async_ckpt,
+                                 err, sizeof err)) {
         const char *message = err[0] ? err : "Could not start agent.";
         if (starting_commit) {
             mcode_turn *turn = thread->turn_count ? &thread->turns[0] : mcode_thread_add_turn(thread, prompt);
@@ -3686,7 +3689,26 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
         mcode_project *proj = mcode_store_find_project(&app->store, thread->project_id);
         if (proj) proj->collapsed = false;
         nav_history_push(app, thread->id);
-        mcode_ui_refresh_thread_diff(thread);
+        if (!mcode_remote_ws_is_set(&app->git_remote) &&
+            thread->workdir[0] &&
+            strcmp(app->git_workdir, thread->workdir) == 0) {
+            free(thread->diff_files);
+            thread->diff_files = NULL;
+            if (app->git_file_count > 0 && app->git_files) {
+                thread->diff_files = malloc((size_t)app->git_file_count * sizeof *thread->diff_files);
+                if (thread->diff_files) {
+                    memcpy(thread->diff_files, app->git_files,
+                           (size_t)app->git_file_count * sizeof *thread->diff_files);
+                }
+            }
+            thread->diff_file_count = thread->diff_files ? app->git_file_count : 0;
+            thread->total_added = app->git_total_added;
+            thread->total_removed = app->git_total_removed;
+            thread->selected_diff_file = (thread->diff_file_count > 0 &&
+                                          app->git_selected_idx >= 0 &&
+                                          app->git_selected_idx < thread->diff_file_count)
+                ? app->git_selected_idx : (thread->diff_file_count > 0 ? 0 : -1);
+        }
     }
     /* Set an immediate fallback title and ask the provider for a concise title in parallel. */
     if (should_auto_title) {
@@ -3719,6 +3741,7 @@ static bool start_thread_turn(mcode_app *app, cui_ctx *ui, mcode_thread *thread,
     }
     mcode_ui_promote_project(app, thread->project_id);
     mcode_ui_mark_dirty(app);
+    if (ui) cui_request_redraw(ui);
     return true;
 }
 
@@ -4111,6 +4134,7 @@ static bool steer_message_internal(mcode_app *app, cui_ctx *ui, mcode_thread *th
                               CUI_TONE_WARNING);
         }
     }
+    if (ui) cui_request_redraw(ui);
     return true;
 }
 
