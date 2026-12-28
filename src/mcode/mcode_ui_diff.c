@@ -1257,12 +1257,12 @@ static void perform_sidebar_commit(mcode_app *app, cui_ctx *ui, const char *work
                                       staged_count > 0, false, post_action);
 }
 
-static void draw_diff_line_stats(cui_ctx *ui, int added, int removed) {
+static void draw_diff_line_stats(cui_ctx *ui, const char *id, int added, int removed) {
     char add_buf[24];
     char rem_buf[24];
     snprintf(add_buf, sizeof add_buf, "+%d", added);
     snprintf(rem_buf, sizeof rem_buf, "-%d", removed);
-    cui_row(ui, .gap = 4, .align = CUI_ALIGN_CENTER) {
+    cui_row(ui, .id = id, .gap = 4, .align = CUI_ALIGN_CENTER) {
         cui_text(ui, add_buf, .font = CUI_FONT_MONO, .size = 12.0f,
                  .color = color_for_git_status_char(ui, 'A'), .tabular = true, .nowrap = true);
         cui_text(ui, rem_buf, .font = CUI_FONT_MONO, .size = 12.0f,
@@ -1281,10 +1281,10 @@ static void draw_right_sidebar_top_header(mcode_app *app, cui_ctx *ui) {
             .pad_top = 6, .pad_bottom = 0, .gap = 2, .align = CUI_ALIGN_CENTER) {
         cui_text(ui, "Changes", .font = CUI_FONT_MEDIUM, .size = 14.0f,
                  .color = CUI_COLOR_FOREGROUND, .nowrap = true);
-        bool hovered = rect_contains(cui_get_rect(ui, cui_make_id(ui, "changes-header")), cui_mouse_pos(ui));
-        if ((hovered || always_show_change_counts(app)) && app->git_file_count > 0 &&
+        if (app->git_file_count > 0 &&
             (app->git_total_added > 0 || app->git_total_removed > 0)) {
-            draw_diff_line_stats(ui, app->git_total_added, app->git_total_removed);
+            draw_diff_line_stats(ui, "changes-header-stats",
+                                 app->git_total_added, app->git_total_removed);
         }
         cui_spacer(ui);
 
@@ -5412,7 +5412,7 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                     }
                     bool is_img = mcode_image_has_supported_ext(cur->rel_path);
                     if (!is_img) {
-                        draw_diff_line_stats(ui, cur->diff_added, cur->diff_removed);
+                        draw_diff_line_stats(ui, NULL, cur->diff_added, cur->diff_removed);
 
                         static const char *const modes[] = { "Split", "Inline" };
                         int mode = app->store.diff_inline_mode ? 1 : 0;

@@ -57,7 +57,7 @@ static bool draw_general_section(app_chrome *chrome, cui_ctx *ui, bool compact) 
 
     if (cui_switch(ui, "Always show line counts in Changes",
                    &chrome->settings.mcode.always_show_change_counts,
-                   .description = "When off, hover over the header or a file to see lines added and removed.")) {
+                   .description = "When off, hover over a file to see lines added and removed.")) {
         cui_request_redraw(ui);
         changed = true;
     }

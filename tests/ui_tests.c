@@ -13393,8 +13393,19 @@ int main(int argc, char **argv) {
             CHECK(fn_r.w > 110.0f);
             CHECK(fn_r.x + fn_r.w <= row_r.x + row_r.w - 10.0f);
 
+            /* Changes header total line counts always render regardless of setting or hover. */
+            cui_input_mouse_leave(h.ui);
+            step_frames(&h, 3);
+            cui_rect hdr_r = cui_get_rect(h.ui, cui_make_id(h.ui, "changes-header"));
+            cui_rect hdr_stats_off = cui_get_rect(h.ui, cui_make_id(h.ui, "changes-header-stats"));
+            CHECK(!h.chrome.settings.mcode.always_show_change_counts);
+            CHECK(hdr_stats_off.w >= 24.0f && hdr_stats_off.h >= 10.0f);
+            CHECK(hdr_stats_off.x >= hdr_r.x && hdr_stats_off.x + hdr_stats_off.w <= hdr_r.x + hdr_r.w);
+
             h.chrome.settings.mcode.always_show_change_counts = true;
             step_frames(&h, 3);
+            cui_rect hdr_stats_on = cui_get_rect(h.ui, cui_make_id(h.ui, "changes-header-stats"));
+            CHECK(fabsf(hdr_stats_on.w - hdr_stats_off.w) < 0.5f);
             cui_rect stats = cui_get_rect(h.ui, stats_id);
             CHECK(stats.w >= 20.0f && stats.x + stats.w <= row_r.x + row_r.w - 10.0f);
             CHECK(cui_get_rect(h.ui, name_id).w <= fn_r.w - stats.w);
@@ -13402,6 +13413,8 @@ int main(int argc, char **argv) {
             h.chrome.settings.mcode.always_show_change_counts = false;
             step_frames(&h, 3);
             CHECK(fabsf(cui_get_rect(h.ui, name_id).w - fn_r.w) < 0.5f);
+            cui_rect hdr_stats_after = cui_get_rect(h.ui, cui_make_id(h.ui, "changes-header-stats"));
+            CHECK(hdr_stats_after.w >= 24.0f && fabsf(hdr_stats_after.w - hdr_stats_off.w) < 0.5f);
         }
         save_screenshot(&h, "142_changes_full_filenames_narrow_dark.png");
 
