@@ -5592,14 +5592,14 @@ static void android_stop_launched_slots(launched_emu_slot **slots, int count,
                 "  \"$adb\" -s \"$ser\" emu kill >/dev/null 2>&1 || true\n"
                 "fi\n"
                 "if [ -n \"$pid\" ] && [ \"$pid\" -gt 0 ] 2>/dev/null; then\n"
-                "  kill -TERM -- \"-$pid\" \"$pid\" >/dev/null 2>&1 || true\n"
+                "  kill -s TERM -- \"-$pid\" \"$pid\" >/dev/null 2>&1 || true\n"
                 "  i=0\n"
                 "  while [ \"$i\" -lt 40 ]; do\n"
                 "    kill -0 \"$pid\" >/dev/null 2>&1 || exit 0\n"
                 "    sleep 0.2\n"
                 "    i=$((i + 1))\n"
                 "  done\n"
-                "  kill -KILL -- \"-$pid\" \"$pid\" >/dev/null 2>&1 || true\n"
+                "  kill -s KILL -- \"-$pid\" \"$pid\" >/dev/null 2>&1 || true\n"
                 "fi\n";
             const char *argv[] = {
                 "/bin/sh", "-c", k_stop_script, "mcode-emu-stop",
