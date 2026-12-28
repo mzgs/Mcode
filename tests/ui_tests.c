@@ -3777,6 +3777,41 @@ int main(int argc, char **argv) {
             drag_mouse(&h, md_r.x + md_r.w - 12.0f, tbl_row_y, md_r.x + 4.0f, tbl_row_y, 6);
             press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
             CHECK_STR(s_fake_clip_set_buf, "mode\tready");
+
+            /* Horizontal mouse drag-selection auto-scrolls a wide chat code block to reveal off-screen text. */
+            if (tr && tr->block_count > 0) {
+                mcode_str_set(&tr->blocks[0].text,
+                    "Wide prompt:\n\n```text\n"
+                    "HSCROLL_START 0123456789 alpha beta gamma delta epsilon zeta eta theta iota kappa "
+                    "lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega "
+                    "HSCROLL_TAIL_END_999\n"
+                    "short\n```");
+                step_frames(&h, 6);
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, mt->id);
+                cui_push_id_int(h.ui, 0);
+                cui_push_id(h.ui, "blk-0-0");
+                cui_rect wide_code_r = cui_get_rect(h.ui, cui_make_id(h.ui, "code0"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                CHECK(wide_code_r.w > 200.0f && wide_code_r.h > 60.0f);
+                float wide_line_y = wide_code_r.y + 40.0f + 16.0f + 10.0f;
+                step_frames(&h, 30); /* clear double-click window */
+                cui_input_mouse_move(h.ui, wide_code_r.x + 12.0f, wide_line_y);
+                step_frame(&h);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+                step_frame(&h);
+                cui_input_mouse_move(h.ui, wide_code_r.x + wide_code_r.w + 48.0f, wide_line_y);
+                step_frames(&h, 120);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+                step_frame(&h);
+                s_fake_clip_set_buf[0] = '\0';
+                press_key(&h, CUI_KEY_C, CUI_MOD_PRIMARY);
+                CHECK(strstr(s_fake_clip_set_buf, "HSCROLL_START") != NULL);
+                CHECK(strstr(s_fake_clip_set_buf, "HSCROLL_TAIL_END_999") != NULL);
+            }
         }
     }
 
