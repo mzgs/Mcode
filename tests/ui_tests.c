@@ -14405,14 +14405,17 @@ int main(int argc, char **argv) {
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-dev-picker")));
         step_frames(&h, 2);
         CHECK(cui_popover_is_open(h.ui, "an-dev-pop"));
-        {
+        /* Async discovery can insert AVD/device rows above an-pop-refresh mid-click; re-read if still open. */
+        for (int tries = 0; tries < 3 && cui_popover_is_open(h.ui, "an-dev-pop"); ++tries) {
             cui_id pop_id = cui_make_id(h.ui, "an-dev-pop");
             cui_push_id_int(h.ui, (int)pop_id);
             cui_rect pop_ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-pop-refresh"));
             cui_pop_id(h.ui);
             CHECK(pop_ref_r.w > 100.0f && pop_ref_r.h > 18.0f);
             click_rect_center(&h, pop_ref_r);
+            step_frames(&h, 2);
         }
+        CHECK(!cui_popover_is_open(h.ui, "an-dev-pop"));
 
         cui_rect avd0_r = { 0 };
         for (int i = 0; i < 100; ++i) {
@@ -14433,14 +14436,16 @@ int main(int argc, char **argv) {
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-dev-picker")));
         step_frames(&h, 2);
         CHECK(cui_popover_is_open(h.ui, "an-dev-pop"));
-        {
+        for (int tries = 0; tries < 3 && cui_popover_is_open(h.ui, "an-dev-pop"); ++tries) {
             cui_id pop_id = cui_make_id(h.ui, "an-dev-pop");
             cui_push_id_int(h.ui, (int)pop_id);
             cui_rect pop_ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-pop-refresh"));
             cui_pop_id(h.ui);
             CHECK(pop_ref_r.w > 100.0f && pop_ref_r.h > 18.0f);
             click_rect_center(&h, pop_ref_r);
+            step_frames(&h, 2);
         }
+        CHECK(!cui_popover_is_open(h.ui, "an-dev-pop"));
         cui_rect vp_r = { 0 };
         for (int i = 0; i < 240; ++i) {
             step_frame(&h);
