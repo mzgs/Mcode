@@ -2455,9 +2455,39 @@ static int find_diff_index_for_path(const mcode_app *app, const char *rel_path) 
     return staged_fallback;
 }
 
+static int find_first_visible_selected_file_rec(const mcode_file_tree *tree, int first_idx, int depth) {
+    if (!tree || depth > 48) return -1;
+    for (int idx = first_idx; idx >= 0 && idx < tree->count; idx = tree->nodes[idx].next_sibling) {
+        const mcode_fs_node *n = &tree->nodes[idx];
+        if (!n->is_dir && n->selected) return idx;
+        if (n->is_dir && n->expanded && n->first_child >= 0) {
+            int sub = find_first_visible_selected_file_rec(tree, n->first_child, depth + 1);
+            if (sub >= 0) return sub;
+        }
+    }
+    return -1;
+}
+
+static int find_selected_file_for_quick_preview(const mcode_file_tree *tree, int focused_idx) {
+    if (!tree || tree->count <= 0) return -1;
+    if (focused_idx >= 0 && focused_idx < tree->count &&
+        !tree->nodes[focused_idx].is_dir && tree->nodes[focused_idx].selected) {
+        return focused_idx;
+    }
+    if (tree->anchor_path[0]) {
+        int aidx = mcode_file_tree_find_node(tree, tree->anchor_path);
+        if (aidx >= 0 && aidx < tree->count &&
+            !tree->nodes[aidx].is_dir && tree->nodes[aidx].selected) {
+            return aidx;
+        }
+    }
+    return find_first_visible_selected_file_rec(tree, tree->first_root, 0);
+}
+
 static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
                                  const char *workdir, int first_idx, int depth,
-                                 bool *tree_focused) {
+                                 bool *tree_focused,
+                                 int *qp_target_idx, cui_id *qp_focus_id) {
     if (!app || depth > 48) return;
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
     cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
@@ -2470,6 +2500,19 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
         cui_push_id(ui, node.rel_path);
         cui_id row_id = cui_make_id(ui, "fs-row");
         bool hov = rect_contains(cui_get_rect(ui, row_id), cui_mouse_pos(ui));
+
+        /* Intercept Space before cui_card_begin so Space opens Quick Preview instead of clicking the row. */
+        if (cui_is_focused(ui, row_id) && !app->file_drag.row &&
+            !mcode_ui_any_modal_open(app) && !app->file_ctx_open &&
+            !cui_wants_keyboard(ui) && cui_shortcut(ui, 0, CUI_KEY_SPACE)) {
+            int target = find_selected_file_for_quick_preview(&app->file_tree, idx);
+            if (target >= 0) {
+                cui_key_consume(ui, CUI_KEY_SPACE);
+                cui_input_text_consume(ui);
+                if (qp_target_idx) *qp_target_idx = target;
+                if (qp_focus_id) *qp_focus_id = row_id;
+            }
+        }
 
         mcode_file_drag *drag = &app->file_drag;
         bool drop = drag->active && hov && node.is_dir && can_drop_files(&app->file_tree, idx);
@@ -2579,6 +2622,7 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
             if (!app->file_tree.nodes[idx].selected) {
                 mcode_file_tree_select_only(&app->file_tree, idx);
             }
+            cui_set_focus(ui, row_id);
             open_file_context_menu(app, ui, MCODE_FILE_CTX_TREE,
                                    idx, node.is_dir, node.expanded, false, false,
                                    false, false, workdir, node.rel_path);
@@ -2612,7 +2656,7 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
             if (app->file_tree.nodes[idx].first_child >= 0) {
                 draw_file_tree_nodes(app, ui, workdir,
                                      app->file_tree.nodes[idx].first_child, depth + 1,
-                                     tree_focused);
+                                     tree_focused, qp_target_idx, qp_focus_id);
             } else if (!app->file_tree.nodes[idx].children_loaded && app->file_tree.is_remote) {
                 cui_row(ui, .width = CUI_FILL, .pad_left = 8.0f + (float)(node.depth + 1) * 14.0f + 16.0f,
                         .pad_y = 3, .gap = 6, .align = CUI_ALIGN_CENTER) {
@@ -2648,6 +2692,8 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
     const float bottom_pad = 28;
     bool tree_focused = false;
     bool empty_clicked = false;
+    int qp_target_idx = -1;
+    cui_id qp_focus_id = 0;
     char files_scroll_id[48];
     mcode_ui_ws_scroll_id(app, "exp-files-scroll", files_scroll_id, sizeof files_scroll_id);
     cui_box(ui, .dir = CUI_STACK, .width = CUI_FILL, .height = CUI_FILL) {
@@ -2681,9 +2727,16 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
             cui_column(ui, .id = "exp-files-list", .width = CUI_FILL, .pad_left = 4, .pad_right = 10,
                        .pad_top = 2, .pad_bottom = bottom_pad, .gap = 1) {
                 draw_file_tree_nodes(app, ui, workdir, app->file_tree.first_root, 0,
-                                     &tree_focused);
+                                     &tree_focused, &qp_target_idx, &qp_focus_id);
             }
         }
+    }
+
+    if (qp_target_idx >= 0 && qp_target_idx < app->file_tree.count &&
+        !app->file_tree.nodes[qp_target_idx].is_dir && workdir && workdir[0]) {
+        mcode_ui_open_quick_preview(app, ui, workdir,
+                                    app->file_tree.nodes[qp_target_idx].rel_path,
+                                    qp_focus_id);
     }
 
     if (empty_clicked && !app->file_ctx_open && !app->file_ctx_swallow_left &&

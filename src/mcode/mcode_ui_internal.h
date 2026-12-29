@@ -94,6 +94,9 @@ bool mcode_ui_rename_path(mcode_app *app, const char *workdir, const char *from,
 void mcode_ui_open_fs_modal(mcode_app *app, mcode_fs_modal_kind kind,
                             const char *workdir, const char *target_rel);
 void mcode_ui_open_quick_open(mcode_app *app, cui_ctx *ui);
+void mcode_ui_open_quick_preview(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                 const char *rel_path, cui_id restore_focus);
+void mcode_ui_close_quick_preview(mcode_app *app, cui_ctx *ui, bool restore_focus);
 void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui);
 void mcode_ui_open_android_emulator(mcode_app *app, cui_ctx *ui);
 void mcode_ui_toggle_android_emulator(mcode_app *app, cui_ctx *ui);
