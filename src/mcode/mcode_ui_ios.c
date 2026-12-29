@@ -20,6 +20,7 @@ struct mcode_ios_ui {
     mcode_ios_mgr *mgr;
     mcode_ios_snapshot snap;
     uint64_t seen_status_seq;
+    uint64_t seen_fallback_seq;
 
     cui_texture tex;
     cui_texture retired_tex;
@@ -63,6 +64,7 @@ struct mcode_ios_ui {
     /* Pending app run while discovering / booting simulator */
     bool pending_run;
     bool pending_run_booted;
+    bool pending_run_force_rebuild;
     int pending_run_kind;
     char pending_run_workdir[MCODE_PATH_MAX];
     double pending_run_started_at;
@@ -615,6 +617,37 @@ static void draw_ios_log_pane(mcode_app *app, cui_ctx *ui, mcode_ios_ui *iu, boo
             }
         }
 
+        const char *app_lbl = snap->log_app_name[0] ? snap->log_app_name : snap->log_bundle_id;
+        if (app_lbl[0]) {
+            cui_row(ui, .id = "ios-log-app-bar", .width = CUI_FILL, .pad_left = 8, .pad_right = 8,
+                    .pad_bottom = 4, .align = CUI_ALIGN_CENTER) {
+                cui_color acc = cui_color_of(ui, CUI_COLOR_ACCENT);
+                cui_row(ui, .width = CUI_FILL, .pad_left = 7, .pad_right = 4, .pad_y = 2,
+                        .gap = 5, .radius = 5.0f,
+                        .bg = cui_alpha(acc, dark ? 0.14f : 0.09f),
+                        .border = 1.0f, .border_color = cui_alpha(acc, dark ? 0.30f : 0.22f),
+                        .align = CUI_ALIGN_CENTER) {
+                    cui_icon(ui, CUI_ICON_FILTER, 10.5f, acc);
+                    char flbl[192];
+                    snprintf(flbl, sizeof flbl, "App: %s", app_lbl);
+                    cui_text(ui, flbl, .font = CUI_FONT_MEDIUM, .size = 10.5f,
+                             .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL, .nowrap = true);
+                    if (ios_draw_ctrl_icon_btn(ui, "ios-log-app-clear", CUI_ICON_X,
+                                               16.0f, 9.5f, false, false, false, hover_blocked,
+                                               "Show All Simulator Logs")) {
+                        if (!iu->test_override && iu->mgr) {
+                            mcode_ios_set_log_app(iu->mgr, "", "");
+                        } else {
+                            iu->snap.log_app_name[0] = '\0';
+                            iu->snap.log_bundle_id[0] = '\0';
+                        }
+                        iu->log_cache_count = 0;
+                        cui_request_redraw(ui);
+                    }
+                }
+            }
+        }
+
         cui_row(ui, .id = "ios-log-filters", .width = CUI_FILL, .pad_left = 8, .pad_right = 8,
                 .pad_bottom = 5, .gap = 4, .align = CUI_ALIGN_CENTER) {
             cui_input(ui, "ios-log-filter", iu->log_filter, sizeof iu->log_filter,
@@ -667,9 +700,20 @@ static void draw_ios_log_pane(mcode_app *app, cui_ctx *ui, mcode_ios_ui *iu, boo
                    .horizontal = true, .fade_edges = true, .fade_color = bg) {
             if (matched == 0) {
                 cui_box(ui, .width = CUI_FILL, .pad_x = 10, .pad_y = 14, .align = CUI_ALIGN_CENTER) {
-                    cui_text(ui, iu->log_cache_count == 0
-                                 ? "Waiting for iOS Simulator log output..."
-                                 : "No log entries match the current filter.",
+                    char empty_msg[224];
+                    if (iu->log_cache_count == 0) {
+                        if (app_lbl[0]) {
+                            snprintf(empty_msg, sizeof empty_msg,
+                                     "Waiting for logs from %.160s...", app_lbl);
+                        } else {
+                            snprintf(empty_msg, sizeof empty_msg,
+                                     "Waiting for iOS Simulator log output...");
+                        }
+                    } else {
+                        snprintf(empty_msg, sizeof empty_msg,
+                                 "No log entries match the current filter.");
+                    }
+                    cui_text(ui, empty_msg,
                              .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED, .align = CUI_TEXT_CENTER);
                 }
             } else {
@@ -787,7 +831,11 @@ void mcode_ui_toggle_ios_simulator(mcode_app *app, cui_ctx *ui) {
 }
 
 bool mcode_ui_ios_is_starting_run(const mcode_app *app) {
-    return app && app->ios_ui && app->ios_ui->pending_run;
+    return app && app->ios_ui && (app->ios_ui->pending_run || app->ios_ui->snap.launching);
+}
+
+bool mcode_ui_ios_is_launching(const mcode_app *app) {
+    return app && app->ios_ui && app->ios_ui->snap.launching;
 }
 
 static bool ios_ui_udid_safe(const char *s) {
@@ -803,19 +851,56 @@ static bool ios_ui_udid_safe(const char *s) {
 
 static void dispatch_ios_run(mcode_app *app, cui_ctx *ui, mcode_ios_ui *iu,
                              const char *workdir, mcode_ios_project_kind kind,
-                             bool wait_bootstatus) {
+                             bool wait_bootstatus, bool already_booted,
+                             bool force_rebuild) {
     if (!app || !iu || !workdir || !workdir[0]) return;
     const char *udid = iu->snap.selected_udid;
-    char cmd[2048] = "";
-    if (!mcode_ios_build_run_cmd(workdir, kind, udid, cmd, sizeof cmd)) {
+
+    /* Filter Simulator Logs to the app being run */
+    char app_proc[128] = "";
+    char app_bid[256] = "";
+    if (iu->mgr && !iu->test_override) {
+        if (mcode_ios_detect_app_target(workdir, app_proc, sizeof app_proc,
+                                        app_bid, sizeof app_bid)) {
+            mcode_ios_set_log_app(iu->mgr, app_proc, app_bid);
+        }
+    }
+
+    /* Xcode-style fast relaunch: when the simulator is already booted and no project files
+     * changed since the last build, skip xcodebuild & -showBuildSettings and relaunch
+     * atomically via CoreSimulator SimDevice (terminate_running_process). */
+    if (kind == MCODE_IOS_PROJ_XCODE && !force_rebuild && already_booted &&
+        udid[0] && iu->mgr && !iu->test_override &&
+        mcode_ios_try_fast_relaunch(iu->mgr, workdir, udid)) {
+        mcode_ios_get_snapshot(iu->mgr, &iu->snap);
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+
+    char cmd[4096] = "";
+    if (!mcode_ios_build_run_cmd_ex(workdir, kind, udid, already_booted, force_rebuild,
+                                    cmd, sizeof cmd)) {
         if (ui && app->chrome) {
             app_chrome_notify(app->chrome, ui, "Could not build iOS run command.", CUI_TONE_DANGER);
         }
         return;
     }
+    if (kind == MCODE_IOS_PROJ_XCODE && iu->mgr && !iu->test_override) {
+        char pty_path[128] = "";
+        if (mcode_ios_get_console_pty(iu->mgr, app_proc, pty_path, sizeof pty_path) &&
+            pty_path[0]) {
+            char with_pty[4352] = "";
+            int n = snprintf(with_pty, sizeof with_pty, "MCODE_IOS_STDIO_PTY='%s' %s",
+                             pty_path, cmd);
+            if (n > 0 && (size_t)n < sizeof with_pty) {
+                mcode_ui_run_terminal_cmd(app, ui, with_pty, workdir);
+                return;
+            }
+        }
+    }
     /* Framework CLIs (Flutter/RN/Expo/Capacitor) fail if invoked before SpringBoard finishes booting. */
     if (kind != MCODE_IOS_PROJ_XCODE && wait_bootstatus && ios_ui_udid_safe(udid)) {
-        char full[2304] = "";
+        char full[4352] = "";
         int n = snprintf(full, sizeof full, "xcrun simctl bootstatus '%s' -b && %s", udid, cmd);
         if (n > 0 && (size_t)n < sizeof full) {
             mcode_ui_run_terminal_cmd(app, ui, full, workdir);
@@ -823,6 +908,13 @@ static void dispatch_ios_run(mcode_app *app, cui_ctx *ui, mcode_ios_ui *iu,
         }
     }
     mcode_ui_run_terminal_cmd(app, ui, cmd, workdir);
+}
+
+static void ios_clear_pending_run(mcode_ios_ui *iu) {
+    if (!iu) return;
+    iu->pending_run = false;
+    iu->pending_run_booted = false;
+    iu->pending_run_force_rebuild = false;
 }
 
 static bool ios_start_boot_for_run(mcode_app *app, cui_ctx *ui, mcode_ios_ui *iu,
@@ -848,7 +940,7 @@ static bool ios_start_boot_for_run(mcode_app *app, cui_ctx *ui, mcode_ios_ui *iu
     return true;
 }
 
-void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui) {
+static void ios_run_app_impl(mcode_app *app, cui_ctx *ui, bool force_rebuild) {
     if (!app) return;
     char workdir[MCODE_PATH_MAX] = "";
     mcode_remote_ws_ref rem;
@@ -873,12 +965,16 @@ void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui) {
     if (!iu || !iu->mgr) return;
     if (!iu->test_override) mcode_ios_get_snapshot(iu->mgr, &iu->snap);
 
+    if (iu->snap.launching) {
+        if (!already_active) mcode_ui_open_ios_simulator(app, ui);
+        return;
+    }
+
     if (iu->pending_run) {
         if (!already_active) {
             mcode_ui_open_ios_simulator(app, ui);
         } else {
-            iu->pending_run = false;
-            iu->pending_run_booted = false;
+            ios_clear_pending_run(iu);
             if (ui) cui_request_redraw(ui);
         }
         return;
@@ -889,7 +985,7 @@ void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui) {
     if (!iu->test_override) mcode_ios_get_snapshot(iu->mgr, &iu->snap);
 
     if (iu->snap.connected && iu->snap.selected_udid[0]) {
-        dispatch_ios_run(app, ui, iu, workdir, kind, !iu->snap.has_frame);
+        dispatch_ios_run(app, ui, iu, workdir, kind, !iu->snap.has_frame, true, force_rebuild);
         return;
     }
 
@@ -900,7 +996,7 @@ void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui) {
                 snprintf(iu->snap.selected_udid, sizeof iu->snap.selected_udid, "%s",
                          iu->snap.devices[i].udid);
                 iu->snap.connected = true;
-                dispatch_ios_run(app, ui, iu, workdir, kind, true);
+                dispatch_ios_run(app, ui, iu, workdir, kind, true, true, force_rebuild);
                 return;
             }
         }
@@ -908,13 +1004,13 @@ void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui) {
         if (!target) target = &iu->snap.devices[0];
         iu->pending_run = true;
         iu->pending_run_booted = iu->snap.booting;
+        iu->pending_run_force_rebuild = force_rebuild;
         iu->pending_run_kind = (int)kind;
         snprintf(iu->pending_run_workdir, sizeof iu->pending_run_workdir, "%s", workdir);
         iu->pending_run_started_at = mcode_now_mono();
         iu->pending_run_wait_gen = prev_gen;
         if (!iu->snap.booting && !ios_start_boot_for_run(app, ui, iu, target)) {
-            iu->pending_run = false;
-            iu->pending_run_booted = false;
+            ios_clear_pending_run(iu);
         }
         if (ui) cui_request_redraw(ui);
         return;
@@ -922,11 +1018,20 @@ void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui) {
 
     iu->pending_run = true;
     iu->pending_run_booted = iu->snap.booting;
+    iu->pending_run_force_rebuild = force_rebuild;
     iu->pending_run_kind = (int)kind;
     snprintf(iu->pending_run_workdir, sizeof iu->pending_run_workdir, "%s", workdir);
     iu->pending_run_started_at = mcode_now_mono();
     iu->pending_run_wait_gen = prev_gen;
     if (ui) cui_request_redraw(ui);
+}
+
+void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui) {
+    ios_run_app_impl(app, ui, false);
+}
+
+void mcode_ui_rebuild_ios_app(mcode_app *app, cui_ctx *ui) {
+    ios_run_app_impl(app, ui, true);
 }
 
 bool mcode_ui_ios_is_connected(const mcode_app *app) {
@@ -985,8 +1090,7 @@ void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui) {
     }
 
     if (!app->ios_open) {
-        iu->pending_run = false;
-        iu->pending_run_booted = false;
+        ios_clear_pending_run(iu);
     }
 
     if (!iu->test_override && iu->mgr) {
@@ -1001,13 +1105,14 @@ void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui) {
                 snprintf(run_dir, sizeof run_dir, "%s", iu->pending_run_workdir);
                 mcode_ios_project_kind run_kind = (mcode_ios_project_kind)iu->pending_run_kind;
                 bool wait_boot = iu->pending_run_booted || !iu->snap.has_frame;
-                iu->pending_run = false;
-                iu->pending_run_booted = false;
-                dispatch_ios_run(app, ui, iu, run_dir, run_kind, wait_boot);
+                bool already_booted = !iu->pending_run_booted;
+                bool force_rebuild = iu->pending_run_force_rebuild;
+                ios_clear_pending_run(iu);
+                dispatch_ios_run(app, ui, iu, run_dir, run_kind, wait_boot,
+                                 already_booted, force_rebuild);
                 cui_request_redraw(ui);
             } else if ((mcode_now_mono() - iu->pending_run_started_at) > 120.0) {
-                iu->pending_run = false;
-                iu->pending_run_booted = false;
+                ios_clear_pending_run(iu);
                 if (app->chrome) {
                     app_chrome_notify(app->chrome, ui,
                                       "Timed out waiting for iOS Simulator to boot.",
@@ -1016,8 +1121,7 @@ void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui) {
                 cui_request_redraw(ui);
             } else if (iu->snap.discover_gen > iu->pending_run_wait_gen && !iu->snap.refreshing) {
                 if (!iu->snap.has_simctl) {
-                    iu->pending_run = false;
-                    iu->pending_run_booted = false;
+                    ios_clear_pending_run(iu);
                     if (app->chrome) {
                         app_chrome_notify(app->chrome, ui,
                                           "Xcode Simulator not detected. Install Xcode and select it with xcode-select.",
@@ -1030,17 +1134,14 @@ void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui) {
                         if (!target) target = &iu->snap.devices[0];
                         iu->pending_run_wait_gen = iu->snap.discover_gen;
                         if (!ios_start_boot_for_run(app, ui, iu, target)) {
-                            iu->pending_run = false;
-                            iu->pending_run_booted = false;
+                            ios_clear_pending_run(iu);
                         }
                         cui_request_redraw(ui);
                     } else if (iu->pending_run_booted) {
-                        iu->pending_run = false;
-                        iu->pending_run_booted = false;
+                        ios_clear_pending_run(iu);
                         cui_request_redraw(ui);
                     } else {
-                        iu->pending_run = false;
-                        iu->pending_run_booted = false;
+                        ios_clear_pending_run(iu);
                         if (app->chrome) {
                             app_chrome_notify(app->chrome, ui,
                                               "No iOS Simulator available. Download an iOS Simulator runtime in Xcode.",
@@ -1060,6 +1161,17 @@ void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui) {
             if (iu->snap.status_msg[0] && app->chrome) {
                 app_chrome_notify(app->chrome, ui, iu->snap.status_msg,
                                   iu->snap.status_ok ? CUI_TONE_SUCCESS : CUI_TONE_DANGER);
+            }
+            cui_request_redraw(ui);
+        }
+
+        if (iu->snap.fallback_seq != iu->seen_fallback_seq) {
+            iu->seen_fallback_seq = iu->snap.fallback_seq;
+            if (iu->snap.fallback_workdir[0]) {
+                char fb_dir[MCODE_PATH_MAX];
+                snprintf(fb_dir, sizeof fb_dir, "%s", iu->snap.fallback_workdir);
+                dispatch_ios_run(app, ui, iu, fb_dir, MCODE_IOS_PROJ_XCODE,
+                                 false, iu->snap.connected, true);
             }
             cui_request_redraw(ui);
         }
@@ -1110,9 +1222,11 @@ void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui) {
             }
         }
 
-        if (visible && (iu->snap.refreshing || iu->snap.booting || iu->snap.stopping ||
-                        iu->snap.tool_busy ||
-                        (!iu->snap.using_native && iu->snap.connected && !iu->snap.paused))) {
+        if (iu->snap.launching) {
+            cui_request_wakeup(ui, 0.08f);
+        } else if (visible && (iu->snap.refreshing || iu->snap.booting || iu->snap.stopping ||
+                               iu->snap.tool_busy ||
+                               (!iu->snap.using_native && iu->snap.connected && !iu->snap.paused))) {
             cui_request_wakeup(ui, 0.25f);
         }
     }
@@ -1146,8 +1260,7 @@ void mcode_ui_ios_set_test_state(mcode_app *app, const void *snap_ptr,
         iu->test_override = false;
         iu->log_open = false;
         iu->log_cache_count = 0;
-        iu->pending_run = false;
-        iu->pending_run_booted = false;
+        ios_clear_pending_run(iu);
         memset(&iu->snap, 0, sizeof iu->snap);
         return;
     }
@@ -1363,14 +1476,24 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
             cui_popover(ui, "ios-more-pop", .placement = CUI_PLACE_BOTTOM_END,
                         .width = 216, .pad = 6, .gap = 2) {
                 cui_column(ui, .width = CUI_FILL, .gap = 2) {
-                    if (mcode_ui_active_ios_project_kind(app) != MCODE_IOS_PROJ_NONE) {
+                    int ios_pk = mcode_ui_active_ios_project_kind(app);
+                    if (ios_pk != MCODE_IOS_PROJ_NONE) {
                         if (cui_button(ui, iu->pending_run ? "Cancel iOS Run###ios-m-run"
                                                            : "Run iOS App###ios-m-run",
                                        .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
                                        .icon = iu->pending_run ? CUI_ICON_SQUARE : CUI_ICON_PLAY,
-                                       .full_width = true)) {
+                                       .disabled = snap->launching, .full_width = true)) {
                             mcode_ui_run_ios_app(app, ui);
                             close_more = true;
+                        }
+                        if (ios_pk == MCODE_IOS_PROJ_XCODE && !iu->pending_run) {
+                            if (cui_button(ui, "Rebuild & Run iOS App###ios-m-rebuild",
+                                           .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                                           .icon = CUI_ICON_REFRESH_CW,
+                                           .disabled = snap->launching, .full_width = true)) {
+                                mcode_ui_rebuild_ios_app(app, ui);
+                                close_more = true;
+                            }
                         }
                     }
                     if (cui_button(ui, "Open Simulator.app###ios-m-app", .variant = CUI_BUTTON_GHOST,
@@ -1426,7 +1549,14 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
                         .align = CUI_ALIGN_CENTER) {
                     cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 12.5f, CUI_COLOR_DANGER);
                     cui_text(ui, snap->error, .size = 11.0f, .color = CUI_COLOR_FOREGROUND,
-                             .width = CUI_FILL);
+                             .width = CUI_FILL, .selectable = true);
+                    if (ios_draw_ctrl_icon_btn(ui, "ios-err-copy", CUI_ICON_COPY, 18.0f, 10.0f,
+                                               false, false, false, hover_blocked, "Copy Error")) {
+                        cui_clipboard_set(ui, snap->error);
+                        if (app->chrome) {
+                            app_chrome_notify(app->chrome, ui, "Copied error.", CUI_TONE_SUCCESS);
+                        }
+                    }
                     if (ios_draw_ctrl_icon_btn(ui, "ios-err-x", CUI_ICON_X, 18.0f, 10.0f,
                                                false, false, false, hover_blocked, "Dismiss")) {
                         mcode_ios_clear_error(iu->mgr);

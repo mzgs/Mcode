@@ -56,6 +56,7 @@ typedef struct {
 
 typedef struct {
     uint64_t seq;
+    int pid;
     char level; /* 'V', 'D', 'I', 'W', 'E', 'F' */
     char time_str[20];
     char tag[48];
@@ -125,6 +126,8 @@ typedef struct {
     bool logcat_running;
     int logcat_count;
     uint64_t logcat_gen;
+    char logcat_app_id[192];
+    int logcat_app_pid;
 } mcode_android_snapshot;
 
 typedef struct mcode_android_mgr mcode_android_mgr;
@@ -140,6 +143,7 @@ int mcode_android_parse_devices(const char *text, mcode_android_device *out, int
 int mcode_android_parse_avds(const char *text, mcode_android_avd *out, int max_out);
 bool mcode_android_parse_rounded_corners(const char *dumpsys_text, int out_radii[4]);
 bool mcode_android_parse_logcat_line(const char *line, mcode_android_log_entry *out);
+int mcode_android_parse_pid_list(const char *text);
 bool mcode_android_extract_last_crash(const mcode_android_log_entry *entries, int count,
                                       char *out, size_t cap);
 bool mcode_android_decode_screencap(const unsigned char *data, size_t len,
@@ -279,6 +283,7 @@ bool mcode_android_take_aab_result(mcode_android_mgr *mgr, uint64_t *io_seen_seq
 /* Live Logcat streaming */
 void mcode_android_set_logcat_enabled(mcode_android_mgr *mgr, bool enabled);
 void mcode_android_set_logcat_paused(mcode_android_mgr *mgr, bool paused);
+void mcode_android_set_logcat_app(mcode_android_mgr *mgr, const char *app_id);
 void mcode_android_clear_logcat(mcode_android_mgr *mgr);
 int mcode_android_copy_logcat(mcode_android_mgr *mgr, mcode_android_log_entry *out,
                               int max_out, uint64_t *out_gen);

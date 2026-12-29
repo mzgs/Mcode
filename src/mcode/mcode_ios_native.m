@@ -369,6 +369,46 @@ static void ios_hid_send_msg(id hid, void *msg) {
 
 @end
 
+static id ios_lookup_sim_device(const char *developer_dir, const char *udid,
+                                char *err_out, size_t err_cap) {
+    if (err_out && err_cap > 0) err_out[0] = '\0';
+    const char *ov = getenv("MCODE_IOS_XCRUN_BIN");
+    if (ov && ov[0]) return nil;
+    if (!udid || !udid[0]) return nil;
+    if (!ios_load_frameworks(developer_dir)) return nil;
+
+    NSError *err = nil;
+    NSString *devDirStr = [NSString stringWithUTF8String:g_fw.dev_dir];
+    id ctx = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
+        g_fw.sim_ctx_cls, sel_registerName("sharedServiceContextForDeveloperDir:error:"),
+        devDirStr, &err);
+    if (!ctx) {
+        if (err && err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "%s", err.localizedDescription.UTF8String);
+        }
+        return nil;
+    }
+
+    id dset = ((id (*)(id, SEL, NSError **))objc_msgSend)(
+        ctx, sel_registerName("defaultDeviceSetWithError:"), &err);
+    if (!dset) {
+        if (err && err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "%s", err.localizedDescription.UTF8String);
+        }
+        return nil;
+    }
+
+    NSDictionary *byUdid = ((id (*)(id, SEL))objc_msgSend)(
+        dset, sel_registerName("devicesByUDID"));
+    NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:[NSString stringWithUTF8String:udid]];
+    if (!uuid || !byUdid) return nil;
+    id dev = byUdid[uuid];
+    if (!dev && err_out && err_cap > 0) {
+        snprintf(err_out, err_cap, "Simulator device not found.");
+    }
+    return dev;
+}
+
 mcode_ios_native *mcode_ios_native_connect(const char *developer_dir, const char *udid,
                                            int max_dim,
                                            mcode_ios_frame_cb on_frame, void *user) {
@@ -379,22 +419,7 @@ mcode_ios_native *mcode_ios_native_connect(const char *developer_dir, const char
     if (!ios_load_frameworks(developer_dir)) return NULL;
 
     @autoreleasepool {
-        NSError *err = nil;
-        NSString *devDirStr = [NSString stringWithUTF8String:g_fw.dev_dir];
-        id ctx = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(
-            g_fw.sim_ctx_cls, sel_registerName("sharedServiceContextForDeveloperDir:error:"),
-            devDirStr, &err);
-        if (!ctx) return NULL;
-
-        id dset = ((id (*)(id, SEL, NSError **))objc_msgSend)(
-            ctx, sel_registerName("defaultDeviceSetWithError:"), &err);
-        if (!dset) return NULL;
-
-        NSDictionary *byUdid = ((id (*)(id, SEL))objc_msgSend)(
-            dset, sel_registerName("devicesByUDID"));
-        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:[NSString stringWithUTF8String:udid]];
-        if (!uuid || !byUdid) return NULL;
-        id dev = byUdid[uuid];
+        id dev = ios_lookup_sim_device(developer_dir, udid, NULL, 0);
         if (!dev) return NULL;
 
         id io = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("io"));
@@ -613,4 +638,103 @@ void mcode_ios_native_key(mcode_ios_native *nat, uint32_t hid_usage, bool shift)
             if (su) ios_hid_send_msg(hid, su);
         }
     });
+}
+
+bool mcode_ios_native_available(const char *developer_dir) {
+    const char *ov = getenv("MCODE_IOS_XCRUN_BIN");
+    if (ov && ov[0]) return false;
+    return ios_load_frameworks(developer_dir);
+}
+
+bool mcode_ios_native_app_installed(const char *developer_dir, const char *udid,
+                                    const char *bundle_id) {
+    if (!bundle_id || !bundle_id[0]) return false;
+    @autoreleasepool {
+        id dev = ios_lookup_sim_device(developer_dir, udid, NULL, 0);
+        if (!dev) return false;
+        SEL sel = sel_registerName("propertiesOfApplication:error:");
+        if (![dev respondsToSelector:sel]) return false;
+        NSError *err = nil;
+        NSString *bid = [NSString stringWithUTF8String:bundle_id];
+        if (!bid) return false;
+        id props = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(dev, sel, bid, &err);
+        return props != nil;
+    }
+}
+
+bool mcode_ios_native_install_app(const char *developer_dir, const char *udid,
+                                  const char *app_path, char *err_out, size_t err_cap) {
+    if (err_out && err_cap > 0) err_out[0] = '\0';
+    if (!app_path || !app_path[0]) return false;
+    @autoreleasepool {
+        id dev = ios_lookup_sim_device(developer_dir, udid, err_out, err_cap);
+        if (!dev) return false;
+        SEL sel = sel_registerName("installApplication:withOptions:error:");
+        if (![dev respondsToSelector:sel]) return false;
+        NSString *pstr = [NSString stringWithUTF8String:app_path];
+        if (!pstr) return false;
+        NSURL *url = [NSURL fileURLWithPath:pstr];
+        NSString *watchDir = [pstr stringByAppendingPathComponent:@"Watch"];
+        BOOL hasWatch = NO;
+        BOOL watchExists = [[NSFileManager defaultManager] fileExistsAtPath:watchDir
+                                                                isDirectory:&hasWatch];
+        NSDictionary *opts = (watchExists && hasWatch) ? @{} : @{ @"SkipWatchAppInstall": @YES };
+        NSError *err = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(dev, sel, url, opts, &err);
+        if (!ok && err && err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "%s", err.localizedDescription.UTF8String);
+        }
+        return ok == YES;
+    }
+}
+
+bool mcode_ios_native_launch_app(const char *developer_dir, const char *udid,
+                                 const char *bundle_id, bool terminate_running,
+                                 const char *stdio_path,
+                                 int *out_pid, char *err_out, size_t err_cap) {
+    if (out_pid) *out_pid = -1;
+    if (err_out && err_cap > 0) err_out[0] = '\0';
+    if (!bundle_id || !bundle_id[0]) return false;
+    @autoreleasepool {
+        id dev = ios_lookup_sim_device(developer_dir, udid, err_out, err_cap);
+        if (!dev) return false;
+        NSString *bid = [NSString stringWithUTF8String:bundle_id];
+        if (!bid) return false;
+        /* Matches Xcode DVTiPhoneSimulator: atomic terminate + relaunch in one CoreSimulator MIG
+         * call, plus optional PTY stdout/stderr path so Swift print() streams into Simulator Logs. */
+        NSMutableDictionary *opts = [NSMutableDictionary dictionary];
+        if (terminate_running) opts[@"terminate_running_process"] = @YES;
+        if (stdio_path && stdio_path[0]) {
+            NSString *sp = [NSString stringWithUTF8String:stdio_path];
+            if (sp) {
+                opts[@"stdout"] = sp;
+                opts[@"stderr"] = sp;
+            }
+        }
+        NSError *err = nil;
+        SEL pidSel = sel_registerName("launchApplicationWithID:options:pid:error:");
+        if ([dev respondsToSelector:pidSel]) {
+            pid_t pid = -1;
+            BOOL ok = ((BOOL (*)(id, SEL, id, id, pid_t *, NSError **))objc_msgSend)(
+                dev, pidSel, bid, opts, &pid, &err);
+            if (ok && out_pid) *out_pid = (int)pid;
+            if (!ok && err && err_out && err_cap > 0) {
+                snprintf(err_out, err_cap, "%s", err.localizedDescription.UTF8String);
+            }
+            return ok == YES;
+        }
+        SEL basicSel = sel_registerName("launchApplicationWithID:options:error:");
+        if ([dev respondsToSelector:basicSel]) {
+            pid_t pid = ((pid_t (*)(id, SEL, id, id, NSError **))objc_msgSend)(
+                dev, basicSel, bid, opts, &err);
+            if (pid > 0) {
+                if (out_pid) *out_pid = (int)pid;
+                return true;
+            }
+            if (err && err_out && err_cap > 0) {
+                snprintf(err_out, err_cap, "%s", err.localizedDescription.UTF8String);
+            }
+        }
+        return false;
+    }
 }

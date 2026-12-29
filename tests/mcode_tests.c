@@ -8917,12 +8917,14 @@ static void test_android_emulator(void) {
         CHECK(mcode_android_parse_logcat_line(
             "12-22 17:04:01.123 E/AndroidRuntime( 1234): FATAL EXCEPTION: main\r\n", &e));
         CHECK(e.level == 'E');
+        CHECK(e.pid == 1234);
         CHECK_STR(e.time_str, "17:04:01.123");
         CHECK_STR(e.tag, "AndroidRuntime");
         CHECK_STR(e.msg, "FATAL EXCEPTION: main");
 
         CHECK(mcode_android_parse_logcat_line("W/OkHttp(  42): Slow response 820ms", &e));
         CHECK(e.level == 'W');
+        CHECK(e.pid == 42);
         CHECK_STR(e.time_str, "");
         CHECK_STR(e.tag, "OkHttp");
         CHECK_STR(e.msg, "Slow response 820ms");
@@ -8930,9 +8932,15 @@ static void test_android_emulator(void) {
         CHECK(mcode_android_parse_logcat_line(
             "12-22 17:04:02.456  1024  2048 I ActivityTaskManager: Displayed com.demo/.Main", &e));
         CHECK(e.level == 'I');
+        CHECK(e.pid == 1024);
         CHECK_STR(e.time_str, "17:04:02.456");
         CHECK_STR(e.tag, "ActivityTaskManager");
         CHECK_STR(e.msg, "Displayed com.demo/.Main");
+
+        CHECK(mcode_android_parse_pid_list("4821\n") == 4821);
+        CHECK(mcode_android_parse_pid_list("5910 4821\r\n") == 4821);
+        CHECK(mcode_android_parse_pid_list("  ") == 0);
+        CHECK(mcode_android_parse_pid_list("not found\n") == 0);
 
         CHECK(mcode_android_parse_logcat_line("plain raw diagnostic message", &e));
         CHECK(e.level == 'I');
@@ -9192,7 +9200,16 @@ static void test_android_emulator(void) {
                     "    *) printf '1 file pushed\\n'; exit 0 ;;\n"
                     "  esac\n"
                     "fi\n"
+                    "if [ \"$3\" = \"shell\" ] && [ \"$4\" = \"pidof\" ] && [ \"$5\" = \"com.example.mcode\" ]; then\n"
+                    "  printf '4242\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
                     "if [ \"$3\" = \"logcat\" ]; then\n"
+                    "  case \"$*\" in\n"
+                    "    *--pid=4242*)\n"
+                    "      printf '12-22 17:10:01.100 I/FilteredApp( 4242): App-only line\\n'\n"
+                    "      exit 0 ;;\n"
+                    "  esac\n"
                     "  printf '12-22 17:10:00.100 I/McodeApp(  42): Booted cleanly\\n'\n"
                     "  printf '12-22 17:10:00.200 W/OkHttp(  42): Retrying request\\n'\n"
                     "  printf '12-22 17:10:00.300 E/AndroidRuntime(  42): NullPointerException\\n'\n"
@@ -9515,6 +9532,34 @@ static void test_android_emulator(void) {
                 mcode_android_set_logcat_paused(mgr, true);
                 mcode_android_clear_logcat(mgr);
                 CHECK(mcode_android_copy_logcat(mgr, logs, 16, &lgen) == 0);
+
+                /* Filtering logcat by app resolves PID via pidof and streams --pid=<pid> */
+                mcode_android_set_logcat_paused(mgr, false);
+                mcode_android_set_logcat_app(mgr, "com.example.mcode");
+                int flc = 0;
+                for (int i = 0; i < 160 && logs; ++i) {
+                    flc = mcode_android_copy_logcat(mgr, logs, 16, &lgen);
+                    if (flc >= 1 && strcmp(logs[0].tag, "FilteredApp") == 0) break;
+                    remote_test_sleep_ms(25);
+                }
+                CHECK(flc >= 1);
+                if (flc >= 1 && logs) {
+                    CHECK_STR(logs[0].tag, "FilteredApp");
+                    CHECK(logs[0].pid == 4242);
+                }
+                mcode_android_snapshot *lsnap = (mcode_android_snapshot *)calloc(1, sizeof *lsnap);
+                CHECK(lsnap != NULL);
+                if (lsnap) {
+                    mcode_android_get_snapshot(mgr, lsnap);
+                    CHECK_STR(lsnap->logcat_app_id, "com.example.mcode");
+                    CHECK(lsnap->logcat_app_pid == 4242);
+                    /* Clearing app filter restores unfiltered stream */
+                    mcode_android_set_logcat_app(mgr, "");
+                    mcode_android_get_snapshot(mgr, lsnap);
+                    CHECK_STR(lsnap->logcat_app_id, "");
+                    CHECK(lsnap->logcat_app_pid == 0);
+                    free(lsnap);
+                }
                 mcode_android_set_logcat_enabled(mgr, false);
                 free(logs);
             }
@@ -11142,11 +11187,10 @@ static void test_ios_simulator_helpers(void) {
     CHECK(mcode_ios_detect_project(root) == MCODE_IOS_PROJ_XCODE);
     CHECK(mcode_ios_build_run_cmd(root, MCODE_IOS_PROJ_XCODE,
                                   "33333333-3333-3333-3333-333333333333", cmd, sizeof cmd));
-    CHECK(strstr(cmd, "xcodebuild") != NULL);
+    CHECK(strstr(cmd, "/bin/sh ") != NULL);
+    CHECK(strstr(cmd, "run-v2.sh") != NULL);
     CHECK(strstr(cmd, "-project 'DemoApp.xcodeproj' 'DemoApp' '33333333-3333-3333-3333-333333333333'") != NULL);
-    CHECK(strstr(cmd, "simctl bootstatus") != NULL);
-    CHECK(strstr(cmd, "simctl install") != NULL);
-    CHECK(strstr(cmd, "simctl launch") != NULL);
+    CHECK(strlen(cmd) < 640);
     /* Fallback without UDID still builds for iphonesimulator */
     CHECK(mcode_ios_build_run_cmd(root, MCODE_IOS_PROJ_XCODE, "", cmd, sizeof cmd));
     CHECK(strstr(cmd, "xcodebuild -project 'DemoApp.xcodeproj' -scheme 'DemoApp' -sdk iphonesimulator build") != NULL);
@@ -11170,30 +11214,127 @@ static void test_ios_simulator_helpers(void) {
                                   "33333333-3333-3333-3333-333333333333", cmd, sizeof cmd));
     CHECK(strstr(cmd, "-project 'DemoApp.xcodeproj' 'MyCustomApp' '33333333-3333-3333-3333-333333333333'") != NULL);
 
+    /* iOS log predicate builder, target detection, and getpwuid noise filtering */
+    {
+        char pred[256] = "";
+        CHECK(mcode_ios_build_log_predicate("MyApp", "com.example.myapp", pred, sizeof pred));
+        CHECK_STR(pred, "process == \"MyApp\" OR subsystem BEGINSWITH \"com.example.myapp\"");
+        CHECK(mcode_ios_build_log_predicate("My\"Bad'App", "", pred, sizeof pred));
+        CHECK_STR(pred, "process == \"MyBadApp\"");
+        CHECK(mcode_ios_build_log_predicate("", "com.example.only", pred, sizeof pred));
+        CHECK_STR(pred, "subsystem BEGINSWITH \"com.example.only\"");
+        CHECK(!mcode_ios_build_log_predicate("", "", pred, sizeof pred));
+
+        mcode_ios_log_entry noise;
+        CHECK(!mcode_ios_parse_log_line("getpwuid_r did not find a match for uid 501", &noise));
+
+        char det_proc[128] = "", det_bid[256] = "";
+        CHECK(mcode_ios_detect_app_target(root, det_proc, sizeof det_proc, det_bid, sizeof det_bid));
+        CHECK_STR(det_proc, "MyCustomApp");
+    }
+
+    /* Cross-platform workspace fingerprinting: deterministic, detects edits/additions/git HEAD,
+     * ignores DerivedData & xcuserdata. */
+    {
+        char fp_dir[MCODE_PATH_MAX];
+        make_temp_dir(fp_dir, sizeof fp_dir, "ios-fp");
+        CHECK(mcode_file_write(fp_dir, "App.swift", "struct App {}\n", 14, ferr, sizeof ferr));
+        uint64_t fp1 = mcode_ios_fingerprint_tree(fp_dir, true);
+        uint64_t fp2 = mcode_ios_fingerprint_tree(fp_dir, true);
+        CHECK(fp1 != 0 && fp1 == fp2);
+
+        /* Ignored build dir changes do not change workspace fingerprint */
+        char dd_sub[MCODE_PATH_MAX + 32];
+        snprintf(dd_sub, sizeof dd_sub, "%s/DerivedData", fp_dir);
+#ifdef _WIN32
+        (void)_mkdir(dd_sub);
+#else
+        (void)mkdir(dd_sub, 0755);
+#endif
+        CHECK(mcode_file_write(dd_sub, "temp.o", "obj", 3, ferr, sizeof ferr));
+        CHECK(mcode_ios_fingerprint_tree(fp_dir, true) == fp1);
+
+        /* Source file edit invalidates ws fingerprint while preserving layout fingerprint */
+        uint64_t lfp1 = mcode_ios_fingerprint_layout(fp_dir, true);
+        CHECK(lfp1 != 0);
+        CHECK(mcode_file_write(fp_dir, "App.swift", "struct App { let x = 1 }\n", 25, ferr, sizeof ferr));
+        uint64_t fp3 = mcode_ios_fingerprint_tree(fp_dir, true);
+        CHECK(fp3 != 0 && fp3 != fp1);
+        CHECK(mcode_ios_fingerprint_layout(fp_dir, true) == lfp1);
+
+        /* Adding/removing a file changes layout fingerprint (catches synchronized Xcode groups) */
+        CHECK(mcode_file_write(fp_dir, "Extra.swift", "let extra = 1\n", 14, ferr, sizeof ferr));
+        uint64_t lfp2 = mcode_ios_fingerprint_layout(fp_dir, true);
+        CHECK(lfp2 != 0 && lfp2 != lfp1);
+        char extra_p[MCODE_PATH_MAX + 32];
+        snprintf(extra_p, sizeof extra_p, "%s/Extra.swift", fp_dir);
+#ifdef _WIN32
+        DeleteFileA(extra_p);
+#else
+        unlink(extra_p);
+#endif
+        CHECK(mcode_ios_fingerprint_layout(fp_dir, true) == lfp1);
+
+        /* .git/HEAD change (branch switch) invalidates fingerprint while other .git files are skipped */
+        char git_sub[MCODE_PATH_MAX + 32];
+        snprintf(git_sub, sizeof git_sub, "%s/.git", fp_dir);
+#ifdef _WIN32
+        (void)_mkdir(git_sub);
+#else
+        (void)mkdir(git_sub, 0755);
+#endif
+        CHECK(mcode_file_write(git_sub, "HEAD", "ref: refs/heads/main\n", 21, ferr, sizeof ferr));
+        uint64_t fp4 = mcode_ios_fingerprint_tree(fp_dir, true);
+        CHECK(fp4 != 0 && fp4 != fp3);
+        CHECK(mcode_file_write(git_sub, "HEAD", "ref: refs/heads/feature-fast\n", 29, ferr, sizeof ferr));
+        CHECK(mcode_ios_fingerprint_tree(fp_dir, true) != fp4);
+    }
+
 #ifdef __APPLE__
     /* Execute the generated Xcode run command against mock xcodebuild/xcrun + real PlistBuddy
-     * to verify .framework skipping, space handling, Info.plist bundle ID lookup, install, and launch. */
+     * to verify:
+     * 1) Run #1 builds with Xcode fast flags, resolves .app & bundle ID, uses atomic
+     *    `simctl launch --terminate-running-process`, and writes the run cache.
+     * 2) Run #2 with NO edits hits fast relaunch (skips xcodebuild & simctl install, retries
+     *    install automatically if launch fails).
+     * 3) Run #3 after editing a Swift file skips `-showBuildSettings` and `simctl bootstatus`.
+     * 4) Run #4 after editing `project.pbxproj` re-runs `-showBuildSettings`. */
     {
+        char old_cache[1024] = "";
+        const char *ec = getenv("MCODE_IOS_CACHE_DIR");
+        if (ec) snprintf(old_cache, sizeof old_cache, "%s", ec);
+
         char mdir[MCODE_PATH_MAX];
         make_temp_dir(mdir, sizeof mdir, "ios-run-exec");
+        char cache_dir[MCODE_PATH_MAX + 32];
         char bin_dir[MCODE_PATH_MAX + 32];
         char app_dir[MCODE_PATH_MAX + 64];
         char log_file[MCODE_PATH_MAX + 32];
+        char fail_once_flag[MCODE_PATH_MAX + 32];
+        snprintf(cache_dir, sizeof cache_dir, "%s/cache", mdir);
         snprintf(bin_dir, sizeof bin_dir, "%s/bin", mdir);
         snprintf(app_dir, sizeof app_dir, "%s/Out Dir/My App.app", mdir);
         snprintf(log_file, sizeof log_file, "%s/calls.log", mdir);
+        snprintf(fail_once_flag, sizeof fail_once_flag, "%s/fail_launch_once", mdir);
+        (void)mkdir(cache_dir, 0755);
         (void)mkdir(bin_dir, 0755);
         snprintf(sub, sizeof sub, "%s/Out Dir", mdir);
         (void)mkdir(sub, 0755);
         (void)mkdir(app_dir, 0755);
+        setenv("MCODE_IOS_CACHE_DIR", cache_dir, 1);
+
+        CHECK(mcode_file_write(root, "DemoApp.xcodeproj/project.pbxproj", "// v1\n", 6, ferr, sizeof ferr));
+        CHECK(mcode_file_write(root, "Main.swift", "let v = 1\n", 10, ferr, sizeof ferr));
         CHECK(mcode_file_write(app_dir, "Info.plist",
                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
                                "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
                                "<plist version=\"1.0\"><dict>"
                                "<key>CFBundleIdentifier</key><string>com.example.myapp</string>"
+                               "<key>CFBundleExecutable</key><string>MyApp</string>"
                                "</dict></plist>\n",
-                               257, ferr, sizeof ferr));
+                               306, ferr, sizeof ferr));
+        CHECK(mcode_file_write(app_dir, "MyApp", "bin1", 4, ferr, sizeof ferr));
 
         char mock_xb[MCODE_PATH_MAX + 64];
         char mock_xc[MCODE_PATH_MAX + 64];
@@ -11226,9 +11367,34 @@ static void test_ios_simulator_helpers(void) {
         if (fxc) {
             fprintf(fxc,
                     "#!/bin/sh\n"
+                    "if [ \"$1\" = \"--find\" ] && [ \"$2\" = \"simctl\" ]; then echo '%s'; exit 0; fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ]; then\n"
+                    "  printf '{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-26-3\":["
+                    "{\"udid\":\"33333333-3333-3333-3333-333333333333\",\"name\":\"iPhone 17\",\"state\":\"Booted\",\"isAvailable\":true}"
+                    "]}}\\n'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"spawn\" ] && [ \"$4\" = \"log\" ]; then\n"
+                    "  printf 'xcrun: %%s\\n' \"$*\" >> '%s'\n"
+                    "  case \"$*\" in\n"
+                    "    *--predicate*)\n"
+                    "      printf '2026-12-29 12:00:00.100 Df MyApp[900:1] Filtered iOS app log\\n'\n"
+                    "      ;;\n"
+                    "    *)\n"
+                    "      printf '2026-12-29 12:00:00.200 Df SpringBoard[100:1] Unfiltered system log\\n'\n"
+                    "      ;;\n"
+                    "  esac\n"
+                    "  sleep 1\n"
+                    "  exit 0\n"
+                    "fi\n"
                     "printf 'xcrun: %%s\\n' \"$*\" >> '%s'\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"launch\" ] && [ -f '%s' ]; then\n"
+                    "  rm -f '%s'\n"
+                    "  echo 'Application not found' >&2\n"
+                    "  exit 1\n"
+                    "fi\n"
                     "exit 0\n",
-                    log_file);
+                    mock_xc, log_file, log_file, fail_once_flag, fail_once_flag);
             fclose(fxc);
             (void)chmod(mock_xc, 0755);
         }
@@ -11238,7 +11404,13 @@ static void test_ios_simulator_helpers(void) {
         snprintf(new_path, sizeof new_path, "%s:%s", bin_dir, old_path ? old_path : "/usr/bin:/bin");
         char env_path[4128];
         snprintf(env_path, sizeof env_path, "PATH=%s", new_path);
-        const char *envp[] = { env_path, NULL };
+        char env_cache[MCODE_PATH_MAX + 64];
+        snprintf(env_cache, sizeof env_cache, "MCODE_IOS_CACHE_DIR=%s", cache_dir);
+        const char *envp[] = { env_path, env_cache, NULL };
+
+        /* Run #1: cold build populates cache */
+        CHECK(mcode_ios_build_run_cmd(root, MCODE_IOS_PROJ_XCODE,
+                                      "33333333-3333-3333-3333-333333333333", cmd, sizeof cmd));
         const char *sh_argv[] = { "/bin/sh", "-c", cmd, NULL };
         int rc = -1;
         char *out = NULL;
@@ -11248,13 +11420,447 @@ static void test_ios_simulator_helpers(void) {
 
         char calls[4096] = "";
         read_small_file(log_file, calls, sizeof calls);
-        CHECK(strstr(calls, "xcodebuild: -project DemoApp.xcodeproj -scheme MyCustomApp -destination platform=iOS Simulator,id=33333333-3333-3333-3333-333333333333 build") != NULL);
+        CHECK(strstr(calls, "xcodebuild: -project DemoApp.xcodeproj -scheme MyCustomApp -destination platform=iOS Simulator,id=33333333-3333-3333-3333-333333333333 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO ENABLE_PREVIEWS=NO DEBUG_INFORMATION_FORMAT=dwarf build") != NULL);
+        CHECK(strstr(calls, "-showBuildSettings") != NULL);
         CHECK(strstr(calls, "xcrun: simctl bootstatus 33333333-3333-3333-3333-333333333333 -b") != NULL);
         char expected_install[MCODE_PATH_MAX + 128];
         snprintf(expected_install, sizeof expected_install,
                  "xcrun: simctl install 33333333-3333-3333-3333-333333333333 %s", app_dir);
         CHECK(strstr(calls, expected_install) != NULL);
-        CHECK(strstr(calls, "xcrun: simctl launch 33333333-3333-3333-3333-333333333333 com.example.myapp") != NULL);
+        CHECK(strstr(calls, "xcrun: simctl launch --terminate-running-process 33333333-3333-3333-3333-333333333333 com.example.myapp") != NULL);
+
+        /* Run #2 (no edits): fast relaunch skips xcodebuild AND simctl install */
+        char cap_app[MCODE_PATH_MAX] = "", cap_bid[256] = "";
+        bool needs_inst = true;
+        CHECK(mcode_ios_can_fast_relaunch(root, "33333333-3333-3333-3333-333333333333",
+                                          cap_app, sizeof cap_app, cap_bid, sizeof cap_bid,
+                                          &needs_inst));
+        CHECK_STR(cap_app, app_dir);
+        CHECK_STR(cap_bid, "com.example.myapp");
+        CHECK(!needs_inst);
+
+        /* Different UDID still skips xcodebuild, but marks needs_install = true */
+        bool other_needs_inst = false;
+        CHECK(mcode_ios_can_fast_relaunch(root, "44444444-4444-4444-4444-444444444444",
+                                          NULL, 0, NULL, 0, &other_needs_inst));
+        CHECK(other_needs_inst);
+
+        /* Exercise mcode_ios_try_fast_relaunch against mock xcrun (skips install, then tests
+         * Xcode's retry-with-install fallback when launch fails) */
+        {
+            char old_xc[1024] = "";
+            const char *ox = getenv("MCODE_IOS_XCRUN_BIN");
+            if (ox) snprintf(old_xc, sizeof old_xc, "%s", ox);
+            setenv("MCODE_IOS_XCRUN_BIN", mock_xc, 1);
+
+            mcode_ios_mgr *mgr = mcode_ios_create();
+            CHECK(mgr != NULL);
+            if (mgr) {
+                unlink(log_file);
+                CHECK(mcode_ios_try_fast_relaunch(mgr, root, "33333333-3333-3333-3333-333333333333"));
+                mcode_ios_snapshot sn;
+                bool done = false;
+                for (int wi = 0; wi < 120; ++wi) {
+                    mcode_ios_get_snapshot(mgr, &sn);
+                    if (!sn.launching && sn.status_seq > 0) { done = true; break; }
+                    usleep(15000);
+                }
+                CHECK(done && sn.status_ok);
+                CHECK(strstr(sn.status_msg, "Relaunched MyCustomApp on Simulator") != NULL);
+                CHECK_STR(sn.log_app_name, "MyApp");
+                CHECK_STR(sn.log_bundle_id, "com.example.myapp");
+
+                /* Enabling iOS logs while app filter is set passes --predicate to log stream */
+                mcode_ios_set_active(mgr, true);
+                mcode_ios_set_log_enabled(mgr, true);
+                mcode_ios_log_entry ilogs[8];
+                int ilc = 0;
+                for (int wi = 0; wi < 120; ++wi) {
+                    ilc = mcode_ios_copy_log(mgr, ilogs, 8, NULL);
+                    if (ilc >= 1 && strcmp(ilogs[0].process, "MyApp") == 0) break;
+                    usleep(15000);
+                }
+                CHECK(ilc >= 1);
+                if (ilc >= 1) {
+                    CHECK_STR(ilogs[0].process, "MyApp");
+                    CHECK_STR(ilogs[0].msg, "Filtered iOS app log");
+                }
+                /* Clearing app filter restores unfiltered system logs */
+                mcode_ios_set_log_app(mgr, "", "");
+                ilc = 0;
+                for (int wi = 0; wi < 120; ++wi) {
+                    ilc = mcode_ios_copy_log(mgr, ilogs, 8, NULL);
+                    if (ilc >= 1 && strcmp(ilogs[0].process, "SpringBoard") == 0) break;
+                    usleep(15000);
+                }
+                CHECK(ilc >= 1 && strcmp(ilogs[0].process, "SpringBoard") == 0);
+                mcode_ios_set_log_enabled(mgr, false);
+                mcode_ios_set_active(mgr, false);
+
+                /* Console PTY captures Swift print() / Fatal error stdout even before logs open */
+                mcode_ios_clear_log(mgr);
+                char pty_path[128] = "";
+                CHECK(mcode_ios_get_console_pty(mgr, "MyApp", pty_path, sizeof pty_path));
+                CHECK(pty_path[0] == '/');
+                FILE *pf = fopen(pty_path, "wb");
+                CHECK(pf != NULL);
+                if (pf) {
+                    fputs("ContentView appeared mzgs\nFatal error: boom\n", pf);
+                    fflush(pf);
+                    fclose(pf);
+                }
+                ilc = 0;
+                for (int wi = 0; wi < 100; ++wi) {
+                    ilc = mcode_ios_copy_log(mgr, ilogs, 8, NULL);
+                    if (ilc >= 2) break;
+                    usleep(15000);
+                }
+                CHECK(ilc >= 2);
+                if (ilc >= 2) {
+                    CHECK(ilogs[0].level == 'I');
+                    CHECK_STR(ilogs[0].process, "MyApp");
+                    CHECK_STR(ilogs[0].msg, "ContentView appeared mzgs");
+                    CHECK(ilogs[1].level == 'F');
+                    CHECK_STR(ilogs[1].msg, "Fatal error: boom");
+                }
+
+                memset(calls, 0, sizeof calls);
+                read_small_file(log_file, calls, sizeof calls);
+                CHECK(strstr(calls, "xcodebuild:") == NULL);
+                CHECK(strstr(calls, "simctl install") == NULL);
+                CHECK(strstr(calls, "xcrun: simctl launch --terminate-running-process 33333333-3333-3333-3333-333333333333 com.example.myapp") != NULL);
+
+                /* Simulate app uninstalled externally: launch fails once -> auto install + retry */
+                uint64_t prev_seq = sn.status_seq;
+                unlink(log_file);
+                CHECK(mcode_file_write(mdir, "fail_launch_once", "1", 1, ferr, sizeof ferr));
+                CHECK(mcode_ios_try_fast_relaunch(mgr, root, "33333333-3333-3333-3333-333333333333"));
+                done = false;
+                for (int wi = 0; wi < 120; ++wi) {
+                    mcode_ios_get_snapshot(mgr, &sn);
+                    if (!sn.launching && sn.status_seq > prev_seq) { done = true; break; }
+                    usleep(15000);
+                }
+                CHECK(done && sn.status_ok);
+                memset(calls, 0, sizeof calls);
+                read_small_file(log_file, calls, sizeof calls);
+                CHECK(strstr(calls, expected_install) != NULL);
+                CHECK(strstr(calls, "simctl launch --terminate-running-process") != NULL);
+
+                mcode_ios_destroy(mgr);
+            }
+
+            if (old_xc[0]) setenv("MCODE_IOS_XCRUN_BIN", old_xc, 1);
+            else unsetenv("MCODE_IOS_XCRUN_BIN");
+        }
+
+        /* Run #3 (Swift source edited): fast relaunch declines, incremental build skips
+         * BOTH `-showBuildSettings` AND `simctl bootstatus` when already booted */
+        CHECK(mcode_file_write(root, "Main.swift", "let v = 2\n", 10, ferr, sizeof ferr));
+        CHECK(!mcode_ios_can_fast_relaunch(root, "33333333-3333-3333-3333-333333333333",
+                                           NULL, 0, NULL, 0, NULL));
+        unlink(log_file);
+        char cmd3[4096] = "";
+        CHECK(mcode_ios_build_run_cmd_ex(root, MCODE_IOS_PROJ_XCODE,
+                                         "33333333-3333-3333-3333-333333333333",
+                                         true, false, cmd3, sizeof cmd3));
+        const char *sh_argv3[] = { "/bin/sh", "-c", cmd3, NULL };
+        out = NULL;
+        CHECK(mcode_proc_run_capture_env(sh_argv3, root, envp, true, &rc, &out, NULL));
+        CHECK(rc == 0);
+        free(out);
+        memset(calls, 0, sizeof calls);
+        read_small_file(log_file, calls, sizeof calls);
+        CHECK(strstr(calls, "ONLY_ACTIVE_ARCH=YES") != NULL);
+        CHECK(strstr(calls, "-showBuildSettings") == NULL);
+        CHECK(strstr(calls, "simctl bootstatus") == NULL);
+        CHECK(strstr(calls, "simctl launch --terminate-running-process") != NULL);
+
+        /* Run #4 (project.pbxproj edited): invalidates proj_fp -> re-runs `-showBuildSettings` */
+        CHECK(mcode_file_write(root, "DemoApp.xcodeproj/project.pbxproj", "// v2 edited\n", 13, ferr, sizeof ferr));
+        unlink(log_file);
+        CHECK(mcode_ios_build_run_cmd_ex(root, MCODE_IOS_PROJ_XCODE,
+                                         "33333333-3333-3333-3333-333333333333",
+                                         true, false, cmd3, sizeof cmd3));
+        const char *sh_argv4[] = { "/bin/sh", "-c", cmd3, NULL };
+        out = NULL;
+        CHECK(mcode_proc_run_capture_env(sh_argv4, root, envp, true, &rc, &out, NULL));
+        CHECK(rc == 0);
+        free(out);
+        memset(calls, 0, sizeof calls);
+        read_small_file(log_file, calls, sizeof calls);
+        CHECK(strstr(calls, "-showBuildSettings") != NULL);
+
+        /* Explicit cache invalidation forces full rebuild on next Run */
+        mcode_ios_invalidate_run_cache(root);
+        CHECK(!mcode_ios_can_fast_relaunch(root, "33333333-3333-3333-3333-333333333333",
+                                           NULL, 0, NULL, 0, NULL));
+
+        /* Persistent SWBBuildService (swbuild) fast incremental build path:
+         * 1) Run #1 populates cache with layout_fp, pif_path (via -dumpPIF), and build-request.json.
+         * 2) Edit #1 & Edit #2 reuse the SAME persistent swbuild daemon PID (1 createSession total).
+         * 3) Swift compile error reports File.swift:line: msg without losing warm session or cache.
+         * 4) Fixing error rebuilds in the same session and clears error.
+         * 5) Adding a new file changes layout_fp -> declines swbuild so xcodebuild refreshes PIF.
+         * 6) swbuild crash triggers fallback_seq so UI seamlessly runs xcodebuild. */
+        {
+            char dd_dir[MCODE_PATH_MAX + 64];
+            char dd_build[MCODE_PATH_MAX + 96];
+            char dd_prod[MCODE_PATH_MAX + 128];
+            char dd_cfg[MCODE_PATH_MAX + 160];
+            char dd_app[MCODE_PATH_MAX + 192];
+            char dd_inter[MCODE_PATH_MAX + 128];
+            char dd_xcbd[MCODE_PATH_MAX + 160];
+            char dd_bd[MCODE_PATH_MAX + 192];
+            char swb_bin[MCODE_PATH_MAX + 64];
+            char swb_log[MCODE_PATH_MAX + 64];
+            char swb_err_flag[MCODE_PATH_MAX + 64];
+            char swb_crash_flag[MCODE_PATH_MAX + 64];
+            snprintf(dd_dir, sizeof dd_dir, "%s/MockDD", mdir);
+            snprintf(dd_build, sizeof dd_build, "%s/Build", dd_dir);
+            snprintf(dd_prod, sizeof dd_prod, "%s/Products", dd_build);
+            snprintf(dd_cfg, sizeof dd_cfg, "%s/Debug-iphonesimulator", dd_prod);
+            snprintf(dd_app, sizeof dd_app, "%s/My App.app", dd_cfg);
+            snprintf(dd_inter, sizeof dd_inter, "%s/Intermediates.noindex", dd_build);
+            snprintf(dd_xcbd, sizeof dd_xcbd, "%s/XCBuildData", dd_inter);
+            snprintf(dd_bd, sizeof dd_bd, "%s/abc123.xcbuilddata", dd_xcbd);
+            snprintf(swb_bin, sizeof swb_bin, "%s/swbuild", bin_dir);
+            snprintf(swb_log, sizeof swb_log, "%s/swb.log", mdir);
+            snprintf(swb_err_flag, sizeof swb_err_flag, "%s/swb_fail", mdir);
+            snprintf(swb_crash_flag, sizeof swb_crash_flag, "%s/swb_crash", mdir);
+            (void)mkdir(dd_dir, 0755);
+            (void)mkdir(dd_build, 0755);
+            (void)mkdir(dd_prod, 0755);
+            (void)mkdir(dd_cfg, 0755);
+            (void)mkdir(dd_app, 0755);
+            (void)mkdir(dd_inter, 0755);
+            (void)mkdir(dd_xcbd, 0755);
+            (void)mkdir(dd_bd, 0755);
+
+            CHECK(mcode_file_write(dd_app, "Info.plist",
+                                   "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                                   "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                                   "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                                   "<plist version=\"1.0\"><dict>"
+                                   "<key>CFBundleIdentifier</key><string>com.example.myapp</string>"
+                                   "<key>CFBundleExecutable</key><string>MyApp</string>"
+                                   "</dict></plist>\n",
+                                   306, ferr, sizeof ferr));
+            CHECK(mcode_file_write(dd_app, "MyApp", "v0", 2, ferr, sizeof ferr));
+            CHECK(mcode_file_write(dd_bd, "build-request.json",
+                                   "{\"parameters\":{\"activeRunDestination\":{\"platform\":\"iphonesimulator\"}}}\n",
+                                   75, ferr, sizeof ferr));
+            /* Even if Xcode also left a newer macosx build-request.json in XCBuildData,
+             * run-v2.sh must pick the iphonesimulator one and snapshot it into cache_dir. */
+            char dd_bd_mac[MCODE_PATH_MAX + 192];
+            snprintf(dd_bd_mac, sizeof dd_bd_mac, "%s/mac999.xcbuilddata", dd_xcbd);
+            (void)mkdir(dd_bd_mac, 0755);
+            CHECK(mcode_file_write(dd_bd_mac, "build-request.json",
+                                   "{\"parameters\":{\"activeRunDestination\":{\"platform\":\"macosx\"}}}\n",
+                                   66, ferr, sizeof ferr));
+
+            /* Update mock xcodebuild to point at MockDD and handle -dumpPIF */
+            FILE *fxb2 = fopen(mock_xb, "wb");
+            CHECK(fxb2 != NULL);
+            if (fxb2) {
+                fprintf(fxb2,
+                        "#!/bin/sh\n"
+                        "printf 'xcodebuild: %%s\\n' \"$*\" >> '%s'\n"
+                        "prev=''\n"
+                        "for arg in \"$@\"; do\n"
+                        "  if [ \"$prev\" = \"-dumpPIF\" ]; then\n"
+                        "    printf '[{\"type\":\"workspace\"}]\\n' > \"$arg\"\n"
+                        "    exit 0\n"
+                        "  fi\n"
+                        "  if [ \"$arg\" = \"-showBuildSettings\" ]; then\n"
+                        "    printf 'Build settings for action build and target MyApp:\\n'\n"
+                        "    printf '    FULL_PRODUCT_NAME = My App.app\\n'\n"
+                        "    printf '    TARGET_BUILD_DIR = %s\\n'\n"
+                        "    exit 0\n"
+                        "  fi\n"
+                        "  prev=\"$arg\"\n"
+                        "done\n"
+                        "exit 0\n",
+                        log_file, dd_cfg);
+                fclose(fxb2);
+                (void)chmod(mock_xb, 0755);
+            }
+
+            FILE *fsw = fopen(swb_bin, "wb");
+            CHECK(fsw != NULL);
+            if (fsw) {
+                fprintf(fsw,
+                        "#!/bin/sh\n"
+                        "n=0\n"
+                        "while IFS= read -r line; do\n"
+                        "  case \"$line\" in\n"
+                        "    createSession*)\n"
+                        "      printf 'pid=%%s cmd=createSession\\n' \"$$\" >> '%s'\n"
+                        "      printf 'S0\\n'\n"
+                        "      ;;\n"
+                        "    build*)\n"
+                        "      n=$((n+1))\n"
+                        "      printf 'pid=%%s cmd=build n=%%s line=%%s\\n' \"$$\" \"$n\" \"$line\" >> '%s'\n"
+                        "      if [ -f '%s' ]; then\n"
+                        "        exit 1\n"
+                        "      elif [ -f '%s' ]; then\n"
+                        "        printf '{\"kind\":\"taskStarted\"}\\n'\n"
+                        "        printf '{\"kind\":\"error\",\"location\":{\"path\":\"/tmp/Main.swift\",\"line\":12,\"column\":5},\"locationContext\":{\"locationType\":\"task\"},\"message\":\"cannot find oops in scope\"}\\n'\n"
+                        "        printf '{\"kind\":\"buildCompleted\",\"result\":\"failed\"}\\n'\n"
+                        "      else\n"
+                        "        printf 'bin-%%s-%%s\\n' \"$$\" \"$n\" > '%s/MyApp'\n"
+                        "        printf '{\"kind\":\"taskStarted\"}\\n'\n"
+                        "        printf '{\"kind\":\"buildCompleted\",\"result\":\"ok\"}\\n'\n"
+                        "      fi\n"
+                        "      ;;\n"
+                        "    isAlive*)\n"
+                        "      printf 'is alive? yes\\n'\n"
+                        "      ;;\n"
+                        "    quit*|exit*)\n"
+                        "      exit 0\n"
+                        "      ;;\n"
+                        "  esac\n"
+                        "done\n",
+                        swb_log, swb_log, swb_crash_flag, swb_err_flag, dd_app);
+                fclose(fsw);
+                (void)chmod(swb_bin, 0755);
+            }
+
+            /* Seed via run-v2.sh -> should auto-dump PIF & store req_path + layout_fp */
+            unlink(log_file);
+            char seed_swb_cmd[4096] = "";
+            CHECK(mcode_ios_build_run_cmd_ex(root, MCODE_IOS_PROJ_XCODE,
+                                             "33333333-3333-3333-3333-333333333333",
+                                             true, false, seed_swb_cmd, sizeof seed_swb_cmd));
+            const char *sw_argv[] = { "/bin/sh", "-c", seed_swb_cmd, NULL };
+            out = NULL;
+            CHECK(mcode_proc_run_capture_env(sw_argv, root, envp, true, &rc, &out, NULL));
+            CHECK(rc == 0);
+            free(out);
+            memset(calls, 0, sizeof calls);
+            read_small_file(log_file, calls, sizeof calls);
+            CHECK(strstr(calls, "-dumpPIF") != NULL);
+
+            char old_xc[1024] = "", old_swb[1024] = "";
+            const char *ox = getenv("MCODE_IOS_XCRUN_BIN");
+            const char *os = getenv("MCODE_IOS_SWBUILD_BIN");
+            if (ox) snprintf(old_xc, sizeof old_xc, "%s", ox);
+            if (os) snprintf(old_swb, sizeof old_swb, "%s", os);
+            setenv("MCODE_IOS_XCRUN_BIN", mock_xc, 1);
+            setenv("MCODE_IOS_SWBUILD_BIN", swb_bin, 1);
+
+            mcode_ios_mgr *smgr = mcode_ios_create();
+            CHECK(smgr != NULL);
+            if (smgr) {
+                /* Edit #1: fast incremental build via persistent swbuild + install + launch */
+                CHECK(mcode_file_write(root, "Main.swift", "let v = 10\n", 11, ferr, sizeof ferr));
+                CHECK(!mcode_ios_can_fast_relaunch(root, "33333333-3333-3333-3333-333333333333",
+                                                   NULL, 0, NULL, 0, NULL));
+                unlink(log_file);
+                unlink(swb_log);
+                CHECK(mcode_ios_try_fast_relaunch(smgr, root, "33333333-3333-3333-3333-333333333333"));
+                mcode_ios_snapshot sn;
+                bool done = false;
+                for (int wi = 0; wi < 160; ++wi) {
+                    mcode_ios_get_snapshot(smgr, &sn);
+                    if (!sn.launching && sn.status_seq > 0) { done = true; break; }
+                    usleep(15000);
+                }
+                CHECK(done && sn.status_ok);
+                CHECK(strstr(sn.status_msg, "Built & relaunched MyCustomApp on Simulator") != NULL);
+                CHECK(sn.fallback_seq == 0);
+                memset(calls, 0, sizeof calls);
+                read_small_file(log_file, calls, sizeof calls);
+                CHECK(strstr(calls, "xcodebuild:") == NULL);
+                CHECK(strstr(calls, "simctl install") != NULL);
+                CHECK(strstr(calls, "simctl launch --terminate-running-process") != NULL);
+
+                /* Edit #2: reuses the SAME persistent swbuild daemon (only 1 createSession!) */
+                uint64_t prev_seq = sn.status_seq;
+                CHECK(mcode_file_write(root, "Main.swift", "let v = 200\n", 12, ferr, sizeof ferr));
+                CHECK(mcode_ios_try_fast_relaunch(smgr, root, "33333333-3333-3333-3333-333333333333"));
+                done = false;
+                for (int wi = 0; wi < 160; ++wi) {
+                    mcode_ios_get_snapshot(smgr, &sn);
+                    if (!sn.launching && sn.status_seq > prev_seq) { done = true; break; }
+                    usleep(15000);
+                }
+                CHECK(done && sn.status_ok);
+                char slog[4096] = "";
+                read_small_file(swb_log, slog, sizeof slog);
+                const char *first_cs = strstr(slog, "cmd=createSession");
+                CHECK(first_cs != NULL);
+                CHECK(first_cs && strstr(first_cs + 17, "cmd=createSession") == NULL);
+                CHECK(strstr(slog, "cmd=build n=1") != NULL);
+                CHECK(strstr(slog, "cmd=build n=2") != NULL);
+
+                /* Edit #3 with compiler error: reports diagnostic, keeps session warm, no fallback */
+                prev_seq = sn.status_seq;
+                CHECK(mcode_file_write(root, "Main.swift", "let v = oops\n", 13, ferr, sizeof ferr));
+                CHECK(mcode_file_write(mdir, "swb_fail", "1", 1, ferr, sizeof ferr));
+                CHECK(mcode_ios_try_fast_relaunch(smgr, root, "33333333-3333-3333-3333-333333333333"));
+                done = false;
+                for (int wi = 0; wi < 160; ++wi) {
+                    mcode_ios_get_snapshot(smgr, &sn);
+                    if (!sn.launching && sn.status_seq > prev_seq) { done = true; break; }
+                    usleep(15000);
+                }
+                CHECK(done && !sn.status_ok);
+                CHECK(sn.fallback_seq == 0);
+                CHECK(strstr(sn.status_msg, "Main.swift:12: cannot find oops in scope") != NULL);
+                CHECK(strstr(sn.error, "Main.swift:12: cannot find oops in scope") != NULL);
+
+                /* Fix error: rebuilds in SAME warm swbuild session (n=4), succeeds & clears error */
+                prev_seq = sn.status_seq;
+                unlink(swb_err_flag);
+                CHECK(mcode_file_write(root, "Main.swift", "let v = 3000\n", 13, ferr, sizeof ferr));
+                CHECK(mcode_ios_try_fast_relaunch(smgr, root, "33333333-3333-3333-3333-333333333333"));
+                done = false;
+                for (int wi = 0; wi < 160; ++wi) {
+                    mcode_ios_get_snapshot(smgr, &sn);
+                    if (!sn.launching && sn.status_seq > prev_seq) { done = true; break; }
+                    usleep(15000);
+                }
+                CHECK(done && sn.status_ok);
+                CHECK(sn.error[0] == '\0');
+                memset(slog, 0, sizeof slog);
+                read_small_file(swb_log, slog, sizeof slog);
+                CHECK(strstr(slog, "cmd=build n=4") != NULL);
+                first_cs = strstr(slog, "cmd=createSession");
+                CHECK(first_cs && strstr(first_cs + 17, "cmd=createSession") == NULL);
+
+                /* Adding a new file changes layout_fp -> declines swbuild so xcodebuild updates PIF */
+                CHECK(mcode_file_write(root, "AddedFile.swift", "struct S {}\n", 12, ferr, sizeof ferr));
+                CHECK(!mcode_ios_try_fast_relaunch(smgr, root, "33333333-3333-3333-3333-333333333333"));
+                char added_p[MCODE_PATH_MAX + 32];
+                snprintf(added_p, sizeof added_p, "%s/AddedFile.swift", root);
+                unlink(added_p);
+
+                /* Crash in swbuild triggers seamless fallback_seq for UI xcodebuild dispatch */
+                uint64_t prev_fb = sn.fallback_seq;
+                CHECK(mcode_file_write(root, "Main.swift", "let v = 40000\n", 14, ferr, sizeof ferr));
+                CHECK(mcode_file_write(mdir, "swb_crash", "1", 1, ferr, sizeof ferr));
+                CHECK(mcode_ios_try_fast_relaunch(smgr, root, "33333333-3333-3333-3333-333333333333"));
+                done = false;
+                for (int wi = 0; wi < 160; ++wi) {
+                    mcode_ios_get_snapshot(smgr, &sn);
+                    if (!sn.launching && sn.fallback_seq > prev_fb) { done = true; break; }
+                    usleep(15000);
+                }
+                CHECK(done && sn.fallback_seq == prev_fb + 1);
+                CHECK_STR(sn.fallback_workdir, root);
+
+                mcode_ios_destroy(smgr);
+            }
+
+            if (old_xc[0]) setenv("MCODE_IOS_XCRUN_BIN", old_xc, 1);
+            else unsetenv("MCODE_IOS_XCRUN_BIN");
+            if (old_swb[0]) setenv("MCODE_IOS_SWBUILD_BIN", old_swb, 1);
+            else unsetenv("MCODE_IOS_SWBUILD_BIN");
+        }
+
+        if (old_cache[0]) setenv("MCODE_IOS_CACHE_DIR", old_cache, 1);
+        else unsetenv("MCODE_IOS_CACHE_DIR");
     }
 #endif
 

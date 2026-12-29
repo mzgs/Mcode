@@ -13,14 +13,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sqlite3.h>
 #include <yyjson.h>
 
 #ifdef _WIN32
+#include <direct.h>
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <termios.h>
+#include <util.h>
+#endif
 #endif
 
 enum {
@@ -37,7 +50,26 @@ typedef enum {
     IOS_OP_OPEN_URL,
     IOS_OP_INSTALL_APP,
     IOS_OP_ADD_MEDIA,
+    IOS_OP_FAST_RELAUNCH,
 } ios_op_kind;
+
+typedef struct {
+    char udid[MCODE_IOS_UDID_MAX];
+    char workdir[MCODE_PATH_MAX];
+    char app_path[MCODE_PATH_MAX];
+    char bundle_id[256];
+    char app_exec[128];
+    char app_name[128];
+    char cache_path[MCODE_PATH_MAX];
+    char pif_path[MCODE_PATH_MAX];
+    char req_path[MCODE_PATH_MAX];
+    uint64_t ws_fp;
+    uint64_t proj_fp;
+    uint64_t layout_fp;
+    char app_sig[224];
+    bool needs_install;
+    bool run_swbuild;
+} ios_relaunch_req;
 
 typedef struct {
     ios_op_kind kind;
@@ -45,6 +77,7 @@ typedef struct {
     char arg[1024];
     char **media_paths;
     int media_count;
+    ios_relaunch_req *relaunch;
 } ios_op;
 
 struct mcode_ios_mgr {
@@ -90,6 +123,8 @@ struct mcode_ios_mgr {
     bool refreshing;
     bool booting;
     char booting_name[MCODE_IOS_NAME_MAX];
+    bool launching;
+    bool building;
     bool stopping;
     char stopping_udid[MCODE_IOS_UDID_MAX];
     bool connected;
@@ -113,8 +148,21 @@ struct mcode_ios_mgr {
     bool status_ok;
     uint64_t status_seq;
 
+    char fallback_workdir[MCODE_PATH_MAX];
+    uint64_t fallback_seq;
+
     mcode_proc *active_capture_proc;
     mcode_proc *active_op_proc;
+
+    /* Persistent SWBBuildService (swbuild) daemon for fast incremental builds (POSIX/macOS) */
+    int swb_pid;
+    int swb_in_fd;
+    int swb_out_fd;
+    bool swb_ready;
+    char swb_bin[1024];
+    char swb_pif_path[MCODE_PATH_MAX];
+    int64_t swb_pif_sec;
+    int64_t swb_pif_nsec;
 
     /* Simulators / Simulator.app opened by Mcode (closed via detached process on shutdown) */
     char opened_udids[MCODE_IOS_MAX_DEVICES][MCODE_IOS_UDID_MAX];
@@ -128,6 +176,10 @@ struct mcode_ios_mgr {
     bool log_dirty;
     bool log_exited;
     char log_udid[MCODE_IOS_UDID_MAX];
+    char log_app_name[128];
+    char log_bundle_id[256];
+    char log_stream_app[128];
+    char log_stream_bid[256];
     mcode_proc *log_proc;
     mcode_str log_partial;
     mcode_ios_log_entry *log_ring;
@@ -137,6 +189,15 @@ struct mcode_ios_mgr {
     uint64_t log_gen;
     double log_last_wake;
     double log_restart_after;
+
+    /* App stdout/stderr PTY capture so Swift print() / printf() stream into Simulator Logs */
+    int console_master_fd;
+    int console_slave_fd;
+    char console_pty_path[128];
+    char console_proc_name[128];
+    mcode_thread_handle console_thread;
+    bool console_started;
+    mcode_str console_partial;
 
     ios_op op_q[IOS_CMD_QUEUE_CAP];
     int op_head;
@@ -423,7 +484,8 @@ bool mcode_ios_parse_log_line(const char *line, mcode_ios_log_entry *out) {
     }
     if (len == 0) return false;
     if (strncmp(line, "Filtering the log data", 22) == 0 ||
-        strncmp(line, "Timestamp", 9) == 0) {
+        strncmp(line, "Timestamp", 9) == 0 ||
+        strncmp(line, "getpwuid_r did not find", 23) == 0) {
         return false;
     }
 
@@ -755,8 +817,959 @@ static bool ios_find_shared_scheme_in(const char *container_dir, const char *pre
     return true;
 }
 
-bool mcode_ios_build_run_cmd(const char *root, mcode_ios_project_kind kind,
-                             const char *udid, char *out, size_t cap) {
+typedef struct {
+    const char *flag; /* "-workspace" or "-project" */
+    char container_rel[320];
+    char container_full[2304];
+    char container_dir[2048];
+    char scheme[256];
+    char app_name[128];
+} ios_xcode_target;
+
+typedef struct {
+    bool valid;
+    char app_path[MCODE_PATH_MAX];
+    char bundle_id[256];
+    char app_exec[128];
+    char udid[MCODE_IOS_UDID_MAX];
+    uint64_t ws_fp;
+    uint64_t proj_fp;
+    uint64_t layout_fp;
+    char app_sig[224];
+    char pif_path[MCODE_PATH_MAX];
+    char req_path[MCODE_PATH_MAX];
+} ios_run_cache;
+
+static uint64_t ios_fnv1a_bytes(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t ios_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static bool ios_stat_meta(const char *path, int64_t *out_size, int64_t *out_sec,
+                          int64_t *out_nsec, bool *out_is_dir) {
+    if (out_size) *out_size = 0;
+    if (out_sec) *out_sec = 0;
+    if (out_nsec) *out_nsec = 0;
+    if (out_is_dir) *out_is_dir = false;
+    if (!path || !path[0]) return false;
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return false;
+    bool is_dir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (out_is_dir) *out_is_dir = is_dir;
+    if (out_size) {
+        *out_size = is_dir ? 0 : (((int64_t)fad.nFileSizeHigh << 32) | (int64_t)fad.nFileSizeLow);
+    }
+    uint64_t ft = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) |
+                  (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+    /* Convert Windows FILETIME (100ns ticks since 1601) to Unix epoch seconds + nsec. */
+    const uint64_t k_epoch = 116444736000000000ULL;
+    uint64_t u = ft > k_epoch ? (ft - k_epoch) : 0ULL;
+    if (out_sec) *out_sec = (int64_t)(u / 10000000ULL);
+    if (out_nsec) *out_nsec = (int64_t)((u % 10000000ULL) * 100ULL);
+    return true;
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0) return false;
+    bool is_dir = S_ISDIR(st.st_mode);
+    if (out_is_dir) *out_is_dir = is_dir;
+    if (out_size) *out_size = is_dir ? 0 : (int64_t)st.st_size;
+#ifdef __APPLE__
+    if (out_sec) *out_sec = (int64_t)st.st_mtimespec.tv_sec;
+    if (out_nsec) *out_nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    if (out_sec) *out_sec = (int64_t)st.st_mtim.tv_sec;
+    if (out_nsec) *out_nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    return true;
+#endif
+}
+
+static bool ios_skip_dir_name(const char *name) {
+    return strcmp(name, ".git") == 0 ||
+           strcmp(name, "DerivedData") == 0 ||
+           strcmp(name, "build") == 0 ||
+           strcmp(name, ".build") == 0 ||
+           strcmp(name, "node_modules") == 0 ||
+           strcmp(name, "xcuserdata") == 0 ||
+           strcmp(name, ".swiftpm") == 0 ||
+           strcmp(name, ".gradle") == 0 ||
+           strcmp(name, ".dart_tool") == 0 ||
+           strcmp(name, ".idea") == 0;
+}
+
+typedef struct {
+    char *path_buf;
+    size_t path_cap;
+    size_t root_len;
+    bool skip_build_dirs;
+    uint64_t acc_xor;
+    uint64_t acc_sum;
+    uint64_t count;
+    uint64_t layout_xor;
+    uint64_t layout_sum;
+    uint64_t layout_count;
+    bool overflow;
+} ios_fp_walk;
+
+static void ios_fp_fold_entry(ios_fp_walk *w, const char *rel,
+                              int64_t size, int64_t sec, int64_t nsec, bool fold_layout) {
+    size_t rlen = strlen(rel);
+    uint64_t h = 14695981039346656037ULL;
+    h = ios_fnv1a_bytes(h, rel, rlen);
+    if (fold_layout) {
+        uint64_t lm = ios_mix64(h);
+        w->layout_xor ^= lm;
+        w->layout_sum += lm;
+        w->layout_count++;
+    }
+    h = ios_fnv1a_bytes(h, &size, sizeof size);
+    h = ios_fnv1a_bytes(h, &sec, sizeof sec);
+    h = ios_fnv1a_bytes(h, &nsec, sizeof nsec);
+    uint64_t m = ios_mix64(h);
+    w->acc_xor ^= m;
+    w->acc_sum += m;
+    w->count++;
+}
+
+static void ios_fp_walk_dir(ios_fp_walk *w, size_t dir_len, int depth) {
+    enum { MAX_DEPTH = 16, MAX_ENTRIES = 16384 };
+    if (w->overflow || depth > MAX_DEPTH) {
+        if (depth > MAX_DEPTH) w->overflow = true;
+        return;
+    }
+
+#ifdef _WIN32
+    char pat[4096];
+    int pn = snprintf(pat, sizeof pat, "%.*s\\*", (int)dir_len, w->path_buf);
+    if (pn <= 0 || (size_t)pn >= sizeof pat) { w->overflow = true; return; }
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const char *name = fd.cFileName;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+        if (strcmp(name, ".DS_Store") == 0) continue;
+        bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (is_dir && w->skip_build_dirs && ios_skip_dir_name(name)) continue;
+
+        size_t nlen = strlen(name);
+        if (dir_len + 1 + nlen + 1 >= w->path_cap) { w->overflow = true; break; }
+        w->path_buf[dir_len] = '/';
+        memcpy(w->path_buf + dir_len + 1, name, nlen + 1);
+        size_t child_len = dir_len + 1 + nlen;
+
+        if (w->count >= MAX_ENTRIES) { w->overflow = true; break; }
+        if (is_dir) {
+            ios_fp_walk_dir(w, child_len, depth + 1);
+        } else {
+            int64_t sz = 0, sec = 0, nsec = 0;
+            if (ios_stat_meta(w->path_buf, &sz, &sec, &nsec, NULL)) {
+                const char *rel = w->path_buf + w->root_len;
+                if (*rel == '/') ++rel;
+                ios_fp_fold_entry(w, rel, sz, sec, nsec, true);
+            }
+        }
+        w->path_buf[dir_len] = '\0';
+    } while (!w->overflow && FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *d = opendir(w->path_buf);
+    if (!d) return;
+    struct dirent *ent;
+    while (!w->overflow && (ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+        if (strcmp(name, ".DS_Store") == 0) continue;
+
+        size_t nlen = strlen(name);
+        if (dir_len + 1 + nlen + 1 >= w->path_cap) { w->overflow = true; break; }
+        w->path_buf[dir_len] = '/';
+        memcpy(w->path_buf + dir_len + 1, name, nlen + 1);
+        size_t child_len = dir_len + 1 + nlen;
+
+        int64_t sz = 0, sec = 0, nsec = 0;
+        bool is_dir = false;
+        if (!ios_stat_meta(w->path_buf, &sz, &sec, &nsec, &is_dir)) {
+            w->path_buf[dir_len] = '\0';
+            continue;
+        }
+        if (is_dir && w->skip_build_dirs && ios_skip_dir_name(name)) {
+            w->path_buf[dir_len] = '\0';
+            continue;
+        }
+        if (w->count >= MAX_ENTRIES) {
+            w->overflow = true;
+            w->path_buf[dir_len] = '\0';
+            break;
+        }
+        if (is_dir) {
+            ios_fp_walk_dir(w, child_len, depth + 1);
+        } else {
+            const char *rel = w->path_buf + w->root_len;
+            if (*rel == '/') ++rel;
+            ios_fp_fold_entry(w, rel, sz, sec, nsec, true);
+        }
+        w->path_buf[dir_len] = '\0';
+    }
+    closedir(d);
+#endif
+}
+
+static bool ios_fingerprint_tree_both(const char *root, bool skip_build_dirs,
+                                      uint64_t *out_ws_fp, uint64_t *out_layout_fp) {
+    if (out_ws_fp) *out_ws_fp = 0;
+    if (out_layout_fp) *out_layout_fp = 0;
+    if (!root || !root[0] || !ios_path_is_dir(root)) return false;
+    size_t rlen = ios_trim_root_len(root);
+    enum { PATH_CAP = 4096 };
+    if (rlen + 64 >= PATH_CAP) return false;
+
+    ios_fp_walk w;
+    memset(&w, 0, sizeof w);
+    w.path_buf = (char *)malloc(PATH_CAP);
+    if (!w.path_buf) return false;
+    w.path_cap = PATH_CAP;
+    w.root_len = rlen;
+    w.skip_build_dirs = skip_build_dirs;
+    memcpy(w.path_buf, root, rlen);
+    w.path_buf[rlen] = '\0';
+
+    ios_fp_walk_dir(&w, rlen, 0);
+
+    /* Fold .git/HEAD and .git/index into ws_fp so branch switches / git pulls always invalidate,
+     * while keeping layout_fp purely about the workspace's relative file-path set. */
+    if (!w.overflow && skip_build_dirs) {
+        static const char *const k_git_refs[] = { ".git/HEAD", ".git/index" };
+        for (size_t i = 0; i < sizeof k_git_refs / sizeof k_git_refs[0]; ++i) {
+            int n = snprintf(w.path_buf, PATH_CAP, "%.*s/%s", (int)rlen, root, k_git_refs[i]);
+            if (n > 0 && (size_t)n < PATH_CAP) {
+                int64_t sz = 0, sec = 0, nsec = 0;
+                bool is_dir = false;
+                if (ios_stat_meta(w.path_buf, &sz, &sec, &nsec, &is_dir) && !is_dir) {
+                    ios_fp_fold_entry(&w, k_git_refs[i], sz, sec, nsec, false);
+                }
+            }
+        }
+    }
+
+    free(w.path_buf);
+    if (w.overflow) return false;
+    uint64_t h = ios_mix64(w.acc_xor ^ (w.acc_sum * 0x9e3779b97f4a7c15ULL) ^
+                           (w.count * 0xbf58476d1ce4e5b9ULL));
+    uint64_t lh = ios_mix64(w.layout_xor ^ (w.layout_sum * 0x9e3779b97f4a7c15ULL) ^
+                            (w.layout_count * 0xbf58476d1ce4e5b9ULL));
+    if (out_ws_fp) *out_ws_fp = h ? h : 1ULL;
+    if (out_layout_fp) *out_layout_fp = lh ? lh : 1ULL;
+    return true;
+}
+
+uint64_t mcode_ios_fingerprint_tree(const char *root, bool skip_build_dirs) {
+    uint64_t ws_fp = 0;
+    (void)ios_fingerprint_tree_both(root, skip_build_dirs, &ws_fp, NULL);
+    return ws_fp;
+}
+
+uint64_t mcode_ios_fingerprint_layout(const char *root, bool skip_build_dirs) {
+    uint64_t layout_fp = 0;
+    (void)ios_fingerprint_tree_both(root, skip_build_dirs, NULL, &layout_fp);
+    return layout_fp;
+}
+
+static bool ios_resolve_xcode_target(const char *root, ios_xcode_target *out) {
+    if (!root || !root[0] || !out) return false;
+    memset(out, 0, sizeof *out);
+    size_t rlen = ios_trim_root_len(root);
+    char name[256] = "";
+    const char *flag = "-workspace";
+    bool in_ios_sub = false;
+    if (ios_find_xcode_container(root, ".xcworkspace", name, sizeof name)) {
+        flag = "-workspace";
+        snprintf(out->container_dir, sizeof out->container_dir, "%.*s", (int)rlen, root);
+    } else if (ios_find_xcode_container(root, ".xcodeproj", name, sizeof name)) {
+        flag = "-project";
+        snprintf(out->container_dir, sizeof out->container_dir, "%.*s", (int)rlen, root);
+    } else {
+        char sub[2048];
+        if (ios_join_rel(root, rlen, "ios", sub, sizeof sub) && ios_path_is_dir(sub)) {
+            in_ios_sub = true;
+            if (ios_find_xcode_container(sub, ".xcworkspace", name, sizeof name)) {
+                flag = "-workspace";
+                snprintf(out->container_dir, sizeof out->container_dir, "%s", sub);
+            } else if (ios_find_xcode_container(sub, ".xcodeproj", name, sizeof name)) {
+                flag = "-project";
+                snprintf(out->container_dir, sizeof out->container_dir, "%s", sub);
+            }
+        }
+    }
+    if (!name[0]) return false;
+
+    char stem[256];
+    snprintf(stem, sizeof stem, "%s", name);
+    char *dot = strrchr(stem, '.');
+    if (dot) *dot = '\0';
+
+    snprintf(out->scheme, sizeof out->scheme, "%s", stem);
+    snprintf(out->container_full, sizeof out->container_full, "%s/%s", out->container_dir, name);
+    if (!ios_find_shared_scheme_in(out->container_full, stem, out->scheme, sizeof out->scheme) &&
+        strcmp(flag, "-workspace") == 0) {
+        char sib_proj[256] = "";
+        char sib_full[2304];
+        if (ios_find_xcode_container(out->container_dir, ".xcodeproj", sib_proj, sizeof sib_proj) &&
+            snprintf(sib_full, sizeof sib_full, "%s/%s", out->container_dir, sib_proj) > 0) {
+            (void)ios_find_shared_scheme_in(sib_full, stem, out->scheme, sizeof out->scheme);
+        }
+    }
+
+    out->flag = flag;
+    if (in_ios_sub) snprintf(out->container_rel, sizeof out->container_rel, "ios/%s", name);
+    else snprintf(out->container_rel, sizeof out->container_rel, "%s", name);
+    snprintf(out->app_name, sizeof out->app_name, "%s", out->scheme[0] ? out->scheme : stem);
+    return true;
+}
+
+static uint64_t ios_compute_proj_fp(const char *root, const ios_xcode_target *t) {
+    if (!root || !t || !t->container_full[0]) return 0;
+    uint64_t h = 14695981039346656037ULL;
+    h = ios_fnv1a_bytes(h, t->container_rel, strlen(t->container_rel));
+    h = ios_fnv1a_bytes(h, t->scheme, strlen(t->scheme));
+
+    uint64_t cf = mcode_ios_fingerprint_tree(t->container_full, true);
+    h = ios_fnv1a_bytes(h, &cf, sizeof cf);
+
+    if (strcmp(t->flag, "-workspace") == 0) {
+        char sib[256] = "";
+        if (ios_find_xcode_container(t->container_dir, ".xcodeproj", sib, sizeof sib)) {
+            char sib_full[2304];
+            int n = snprintf(sib_full, sizeof sib_full, "%s/%s", t->container_dir, sib);
+            if (n > 0 && (size_t)n < sizeof sib_full) {
+                uint64_t sf = mcode_ios_fingerprint_tree(sib_full, true);
+                h = ios_fnv1a_bytes(h, &sf, sizeof sf);
+            }
+        }
+    }
+
+    static const char *const k_manifests[] = {
+        "Package.swift", "Package.resolved", "Podfile", "Podfile.lock",
+        "ios/Podfile", "ios/Podfile.lock",
+    };
+    size_t rlen = ios_trim_root_len(root);
+    for (size_t i = 0; i < sizeof k_manifests / sizeof k_manifests[0]; ++i) {
+        char p[2048];
+        if (ios_join_rel(root, rlen, k_manifests[i], p, sizeof p)) {
+            int64_t sz = 0, sec = 0, nsec = 0;
+            bool is_dir = false;
+            if (ios_stat_meta(p, &sz, &sec, &nsec, &is_dir) && !is_dir) {
+                h = ios_fnv1a_bytes(h, k_manifests[i], strlen(k_manifests[i]));
+                h = ios_fnv1a_bytes(h, &sz, sizeof sz);
+                h = ios_fnv1a_bytes(h, &sec, sizeof sec);
+                h = ios_fnv1a_bytes(h, &nsec, sizeof nsec);
+            }
+        }
+    }
+    h = ios_mix64(h);
+    return h ? h : 1ULL;
+}
+
+static bool ios_cache_base_dir(char *out, size_t cap) {
+    if (!out || cap < 16) return false;
+    out[0] = '\0';
+    const char *ov = getenv("MCODE_IOS_CACHE_DIR");
+    if (ov && ov[0]) {
+        int n = snprintf(out, cap, "%s", ov);
+        return n > 0 && (size_t)n < cap;
+    }
+#ifdef _WIN32
+    const char *tmp = getenv("TEMP");
+    if (!tmp || !tmp[0]) tmp = getenv("TMP");
+    int n = snprintf(out, cap, "%s/mcode-ios-cache", (tmp && tmp[0]) ? tmp : ".");
+    return n > 0 && (size_t)n < cap;
+#else
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+    size_t tlen = strlen(tmp);
+    while (tlen > 1 && tmp[tlen - 1] == '/') --tlen;
+    int n = snprintf(out, cap, "%.*s/mcode-ios-cache-%u",
+                     (int)tlen, tmp, (unsigned)getuid());
+    return n > 0 && (size_t)n < cap;
+#endif
+}
+
+static bool ios_run_cache_path_ext(const char *root, const ios_xcode_target *t,
+                                   const char *ext, char *out, size_t cap) {
+    if (!root || !t || !ext || !out || cap < 32) return false;
+    out[0] = '\0';
+    size_t rlen = ios_trim_root_len(root);
+    uint64_t h = 14695981039346656037ULL;
+    h = ios_fnv1a_bytes(h, root, rlen);
+    h = ios_fnv1a_bytes(h, "|", 1);
+    h = ios_fnv1a_bytes(h, t->container_rel, strlen(t->container_rel));
+    h = ios_fnv1a_bytes(h, "|", 1);
+    h = ios_fnv1a_bytes(h, t->scheme, strlen(t->scheme));
+
+    char base[1024] = "";
+    if (!ios_cache_base_dir(base, sizeof base)) return false;
+    int n = snprintf(out, cap, "%s/%016llx%s", base, (unsigned long long)h, ext);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool ios_run_cache_path(const char *root, const ios_xcode_target *t,
+                               char *out, size_t cap) {
+    return ios_run_cache_path_ext(root, t, ".env", out, cap);
+}
+
+static bool ios_pif_cache_path(const char *root, const ios_xcode_target *t,
+                               char *out, size_t cap) {
+    return ios_run_cache_path_ext(root, t, ".pif.json", out, cap);
+}
+
+static bool ios_req_cache_path(const char *root, const ios_xcode_target *t,
+                               char *out, size_t cap) {
+    return ios_run_cache_path_ext(root, t, ".req.json", out, cap);
+}
+
+static bool ios_ensure_runner_script(char *out, size_t cap) {
+    if (!out || cap < 32) return false;
+    out[0] = '\0';
+    char base[1024] = "";
+    if (!ios_cache_base_dir(base, sizeof base)) return false;
+    int n = snprintf(out, cap, "%s/run-v2.sh", base);
+    if (n <= 0 || (size_t)n >= cap) return false;
+
+    static const char k_runner[] =
+        "#!/bin/sh\n"
+        "set -e\n"
+        "flag=\"$1\"; container=\"$2\"; scheme=\"$3\"; udid=\"$4\"\n"
+        "app=\"$5\"; prev_sig=\"$6\"; cache_file=\"$7\"; ws_fp=\"$8\"; proj_fp=\"$9\"\n"
+        "shift 9\n"
+        "skip_boot=\"${1:-0}\"; layout_fp=\"${2:-0}\"; pif_file=\"${3:-}\"; need_pif=\"${4:-0}\"\n"
+        "set -- xcodebuild \"$flag\" \"$container\" -scheme \"$scheme\" -destination \"platform=iOS Simulator,id=$udid\"\n"
+        "\"$@\" ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO ENABLE_PREVIEWS=NO DEBUG_INFORMATION_FORMAT=dwarf build\n"
+        "if [ -z \"$app\" ] || [ ! -d \"$app\" ] || [ ! -f \"$app/Info.plist\" ]; then\n"
+        "  app=$(\"$@\" -showBuildSettings 2>/dev/null | awk -F' = ' \\\n"
+        "    '/^Build settings/{p=\"\"} /^ *FULL_PRODUCT_NAME = /{p=$2} /^ *TARGET_BUILD_DIR = / && p ~ /\\.app$/{print $2\"/\"p; exit}')\n"
+        "fi\n"
+        "[ -d \"$app\" ] || { echo \"Built .app not found\" >&2; exit 1; }\n"
+        "pb=/usr/libexec/PlistBuddy\n"
+        "bid=$(\"$pb\" -c \"Print :CFBundleIdentifier\" \"$app/Info.plist\")\n"
+        "[ -n \"$bid\" ] || { echo \"Bundle ID not found\" >&2; exit 1; }\n"
+        "ex=$(\"$pb\" -c \"Print :CFBundleExecutable\" \"$app/Info.plist\" 2>/dev/null || true)\n"
+        "stat_sig() { stat -f '%m:%z' \"$1\" 2>/dev/null || true; }\n"
+        "sig=$(stat_sig \"$app/Info.plist\")\n"
+        "if [ -n \"$ex\" ] && [ -f \"$app/$ex\" ]; then sig=\"$sig|$(stat_sig \"$app/$ex\")\"; fi\n"
+        "if [ -n \"$ex\" ] && [ -f \"$app/$ex.debug.dylib\" ]; then sig=\"$sig|$(stat_sig \"$app/$ex.debug.dylib\")\"; fi\n"
+        "if [ -f \"$app/_CodeSignature/CodeResources\" ]; then sig=\"$sig|$(stat_sig \"$app/_CodeSignature/CodeResources\")\"; fi\n"
+        "if [ \"$skip_boot\" != \"1\" ]; then xcrun simctl bootstatus \"$udid\" -b; fi\n"
+        "launch_app() {\n"
+        "  if [ -n \"$MCODE_IOS_STDIO_PTY\" ] && [ -c \"$MCODE_IOS_STDIO_PTY\" ]; then\n"
+        "    xcrun simctl launch --stdout=\"$MCODE_IOS_STDIO_PTY\" --stderr=\"$MCODE_IOS_STDIO_PTY\" --terminate-running-process \"$udid\" \"$bid\"\n"
+        "  else\n"
+        "    xcrun simctl launch --terminate-running-process \"$udid\" \"$bid\"\n"
+        "  fi\n"
+        "}\n"
+        "if [ -n \"$prev_sig\" ] && [ \"$sig\" = \"$prev_sig\" ] && [ -f \"$cache_file\" ] && \\\n"
+        "   [ -z \"$(find \"$app\" -newer \"$cache_file\" -print -quit 2>/dev/null)\" ] && \\\n"
+        "   xcrun simctl get_app_container \"$udid\" \"$bid\" app >/dev/null 2>&1; then\n"
+        "  launch_app || { xcrun simctl install \"$udid\" \"$app\"; launch_app; }\n"
+        "else\n"
+        "  xcrun simctl install \"$udid\" \"$app\"\n"
+        "  launch_app\n"
+        "fi\n"
+        "req=\"\"\n"
+        "case \"$app\" in\n"
+        "  */Build/Products/*)\n"
+        "    dd=\"${app%%/Build/Products/*}\"\n"
+        "    req=$(ls -t \"$dd\"/Build/Intermediates.noindex/XCBuildData/*.xcbuilddata/build-request.json 2>/dev/null | while IFS= read -r cand; do\n"
+        "      if [ -f \"$cand\" ] && grep -q '\"iphonesimulator\"' \"$cand\" 2>/dev/null; then\n"
+        "        printf '%s\\n' \"$cand\"; break\n"
+        "      fi\n"
+        "    done || true)\n"
+        "    if [ -z \"$req\" ]; then\n"
+        "      req=$(ls -t \"$dd\"/Build/Intermediates.noindex/XCBuildData/*.xcbuilddata/build-request.json 2>/dev/null | head -n 1 || true)\n"
+        "    fi\n"
+        "    ;;\n"
+        "esac\n"
+        "req_out=\"\"\n"
+        "if [ -n \"$req\" ] && [ -f \"$req\" ]; then\n"
+        "  if [ -n \"$cache_file\" ]; then\n"
+        "    req_dst=\"${cache_file%.env}.req.json\"\n"
+        "    mkdir -p \"$(dirname \"$req_dst\")\"\n"
+        "    cp -f \"$req\" \"$req_dst.$$.tmp\" 2>/dev/null && mv -f \"$req_dst.$$.tmp\" \"$req_dst\" && req_out=\"$req_dst\" || { rm -f \"$req_dst.$$.tmp\"; req_out=\"$req\"; }\n"
+        "  else\n"
+        "    req_out=\"$req\"\n"
+        "  fi\n"
+        "fi\n"
+        "if [ \"$need_pif\" = \"1\" ] && [ -n \"$pif_file\" ] && [ -n \"$req_out\" ] && [ -f \"$req_out\" ]; then\n"
+        "  mkdir -p \"$(dirname \"$pif_file\")\"\n"
+        "  \"$@\" -dumpPIF \"$pif_file.$$.tmp\" >/dev/null 2>&1 && mv -f \"$pif_file.$$.tmp\" \"$pif_file\" || rm -f \"$pif_file.$$.tmp\"\n"
+        "fi\n"
+        "pif_out=\"\"\n"
+        "if [ -n \"$pif_file\" ] && [ -f \"$pif_file\" ]; then pif_out=\"$pif_file\"; fi\n"
+        "if [ -n \"$cache_file\" ]; then\n"
+        "  mkdir -p \"$(dirname \"$cache_file\")\"\n"
+        "  tmp=\"$cache_file.$$.tmp\"\n"
+        "  printf 'app_path=%s\\nbundle_id=%s\\napp_exec=%s\\nudid=%s\\nws_fp=%s\\nproj_fp=%s\\nlayout_fp=%s\\napp_sig=%s\\npif_path=%s\\nreq_path=%s\\n' \\\n"
+        "    \"$app\" \"$bid\" \"$ex\" \"$udid\" \"$ws_fp\" \"$proj_fp\" \"$layout_fp\" \"$sig\" \"$pif_out\" \"$req_out\" > \"$tmp\" && mv -f \"$tmp\" \"$cache_file\"\n"
+        "fi\n";
+    size_t want_len = sizeof(k_runner) - 1;
+
+    int64_t cur_sz = 0;
+    bool is_dir = false;
+    if (ios_stat_meta(out, &cur_sz, NULL, NULL, &is_dir) && !is_dir &&
+        (size_t)cur_sz == want_len) {
+        return true;
+    }
+
+#ifdef _WIN32
+    (void)_mkdir(base);
+#else
+    (void)mkdir(base, 0700);
+#endif
+    char tmp[MCODE_PATH_MAX + 32];
+#ifdef _WIN32
+    snprintf(tmp, sizeof tmp, "%s.%lu.tmp", out, (unsigned long)GetCurrentProcessId());
+#else
+    snprintf(tmp, sizeof tmp, "%s.%lu.tmp", out, (unsigned long)getpid());
+#endif
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    bool ok = (fwrite(k_runner, 1, want_len, f) == want_len);
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+#ifdef _WIN32
+        DeleteFileA(tmp);
+#else
+        unlink(tmp);
+#endif
+        return false;
+    }
+#ifdef _WIN32
+    return MoveFileExA(tmp, out, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    (void)chmod(tmp, 0700);
+    if (rename(tmp, out) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+#endif
+}
+
+static bool ios_run_cache_load(const char *path, ios_run_cache *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof *out);
+    if (!path || !path[0]) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    char line[MCODE_PATH_MAX + 64];
+    while (fgets(line, sizeof line, f)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line;
+        const char *v = eq + 1;
+        if (strcmp(k, "app_path") == 0) snprintf(out->app_path, sizeof out->app_path, "%s", v);
+        else if (strcmp(k, "bundle_id") == 0) snprintf(out->bundle_id, sizeof out->bundle_id, "%s", v);
+        else if (strcmp(k, "app_exec") == 0) snprintf(out->app_exec, sizeof out->app_exec, "%s", v);
+        else if (strcmp(k, "udid") == 0) snprintf(out->udid, sizeof out->udid, "%s", v);
+        else if (strcmp(k, "app_sig") == 0) snprintf(out->app_sig, sizeof out->app_sig, "%s", v);
+        else if (strcmp(k, "pif_path") == 0) snprintf(out->pif_path, sizeof out->pif_path, "%s", v);
+        else if (strcmp(k, "req_path") == 0) snprintf(out->req_path, sizeof out->req_path, "%s", v);
+        else if (strcmp(k, "ws_fp") == 0) out->ws_fp = strtoull(v, NULL, 16);
+        else if (strcmp(k, "proj_fp") == 0) out->proj_fp = strtoull(v, NULL, 16);
+        else if (strcmp(k, "layout_fp") == 0) out->layout_fp = strtoull(v, NULL, 16);
+    }
+    fclose(f);
+    out->valid = (out->app_path[0] != '\0' && out->bundle_id[0] != '\0');
+    return out->valid;
+}
+
+static bool ios_run_cache_save(const char *path, const ios_run_cache *c) {
+    if (!path || !path[0] || !c || !c->app_path[0] || !c->bundle_id[0]) return false;
+    char dir[MCODE_PATH_MAX];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+#ifdef _WIN32
+    char *bslash = strrchr(dir, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+    if (slash && slash > dir) {
+        *slash = '\0';
+#ifdef _WIN32
+        (void)_mkdir(dir);
+#else
+        (void)mkdir(dir, 0700);
+#endif
+    }
+
+    char tmp[MCODE_PATH_MAX + 32];
+#ifdef _WIN32
+    snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, (unsigned long)GetCurrentProcessId());
+#else
+    snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, (unsigned long)getpid());
+#endif
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    fprintf(f,
+            "app_path=%s\n"
+            "bundle_id=%s\n"
+            "app_exec=%s\n"
+            "udid=%s\n"
+            "ws_fp=%016llx\n"
+            "proj_fp=%016llx\n"
+            "layout_fp=%016llx\n"
+            "app_sig=%s\n"
+            "pif_path=%s\n"
+            "req_path=%s\n",
+            c->app_path, c->bundle_id, c->app_exec, c->udid,
+            (unsigned long long)c->ws_fp, (unsigned long long)c->proj_fp,
+            (unsigned long long)c->layout_fp,
+            c->app_sig, c->pif_path, c->req_path);
+    bool ok = (fclose(f) == 0);
+    if (!ok) {
+#ifdef _WIN32
+        DeleteFileA(tmp);
+#else
+        unlink(tmp);
+#endif
+        return false;
+    }
+#ifdef _WIN32
+    return MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
+#endif
+}
+
+static bool ios_compute_app_sig(const char *app_path, const char *app_exec,
+                                char *out, size_t cap) {
+    if (!app_path || !app_path[0] || !out || cap < 32) return false;
+    out[0] = '\0';
+    char p[MCODE_PATH_MAX + 160];
+    int64_t sz = 0, sec = 0, nsec = 0;
+    bool is_dir = false;
+
+    int n = snprintf(p, sizeof p, "%s/Info.plist", app_path);
+    if (n <= 0 || (size_t)n >= sizeof p) return false;
+    if (!ios_stat_meta(p, &sz, &sec, &nsec, &is_dir) || is_dir) return false;
+    int pos = snprintf(out, cap, "%lld:%lld", (long long)sec, (long long)sz);
+    if (pos <= 0 || (size_t)pos >= cap) return false;
+
+    if (app_exec && app_exec[0]) {
+        n = snprintf(p, sizeof p, "%s/%s", app_path, app_exec);
+        if (n > 0 && (size_t)n < sizeof p &&
+            ios_stat_meta(p, &sz, &sec, &nsec, &is_dir) && !is_dir) {
+            pos += snprintf(out + pos, cap - (size_t)pos, "|%lld:%lld",
+                            (long long)sec, (long long)sz);
+            if ((size_t)pos >= cap) return false;
+        }
+        n = snprintf(p, sizeof p, "%s/%s.debug.dylib", app_path, app_exec);
+        if (n > 0 && (size_t)n < sizeof p &&
+            ios_stat_meta(p, &sz, &sec, &nsec, &is_dir) && !is_dir) {
+            pos += snprintf(out + pos, cap - (size_t)pos, "|%lld:%lld",
+                            (long long)sec, (long long)sz);
+            if ((size_t)pos >= cap) return false;
+        }
+    }
+
+    n = snprintf(p, sizeof p, "%s/_CodeSignature/CodeResources", app_path);
+    if (n > 0 && (size_t)n < sizeof p &&
+        ios_stat_meta(p, &sz, &sec, &nsec, &is_dir) && !is_dir) {
+        pos += snprintf(out + pos, cap - (size_t)pos, "|%lld:%lld",
+                        (long long)sec, (long long)sz);
+        if ((size_t)pos >= cap) return false;
+    }
+    return true;
+}
+
+static bool ios_path_has_prefix(const char *path, const char *prefix, size_t plen) {
+    if (!path || !prefix || plen == 0) return false;
+    if (strncmp(path, prefix, plen) != 0) return false;
+    return path[plen] == '\0' || path[plen] == '/';
+}
+
+/* Checks Xcode's XCBuildData/build.db (when co-located with DerivedData) for any external
+ * source file outside workdir (e.g. a sibling local Swift Package) newer than the built .app. */
+static bool ios_external_inputs_newer(const char *workdir, const char *app_path,
+                                      const char *app_exec) {
+    if (!workdir || !workdir[0] || !app_path || !app_path[0]) return false;
+    const char *bp = strstr(app_path, "/Build/Products/");
+    if (!bp) return false;
+
+    size_t dd_len = (size_t)(bp - app_path);
+    char db_path[MCODE_PATH_MAX + 64];
+    int dn = snprintf(db_path, sizeof db_path, "%.*s/Build/Intermediates.noindex/XCBuildData/build.db",
+                      (int)dd_len, app_path);
+    if (dn <= 0 || (size_t)dn >= sizeof db_path || !ios_path_is_file(db_path)) return false;
+
+    /* Use the latest timestamp among Info.plist, main binary, and CodeResources because
+     * ProcessInfoPlistFile runs before linking/signing finishes. */
+    int64_t app_sec = 0, app_nsec = 0;
+    bool have_app_ts = false;
+    const char *probes[3] = { "Info.plist", (app_exec && app_exec[0]) ? app_exec : NULL,
+                              "_CodeSignature/CodeResources" };
+    for (int pi = 0; pi < 3; ++pi) {
+        if (!probes[pi]) continue;
+        char probe_path[MCODE_PATH_MAX + 160];
+        int pn = snprintf(probe_path, sizeof probe_path, "%s/%s", app_path, probes[pi]);
+        if (pn <= 0 || (size_t)pn >= sizeof probe_path) continue;
+        int64_t ps = 0, pns = 0;
+        if (ios_stat_meta(probe_path, NULL, &ps, &pns, NULL)) {
+            if (!have_app_ts || ps > app_sec || (ps == app_sec && pns > app_nsec)) {
+                app_sec = ps;
+                app_nsec = pns;
+                have_app_ts = true;
+            }
+        }
+    }
+    if (!have_app_ts) return false;
+
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    sqlite3_busy_timeout(db, 50);
+
+    size_t wlen = ios_trim_root_len(workdir);
+    bool dirty = false;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT key FROM key_names WHERE key LIKE 'N/%'", -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *key = (const char *)sqlite3_column_text(stmt, 0);
+            if (!key || key[0] != 'N' || key[1] != '/') continue;
+            const char *p = key + 1;
+            if (ios_path_has_prefix(p, workdir, wlen)) continue;
+            if (ios_path_has_prefix(p, app_path, dd_len)) continue;
+            if (strncmp(p, "/Applications/", 14) == 0 ||
+                strncmp(p, "/System/", 8) == 0 ||
+                strncmp(p, "/Library/", 9) == 0 ||
+                strncmp(p, "/usr/", 5) == 0 ||
+                strncmp(p, "/private/var/", 13) == 0 ||
+                strncmp(p, "/var/", 5) == 0 ||
+                strncmp(p, "/tmp/", 5) == 0 ||
+                strstr(p, "/Library/Developer/") != NULL ||
+                strstr(p, "/Library/Caches/") != NULL ||
+                strstr(p, "/DerivedData/") != NULL ||
+                strstr(p, ".noindex/") != NULL) {
+                continue;
+            }
+            int64_t fsec = 0, fnsec = 0;
+            bool is_dir = false;
+            if (!ios_stat_meta(p, NULL, &fsec, &fnsec, &is_dir)) {
+                dirty = true;
+                break;
+            }
+            if (!is_dir && (fsec > app_sec || (fsec == app_sec && fnsec > app_nsec))) {
+                dirty = true;
+                break;
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+    return dirty;
+}
+
+void mcode_ios_invalidate_run_cache(const char *root) {
+    ios_xcode_target target;
+    if (!ios_resolve_xcode_target(root, &target)) return;
+    char cpath[MCODE_PATH_MAX];
+    if (ios_run_cache_path(root, &target, cpath, sizeof cpath)) {
+#ifdef _WIN32
+        DeleteFileA(cpath);
+#else
+        unlink(cpath);
+#endif
+    }
+    char ppath[MCODE_PATH_MAX];
+    if (ios_pif_cache_path(root, &target, ppath, sizeof ppath)) {
+#ifdef _WIN32
+        DeleteFileA(ppath);
+#else
+        unlink(ppath);
+#endif
+    }
+    char rpath[MCODE_PATH_MAX];
+    if (ios_req_cache_path(root, &target, rpath, sizeof rpath)) {
+#ifdef _WIN32
+        DeleteFileA(rpath);
+#else
+        unlink(rpath);
+#endif
+    }
+}
+
+static bool ios_swb_path_safe(const char *p) {
+    if (!p || !p[0]) return false;
+    for (const char *s = p; *s; ++s) {
+        if (*s == '"' || *s == '\n' || *s == '\r') return false;
+    }
+    return true;
+}
+
+static bool ios_resolve_swbuild_bin(const char *dev_dir, char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+#ifdef _WIN32
+    (void)dev_dir;
+    return false;
+#else
+    const char *swb_ov = getenv("MCODE_IOS_SWBUILD_BIN");
+    if (swb_ov && swb_ov[0]) {
+        if (ios_path_is_file(swb_ov)) {
+            if (out && cap > 0) snprintf(out, cap, "%s", swb_ov);
+            return true;
+        }
+        return false;
+    }
+    /* When test mocks override xcrun without a mock swbuild, stay on the mock path. */
+    const char *xc_ov = getenv("MCODE_IOS_XCRUN_BIN");
+    if (xc_ov && xc_ov[0]) return false;
+
+#ifdef __APPLE__
+    char base[1024] = "";
+    const char *dd = (dev_dir && dev_dir[0]) ? dev_dir : getenv("DEVELOPER_DIR");
+    if (!dd || !dd[0]) dd = "/Applications/Xcode.app/Contents/Developer";
+    size_t dlen = strlen(dd);
+    while (dlen > 1 && dd[dlen - 1] == '/') --dlen;
+    if (dlen > 10 && strncmp(dd + dlen - 10, "/Developer", 10) == 0) {
+        snprintf(base, sizeof base, "%.*s", (int)(dlen - 10), dd);
+    } else {
+        snprintf(base, sizeof base, "%.*s", (int)dlen, dd);
+    }
+    static const char *const k_rels[] = {
+        "SharedFrameworks/SwiftBuild.framework/Versions/A/Support/swbuild",
+        "SharedFrameworks/XCBuild.framework/Versions/A/Support/xcbuild",
+    };
+    for (size_t i = 0; i < sizeof k_rels / sizeof k_rels[0]; ++i) {
+        char cand[1280];
+        int n = snprintf(cand, sizeof cand, "%s/%s", base, k_rels[i]);
+        if (n > 0 && (size_t)n < sizeof cand && ios_path_is_file(cand)) {
+            if (out && cap > 0) snprintf(out, cap, "%s", cand);
+            return true;
+        }
+    }
+#else
+    (void)dev_dir;
+#endif
+    return false;
+#endif
+}
+
+static bool ios_check_fast_relaunch_ex(const char *root, const char *udid,
+                                       bool allow_swbuild,
+                                       const char *dev_dir,
+                                       ios_xcode_target *out_target,
+                                       ios_run_cache *out_cache,
+                                       char *out_cpath, size_t cpath_cap,
+                                       char *out_cur_sig, size_t cur_sig_cap,
+                                       uint64_t *out_ws_fp, uint64_t *out_proj_fp,
+                                       uint64_t *out_layout_fp,
+                                       bool *out_needs_install,
+                                       bool *out_use_swbuild) {
+    if (out_use_swbuild) *out_use_swbuild = false;
+    if (!root || !root[0] || !ios_valid_udid(udid)) return false;
+    ios_xcode_target target;
+    if (!ios_resolve_xcode_target(root, &target)) return false;
+    char cpath[MCODE_PATH_MAX];
+    if (!ios_run_cache_path(root, &target, cpath, sizeof cpath)) return false;
+
+    ios_run_cache cache;
+    if (!ios_run_cache_load(cpath, &cache)) return false;
+    if (cache.ws_fp == 0 || cache.proj_fp == 0) return false;
+
+    char cur_sig[224] = "";
+    if (!ios_path_is_dir(cache.app_path) ||
+        !ios_compute_app_sig(cache.app_path, cache.app_exec, cur_sig, sizeof cur_sig)) {
+        return false;
+    }
+
+    uint64_t cur_proj_fp = ios_compute_proj_fp(root, &target);
+    if (cur_proj_fp == 0 || cur_proj_fp != cache.proj_fp) return false;
+
+    uint64_t cur_ws_fp = 0, cur_layout_fp = 0;
+    if (!ios_fingerprint_tree_both(root, true, &cur_ws_fp, &cur_layout_fp) || cur_ws_fp == 0) {
+        return false;
+    }
+
+    if (ios_external_inputs_newer(root, cache.app_path, cache.app_exec)) return false;
+
+    bool use_swb = false;
+    if (cur_ws_fp != cache.ws_fp) {
+        /* Workspace files edited: only fast-build via persistent SWBBuildService when
+         * the workspace file-path layout, project structure, and target UDID are unchanged
+         * and cached PIF + build-request.json exist. */
+        if (!allow_swbuild || cur_layout_fp == 0 || cache.layout_fp == 0 ||
+            cur_layout_fp != cache.layout_fp ||
+            strcmp(cache.udid, udid) != 0 ||
+            !ios_swb_path_safe(cache.pif_path) || !ios_swb_path_safe(cache.req_path) ||
+            !ios_path_is_file(cache.pif_path) || !ios_path_is_file(cache.req_path) ||
+            !ios_resolve_swbuild_bin(dev_dir, NULL, 0)) {
+            return false;
+        }
+        use_swb = true;
+    }
+
+    if (out_target) *out_target = target;
+    if (out_cache) *out_cache = cache;
+    if (out_cpath && cpath_cap > 0) snprintf(out_cpath, cpath_cap, "%s", cpath);
+    if (out_cur_sig && cur_sig_cap > 0) snprintf(out_cur_sig, cur_sig_cap, "%s", cur_sig);
+    if (out_ws_fp) *out_ws_fp = cur_ws_fp;
+    if (out_proj_fp) *out_proj_fp = cur_proj_fp;
+    if (out_layout_fp) *out_layout_fp = cur_layout_fp;
+    if (out_use_swbuild) *out_use_swbuild = use_swb;
+    if (out_needs_install) {
+        *out_needs_install = use_swb ||
+                             (strcmp(cache.udid, udid) != 0) ||
+                             !cache.app_sig[0] ||
+                             (strcmp(cache.app_sig, cur_sig) != 0);
+    }
+    return true;
+}
+
+bool mcode_ios_can_fast_relaunch(const char *root, const char *udid,
+                                 char *app_path_out, size_t app_path_cap,
+                                 char *bundle_id_out, size_t bundle_id_cap,
+                                 bool *out_needs_install) {
+    if (app_path_out && app_path_cap > 0) app_path_out[0] = '\0';
+    if (bundle_id_out && bundle_id_cap > 0) bundle_id_out[0] = '\0';
+    if (out_needs_install) *out_needs_install = true;
+
+    ios_run_cache cache;
+    bool needs_install = true;
+    if (!ios_check_fast_relaunch_ex(root, udid, false, NULL, NULL, &cache,
+                                    NULL, 0, NULL, 0, NULL, NULL, NULL,
+                                    &needs_install, NULL)) {
+        return false;
+    }
+    if (app_path_out && app_path_cap > 0) snprintf(app_path_out, app_path_cap, "%s", cache.app_path);
+    if (bundle_id_out && bundle_id_cap > 0) snprintf(bundle_id_out, bundle_id_cap, "%s", cache.bundle_id);
+    if (out_needs_install) *out_needs_install = needs_install;
+    return true;
+}
+
+bool mcode_ios_build_run_cmd_ex(const char *root, mcode_ios_project_kind kind,
+                                const char *udid, bool already_booted, bool force_rebuild,
+                                char *out, size_t cap) {
     if (!out || cap == 0) return false;
     out[0] = '\0';
     if (kind == MCODE_IOS_PROJ_NONE) return false;
@@ -781,92 +1794,82 @@ bool mcode_ios_build_run_cmd(const char *root, mcode_ios_project_kind kind,
                      : snprintf(out, cap, "npx cap run ios");
         return n > 0 && (size_t)n < cap;
     case MCODE_IOS_PROJ_XCODE: {
-        if (!root || !root[0]) return false;
-        size_t rlen = ios_trim_root_len(root);
-        char name[256] = "";
-        const char *flag = "-workspace";
-        bool in_ios_sub = false;
-        char container_dir[2048] = "";
-        if (ios_find_xcode_container(root, ".xcworkspace", name, sizeof name)) {
-            flag = "-workspace";
-            snprintf(container_dir, sizeof container_dir, "%.*s", (int)rlen, root);
-        } else if (ios_find_xcode_container(root, ".xcodeproj", name, sizeof name)) {
-            flag = "-project";
-            snprintf(container_dir, sizeof container_dir, "%.*s", (int)rlen, root);
-        } else {
-            char sub[2048];
-            if (ios_join_rel(root, rlen, "ios", sub, sizeof sub) && ios_path_is_dir(sub)) {
-                in_ios_sub = true;
-                if (ios_find_xcode_container(sub, ".xcworkspace", name, sizeof name)) {
-                    flag = "-workspace";
-                    snprintf(container_dir, sizeof container_dir, "%s", sub);
-                } else if (ios_find_xcode_container(sub, ".xcodeproj", name, sizeof name)) {
-                    flag = "-project";
-                    snprintf(container_dir, sizeof container_dir, "%s", sub);
-                }
-            }
-        }
-        if (!name[0]) return false;
-        char stem[256];
-        snprintf(stem, sizeof stem, "%s", name);
-        char *dot = strrchr(stem, '.');
-        if (dot) *dot = '\0';
+        ios_xcode_target target;
+        if (!ios_resolve_xcode_target(root, &target)) return false;
 
-        char scheme[256];
-        snprintf(scheme, sizeof scheme, "%s", stem);
-        char container_full[2304];
-        if (snprintf(container_full, sizeof container_full, "%s/%s", container_dir, name) > 0) {
-            if (!ios_find_shared_scheme_in(container_full, stem, scheme, sizeof scheme) &&
-                strcmp(flag, "-workspace") == 0) {
-                char sib_proj[256] = "";
-                if (ios_find_xcode_container(container_dir, ".xcodeproj", sib_proj, sizeof sib_proj) &&
-                    snprintf(container_full, sizeof container_full, "%s/%s",
-                             container_dir, sib_proj) > 0) {
-                    (void)ios_find_shared_scheme_in(container_full, stem, scheme, sizeof scheme);
-                }
-            }
-        }
-
-        char container_rel[320];
-        if (in_ios_sub) snprintf(container_rel, sizeof container_rel, "ios/%s", name);
-        else snprintf(container_rel, sizeof container_rel, "%s", name);
+        if (force_rebuild) mcode_ios_invalidate_run_cache(root);
 
         mcode_str cmd;
         mcode_str_init(&cmd);
         if (has_udid) {
-            /* Run in /bin/sh so zsh/bash/fish all execute identically, and pass container/scheme
-             * as positional args so spaces/quotes are never re-parsed. */
-            mcode_str_append_cstr(&cmd,
-                "/bin/sh -c '"
-                "set -e; u=\"$4\"; "
-                "set -- xcodebuild \"$1\" \"$2\" -scheme \"$3\" -destination \"platform=iOS Simulator,id=$u\"; "
-                "\"$@\" build; "
-                "a=$(\"$@\" -showBuildSettings 2>/dev/null | awk -F\" = \" "
-                    "\"/^Build settings/{p=\\\"\\\"}"
-                    "/^ *FULL_PRODUCT_NAME = /{p=\\$2}"
-                    "/^ *TARGET_BUILD_DIR = /&&p~/\\.app\\$/{print \\$2\\\"/\\\"p;exit}\"); "
-                "[ -d \"$a\" ] || { echo \"Built .app not found\" >&2; exit 1; }; "
-                "b=$(/usr/libexec/PlistBuddy -c \"Print :CFBundleIdentifier\" \"$a/Info.plist\"); "
-                "[ -n \"$b\" ] || { echo \"Bundle ID not found\" >&2; exit 1; }; "
-                "xcrun simctl bootstatus \"$u\" -b; "
-                "xcrun simctl install \"$u\" \"$a\"; "
-                "(xcrun simctl terminate \"$u\" \"$b\" 2>/dev/null || true); "
-                "xcrun simctl launch \"$u\" \"$b\""
-                "' _ ");
-            mcode_str_append_cstr(&cmd, flag);
+            char cpath[MCODE_PATH_MAX] = "";
+            char ppath[MCODE_PATH_MAX] = "";
+            (void)ios_run_cache_path(root, &target, cpath, sizeof cpath);
+            (void)ios_pif_cache_path(root, &target, ppath, sizeof ppath);
+            /* Snapshot workspace, layout, & project fingerprints BEFORE xcodebuild starts so any
+             * edit made while building is caught on the next Run. */
+            uint64_t ws_fp = 0, layout_fp = 0;
+            (void)ios_fingerprint_tree_both(root, true, &ws_fp, &layout_fp);
+            uint64_t proj_fp = ios_compute_proj_fp(root, &target);
+            char ws_hex[24], proj_hex[24], layout_hex[24];
+            snprintf(ws_hex, sizeof ws_hex, "%016llx", (unsigned long long)ws_fp);
+            snprintf(proj_hex, sizeof proj_hex, "%016llx", (unsigned long long)proj_fp);
+            snprintf(layout_hex, sizeof layout_hex, "%016llx", (unsigned long long)layout_fp);
+
+            /* Pre-resolve cached .app path & app signature in C so the shell script stays compact
+             * and skips `xcodebuild -showBuildSettings` whenever the project structure is unchanged. */
+            ios_run_cache prev;
+            memset(&prev, 0, sizeof prev);
+            bool have_prev = !force_rebuild && ios_run_cache_load(cpath, &prev);
+            const char *cached_app = (have_prev && proj_fp != 0 && prev.proj_fp == proj_fp &&
+                                      ios_path_is_dir(prev.app_path))
+                ? prev.app_path : "";
+            const char *prev_sig = (cached_app[0] && strcmp(prev.udid, udid) == 0 && prev.app_sig[0])
+                ? prev.app_sig : "";
+            bool need_pif = force_rebuild || !have_prev ||
+                            proj_fp == 0 || prev.proj_fp != proj_fp ||
+                            layout_fp == 0 || prev.layout_fp != layout_fp ||
+                            !ppath[0] || !ios_path_is_file(ppath);
+
+            /* Run via a short helper script file so the terminal command stays compact (~380 chars)
+             * instead of wrapping dozens of lines into the PTY. */
+            char runner_path[MCODE_PATH_MAX] = "";
+            if (!ios_ensure_runner_script(runner_path, sizeof runner_path)) {
+                mcode_str_free(&cmd);
+                return false;
+            }
+            mcode_str_append_cstr(&cmd, "/bin/sh ");
+            ios_append_sh_quoted(&cmd, runner_path);
             mcode_str_append_cstr(&cmd, " ");
-            ios_append_sh_quoted(&cmd, container_rel);
+            mcode_str_append_cstr(&cmd, target.flag);
             mcode_str_append_cstr(&cmd, " ");
-            ios_append_sh_quoted(&cmd, scheme);
+            ios_append_sh_quoted(&cmd, target.container_rel);
+            mcode_str_append_cstr(&cmd, " ");
+            ios_append_sh_quoted(&cmd, target.scheme);
             mcode_str_append_cstr(&cmd, " ");
             ios_append_sh_quoted(&cmd, udid);
+            mcode_str_append_cstr(&cmd, " ");
+            ios_append_sh_quoted(&cmd, cached_app);
+            mcode_str_append_cstr(&cmd, " ");
+            ios_append_sh_quoted(&cmd, prev_sig);
+            mcode_str_append_cstr(&cmd, " ");
+            ios_append_sh_quoted(&cmd, cpath);
+            mcode_str_append_cstr(&cmd, " ");
+            ios_append_sh_quoted(&cmd, ws_hex);
+            mcode_str_append_cstr(&cmd, " ");
+            ios_append_sh_quoted(&cmd, proj_hex);
+            mcode_str_append_cstr(&cmd, already_booted ? " 1 " : " 0 ");
+            ios_append_sh_quoted(&cmd, layout_hex);
+            mcode_str_append_cstr(&cmd, " ");
+            ios_append_sh_quoted(&cmd, ppath);
+            mcode_str_append_cstr(&cmd, need_pif ? " 1" : " 0");
         } else {
             mcode_str_append_cstr(&cmd, "xcodebuild ");
-            mcode_str_append_cstr(&cmd, flag);
+            mcode_str_append_cstr(&cmd, target.flag);
             mcode_str_append_cstr(&cmd, " ");
-            ios_append_sh_quoted(&cmd, container_rel);
+            ios_append_sh_quoted(&cmd, target.container_rel);
             mcode_str_append_cstr(&cmd, " -scheme ");
-            ios_append_sh_quoted(&cmd, scheme);
+            ios_append_sh_quoted(&cmd, target.scheme);
             mcode_str_append_cstr(&cmd, " -sdk iphonesimulator build");
         }
 
@@ -880,6 +1883,75 @@ bool mcode_ios_build_run_cmd(const char *root, mcode_ios_project_kind kind,
     default:
         return false;
     }
+}
+
+bool mcode_ios_build_run_cmd(const char *root, mcode_ios_project_kind kind,
+                             const char *udid, char *out, size_t cap) {
+    return mcode_ios_build_run_cmd_ex(root, kind, udid, false, false, out, cap);
+}
+
+static size_t ios_sanitize_pred_val(const char *src, char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    out[0] = '\0';
+    if (!src) return 0;
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p && w + 1 < cap; ++p) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == '"' || c == '\'' || c == '\\' || c == 0x7f) continue;
+        out[w++] = (char)c;
+    }
+    while (w > 0 && out[w - 1] == ' ') --w;
+    out[w] = '\0';
+    return w;
+}
+
+bool mcode_ios_build_log_predicate(const char *process_name, const char *bundle_id,
+                                   char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!out || cap < 16) return false;
+    char proc[128], bid[256];
+    size_t plen = ios_sanitize_pred_val(process_name, proc, sizeof proc);
+    size_t blen = ios_sanitize_pred_val(bundle_id, bid, sizeof bid);
+    int n = 0;
+    if (plen > 0 && blen > 0) {
+        n = snprintf(out, cap, "process == \"%s\" OR subsystem BEGINSWITH \"%s\"", proc, bid);
+    } else if (plen > 0) {
+        n = snprintf(out, cap, "process == \"%s\"", proc);
+    } else if (blen > 0) {
+        n = snprintf(out, cap, "subsystem BEGINSWITH \"%s\"", bid);
+    } else {
+        return false;
+    }
+    return n > 0 && (size_t)n < cap;
+}
+
+bool mcode_ios_detect_app_target(const char *root,
+                                 char *process_out, size_t process_cap,
+                                 char *bundle_id_out, size_t bundle_id_cap) {
+    if (process_out && process_cap > 0) process_out[0] = '\0';
+    if (bundle_id_out && bundle_id_cap > 0) bundle_id_out[0] = '\0';
+    if (!root || !root[0]) return false;
+
+    ios_xcode_target target;
+    if (!ios_resolve_xcode_target(root, &target)) return false;
+
+    char proc[128] = "";
+    char bid[256] = "";
+    char cpath[MCODE_PATH_MAX] = "";
+    ios_run_cache cache;
+    if (ios_run_cache_path(root, &target, cpath, sizeof cpath) &&
+        ios_run_cache_load(cpath, &cache)) {
+        if (cache.app_exec[0]) snprintf(proc, sizeof proc, "%s", cache.app_exec);
+        if (cache.bundle_id[0]) snprintf(bid, sizeof bid, "%s", cache.bundle_id);
+    }
+    if (!proc[0] && target.app_name[0]) {
+        snprintf(proc, sizeof proc, "%s", target.app_name);
+    }
+    if (!proc[0] && !bid[0]) return false;
+
+    if (process_out && process_cap > 0) snprintf(process_out, process_cap, "%s", proc);
+    if (bundle_id_out && bundle_id_cap > 0) snprintf(bundle_id_out, bundle_id_cap, "%s", bid);
+    return true;
 }
 
 bool mcode_ios_is_app_bundle(const char *path) {
@@ -1182,10 +2254,13 @@ static uint64_t ios_hash_rgba(const unsigned char *rgba, int w, int h) {
     return hash;
 }
 
-static void ios_push_log_line_locked(mcode_ios_mgr *mgr, const char *line) {
-    if (!mgr || !mgr->log_ring || !line || !line[0]) return;
-    mcode_ios_log_entry ent;
-    if (!mcode_ios_parse_log_line(line, &ent)) return;
+static void ios_push_log_entry_locked(mcode_ios_mgr *mgr, const mcode_ios_log_entry *src) {
+    if (!mgr || !src) return;
+    if (!mgr->log_ring) {
+        mgr->log_ring = (mcode_ios_log_entry *)calloc(MCODE_IOS_LOG_CAP, sizeof *mgr->log_ring);
+        if (!mgr->log_ring) return;
+    }
+    mcode_ios_log_entry ent = *src;
     ent.seq = ++mgr->log_next_seq;
     if (mgr->log_count < MCODE_IOS_LOG_CAP) {
         int idx = (mgr->log_head + mgr->log_count) % MCODE_IOS_LOG_CAP;
@@ -1196,6 +2271,193 @@ static void ios_push_log_line_locked(mcode_ios_mgr *mgr, const char *line) {
         mgr->log_head = (mgr->log_head + 1) % MCODE_IOS_LOG_CAP;
     }
     mgr->log_gen++;
+}
+
+static void ios_push_log_line_locked(mcode_ios_mgr *mgr, const char *line) {
+    if (!mgr || !mgr->log_ring || !line || !line[0]) return;
+    mcode_ios_log_entry ent;
+    if (!mcode_ios_parse_log_line(line, &ent)) return;
+    ios_push_log_entry_locked(mgr, &ent);
+}
+
+#ifdef __APPLE__
+static void ios_push_console_line_locked(mcode_ios_mgr *mgr, const char *line) {
+    if (!mgr || !line || !line[0]) return;
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) --len;
+    if (len == 0) return;
+
+    mcode_ios_log_entry ent;
+    memset(&ent, 0, sizeof ent);
+
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) == 0) {
+        struct tm tmv;
+        if (localtime_r(&tv.tv_sec, &tmv)) {
+            snprintf(ent.time_str, sizeof ent.time_str, "%02d:%02d:%02d.%03d",
+                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)(tv.tv_usec / 1000));
+        }
+    }
+    const char *proc = mgr->console_proc_name[0]
+        ? mgr->console_proc_name
+        : (mgr->log_app_name[0] ? mgr->log_app_name : "stdout");
+    snprintf(ent.process, sizeof ent.process, "%s", proc);
+
+    size_t mlen = len < sizeof(ent.msg) - 1 ? len : sizeof(ent.msg) - 1;
+    memcpy(ent.msg, line, mlen);
+    ent.msg[mlen] = '\0';
+
+    if (strstr(ent.msg, "Fatal error:") != NULL ||
+        strstr(ent.msg, "Precondition failed") != NULL ||
+        strstr(ent.msg, "Assertion failed") != NULL ||
+        strstr(ent.msg, "*** Terminating app") != NULL ||
+        strstr(ent.msg, "EXC_BAD_ACCESS") != NULL) {
+        ent.level = 'F';
+    } else if (strstr(ent.msg, "error:") != NULL || strstr(ent.msg, "ERROR:") != NULL) {
+        ent.level = 'E';
+    } else if (strstr(ent.msg, "warning:") != NULL || strstr(ent.msg, "WARNING:") != NULL) {
+        ent.level = 'W';
+    } else {
+        ent.level = 'I';
+    }
+    ios_push_log_entry_locked(mgr, &ent);
+}
+
+static void *ios_console_reader(void *arg) {
+    mcode_ios_mgr *mgr = (mcode_ios_mgr *)arg;
+    char chunk[4096];
+    for (;;) {
+        mcode_mutex_lock(&mgr->mu);
+        bool stopping = mgr->shutdown;
+        int fd = mgr->console_master_fd;
+        mcode_mutex_unlock(&mgr->mu);
+        if (stopping || fd < 0) break;
+
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 100);
+        if (pr <= 0) continue;
+
+        ssize_t n = read(fd, chunk, sizeof chunk);
+        if (n <= 0) continue;
+
+        bool should_wake = false;
+        mcode_mutex_lock(&mgr->mu);
+        if (!mgr->shutdown && !mgr->log_paused) {
+            uint64_t before = mgr->log_gen;
+            const char *p = chunk;
+            const char *end = chunk + n;
+            while (p < end) {
+                const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+                if (!nl) {
+                    if (mgr->console_partial.len < 4096) {
+                        size_t rem = (size_t)(end - p);
+                        if (rem > 4096 - mgr->console_partial.len) rem = 4096 - mgr->console_partial.len;
+                        mcode_str_append(&mgr->console_partial, p, rem);
+                    }
+                    break;
+                }
+                size_t seg = (size_t)(nl - p);
+                if (mgr->console_partial.len > 0) {
+                    if (seg > 0 && mgr->console_partial.len < 4096) {
+                        size_t take = seg < (4096 - mgr->console_partial.len)
+                            ? seg : (4096 - mgr->console_partial.len);
+                        mcode_str_append(&mgr->console_partial, p, take);
+                    }
+                    if (mgr->console_partial.data) {
+                        ios_push_console_line_locked(mgr, mgr->console_partial.data);
+                    }
+                    mcode_str_clear(&mgr->console_partial);
+                } else if (seg > 0) {
+                    char line[512];
+                    size_t take = seg < sizeof(line) - 1 ? seg : sizeof(line) - 1;
+                    memcpy(line, p, take);
+                    line[take] = '\0';
+                    ios_push_console_line_locked(mgr, line);
+                }
+                p = nl + 1;
+            }
+            if (mgr->log_gen != before) {
+                double now = mcode_now_mono();
+                if (now - mgr->log_last_wake >= 0.05) {
+                    mgr->log_last_wake = now;
+                    should_wake = true;
+                }
+            }
+        }
+        if (should_wake) ios_wake_ui_locked(mgr);
+        mcode_mutex_unlock(&mgr->mu);
+    }
+    return NULL;
+}
+#endif
+
+bool mcode_ios_get_console_pty(mcode_ios_mgr *mgr, const char *process_name,
+                               char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!mgr) return false;
+#ifdef __APPLE__
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown) {
+        mcode_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    if (process_name && process_name[0]) {
+        snprintf(mgr->console_proc_name, sizeof mgr->console_proc_name, "%s", process_name);
+    }
+    if (mgr->console_master_fd >= 0 && mgr->console_pty_path[0]) {
+        if (out && cap > 0) snprintf(out, cap, "%s", mgr->console_pty_path);
+        mcode_mutex_unlock(&mgr->mu);
+        return true;
+    }
+
+    int master = -1, slave = -1;
+    if (openpty(&master, &slave, NULL, NULL, NULL) != 0) {
+        mcode_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    struct termios tio;
+    if (tcgetattr(slave, &tio) == 0) {
+        tio.c_oflag &= ~(tcflag_t)OPOST;
+        tio.c_lflag &= ~(tcflag_t)ECHO;
+        (void)tcsetattr(slave, TCSANOW, &tio);
+    }
+    int mfl = fcntl(master, F_GETFD, 0);
+    if (mfl >= 0) (void)fcntl(master, F_SETFD, mfl | FD_CLOEXEC);
+    int sfl = fcntl(slave, F_GETFD, 0);
+    if (sfl >= 0) (void)fcntl(slave, F_SETFD, sfl | FD_CLOEXEC);
+    int nb = fcntl(master, F_GETFL, 0);
+    if (nb >= 0) (void)fcntl(master, F_SETFL, nb | O_NONBLOCK);
+
+    char pty_path[128] = "";
+    if (ttyname_r(slave, pty_path, sizeof pty_path) != 0 || !pty_path[0]) {
+        close(master);
+        close(slave);
+        mcode_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    mgr->console_master_fd = master;
+    mgr->console_slave_fd = slave;
+    snprintf(mgr->console_pty_path, sizeof mgr->console_pty_path, "%s", pty_path);
+    mgr->console_started = mcode_thread_create(&mgr->console_thread, ios_console_reader, mgr);
+    if (!mgr->console_started) {
+        close(master);
+        close(slave);
+        mgr->console_master_fd = -1;
+        mgr->console_slave_fd = -1;
+        mgr->console_pty_path[0] = '\0';
+        mcode_mutex_unlock(&mgr->mu);
+        return false;
+    }
+    if (out && cap > 0) snprintf(out, cap, "%s", mgr->console_pty_path);
+    mcode_mutex_unlock(&mgr->mu);
+    return true;
+#else
+    (void)process_name;
+    return false;
+#endif
 }
 
 static void ios_log_on_bytes(const char *data, size_t len, bool is_stderr, void *user) {
@@ -1267,6 +2529,8 @@ static void ios_stop_log_stream(mcode_ios_mgr *mgr) {
     p = mgr->log_proc;
     mgr->log_proc = NULL;
     mgr->log_udid[0] = '\0';
+    mgr->log_stream_app[0] = '\0';
+    mgr->log_stream_bid[0] = '\0';
     mgr->log_exited = false;
     mcode_str_clear(&mgr->log_partial);
     mcode_mutex_unlock(&mgr->mu);
@@ -1278,26 +2542,52 @@ static void ios_stop_log_stream(mcode_ios_mgr *mgr) {
 
 static void ios_sync_log_stream(mcode_ios_mgr *mgr, const char *xcrun,
                                 const char *udid, bool want_run) {
+    char app_name[128] = "";
+    char bundle_id[256] = "";
     mcode_mutex_lock(&mgr->mu);
     bool have = (mgr->log_proc != NULL);
     bool exited = mgr->log_exited;
     bool same = (udid && strcmp(mgr->log_udid, udid) == 0);
+    bool filter_changed = (strcmp(mgr->log_stream_app, mgr->log_app_name) != 0 ||
+                           strcmp(mgr->log_stream_bid, mgr->log_bundle_id) != 0);
+    bool dirty = mgr->log_dirty;
+    mgr->log_dirty = false;
     bool can_restart = (mcode_now_mono() >= mgr->log_restart_after);
-    bool need_stop = have && (!want_run || !same || exited);
+    bool need_stop = have && (!want_run || !same || exited || filter_changed || dirty);
     bool need_start = want_run && xcrun && xcrun[0] && udid && udid[0] &&
-                      (!have || need_stop) && (!exited || can_restart);
-    if (need_start && !mgr->log_ring) {
-        mgr->log_ring = (mcode_ios_log_entry *)calloc(MCODE_IOS_LOG_CAP, sizeof *mgr->log_ring);
+                      (!have || need_stop) && (!exited || can_restart || filter_changed || dirty);
+    if (need_start) {
+        snprintf(app_name, sizeof app_name, "%s", mgr->log_app_name);
+        snprintf(bundle_id, sizeof bundle_id, "%s", mgr->log_bundle_id);
+        if (!mgr->log_ring) {
+            mgr->log_ring = (mcode_ios_log_entry *)calloc(MCODE_IOS_LOG_CAP, sizeof *mgr->log_ring);
+        }
     }
     mcode_mutex_unlock(&mgr->mu);
 
     if (need_stop) ios_stop_log_stream(mgr);
     if (!need_start) return;
 
-    const char *argv[] = {
-        xcrun, "simctl", "spawn", udid, "log", "stream",
-        "--style", "compact", "--level", "debug", NULL
-    };
+    char pred[512] = "";
+    bool has_pred = mcode_ios_build_log_predicate(app_name, bundle_id, pred, sizeof pred);
+    const char *argv[14];
+    int ai = 0;
+    argv[ai++] = xcrun;
+    argv[ai++] = "simctl";
+    argv[ai++] = "spawn";
+    argv[ai++] = udid;
+    argv[ai++] = "log";
+    argv[ai++] = "stream";
+    argv[ai++] = "--style";
+    argv[ai++] = "compact";
+    argv[ai++] = "--level";
+    argv[ai++] = "debug";
+    if (has_pred) {
+        argv[ai++] = "--predicate";
+        argv[ai++] = pred;
+    }
+    argv[ai] = NULL;
+
     mcode_proc_desc desc;
     memset(&desc, 0, sizeof desc);
     desc.argv = argv;
@@ -1307,7 +2597,9 @@ static void ios_sync_log_stream(mcode_ios_mgr *mgr, const char *xcrun,
     mcode_proc *proc = mcode_proc_spawn(&desc);
     if (proc) {
         mcode_mutex_lock(&mgr->mu);
-        if (mgr->shutdown || !mgr->log_enabled) {
+        if (mgr->shutdown || !mgr->log_enabled ||
+            strcmp(mgr->log_app_name, app_name) != 0 ||
+            strcmp(mgr->log_bundle_id, bundle_id) != 0) {
             mcode_mutex_unlock(&mgr->mu);
             mcode_proc_kill(proc);
             mcode_proc_destroy_timeout(proc, 100);
@@ -1315,6 +2607,8 @@ static void ios_sync_log_stream(mcode_ios_mgr *mgr, const char *xcrun,
         }
         mgr->log_proc = proc;
         snprintf(mgr->log_udid, sizeof mgr->log_udid, "%s", udid);
+        snprintf(mgr->log_stream_app, sizeof mgr->log_stream_app, "%s", app_name);
+        snprintf(mgr->log_stream_bid, sizeof mgr->log_stream_bid, "%s", bundle_id);
         mgr->log_exited = false;
         mcode_mutex_unlock(&mgr->mu);
     }
@@ -1516,34 +2810,56 @@ static void ios_on_native_frame(const unsigned char *rgba, int fw, int fh,
     mcode_mutex_unlock(&mgr->mu);
 }
 
-static void ios_resolve_dev_dir(mcode_ios_mgr *mgr) {
-    if (!mgr || mgr->dev_dir_resolved) return;
-    mgr->dev_dir_resolved = true;
-    const char *env_dd = getenv("DEVELOPER_DIR");
-    if (env_dd && env_dd[0]) {
-        snprintf(mgr->dev_dir, sizeof mgr->dev_dir, "%s", env_dd);
+static void ios_resolve_dev_dir(mcode_ios_mgr *mgr, bool is_capture_slot,
+                                char *out, size_t out_cap) {
+    if (out && out_cap > 0) out[0] = '\0';
+    if (!mgr) return;
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->dev_dir_resolved) {
+        if (out && out_cap > 0) snprintf(out, out_cap, "%s", mgr->dev_dir);
+        mcode_mutex_unlock(&mgr->mu);
         return;
     }
+    mcode_mutex_unlock(&mgr->mu);
+
+    char resolved[1024] = "";
+    const char *env_dd = getenv("DEVELOPER_DIR");
+    if (env_dd && env_dd[0]) {
+        snprintf(resolved, sizeof resolved, "%s", env_dd);
+    }
 #ifdef __APPLE__
-    const char *ov = getenv("MCODE_IOS_XCRUN_BIN");
-    if (!ov || !ov[0]) {
-        const char *argv[] = { "/usr/bin/xcode-select", "-p", NULL };
-        int rc = -1;
-        char *out = NULL;
-        if (ios_run_proc_cancellable(mgr, true, argv, false, 3000, &rc, &out) && rc == 0 && out) {
-            size_t len = strlen(out);
-            while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r' ||
-                               out[len - 1] == ' ' || out[len - 1] == '\t')) {
-                out[--len] = '\0';
+    if (!resolved[0]) {
+        const char *ov = getenv("MCODE_IOS_XCRUN_BIN");
+        if (!ov || !ov[0]) {
+            const char *argv[] = { "/usr/bin/xcode-select", "-p", NULL };
+            int rc = -1;
+            char *pout = NULL;
+            if (ios_run_proc_cancellable(mgr, is_capture_slot, argv, false, 3000, &rc, &pout) &&
+                rc == 0 && pout) {
+                size_t len = strlen(pout);
+                while (len > 0 && (pout[len - 1] == '\n' || pout[len - 1] == '\r' ||
+                                   pout[len - 1] == ' ' || pout[len - 1] == '\t')) {
+                    pout[--len] = '\0';
+                }
+                if (len > 0) snprintf(resolved, sizeof resolved, "%s", pout);
             }
-            if (len > 0) snprintf(mgr->dev_dir, sizeof mgr->dev_dir, "%s", out);
+            free(pout);
         }
-        free(out);
     }
+#else
+    (void)is_capture_slot;
 #endif
-    if (!mgr->dev_dir[0]) {
-        snprintf(mgr->dev_dir, sizeof mgr->dev_dir, "/Applications/Xcode.app/Contents/Developer");
+    if (!resolved[0]) {
+        snprintf(resolved, sizeof resolved, "/Applications/Xcode.app/Contents/Developer");
     }
+
+    mcode_mutex_lock(&mgr->mu);
+    if (!mgr->dev_dir_resolved) {
+        snprintf(mgr->dev_dir, sizeof mgr->dev_dir, "%s", resolved);
+        mgr->dev_dir_resolved = true;
+    }
+    if (out && out_cap > 0) snprintf(out, out_cap, "%s", mgr->dev_dir);
+    mcode_mutex_unlock(&mgr->mu);
 }
 
 static void ios_disconnect_native(mcode_ios_mgr *mgr) {
@@ -1583,14 +2899,15 @@ static bool ios_sync_native_stream(mcode_ios_mgr *mgr, const char *udid,
     double now = mcode_now_mono();
     if (now < mgr->native_retry_after) return false;
 
-    ios_resolve_dev_dir(mgr);
+    char dev_dir[1024] = "";
+    ios_resolve_dev_dir(mgr, true, dev_dir, sizeof dev_dir);
     mcode_mutex_lock(&mgr->mu);
     int max_dim = mgr->viewport_max_dim > 0 ? mgr->viewport_max_dim : 720;
     bool stopping = mgr->shutdown;
     mcode_mutex_unlock(&mgr->mu);
     if (stopping) return false;
 
-    mcode_ios_native *nat = mcode_ios_native_connect(mgr->dev_dir, udid, max_dim,
+    mcode_ios_native *nat = mcode_ios_native_connect(dev_dir, udid, max_dim,
                                                      ios_on_native_frame, mgr);
     if (!nat) {
         mgr->native_retry_after = mcode_now_mono() + 2.0;
@@ -1641,7 +2958,7 @@ static void *ios_capture_worker(void *arg) {
     mcode_ios_mgr *mgr = (mcode_ios_mgr *)arg;
     for (;;) {
         mcode_mutex_lock(&mgr->mu);
-        while (!mgr->shutdown && !mgr->active && !mgr->refresh_requested) {
+        while (!mgr->shutdown && !mgr->active && !mgr->refresh_requested && !mgr->log_dirty) {
             mcode_cond_timedwait_ms(&mgr->cond, &mgr->mu, 500);
         }
         if (mgr->shutdown) {
@@ -1692,7 +3009,7 @@ static void *ios_capture_worker(void *arg) {
         }
 
         mcode_mutex_lock(&mgr->mu);
-        if (!mgr->shutdown && !mgr->refresh_requested) {
+        if (!mgr->shutdown && !mgr->refresh_requested && !mgr->log_dirty) {
             int wait_ms = native_ok ? 800
                         : ((active && connected && !paused) ? IOS_CAPTURE_INTERVAL_MS : 600);
             mcode_cond_timedwait_ms(&mgr->cond, &mgr->mu, wait_ms);
@@ -1718,6 +3035,8 @@ static void ios_free_op(ios_op *op) {
     free(op->media_paths);
     op->media_paths = NULL;
     op->media_count = 0;
+    free(op->relaunch);
+    op->relaunch = NULL;
 }
 
 static void ios_set_status(mcode_ios_mgr *mgr, bool ok, const char *msg) {
@@ -1726,8 +3045,530 @@ static void ios_set_status(mcode_ios_mgr *mgr, bool ok, const char *msg) {
     snprintf(mgr->status_msg, sizeof mgr->status_msg, "%s", msg ? msg : "");
     mgr->status_seq++;
     if (!ok && msg && msg[0]) snprintf(mgr->error, sizeof mgr->error, "%s", msg);
+    else if (ok) mgr->error[0] = '\0';
     ios_wake_ui_locked(mgr);
     mcode_mutex_unlock(&mgr->mu);
+}
+
+typedef enum {
+    IOS_SWB_OK = 0,
+    IOS_SWB_COMPILE_ERROR,
+    IOS_SWB_FALLBACK,
+} ios_swb_status;
+
+#ifndef _WIN32
+static void ios_fd_set_cloexec(int fd) {
+    if (fd < 0) return;
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
+static void ios_fd_clear_cloexec(int fd) {
+    if (fd < 0) return;
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);
+}
+
+static void ios_swb_stop(mcode_ios_mgr *mgr, bool force) {
+    if (!mgr) return;
+    int pid = 0;
+    mcode_mutex_lock(&mgr->mu);
+    pid = mgr->swb_pid;
+    mgr->swb_pid = 0;
+    mcode_mutex_unlock(&mgr->mu);
+
+    if (mgr->swb_in_fd >= 0) {
+        close(mgr->swb_in_fd);
+        mgr->swb_in_fd = -1;
+    }
+    if (pid > 0) {
+        int st = 0;
+        bool reaped = (waitpid((pid_t)pid, &st, WNOHANG) == (pid_t)pid);
+        if (!reaped && !force) {
+            for (int i = 0; i < 25 && !reaped; ++i) {
+                usleep(10000);
+                reaped = (waitpid((pid_t)pid, &st, WNOHANG) == (pid_t)pid);
+            }
+        }
+        if (!reaped) {
+            (void)kill(-(pid_t)pid, SIGTERM);
+            for (int i = 0; i < 20 && !reaped; ++i) {
+                usleep(10000);
+                reaped = (waitpid((pid_t)pid, &st, WNOHANG) == (pid_t)pid);
+            }
+        }
+        if (!reaped) {
+            (void)kill(-(pid_t)pid, SIGKILL);
+            while (waitpid((pid_t)pid, &st, 0) < 0 && errno == EINTR) {}
+        }
+    }
+    if (mgr->swb_out_fd >= 0) {
+        close(mgr->swb_out_fd);
+        mgr->swb_out_fd = -1;
+    }
+    mgr->swb_ready = false;
+    mgr->swb_bin[0] = '\0';
+    mgr->swb_pif_path[0] = '\0';
+    mgr->swb_pif_sec = 0;
+    mgr->swb_pif_nsec = 0;
+}
+
+static bool ios_swb_write_all(int fd, const char *data, size_t len) {
+    if (fd < 0 || !data) return false;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    bool parse_build;
+    bool saw_alive;
+    bool saw_completed;
+    bool build_ok;
+    bool ran_task;
+    bool has_err;
+    bool is_user_err;
+    char err[MCODE_IOS_ERR_MAX];
+} ios_swb_parse_state;
+
+static const char *ios_path_basename(const char *p) {
+    if (!p) return "";
+    const char *sl = strrchr(p, '/');
+    return (sl && sl[1]) ? (sl + 1) : p;
+}
+
+static void ios_swb_format_task_error(const char *text, char *out, size_t cap) {
+    if (!text || !out || cap < 8) return;
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        while (len > 0 && p[len - 1] == '\r') --len;
+        if (len > 0) {
+            char line[512];
+            size_t take = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
+            memcpy(line, p, take);
+            line[take] = '\0';
+            const char *er = strstr(line, ": error: ");
+            if (er) {
+                /* Compact "/long/dir/File.swift:42:10: error: msg" -> "File.swift:42: msg" */
+                const char *msg = er + 9;
+                const char *prefix_end = er;
+                const char *sl = NULL;
+                for (const char *q = line; q < prefix_end; ++q) {
+                    if (*q == '/') sl = q;
+                }
+                const char *short_loc = (sl && sl + 1 < prefix_end) ? (sl + 1) : line;
+                int loc_len = (int)(prefix_end - short_loc);
+                if (loc_len > 72) loc_len = 72;
+                snprintf(out, cap, "%.*s: %s", loc_len, short_loc, msg);
+                return;
+            }
+            if (strstr(line, "Undefined symbols") != NULL ||
+                strstr(line, "linker command failed") != NULL) {
+                snprintf(out, cap, "%s", line);
+                return;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+static void ios_swb_consume_line(const char *line, size_t len, ios_swb_parse_state *st) {
+    if (!line || len == 0 || !st) return;
+    if (strstr(line, "is alive? yes") != NULL) {
+        st->saw_alive = true;
+        return;
+    }
+    if (!st->parse_build || line[0] != '{') return;
+
+    yyjson_doc *doc = yyjson_read(line, len, 0);
+    if (!doc) return;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (root && yyjson_is_obj(root)) {
+        const char *kind = yyjson_get_str(yyjson_obj_get(root, "kind"));
+        if (kind) {
+            if (strcmp(kind, "buildCompleted") == 0) {
+                const char *res = yyjson_get_str(yyjson_obj_get(root, "result"));
+                st->saw_completed = true;
+                st->build_ok = (res && strcmp(res, "ok") == 0);
+            } else if (strcmp(kind, "taskStarted") == 0) {
+                st->ran_task = true;
+            } else if (strcmp(kind, "error") == 0) {
+                const char *msg = yyjson_get_str(yyjson_obj_get(root, "message"));
+                yyjson_val *loc = yyjson_obj_get(root, "location");
+                const char *lpath = (loc && yyjson_is_obj(loc))
+                    ? yyjson_get_str(yyjson_obj_get(loc, "path")) : NULL;
+                yyjson_val *lline_v = (loc && yyjson_is_obj(loc))
+                    ? yyjson_obj_get(loc, "line") : NULL;
+                int64_t lline = (lline_v && yyjson_is_num(lline_v)) ? yyjson_get_sint(lline_v) : 0;
+                yyjson_val *lctx = yyjson_obj_get(root, "locationContext");
+                const char *lctx_type = (lctx && yyjson_is_obj(lctx))
+                    ? yyjson_get_str(yyjson_obj_get(lctx, "locationType")) : NULL;
+                bool task_ctx = (lctx_type && strcmp(lctx_type, "task") == 0);
+                if (msg && msg[0] && !st->has_err) {
+                    if (lpath && lpath[0] && lline > 0) {
+                        snprintf(st->err, sizeof st->err, "%.64s:%lld: %s",
+                                 ios_path_basename(lpath), (long long)lline, msg);
+                    } else if (lpath && lpath[0]) {
+                        snprintf(st->err, sizeof st->err, "%.64s: %s",
+                                 ios_path_basename(lpath), msg);
+                    } else {
+                        snprintf(st->err, sizeof st->err, "%s", msg);
+                    }
+                    st->has_err = true;
+                    if ((lpath && lpath[0]) || task_ctx) st->is_user_err = true;
+                }
+            } else if (strcmp(kind, "taskOutput") == 0 && !st->has_err) {
+                const char *data = yyjson_get_str(yyjson_obj_get(root, "data"));
+                if (data && data[0]) {
+                    ios_swb_format_task_error(data, st->err, sizeof st->err);
+                    if (st->err[0]) {
+                        st->has_err = true;
+                        st->is_user_err = true;
+                    }
+                }
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+}
+
+static bool ios_swb_read_until_alive(mcode_ios_mgr *mgr, int out_fd, int timeout_ms,
+                                     ios_swb_parse_state *st) {
+    if (!mgr || out_fd < 0 || !st) return false;
+    mcode_str line;
+    mcode_str_init(&line);
+    char chunk[8192];
+    double deadline = mcode_now_mono() + (double)timeout_ms * 1e-3;
+    bool eof = false;
+
+    while (!st->saw_alive && !eof) {
+        mcode_mutex_lock(&mgr->mu);
+        bool stopping = mgr->shutdown;
+        mcode_mutex_unlock(&mgr->mu);
+        if (stopping) break;
+
+        double rem = deadline - mcode_now_mono();
+        if (rem <= 0.0) break;
+        int wms = 50;
+        int r = (int)(rem * 1000.0);
+        if (r < 1) r = 1;
+        if (r < wms) wms = r;
+
+        struct pollfd pfd;
+        pfd.fd = out_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, wms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+
+        for (;;) {
+            ssize_t n = read(out_fd, chunk, sizeof chunk);
+            if (n > 0) {
+                const char *p = chunk;
+                const char *end = chunk + n;
+                while (p < end) {
+                    const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+                    if (!nl) {
+                        size_t rem_b = (size_t)(end - p);
+                        if (line.len < 65536) {
+                            size_t take = rem_b < (65536 - line.len) ? rem_b : (65536 - line.len);
+                            mcode_str_append(&line, p, take);
+                        }
+                        break;
+                    }
+                    size_t seg = (size_t)(nl - p);
+                    if (line.len < 65536 && seg > 0) {
+                        size_t take = seg < (65536 - line.len) ? seg : (65536 - line.len);
+                        mcode_str_append(&line, p, take);
+                    }
+                    while (line.len > 0 && line.data[line.len - 1] == '\r') {
+                        line.data[--line.len] = '\0';
+                    }
+                    if (line.data && line.len > 0) {
+                        ios_swb_consume_line(line.data, line.len, st);
+                    }
+                    mcode_str_clear(&line);
+                    p = nl + 1;
+                }
+                if (st->saw_alive) break;
+            } else if (n == 0) {
+                eof = true;
+                break;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else {
+                eof = true;
+                break;
+            }
+        }
+    }
+
+    if (line.data && line.len > 0 && !st->saw_alive) {
+        while (line.len > 0 && line.data[line.len - 1] == '\r') {
+            line.data[--line.len] = '\0';
+        }
+        ios_swb_consume_line(line.data, line.len, st);
+    }
+    mcode_str_free(&line);
+    return st->saw_alive;
+}
+
+static bool ios_swb_ensure_session(mcode_ios_mgr *mgr, const char *bin_path,
+                                   const char *pif_path, int64_t pif_sec, int64_t pif_nsec) {
+    if (!mgr || !bin_path || !bin_path[0] || !pif_path || !pif_path[0]) return false;
+
+    if (mgr->swb_ready && mgr->swb_pid > 0 && mgr->swb_in_fd >= 0 && mgr->swb_out_fd >= 0 &&
+        strcmp(mgr->swb_bin, bin_path) == 0 &&
+        strcmp(mgr->swb_pif_path, pif_path) == 0 &&
+        mgr->swb_pif_sec == pif_sec && mgr->swb_pif_nsec == pif_nsec) {
+        int st = 0;
+        if (waitpid((pid_t)mgr->swb_pid, &st, WNOHANG) == 0) {
+            return true;
+        }
+        /* Process exited unexpectedly; mark reaped so ios_swb_stop won't waitpid again. */
+        mcode_mutex_lock(&mgr->mu);
+        mgr->swb_pid = 0;
+        mcode_mutex_unlock(&mgr->mu);
+        ios_swb_stop(mgr, true);
+    } else if (mgr->swb_pid > 0 || mgr->swb_in_fd >= 0 || mgr->swb_out_fd >= 0) {
+        ios_swb_stop(mgr, false);
+    }
+
+    int in_pipe[2] = { -1, -1 };
+    if (pipe(in_pipe) != 0) return false;
+
+    /* Connect stdin to a plain pipe (no libedit/TTY input limits) and stdout/stderr to a PTY on
+     * macOS so swbuild's stdio stays line-buffered and flushes errors + buildCompleted immediately. */
+    int out_read = -1;
+    int out_write = -1;
+#ifdef __APPLE__
+    if (openpty(&out_read, &out_write, NULL, NULL, NULL) == 0) {
+        struct termios tio;
+        if (tcgetattr(out_write, &tio) == 0) {
+            tio.c_oflag &= ~(tcflag_t)OPOST;
+            tio.c_lflag &= ~(tcflag_t)ECHO;
+            (void)tcsetattr(out_write, TCSANOW, &tio);
+        }
+    }
+#endif
+    if (out_read < 0 || out_write < 0) {
+        int out_pipe[2] = { -1, -1 };
+        if (pipe(out_pipe) != 0) {
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+            return false;
+        }
+        out_read = out_pipe[0];
+        out_write = out_pipe[1];
+    }
+
+    ios_fd_set_cloexec(in_pipe[0]);
+    ios_fd_set_cloexec(in_pipe[1]);
+    ios_fd_set_cloexec(out_read);
+    ios_fd_set_cloexec(out_write);
+#ifdef F_SETNOSIGPIPE
+    (void)fcntl(in_pipe[1], F_SETNOSIGPIPE, 1);
+#endif
+    int rfl = fcntl(out_read, F_GETFL, 0);
+    if (rfl >= 0) (void)fcntl(out_read, F_SETFL, rfl | O_NONBLOCK);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_read); close(out_write);
+        return false;
+    }
+    if (pid == 0) {
+        (void)signal(SIGPIPE, SIG_DFL);
+        (void)setpgid(0, 0);
+        if (in_pipe[0] != STDIN_FILENO) (void)dup2(in_pipe[0], STDIN_FILENO);
+        ios_fd_clear_cloexec(STDIN_FILENO);
+        if (out_write != STDOUT_FILENO) (void)dup2(out_write, STDOUT_FILENO);
+        ios_fd_clear_cloexec(STDOUT_FILENO);
+        if (out_write != STDERR_FILENO) (void)dup2(out_write, STDERR_FILENO);
+        ios_fd_clear_cloexec(STDERR_FILENO);
+        if (in_pipe[0] > STDERR_FILENO) close(in_pipe[0]);
+        if (in_pipe[1] > STDERR_FILENO) close(in_pipe[1]);
+        if (out_read > STDERR_FILENO) close(out_read);
+        if (out_write > STDERR_FILENO) close(out_write);
+        execl(bin_path, bin_path, (char *)NULL);
+        _exit(127);
+    }
+
+    close(in_pipe[0]);
+    close(out_write);
+
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown) {
+        mcode_mutex_unlock(&mgr->mu);
+        close(in_pipe[1]);
+        close(out_read);
+        (void)kill(-pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return false;
+    }
+    mgr->swb_pid = (int)pid;
+    mcode_mutex_unlock(&mgr->mu);
+
+    mgr->swb_in_fd = in_pipe[1];
+    mgr->swb_out_fd = out_read;
+    snprintf(mgr->swb_bin, sizeof mgr->swb_bin, "%s", bin_path);
+    snprintf(mgr->swb_pif_path, sizeof mgr->swb_pif_path, "%s", pif_path);
+    mgr->swb_pif_sec = pif_sec;
+    mgr->swb_pif_nsec = pif_nsec;
+
+    static const char k_init[] = "createSession mcode\nisAlive\n";
+    ios_swb_parse_state init_st;
+    memset(&init_st, 0, sizeof init_st);
+    if (!ios_swb_write_all(mgr->swb_in_fd, k_init, sizeof(k_init) - 1) ||
+        !ios_swb_read_until_alive(mgr, mgr->swb_out_fd, 12000, &init_st)) {
+        ios_swb_stop(mgr, true);
+        return false;
+    }
+    mgr->swb_ready = true;
+    return true;
+}
+
+static ios_swb_status ios_swb_run_build(mcode_ios_mgr *mgr, const char *dev_dir,
+                                        const char *req_path, const char *pif_path,
+                                        bool *out_ran_task, char *err_out, size_t err_cap) {
+    if (out_ran_task) *out_ran_task = false;
+    if (err_out && err_cap > 0) err_out[0] = '\0';
+    if (!mgr || !ios_swb_path_safe(req_path) || !ios_swb_path_safe(pif_path)) {
+        return IOS_SWB_FALLBACK;
+    }
+
+    char bin[1024] = "";
+    if (!ios_resolve_swbuild_bin(dev_dir, bin, sizeof bin)) return IOS_SWB_FALLBACK;
+
+    int64_t pif_sec = 0, pif_nsec = 0;
+    bool pif_dir = false;
+    if (!ios_stat_meta(pif_path, NULL, &pif_sec, &pif_nsec, &pif_dir) || pif_dir ||
+        !ios_path_is_file(req_path)) {
+        return IOS_SWB_FALLBACK;
+    }
+
+    if (!ios_swb_ensure_session(mgr, bin, pif_path, pif_sec, pif_nsec)) {
+        return IOS_SWB_FALLBACK;
+    }
+
+    mcode_str cmd;
+    mcode_str_init(&cmd);
+    mcode_str_append_cstr(&cmd, "build --buildRequestFile \"");
+    mcode_str_append_cstr(&cmd, req_path);
+    mcode_str_append_cstr(&cmd, "\" \"");
+    mcode_str_append_cstr(&cmd, pif_path);
+    mcode_str_append_cstr(&cmd, "\"\nisAlive\n");
+    bool wrote = cmd.data && cmd.len > 0 &&
+                 ios_swb_write_all(mgr->swb_in_fd, cmd.data, cmd.len);
+    mcode_str_free(&cmd);
+    if (!wrote) {
+        ios_swb_stop(mgr, true);
+        return IOS_SWB_FALLBACK;
+    }
+
+    ios_swb_parse_state st;
+    memset(&st, 0, sizeof st);
+    st.parse_build = true;
+    if (!ios_swb_read_until_alive(mgr, mgr->swb_out_fd, 120000, &st) || !st.saw_completed) {
+        ios_swb_stop(mgr, true);
+        return IOS_SWB_FALLBACK;
+    }
+    if (out_ran_task) *out_ran_task = st.ran_task;
+    if (st.build_ok) return IOS_SWB_OK;
+    if (st.is_user_err || (st.ran_task && st.has_err)) {
+        if (err_out && err_cap > 0) {
+            snprintf(err_out, err_cap, "%s",
+                     st.err[0] ? st.err : "Incremental iOS build failed.");
+        }
+        return IOS_SWB_COMPILE_ERROR;
+    }
+    ios_swb_stop(mgr, true);
+    return IOS_SWB_FALLBACK;
+}
+#else
+static void ios_swb_stop(mcode_ios_mgr *mgr, bool force) {
+    (void)mgr;
+    (void)force;
+}
+
+static ios_swb_status ios_swb_run_build(mcode_ios_mgr *mgr, const char *dev_dir,
+                                        const char *req_path, const char *pif_path,
+                                        bool *out_ran_task, char *err_out, size_t err_cap) {
+    (void)mgr; (void)dev_dir; (void)req_path; (void)pif_path;
+    if (out_ran_task) *out_ran_task = false;
+    if (err_out && err_cap > 0) err_out[0] = '\0';
+    return IOS_SWB_FALLBACK;
+}
+#endif
+
+static bool ios_swb_fix_simulator_codesign(mcode_ios_mgr *mgr, const char *app_path) {
+#ifdef __APPLE__
+    /* Standalone swbuild injects iOS-only get-task-allow into ad-hoc (--sign -) signatures for
+     * CODE_SIGN_STYLE=Automatic projects, which macOS AMFI rejects with error -420 on launch.
+     * Re-sign embedded .appex bundles and the outer .app with xcodebuild's exact simulator flags
+     * (~13ms) while preserving linker-embedded __TEXT,__entitlements. */
+    const char *xc_ov = getenv("MCODE_IOS_XCRUN_BIN");
+    if (xc_ov && xc_ov[0]) return true;
+    if (!mgr || !app_path || !app_path[0] || !ios_path_is_dir(app_path)) return false;
+
+    char plugins[MCODE_PATH_MAX + 16];
+    int pn = snprintf(plugins, sizeof plugins, "%s/PlugIns", app_path);
+    if (pn > 0 && (size_t)pn < sizeof plugins && ios_path_is_dir(plugins)) {
+        DIR *d = opendir(plugins);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (ent->d_name[0] == '.' || !ios_has_suffix_ci(ent->d_name, ".appex")) continue;
+                char ext_path[MCODE_PATH_MAX + 280];
+                int en = snprintf(ext_path, sizeof ext_path, "%s/%s", plugins, ent->d_name);
+                if (en > 0 && (size_t)en < sizeof ext_path && ios_path_is_dir(ext_path)) {
+                    const char *eargv[] = {
+                        "/usr/bin/codesign", "--force", "--sign", "-",
+                        "--timestamp=none", "--generate-entitlement-der", ext_path, NULL
+                    };
+                    int erc = -1;
+                    if (!ios_run_proc_cancellable(mgr, false, eargv, true, 15000, &erc, NULL) ||
+                        erc != 0) {
+                        closedir(d);
+                        return false;
+                    }
+                }
+            }
+            closedir(d);
+        }
+    }
+
+    const char *argv[] = {
+        "/usr/bin/codesign", "--force", "--sign", "-",
+        "--timestamp=none", "--generate-entitlement-der", app_path, NULL
+    };
+    int rc = -1;
+    return ios_run_proc_cancellable(mgr, false, argv, true, 15000, &rc, NULL) && rc == 0;
+#else
+    (void)mgr;
+    (void)app_path;
+    return true;
+#endif
 }
 
 static void *ios_op_worker(void *arg) {
@@ -1876,6 +3717,204 @@ static void *ios_op_worker(void *arg) {
             ok = ios_run_proc_cancellable(mgr, false, argv, true, 30000, &rc, &out) && rc == 0;
             ios_set_status(mgr, ok, ok ? "Added media to Simulator Photos."
                                        : "Could not add media to Simulator.");
+        } else if (op.kind == IOS_OP_FAST_RELAUNCH && op.relaunch) {
+            const ios_relaunch_req *req = op.relaunch;
+            double t0 = mcode_now_mono();
+            char dev_dir[1024] = "";
+            ios_resolve_dev_dir(mgr, false, dev_dir, sizeof dev_dir);
+            char nerr[MCODE_IOS_ERR_MAX] = "";
+            char active_sig[224] = "";
+            snprintf(active_sig, sizeof active_sig, "%s", req->app_sig);
+            bool need_inst = req->needs_install;
+            bool did_install = false;
+            bool fallback_xcodebuild = false;
+            bool compile_failed = false;
+
+            if (req->run_swbuild) {
+                mcode_mutex_lock(&mgr->mu);
+                mgr->building = true;
+                ios_wake_ui_locked(mgr);
+                mcode_mutex_unlock(&mgr->mu);
+
+                bool ran_task = false;
+                ios_swb_status swb_rc = ios_swb_run_build(mgr, dev_dir,
+                                                          req->req_path, req->pif_path,
+                                                          &ran_task, nerr, sizeof nerr);
+
+                mcode_mutex_lock(&mgr->mu);
+                mgr->building = false;
+                bool shutting_down = mgr->shutdown;
+                mcode_mutex_unlock(&mgr->mu);
+
+                if (shutting_down) {
+                    ok = false;
+                } else if (swb_rc == IOS_SWB_COMPILE_ERROR) {
+                    compile_failed = true;
+                    ok = false;
+                } else if (swb_rc == IOS_SWB_FALLBACK) {
+                    fallback_xcodebuild = true;
+                    ok = false;
+                } else {
+                    char post_sig[224] = "";
+                    if (!ios_path_is_dir(req->app_path) ||
+                        !ios_swb_fix_simulator_codesign(mgr, req->app_path) ||
+                        !ios_compute_app_sig(req->app_path, req->app_exec,
+                                             post_sig, sizeof post_sig)) {
+                        fallback_xcodebuild = true;
+                        ok = false;
+                    } else {
+                        need_inst = req->needs_install || ran_task ||
+                                    !req->app_sig[0] || strcmp(req->app_sig, post_sig) != 0;
+                        snprintf(active_sig, sizeof active_sig, "%s", post_sig);
+                    }
+                }
+            }
+
+            if (!fallback_xcodebuild && !compile_failed) {
+                /* Set app log filter and open console PTY BEFORE launching so startup Swift
+                 * print() calls (e.g. .onAppear) are captured immediately without getting cleared. */
+                const char *lproc = req->app_exec[0] ? req->app_exec : req->app_name;
+                if (lproc[0] || req->bundle_id[0]) {
+                    mcode_ios_set_log_app(mgr, lproc, req->bundle_id);
+                }
+                char stdio_pty[128] = "";
+                const char *xc_ov = getenv("MCODE_IOS_XCRUN_BIN");
+                if (!xc_ov || !xc_ov[0]) {
+                    (void)mcode_ios_get_console_pty(mgr, lproc, stdio_pty, sizeof stdio_pty);
+                }
+
+                if (mcode_ios_native_available(dev_dir)) {
+                    /* Direct in-process CoreSimulator MIG path (matches Xcode DVTiPhoneSimulator):
+                     * skip install when bundle unchanged & still installed, atomic terminate+launch,
+                     * and retry with install if a skipped-install launch fails. */
+                    bool installed = !need_inst &&
+                                     mcode_ios_native_app_installed(dev_dir, req->udid, req->bundle_id);
+                    if (!installed) {
+                        ok = mcode_ios_native_install_app(dev_dir, req->udid, req->app_path,
+                                                          nerr, sizeof nerr);
+                        did_install = ok;
+                    } else {
+                        ok = true;
+                    }
+                    if (ok) {
+                        int pid = -1;
+                        ok = mcode_ios_native_launch_app(dev_dir, req->udid, req->bundle_id, true,
+                                                         stdio_pty, &pid, nerr, sizeof nerr);
+                        if (!ok && installed) {
+                            nerr[0] = '\0';
+                            if (mcode_ios_native_install_app(dev_dir, req->udid, req->app_path,
+                                                             nerr, sizeof nerr)) {
+                                did_install = true;
+                                nerr[0] = '\0';
+                                ok = mcode_ios_native_launch_app(dev_dir, req->udid, req->bundle_id,
+                                                                 true, stdio_pty, &pid,
+                                                                 nerr, sizeof nerr);
+                            }
+                        }
+                    }
+                } else if (xcrun[0]) {
+                    bool installed = false;
+                    if (!need_inst) {
+                        const char *chk[] = {
+                            xcrun, "simctl", "get_app_container", req->udid, req->bundle_id, "app", NULL
+                        };
+                        int crc = -1;
+                        installed = ios_run_proc_cancellable(mgr, false, chk, false, 8000, &crc, NULL) &&
+                                    crc == 0;
+                    }
+                    if (!installed) {
+                        const char *ins[] = { xcrun, "simctl", "install", req->udid, req->app_path, NULL };
+                        ok = ios_run_proc_cancellable(mgr, false, ins, true, 60000, &rc, &out) && rc == 0;
+                        did_install = ok;
+                    } else {
+                        ok = true;
+                    }
+                    if (ok) {
+                        free(out);
+                        out = NULL;
+                        char stdout_arg[160] = "", stderr_arg[160] = "";
+                        const char *lch[10];
+                        int li = 0;
+                        lch[li++] = xcrun;
+                        lch[li++] = "simctl";
+                        lch[li++] = "launch";
+                        if (stdio_pty[0]) {
+                            snprintf(stdout_arg, sizeof stdout_arg, "--stdout=%s", stdio_pty);
+                            snprintf(stderr_arg, sizeof stderr_arg, "--stderr=%s", stdio_pty);
+                            lch[li++] = stdout_arg;
+                            lch[li++] = stderr_arg;
+                        }
+                        lch[li++] = "--terminate-running-process";
+                        lch[li++] = req->udid;
+                        lch[li++] = req->bundle_id;
+                        lch[li] = NULL;
+                        ok = ios_run_proc_cancellable(mgr, false, lch, true, 20000, &rc, &out) && rc == 0;
+                        if (!ok && installed) {
+                            free(out);
+                            out = NULL;
+                            const char *ins[] = { xcrun, "simctl", "install", req->udid, req->app_path, NULL };
+                            if (ios_run_proc_cancellable(mgr, false, ins, true, 60000, &rc, &out) && rc == 0) {
+                                did_install = true;
+                                free(out);
+                                out = NULL;
+                                ok = ios_run_proc_cancellable(mgr, false, lch, true, 20000, &rc, &out) &&
+                                     rc == 0;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (ok && req->cache_path[0] && (req->run_swbuild || did_install || req->needs_install)) {
+                ios_run_cache upd;
+                memset(&upd, 0, sizeof upd);
+                snprintf(upd.app_path, sizeof upd.app_path, "%s", req->app_path);
+                snprintf(upd.bundle_id, sizeof upd.bundle_id, "%s", req->bundle_id);
+                snprintf(upd.app_exec, sizeof upd.app_exec, "%s", req->app_exec);
+                snprintf(upd.udid, sizeof upd.udid, "%s", req->udid);
+                upd.ws_fp = req->ws_fp;
+                upd.proj_fp = req->proj_fp;
+                upd.layout_fp = req->layout_fp;
+                snprintf(upd.app_sig, sizeof upd.app_sig, "%s", active_sig);
+                snprintf(upd.pif_path, sizeof upd.pif_path, "%s", req->pif_path);
+                snprintf(upd.req_path, sizeof upd.req_path, "%s", req->req_path);
+                (void)ios_run_cache_save(req->cache_path, &upd);
+            }
+
+            if (fallback_xcodebuild && req->pif_path[0]) {
+#ifdef _WIN32
+                DeleteFileA(req->pif_path);
+#else
+                unlink(req->pif_path);
+#endif
+            }
+
+            mcode_mutex_lock(&mgr->mu);
+            bool shutting_down = mgr->shutdown;
+            mgr->launching = false;
+            mgr->building = false;
+            if (!shutting_down && fallback_xcodebuild && req->workdir[0]) {
+                snprintf(mgr->fallback_workdir, sizeof mgr->fallback_workdir, "%s", req->workdir);
+                mgr->fallback_seq++;
+                ios_wake_ui_locked(mgr);
+            }
+            mcode_mutex_unlock(&mgr->mu);
+
+            if (!shutting_down && !fallback_xcodebuild) {
+                if (ok) {
+                    double dt = mcode_now_mono() - t0;
+                    char msg[MCODE_IOS_ERR_MAX];
+                    snprintf(msg, sizeof msg, "%s %.80s on Simulator (%.1fs).",
+                             req->run_swbuild ? "Built & relaunched" : "Relaunched",
+                             req->app_name[0] ? req->app_name : "app", dt);
+                    ios_set_status(mgr, true, msg);
+                } else {
+                    const char *detail = nerr[0] ? nerr : ((out && out[0]) ? out : NULL);
+                    ios_set_status(mgr, false, detail ? detail
+                                   : (req->run_swbuild ? "Incremental iOS build failed."
+                                                       : "Could not relaunch iOS app."));
+                }
+            }
         }
 
         free(out);
@@ -1886,6 +3925,7 @@ static void *ios_op_worker(void *arg) {
         ios_wake_ui_locked(mgr);
         mcode_mutex_unlock(&mgr->mu);
     }
+    ios_swb_stop(mgr, true);
     return NULL;
 }
 
@@ -1913,6 +3953,11 @@ mcode_ios_mgr *mcode_ios_create(void) {
     mcode_cond_init(&mgr->cond);
     mcode_cond_init(&mgr->op_cond);
     mcode_str_init(&mgr->log_partial);
+    mcode_str_init(&mgr->console_partial);
+    mgr->swb_in_fd = -1;
+    mgr->swb_out_fd = -1;
+    mgr->console_master_fd = -1;
+    mgr->console_slave_fd = -1;
     mgr->viewport_max_dim = 720;
     mgr->capture_started = mcode_thread_create(&mgr->capture_thread, ios_capture_worker, mgr);
     mgr->op_started = mcode_thread_create(&mgr->op_thread, ios_op_worker, mgr);
@@ -1997,6 +4042,7 @@ void mcode_ios_begin_shutdown(mcode_ios_mgr *mgr) {
     if (mgr->active_capture_proc) mcode_proc_kill(mgr->active_capture_proc);
     if (mgr->active_op_proc) mcode_proc_kill(mgr->active_op_proc);
     if (mgr->log_proc) mcode_proc_kill(mgr->log_proc);
+    int swb_pid = mgr->swb_pid;
     snprintf(xcrun, sizeof xcrun, "%s", mgr->xcrun_path);
     udid_count = mgr->opened_udid_count;
     if (udid_count > 0) {
@@ -2008,6 +4054,11 @@ void mcode_ios_begin_shutdown(mcode_ios_mgr *mgr) {
     mcode_cond_broadcast(&mgr->cond);
     mcode_cond_broadcast(&mgr->op_cond);
     mcode_mutex_unlock(&mgr->mu);
+#ifndef _WIN32
+    if (swb_pid > 0) (void)kill(-(pid_t)swb_pid, SIGTERM);
+#else
+    (void)swb_pid;
+#endif
 
     ios_launch_detached_shutdown(xcrun, udids, udid_count, close_sim_app);
 }
@@ -2017,11 +4068,17 @@ void mcode_ios_destroy(mcode_ios_mgr *mgr) {
     mcode_ios_begin_shutdown(mgr);
     if (mgr->capture_started) mcode_thread_join(mgr->capture_thread);
     if (mgr->op_started) mcode_thread_join(mgr->op_thread);
+    if (mgr->console_started) mcode_thread_join(mgr->console_thread);
+#ifndef _WIN32
+    if (mgr->console_master_fd >= 0) close(mgr->console_master_fd);
+    if (mgr->console_slave_fd >= 0) close(mgr->console_slave_fd);
+#endif
     ios_disconnect_native(mgr);
     for (int i = 0; i < IOS_CMD_QUEUE_CAP; ++i) ios_free_op(&mgr->op_q[i]);
     free(mgr->frame_rgba);
     free(mgr->log_ring);
     mcode_str_free(&mgr->log_partial);
+    mcode_str_free(&mgr->console_partial);
     mcode_cond_destroy(&mgr->op_cond);
     mcode_cond_destroy(&mgr->cond);
     mcode_mutex_destroy(&mgr->native_mu);
@@ -2260,6 +4317,72 @@ bool mcode_ios_install_app(mcode_ios_mgr *mgr, const char *app_path) {
     return ios_enqueue_op(mgr, &op);
 }
 
+bool mcode_ios_try_fast_relaunch(mcode_ios_mgr *mgr, const char *root, const char *udid) {
+    if (!mgr) return false;
+    char dev_dir[1024] = "";
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->dev_dir_resolved) snprintf(dev_dir, sizeof dev_dir, "%s", mgr->dev_dir);
+    mcode_mutex_unlock(&mgr->mu);
+
+    ios_xcode_target target;
+    ios_run_cache cache;
+    char cpath[MCODE_PATH_MAX] = "";
+    char cur_sig[224] = "";
+    uint64_t cur_ws_fp = 0, cur_proj_fp = 0, cur_layout_fp = 0;
+    bool needs_install = true;
+    bool use_swb = false;
+    if (!ios_check_fast_relaunch_ex(root, udid, true, dev_dir,
+                                    &target, &cache, cpath, sizeof cpath,
+                                    cur_sig, sizeof cur_sig,
+                                    &cur_ws_fp, &cur_proj_fp, &cur_layout_fp,
+                                    &needs_install, &use_swb)) {
+        return false;
+    }
+
+    ios_relaunch_req *req = (ios_relaunch_req *)calloc(1, sizeof *req);
+    if (!req) return false;
+    snprintf(req->udid, sizeof req->udid, "%s", udid);
+    snprintf(req->workdir, sizeof req->workdir, "%s", root);
+    snprintf(req->app_path, sizeof req->app_path, "%s", cache.app_path);
+    snprintf(req->bundle_id, sizeof req->bundle_id, "%s", cache.bundle_id);
+    snprintf(req->app_exec, sizeof req->app_exec, "%s", cache.app_exec);
+    snprintf(req->app_name, sizeof req->app_name, "%s", target.app_name);
+    snprintf(req->cache_path, sizeof req->cache_path, "%s", cpath);
+    snprintf(req->pif_path, sizeof req->pif_path, "%s", cache.pif_path);
+    snprintf(req->req_path, sizeof req->req_path, "%s", cache.req_path);
+    req->ws_fp = cur_ws_fp;
+    req->proj_fp = cur_proj_fp;
+    req->layout_fp = cur_layout_fp ? cur_layout_fp : cache.layout_fp;
+    /* For SWB incremental builds, keep the pre-build cached app_sig so we detect whether the
+     * build actually modified the .app bundle; for unchanged relaunches, store cur_sig. */
+    snprintf(req->app_sig, sizeof req->app_sig, "%s", use_swb ? cache.app_sig : cur_sig);
+    req->needs_install = use_swb ? false : needs_install;
+    req->run_swbuild = use_swb;
+
+    ios_op op;
+    memset(&op, 0, sizeof op);
+    op.kind = IOS_OP_FAST_RELAUNCH;
+    snprintf(op.udid, sizeof op.udid, "%s", udid);
+    op.relaunch = req;
+
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown || mgr->launching || mgr->op_count >= IOS_CMD_QUEUE_CAP) {
+        mcode_mutex_unlock(&mgr->mu);
+        free(req);
+        return false;
+    }
+    int slot = (mgr->op_head + mgr->op_count) % IOS_CMD_QUEUE_CAP;
+    mgr->op_q[slot] = op;
+    mgr->op_count++;
+    mgr->tool_busy = true;
+    mgr->launching = true;
+    mgr->building = use_swb;
+    mcode_cond_broadcast(&mgr->op_cond);
+    ios_wake_ui_locked(mgr);
+    mcode_mutex_unlock(&mgr->mu);
+    return true;
+}
+
 bool mcode_ios_add_media(mcode_ios_mgr *mgr, const char *const *paths, int count) {
     if (!mgr || !paths || count <= 0) return false;
     if (count > IOS_MEDIA_MAX_BATCH) count = IOS_MEDIA_MAX_BATCH;
@@ -2306,6 +4429,30 @@ void mcode_ios_set_log_paused(mcode_ios_mgr *mgr, bool paused) {
     mcode_mutex_unlock(&mgr->mu);
 }
 
+void mcode_ios_set_log_app(mcode_ios_mgr *mgr, const char *process_name, const char *bundle_id) {
+    if (!mgr) return;
+    char clean_proc[128] = "";
+    char clean_bid[256] = "";
+    (void)ios_sanitize_pred_val(process_name, clean_proc, sizeof clean_proc);
+    (void)ios_sanitize_pred_val(bundle_id, clean_bid, sizeof clean_bid);
+
+    mcode_mutex_lock(&mgr->mu);
+    bool changed = (strcmp(mgr->log_app_name, clean_proc) != 0 ||
+                    strcmp(mgr->log_bundle_id, clean_bid) != 0);
+    if (changed) {
+        snprintf(mgr->log_app_name, sizeof mgr->log_app_name, "%s", clean_proc);
+        snprintf(mgr->log_bundle_id, sizeof mgr->log_bundle_id, "%s", clean_bid);
+        mgr->log_head = 0;
+        mgr->log_count = 0;
+        mgr->log_gen++;
+        mgr->log_dirty = true;
+        mgr->log_restart_after = 0.0;
+        mcode_cond_broadcast(&mgr->cond);
+        ios_wake_ui_locked(mgr);
+    }
+    mcode_mutex_unlock(&mgr->mu);
+}
+
 void mcode_ios_clear_log(mcode_ios_mgr *mgr) {
     if (!mgr) return;
     mcode_mutex_lock(&mgr->mu);
@@ -2348,6 +4495,8 @@ void mcode_ios_get_snapshot(mcode_ios_mgr *mgr, mcode_ios_snapshot *out) {
     out->refreshing = mgr->refreshing;
     out->booting = mgr->booting;
     snprintf(out->booting_name, sizeof out->booting_name, "%s", mgr->booting_name);
+    out->launching = mgr->launching;
+    out->building = mgr->building;
     out->stopping = mgr->stopping;
     snprintf(out->stopping_udid, sizeof out->stopping_udid, "%s", mgr->stopping_udid);
     out->paused = mgr->paused;
@@ -2368,11 +4517,15 @@ void mcode_ios_get_snapshot(mcode_ios_mgr *mgr, mcode_ios_snapshot *out) {
     snprintf(out->status_msg, sizeof out->status_msg, "%s", mgr->status_msg);
     out->status_ok = mgr->status_ok;
     out->status_seq = mgr->status_seq;
+    snprintf(out->fallback_workdir, sizeof out->fallback_workdir, "%s", mgr->fallback_workdir);
+    out->fallback_seq = mgr->fallback_seq;
     out->log_enabled = mgr->log_enabled;
     out->log_paused = mgr->log_paused;
     out->log_running = (mgr->log_proc != NULL);
     out->log_count = mgr->log_count;
     out->log_gen = mgr->log_gen;
+    snprintf(out->log_app_name, sizeof out->log_app_name, "%s", mgr->log_app_name);
+    snprintf(out->log_bundle_id, sizeof out->log_bundle_id, "%s", mgr->log_bundle_id);
     mcode_mutex_unlock(&mgr->mu);
 }
 

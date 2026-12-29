@@ -6354,11 +6354,17 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
             cui_card_end(ui);
             if (!ios_hover_blocked) {
                 bool ios_vis = app->store.show_diff_panel && app->ios_open && app->ios_active;
-                cui_tooltip(ui, ios_busy
-                                ? (ios_vis ? "Cancel iOS Run" : "Show iOS Simulator")
-                                : "Run App on iOS Simulator");
+                bool ios_launching = mcode_ui_ios_is_launching(app);
+                cui_tooltip(ui, ios_launching
+                                ? "Running App on iOS Simulator..."
+                                : (ios_busy
+                                   ? (ios_vis ? "Cancel iOS Run" : "Show iOS Simulator")
+                                   : "Run App on iOS Simulator (Shift+Click to rebuild)"));
             }
-            if (iclk && !ios_hover_blocked) mcode_ui_run_ios_app(app, ui);
+            if (iclk && !ios_hover_blocked) {
+                if ((cui_key_mods(ui) & CUI_MOD_SHIFT) != 0) mcode_ui_rebuild_ios_app(app, ui);
+                else mcode_ui_run_ios_app(app, ui);
+            }
         }
 #endif
 

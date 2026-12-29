@@ -212,6 +212,11 @@ struct mcode_android_mgr {
     bool logcat_dirty;
     bool logcat_exited;
     char logcat_serial[MCODE_ANDROID_SERIAL_MAX];
+    char logcat_app_id[192];
+    int logcat_app_pid;
+    char logcat_stream_app_id[192];
+    int logcat_stream_pid;
+    double logcat_pid_checked_at;
     mcode_proc *logcat_proc;
     mcode_str logcat_partial;
     mcode_android_log_entry *logcat_ring;
@@ -718,6 +723,15 @@ bool mcode_android_parse_logcat_line(const char *line, mcode_android_log_entry *
         memcpy(out->tag, tag_start, tag_len);
         out->tag[tag_len] = '\0';
 
+        if (paren && (!colon || paren < colon)) {
+            const char *pp = paren + 1;
+            while (pp < end && (*pp == ' ' || *pp == '\t')) ++pp;
+            if (pp < end && isdigit((unsigned char)*pp)) {
+                long pv = strtol(pp, NULL, 10);
+                if (pv > 0 && pv <= 2147483647L) out->pid = (int)pv;
+            }
+        }
+
         const char *msg_start = colon ? (colon + 1) : end;
         if (msg_start < end && *msg_start == ' ') ++msg_start;
         size_t msg_len = (size_t)(end - msg_start);
@@ -729,6 +743,7 @@ bool mcode_android_parse_logcat_line(const char *line, mcode_android_log_entry *
 
     /* Format 3 (-v threadtime): "PID TID L Tag : message" */
     if (out->time_str[0] && p < end && isdigit((unsigned char)*p)) {
+        long pv = strtol(p, NULL, 10);
         const char *q = p;
         while (q < end && isdigit((unsigned char)*q)) ++q;
         while (q < end && (*q == ' ' || *q == '\t')) ++q;
@@ -736,6 +751,7 @@ bool mcode_android_parse_logcat_line(const char *line, mcode_android_log_entry *
             while (q < end && isdigit((unsigned char)*q)) ++q;
             while (q < end && (*q == ' ' || *q == '\t')) ++q;
             if ((end - q) >= 2 && is_logcat_level(q[0]) && (q[1] == ' ' || q[1] == '\t')) {
+                if (pv > 0 && pv <= 2147483647L) out->pid = (int)pv;
                 out->level = q[0];
                 q += 2;
                 while (q < end && (*q == ' ' || *q == '\t')) ++q;
@@ -765,6 +781,27 @@ bool mcode_android_parse_logcat_line(const char *line, mcode_android_log_entry *
     memcpy(out->msg, line, msg_len);
     out->msg[msg_len] = '\0';
     return true;
+}
+
+int mcode_android_parse_pid_list(const char *text) {
+    if (!text || !text[0]) return 0;
+    int last_pid = 0;
+    const char *p = text;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (!*p) break;
+        const char *tok = p;
+        while (*p && !isspace((unsigned char)*p)) ++p;
+        bool all_digits = (p > tok);
+        for (const char *q = tok; q < p; ++q) {
+            if (!isdigit((unsigned char)*q)) { all_digits = false; break; }
+        }
+        if (all_digits) {
+            long v = strtol(tok, NULL, 10);
+            if (v > 0 && v <= 2147483647L) last_pid = (int)v;
+        }
+    }
+    return last_pid;
 }
 
 static bool android_log_is_crash_marker(const mcode_android_log_entry *e) {
@@ -2070,27 +2107,95 @@ static void logcat_on_exit(int exit_code, bool killed, void *user) {
     mcode_mutex_unlock(&mgr->mu);
 }
 
+static int query_logcat_app_pid(mcode_android_mgr *mgr, const char *adb_path,
+                                const char *serial, const char *app_id) {
+    if (!mgr || !adb_path || !adb_path[0] || !serial || !serial[0] || !app_id || !app_id[0]) {
+        return 0;
+    }
+    const char *argv[] = { adb_path, "-s", serial, "shell", "pidof", app_id, NULL };
+    int ec = -1;
+    char *out = NULL;
+    bool ok = run_proc_cancellable(mgr, true, argv, true, 512, 1500, &ec, &out, NULL);
+    int pid = (ok && ec == 0 && out) ? mcode_android_parse_pid_list(out) : 0;
+    free(out);
+    return pid;
+}
+
+static bool logcat_pid_poll_due_locked(const mcode_android_mgr *mgr, double now) {
+    if (!mgr || !mgr->logcat_enabled || !mgr->connected || !mgr->logcat_app_id[0]) return false;
+    double interval = (mgr->logcat_app_pid > 0) ? 2.0 : 1.0;
+    return mgr->logcat_pid_checked_at <= 0.0 || (now - mgr->logcat_pid_checked_at) >= interval;
+}
+
 static void sync_logcat_stream(mcode_android_mgr *mgr) {
+    /* Resolve running app PID outside mgr->mu when app-filtered logcat is enabled. */
+    char q_adb[1024] = "";
+    char q_serial[MCODE_ANDROID_SERIAL_MAX] = "";
+    char q_app[192] = "";
+    bool do_pid_query = false;
+    mcode_mutex_lock(&mgr->mu);
+    double now = mcode_now_mono();
+    if (!mgr->shutdown && mgr->active && mgr->logcat_enabled &&
+        mgr->has_adb && mgr->connected && mgr->selected_serial[0] != '\0' &&
+        mgr->logcat_app_id[0] != '\0' && logcat_pid_poll_due_locked(mgr, now)) {
+        do_pid_query = true;
+        snprintf(q_adb, sizeof q_adb, "%s", mgr->adb_path);
+        snprintf(q_serial, sizeof q_serial, "%s", mgr->selected_serial);
+        snprintf(q_app, sizeof q_app, "%s", mgr->logcat_app_id);
+    }
+    mcode_mutex_unlock(&mgr->mu);
+
+    if (do_pid_query) {
+        int resolved_pid = query_logcat_app_pid(mgr, q_adb, q_serial, q_app);
+        bool pid_changed = false;
+        mcode_mutex_lock(&mgr->mu);
+        if (!mgr->shutdown && strcmp(mgr->selected_serial, q_serial) == 0 &&
+            strcmp(mgr->logcat_app_id, q_app) == 0) {
+            mgr->logcat_pid_checked_at = mcode_now_mono();
+            if (resolved_pid != mgr->logcat_app_pid) {
+                mgr->logcat_app_pid = resolved_pid;
+                pid_changed = true;
+            }
+        }
+        mcode_mutex_unlock(&mgr->mu);
+        if (pid_changed) wake_ui(mgr);
+    }
+
     mcode_proc *to_destroy = NULL;
     bool need_spawn = false;
     char adb_path[1024] = "";
     char serial[MCODE_ANDROID_SERIAL_MAX] = "";
+    char app_id[192] = "";
+    int app_pid = 0;
 
     mcode_mutex_lock(&mgr->mu);
     bool want = !mgr->shutdown && mgr->active && mgr->logcat_enabled &&
                 mgr->has_adb && mgr->connected && mgr->selected_serial[0] != '\0';
     bool serial_changed = (mgr->logcat_serial[0] != '\0' &&
                            strcmp(mgr->logcat_serial, mgr->selected_serial) != 0);
-    if (mgr->logcat_proc && (!want || mgr->logcat_exited || serial_changed)) {
+    if (serial_changed) {
+        mgr->logcat_app_pid = 0;
+        mgr->logcat_pid_checked_at = 0.0;
+    }
+    bool has_app_filter = (mgr->logcat_app_id[0] != '\0');
+    bool target_changed = (strcmp(mgr->logcat_stream_app_id, mgr->logcat_app_id) != 0) ||
+                          (has_app_filter && mgr->logcat_stream_pid != mgr->logcat_app_pid);
+    bool waiting_for_pid = want && has_app_filter && mgr->logcat_app_pid <= 0;
+
+    if (mgr->logcat_proc && (!want || mgr->logcat_exited || serial_changed ||
+                             target_changed || waiting_for_pid)) {
         mcode_proc_kill(mgr->logcat_proc);
         to_destroy = mgr->logcat_proc;
         mgr->logcat_proc = NULL;
         mgr->logcat_exited = false;
+        mgr->logcat_stream_app_id[0] = '\0';
+        mgr->logcat_stream_pid = 0;
         mgr->logcat_partial.len = 0;
         if (mgr->logcat_partial.data) mgr->logcat_partial.data[0] = '\0';
     }
-    double now = mcode_now_mono();
-    if (want && !mgr->logcat_proc && (serial_changed || now >= mgr->logcat_restart_after)) {
+    now = mcode_now_mono();
+    if (want && !waiting_for_pid && !mgr->logcat_proc &&
+        (serial_changed || target_changed || now >= mgr->logcat_restart_after)) {
         if (!mgr->logcat_ring) {
             mgr->logcat_ring = (mcode_android_log_entry *)calloc(
                 MCODE_ANDROID_LOGCAT_CAP, sizeof *mgr->logcat_ring);
@@ -2105,6 +2210,8 @@ static void sync_logcat_stream(mcode_android_mgr *mgr) {
             need_spawn = true;
             snprintf(adb_path, sizeof adb_path, "%s", mgr->adb_path);
             snprintf(serial, sizeof serial, "%s", mgr->selected_serial);
+            snprintf(app_id, sizeof app_id, "%s", mgr->logcat_app_id);
+            app_pid = mgr->logcat_app_pid;
             snprintf(mgr->logcat_serial, sizeof mgr->logcat_serial, "%s", serial);
             mgr->logcat_exited = false;
         }
@@ -2118,7 +2225,23 @@ static void sync_logcat_stream(mcode_android_mgr *mgr) {
     }
 
     if (need_spawn && adb_path[0] && serial[0]) {
-        const char *argv[] = { adb_path, "-s", serial, "logcat", "-v", "time", "-T", "150", NULL };
+        char pid_arg[32] = "";
+        const char *argv[10];
+        int ai = 0;
+        argv[ai++] = adb_path;
+        argv[ai++] = "-s";
+        argv[ai++] = serial;
+        argv[ai++] = "logcat";
+        argv[ai++] = "-v";
+        argv[ai++] = "time";
+        if (app_id[0] && app_pid > 0) {
+            snprintf(pid_arg, sizeof pid_arg, "--pid=%d", app_pid);
+            argv[ai++] = pid_arg;
+        }
+        argv[ai++] = "-T";
+        argv[ai++] = "150";
+        argv[ai] = NULL;
+
         mcode_proc *p = mcode_proc_spawn(&(mcode_proc_desc){
             .argv = argv,
             .merge_stderr = true,
@@ -2130,11 +2253,15 @@ static void sync_logcat_stream(mcode_android_mgr *mgr) {
             bool abort_now = false;
             mcode_mutex_lock(&mgr->mu);
             if (mgr->shutdown || !mgr->active || !mgr->logcat_enabled ||
-                strcmp(mgr->selected_serial, serial) != 0) {
+                strcmp(mgr->selected_serial, serial) != 0 ||
+                strcmp(mgr->logcat_app_id, app_id) != 0 ||
+                (app_id[0] && mgr->logcat_app_pid != app_pid)) {
                 mcode_proc_kill(p);
                 abort_now = true;
             } else {
                 mgr->logcat_proc = p;
+                snprintf(mgr->logcat_stream_app_id, sizeof mgr->logcat_stream_app_id, "%s", app_id);
+                mgr->logcat_stream_pid = app_pid;
             }
             mcode_mutex_unlock(&mgr->mu);
             if (abort_now) {
@@ -2208,7 +2335,8 @@ static bool run_grpc_screenshot_loop(mcode_android_mgr *mgr, const char *serial,
         bool stop = mgr->shutdown || !mgr->active || mgr->paused ||
                     mgr->device_switched || strcmp(mgr->selected_serial, serial) != 0 ||
                     (mgr->stopping && strcmp(mgr->stopping_serial, serial) == 0);
-        bool need_lc = mgr->logcat_dirty || mgr->logcat_exited;
+        bool need_lc = mgr->logcat_dirty || mgr->logcat_exited ||
+                       logcat_pid_poll_due_locked(mgr, mcode_now_mono());
         int cur_hw = mgr->viewport_hint_w;
         int cur_hh = mgr->viewport_hint_h;
         mcode_mutex_unlock(&mgr->mu);
@@ -2284,7 +2412,8 @@ static void *capture_thread_main(void *arg) {
             mcode_mutex_unlock(&mgr->mu);
             break;
         }
-        bool need_lc_pre = mgr->logcat_dirty || mgr->logcat_exited;
+        bool need_lc_pre = mgr->logcat_dirty || mgr->logcat_exited ||
+                           logcat_pid_poll_due_locked(mgr, mcode_now_mono());
         if (!mgr->active && !mgr->refresh_requested && !mgr->stopping) {
             mcode_mutex_unlock(&mgr->mu);
             if (need_lc_pre) sync_logcat_stream(mgr);
@@ -6825,6 +6954,9 @@ static void *app_run_thread_main(void *arg) {
         free(out);
     }
 
+    /* Filter Logcat to the launched app so only its process logs stream in */
+    mcode_android_set_logcat_app(mgr, w->app_id);
+
     char done_msg[MCODE_ANDROID_ERR_MAX];
     snprintf(done_msg, sizeof done_msg, "Launched %.160s on %.48s", w->app_id, w->serial);
     free(w->env_path);
@@ -7797,6 +7929,9 @@ void mcode_android_set_logcat_enabled(mcode_android_mgr *mgr, bool enabled) {
         mgr->logcat_enabled = enabled;
         mgr->logcat_dirty = true;
         mgr->logcat_restart_after = 0.0;
+        if (enabled && mgr->logcat_app_id[0]) {
+            mgr->logcat_pid_checked_at = 0.0;
+        }
         if (!enabled && mgr->logcat_proc) {
             mcode_proc_kill(mgr->logcat_proc);
         }
@@ -7810,6 +7945,37 @@ void mcode_android_set_logcat_paused(mcode_android_mgr *mgr, bool paused) {
     mcode_mutex_lock(&mgr->mu);
     mgr->logcat_paused = paused;
     mcode_mutex_unlock(&mgr->mu);
+}
+
+void mcode_android_set_logcat_app(mcode_android_mgr *mgr, const char *app_id) {
+    if (!mgr) return;
+    char clean[192] = "";
+    if (app_id && app_id[0]) {
+        if (!is_valid_android_app_id(app_id)) return;
+        snprintf(clean, sizeof clean, "%s", app_id);
+    }
+    mcode_mutex_lock(&mgr->mu);
+    bool changed = (strcmp(mgr->logcat_app_id, clean) != 0);
+    if (changed) {
+        snprintf(mgr->logcat_app_id, sizeof mgr->logcat_app_id, "%s", clean);
+        mgr->logcat_app_pid = 0;
+        mgr->logcat_pid_checked_at = 0.0;
+        mgr->logcat_head = 0;
+        mgr->logcat_count = 0;
+        mgr->logcat_gen++;
+        mgr->logcat_dirty = true;
+        mgr->logcat_restart_after = 0.0;
+        if (mgr->logcat_proc) mcode_proc_kill(mgr->logcat_proc);
+        mcode_cond_broadcast(&mgr->cond);
+    } else if (clean[0]) {
+        /* Same app re-launched: re-resolve PID right away without dropping prior crash logs */
+        mgr->logcat_pid_checked_at = 0.0;
+        mgr->logcat_dirty = true;
+        mgr->logcat_restart_after = 0.0;
+        mcode_cond_broadcast(&mgr->cond);
+    }
+    mcode_mutex_unlock(&mgr->mu);
+    if (changed) wake_ui(mgr);
 }
 
 void mcode_android_clear_logcat(mcode_android_mgr *mgr) {
@@ -7959,6 +8125,8 @@ void mcode_android_get_snapshot(mcode_android_mgr *mgr, mcode_android_snapshot *
     out->logcat_running = (mgr->logcat_proc != NULL && !mgr->logcat_exited);
     out->logcat_count = mgr->logcat_count;
     out->logcat_gen = mgr->logcat_gen;
+    snprintf(out->logcat_app_id, sizeof out->logcat_app_id, "%s", mgr->logcat_app_id);
+    out->logcat_app_pid = mgr->logcat_app_pid;
     mcode_mutex_unlock(&mgr->mu);
 }
 

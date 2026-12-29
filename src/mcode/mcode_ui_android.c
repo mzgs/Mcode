@@ -1830,6 +1830,43 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
             }
         }
 
+        if (snap->logcat_app_id[0]) {
+            cui_row(ui, .id = "an-lc-app-bar", .width = CUI_FILL, .pad_left = 8, .pad_right = 8,
+                    .pad_bottom = 4, .align = CUI_ALIGN_CENTER) {
+                cui_color acc = cui_color_of(ui, CUI_COLOR_ACCENT);
+                cui_row(ui, .width = CUI_FILL, .pad_left = 7, .pad_right = 4, .pad_y = 2,
+                        .gap = 5, .radius = 5.0f,
+                        .bg = cui_alpha(acc, dark ? 0.14f : 0.09f),
+                        .border = 1.0f, .border_color = cui_alpha(acc, dark ? 0.30f : 0.22f),
+                        .align = CUI_ALIGN_CENTER) {
+                    cui_icon(ui, CUI_ICON_FILTER, 10.5f, acc);
+                    char flbl[224];
+                    if (snap->logcat_app_pid > 0) {
+                        snprintf(flbl, sizeof flbl, "App: %s (pid %d)",
+                                 snap->logcat_app_id, snap->logcat_app_pid);
+                    } else {
+                        snprintf(flbl, sizeof flbl, "App: %s", snap->logcat_app_id);
+                    }
+                    cui_text(ui, flbl, .font = CUI_FONT_MEDIUM, .size = 10.5f,
+                             .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL, .nowrap = true);
+                    if (draw_ctrl_icon_btn(ui, "an-lc-app-clear", CUI_ICON_X,
+                                           16.0f, 9.5f, false, false, false, hover_blocked,
+                                           "Show All Device Logs")) {
+                        if (!au->logcat_test_override && au->mgr) {
+                            mcode_android_set_logcat_app(au->mgr, "");
+                        } else {
+                            au->snap.logcat_app_id[0] = '\0';
+                            au->snap.logcat_app_pid = 0;
+                        }
+                        au->logcat_has_sel = false;
+                        au->logcat_selecting = false;
+                        lc_reset_follow(au, true);
+                        cui_request_redraw(ui);
+                    }
+                }
+            }
+        }
+
         /* Filter bar: search input + V/D/I/W/E minimum level pills */
         cui_row(ui, .id = "an-lc-filters", .width = CUI_FILL, .pad_left = 8, .pad_right = 8,
                 .pad_bottom = 5, .gap = 4, .align = CUI_ALIGN_CENTER) {
@@ -2011,9 +2048,23 @@ static void draw_logcat_pane(mcode_app *app, cui_ctx *ui, mcode_android_ui *au, 
             if (matched_count == 0) {
                 cui_box(ui, .width = CUI_FILL, .pad_x = 10, .pad_y = 14,
                         .align = CUI_ALIGN_CENTER) {
-                    cui_text(ui, au->logcat_cache_count == 0
-                                 ? "Waiting for logcat output..."
-                                 : "No log entries match the current filter.",
+                    char empty_msg[240];
+                    if (au->logcat_cache_count == 0) {
+                        if (snap->logcat_app_id[0]) {
+                            snprintf(empty_msg, sizeof empty_msg,
+                                     snap->logcat_app_pid > 0
+                                         ? "Waiting for logs from %.160s..."
+                                         : "Waiting for %.160s to start...",
+                                     snap->logcat_app_id);
+                        } else {
+                            snprintf(empty_msg, sizeof empty_msg,
+                                     "Waiting for logcat output...");
+                        }
+                    } else {
+                        snprintf(empty_msg, sizeof empty_msg,
+                                 "No log entries match the current filter.");
+                    }
+                    cui_text(ui, empty_msg,
                              .size = 11.0f, .color = CUI_COLOR_TEXT_MUTED,
                              .align = CUI_TEXT_CENTER);
                 }
@@ -2319,6 +2370,15 @@ bool mcode_ui_android_is_starting_run(const mcode_app *app) {
 static void dispatch_android_debug_run(mcode_app *app, cui_ctx *ui, mcode_android_ui *au,
                                        const char *workdir, mcode_android_project_kind kind) {
     if (!app || !au || !workdir || !workdir[0]) return;
+    if (au->mgr) {
+        char app_id[192] = "";
+        if (mcode_android_detect_app_id(workdir, app_id, sizeof app_id) && app_id[0]) {
+            mcode_android_set_logcat_app(au->mgr, app_id);
+            au->logcat_has_sel = false;
+            au->logcat_selecting = false;
+            lc_reset_follow(au, true);
+        }
+    }
     mcode_android_shell_kind shell = MCODE_ANDROID_SHELL_POSIX;
 #ifdef _WIN32
     shell = mcode_default_terminal_shell(NULL, 0)
@@ -2384,6 +2444,13 @@ void mcode_ui_run_android_debug(mcode_app *app, cui_ctx *ui) {
      * (boot_completed + pm path + assembleDebug + output-metadata.json + adb install -r -t + am start -W). */
     if (kind == MCODE_ANDROID_PROJ_GRADLE) {
         au->pending_run = false;
+        char app_id[192] = "";
+        if (mcode_android_detect_app_id(workdir, app_id, sizeof app_id) && app_id[0]) {
+            mcode_android_set_logcat_app(au->mgr, app_id);
+            au->logcat_has_sel = false;
+            au->logcat_selecting = false;
+            lc_reset_follow(au, true);
+        }
         if (mcode_android_run_debug(au->mgr, workdir)) {
             mcode_android_get_snapshot(au->mgr, &au->snap);
         }
@@ -3658,7 +3725,14 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                         .align = CUI_ALIGN_START) {
                     cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 13.0f, CUI_COLOR_DANGER);
                     cui_text(ui, snap->error, .size = 11.5f, .color = CUI_COLOR_FOREGROUND,
-                             .width = CUI_FILL);
+                             .width = CUI_FILL, .selectable = true);
+                    if (draw_ctrl_icon_btn(ui, "an-err-copy", CUI_ICON_COPY, 18.0f, 10.5f,
+                                           false, false, false, hover_blocked, "Copy Error")) {
+                        cui_clipboard_set(ui, snap->error);
+                        if (app->chrome) {
+                            app_chrome_notify(app->chrome, ui, "Copied error.", CUI_TONE_SUCCESS);
+                        }
+                    }
                     if (draw_ctrl_icon_btn(ui, "an-err-close", CUI_ICON_X, 18.0f, 10.5f,
                                            false, false, false, hover_blocked, "Dismiss")) {
                         mcode_android_clear_error(au->mgr);

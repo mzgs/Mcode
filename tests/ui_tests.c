@@ -14335,6 +14335,7 @@ int main(int argc, char **argv) {
                         "if \"%%~1\"==\"devices\" goto :do_devices\r\n"
                         "if \"%%~3\"==\"emu\" if \"%%~4\"==\"avd\" goto :do_emu_avd\r\n"
                         "if \"%%~3\"==\"shell\" if \"%%~4\"==\"dumpsys\" goto :do_dumpsys\r\n"
+                        "if \"%%~3\"==\"shell\" if \"%%~4\"==\"pidof\" goto :do_pidof\r\n"
                         "if \"%%~3\"==\"exec-out\" goto :do_screencap\r\n"
                         "if \"%%~3\"==\"install\" goto :do_install\r\n"
                         "if \"%%~3\"==\"install-multiple\" goto :do_install\r\n"
@@ -14352,6 +14353,9 @@ int main(int argc, char **argv) {
                         ":do_dumpsys\r\n"
                         "echo DisplayDeviceInfo{roundedCorners RoundedCorners{[RoundedCorner{position=TopLeft, radius=36}, RoundedCorner{position=TopRight, radius=36}, RoundedCorner{position=BottomRight, radius=36}, RoundedCorner{position=BottomLeft, radius=36}]}}\r\n"
                         "exit /b 0\r\n"
+                        ":do_pidof\r\n"
+                        "if \"%%~5\"==\"com.demo.app\" echo 2201\r\n"
+                        "exit /b 0\r\n"
                         ":do_screencap\r\n"
                         "type \"%s\"\r\n"
                         "exit /b 0\r\n"
@@ -14361,7 +14365,7 @@ int main(int argc, char **argv) {
                         "echo Success\r\n"
                         "exit /b 0\r\n"
                         ":do_logcat\r\n"
-                        "echo 12-22 17:15:01.012 I/ActivityTaskManager( 1042): Displayed com.demo/.MainActivity +142ms\r\n"
+                        "if not \"%%~6\"==\"--pid=2201\" echo 12-22 17:15:01.012 I/ActivityTaskManager( 1042): Displayed com.demo/.MainActivity +142ms\r\n"
                         "echo 12-22 17:15:01.184 D/OkHttp( 2201): GET https://api.example.dev/v1/feed 200 OK\r\n"
                         "echo 12-22 17:15:01.310 W/ComposeUI( 2201): Skipped 3 frames on main thread\r\n"
                         "echo 12-22 17:15:01.490 E/AuthRepo( 2201): Token refresh failed: HTTP 401\r\n"
@@ -14387,6 +14391,10 @@ int main(int argc, char **argv) {
                         "  printf 'DisplayDeviceInfo{roundedCorners RoundedCorners{[RoundedCorner{position=TopLeft, radius=36}, RoundedCorner{position=TopRight, radius=36}, RoundedCorner{position=BottomRight, radius=36}, RoundedCorner{position=BottomLeft, radius=36}]}}\\n'\n"
                         "  exit 0\n"
                         "fi\n"
+                        "if [ \"$3\" = \"shell\" ] && [ \"$4\" = \"pidof\" ] && [ \"$5\" = \"com.demo.app\" ]; then\n"
+                        "  printf '2201\\n'\n"
+                        "  exit 0\n"
+                        "fi\n"
                         "if [ \"$3\" = \"exec-out\" ] && [ \"$4\" = \"screencap\" ]; then\n"
                         "  cat '%s'\n"
                         "  exit 0\n"
@@ -14397,7 +14405,10 @@ int main(int argc, char **argv) {
                         "  exit 0\n"
                         "fi\n"
                         "if [ \"$3\" = \"logcat\" ]; then\n"
-                        "  printf '12-22 17:15:01.012 I/ActivityTaskManager( 1042): Displayed com.demo/.MainActivity +142ms\\n'\n"
+                        "  case \"$*\" in\n"
+                        "    *--pid=2201*) ;;\n"
+                        "    *) printf '12-22 17:15:01.012 I/ActivityTaskManager( 1042): Displayed com.demo/.MainActivity +142ms\\n' ;;\n"
+                        "  esac\n"
                         "  printf '12-22 17:15:01.184 D/OkHttp( 2201): GET https://api.example.dev/v1/feed 200 OK\\n'\n"
                         "  printf '12-22 17:15:01.310 W/ComposeUI( 2201): Skipped 3 frames on main thread\\n'\n"
                         "  printf '12-22 17:15:01.490 E/AuthRepo( 2201): Token refresh failed: HTTP 401\\n'\n"
@@ -14931,6 +14942,123 @@ int main(int argc, char **argv) {
             step_frames(&h, 2);
             CHECK(strstr(h.chrome.last_notify_message, "Copied logcat output") != NULL);
             CHECK(strstr(s_fake_clip_set_buf, "McodeApp: Ready for interaction") != NULL);
+        }
+
+        /* Running an Android app automatically filters Logcat to that app's PID and shows the
+         * app filter chip; clicking Clear restores all device logs. */
+        {
+            char an_app_dir[MCODE_PATH_MAX];
+            char an_sub[MCODE_PATH_MAX + 64];
+            snprintf(an_app_dir, sizeof an_app_dir, "%s/an_fl_app", settings_dir);
+#ifdef _WIN32
+            (void)_mkdir(an_app_dir);
+            snprintf(an_sub, sizeof an_sub, "%s/android", an_app_dir); (void)_mkdir(an_sub);
+            snprintf(an_sub, sizeof an_sub, "%s/android/app", an_app_dir); (void)_mkdir(an_sub);
+#else
+            (void)mkdir(an_app_dir, 0755);
+            snprintf(an_sub, sizeof an_sub, "%s/android", an_app_dir); (void)mkdir(an_sub, 0755);
+            snprintf(an_sub, sizeof an_sub, "%s/android/app", an_app_dir); (void)mkdir(an_sub, 0755);
+#endif
+            snprintf(an_sub, sizeof an_sub, "%s/pubspec.yaml", an_app_dir);
+            FILE *pf = fopen(an_sub, "wb");
+            if (pf) { fputs("name: demo_app\n", pf); fclose(pf); }
+            snprintf(an_sub, sizeof an_sub, "%s/android/build.gradle", an_app_dir);
+            FILE *rgf = fopen(an_sub, "wb");
+            if (rgf) { fputs("// root gradle\n", rgf); fclose(rgf); }
+            snprintf(an_sub, sizeof an_sub, "%s/android/app/build.gradle", an_app_dir);
+            FILE *gf = fopen(an_sub, "wb");
+            if (gf) { fputs("android { defaultConfig { applicationId \"com.demo.app\" } }\n", gf); fclose(gf); }
+
+            char prev_pid[64] = "", prev_tid[64] = "";
+            snprintf(prev_pid, sizeof prev_pid, "%s", h.mcode.store.selected_project_id);
+            snprintf(prev_tid, sizeof prev_tid, "%s", h.mcode.store.selected_thread_id);
+            bool prev_term_vis = h.mcode.store.show_terminal_panel;
+
+            char ap_id[64] = "", at_id[64] = "";
+            mcode_project *ap = mcode_store_add_project(&h.mcode.store, an_app_dir, "Flutter Demo");
+            CHECK(ap != NULL);
+            if (ap) {
+                snprintf(ap_id, sizeof ap_id, "%s", ap->id);
+                mcode_thread *at = mcode_store_add_thread(&h.mcode.store, ap, "Android App Filter",
+                                                          APP_AGENT_CLAUDE, "", false, an_app_dir, "main");
+                CHECK(at != NULL);
+                if (at) {
+                    snprintf(at_id, sizeof at_id, "%s", at->id);
+                    mcode_ui_select_thread(&h.mcode, at->id);
+                }
+            }
+            h.mcode.android_project_checked_path[0] = '\0';
+            h.mcode.android_tab_synced_path[0] = '\0';
+            step_frames(&h, 3);
+            mcode_ui_run_android_debug(&h.mcode, h.ui);
+            h.mcode.store.show_terminal_panel = false;
+
+            /* Poll until pidof resolves 2201 and filtered logcat streams ONLY PID 2201 lines */
+            bool an_filtered = false;
+            for (int wi = 0; wi < 120; ++wi) {
+                step_frames(&h, 2);
+                cui_rect bar_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-app-bar"));
+                if (bar_r.w > 80.0f && bar_r.h >= 18.0f) {
+                    s_fake_clip_set_buf[0] = '\0';
+                    click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-copy")));
+                    step_frames(&h, 2);
+                    if (strstr(s_fake_clip_set_buf, "McodeApp: Ready for interaction") != NULL &&
+                        strstr(s_fake_clip_set_buf, "ActivityTaskManager") == NULL) {
+                        an_filtered = true;
+                        break;
+                    }
+                }
+                ui_sleep_ms(25);
+            }
+            CHECK(an_filtered);
+            if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+            step_frames(&h, 24);
+            save_screenshot(&h, "135p_android_logcat_appfilter_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "135q_android_logcat_appfilter_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Clicking X on the app filter chip clears it and restores all device logs */
+            cui_rect flt_before = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-filters"));
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-app-clear")));
+            step_frames(&h, 4);
+            cui_rect flt_after = cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-filters"));
+            CHECK(flt_after.y < flt_before.y - 10.0f);
+
+            bool restored_all = false;
+            for (int wi = 0; wi < 120; ++wi) {
+                step_frames(&h, 2);
+                s_fake_clip_set_buf[0] = '\0';
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-lc-copy")));
+                step_frames(&h, 2);
+                if (strstr(s_fake_clip_set_buf, "ActivityTaskManager") != NULL) {
+                    restored_all = true;
+                    break;
+                }
+                ui_sleep_ms(25);
+            }
+            CHECK(restored_all);
+
+            for (int ti = h.mcode.term_count - 1; ti >= 0; --ti) {
+                if (strcmp(h.mcode.terms[ti].project_id, ap_id) == 0 ||
+                    strcmp(h.mcode.terms[ti].cwd, an_app_dir) == 0) {
+                    mcode_ui_close_terminal_tab(&h.mcode, ti);
+                }
+            }
+            if (at_id[0]) mcode_ui_delete_thread(&h.mcode, h.ui, at_id);
+            if (ap_id[0]) mcode_ui_remove_project(&h.mcode, h.ui, ap_id);
+            snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                     "%s", prev_pid);
+            if (prev_tid[0] && mcode_store_find_thread(&h.mcode.store, prev_tid)) {
+                mcode_ui_select_thread(&h.mcode, prev_tid);
+            }
+            h.mcode.store.show_terminal_panel = prev_term_vis;
+            h.mcode.android_project_checked_path[0] = '\0';
+            h.mcode.android_tab_synced_path[0] = '\0';
+            if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+            step_frames(&h, 3);
         }
 
         /* Exercise Logcat controls: W+ level filter, pause, copy, clear, close */
@@ -17886,22 +18014,91 @@ int main(int argc, char **argv) {
         char old_xcrun[1024] = "";
         const char *ex = getenv("MCODE_IOS_XCRUN_BIN");
         if (ex) snprintf(old_xcrun, sizeof old_xcrun, "%s", ex);
+        char old_cache[1024] = "";
+        const char *ec = getenv("MCODE_IOS_CACHE_DIR");
+        if (ec) snprintf(old_cache, sizeof old_cache, "%s", ec);
+        char old_swb[1024] = "";
+        const char *es = getenv("MCODE_IOS_SWBUILD_BIN");
+        if (es) snprintf(old_swb, sizeof old_swb, "%s", es);
 
         char ios_tmp[MCODE_PATH_MAX];
         snprintf(ios_tmp, sizeof ios_tmp, "%s/iosrun", settings_dir);
         (void)mkdir(ios_tmp, 0755);
+        char ios_cache_dir[MCODE_PATH_MAX + 32];
         char ios_proj_dir[MCODE_PATH_MAX + 32];
         char ios_xcodeproj[MCODE_PATH_MAX + 64];
+        char ios_dd_dir[MCODE_PATH_MAX + 32];
+        char ios_dd_prod_dir[MCODE_PATH_MAX + 96];
+        char ios_built_app[MCODE_PATH_MAX + 128];
+        char ios_bin_dir[MCODE_PATH_MAX + 32];
         char mock_xcrun[MCODE_PATH_MAX + 32];
+        char mock_xb[MCODE_PATH_MAX + 48];
+        char mock_swb[MCODE_PATH_MAX + 48];
+        char swb_fail_flag[MCODE_PATH_MAX + 48];
+        char swb_crash_flag[MCODE_PATH_MAX + 48];
         char booted_flag[MCODE_PATH_MAX + 32];
         char boot_log[MCODE_PATH_MAX + 32];
+        char run_log[MCODE_PATH_MAX + 32];
+        snprintf(ios_cache_dir, sizeof ios_cache_dir, "%s/cache", ios_tmp);
         snprintf(ios_proj_dir, sizeof ios_proj_dir, "%s/app", ios_tmp);
         snprintf(ios_xcodeproj, sizeof ios_xcodeproj, "%s/SampleApp.xcodeproj", ios_proj_dir);
-        snprintf(mock_xcrun, sizeof mock_xcrun, "%s/mock_xcrun.sh", ios_tmp);
+        snprintf(ios_dd_dir, sizeof ios_dd_dir, "%s/DD", ios_tmp);
+        snprintf(ios_dd_prod_dir, sizeof ios_dd_prod_dir, "%s/Build/Products/Debug-iphonesimulator", ios_dd_dir);
+        snprintf(ios_built_app, sizeof ios_built_app, "%s/SampleApp.app", ios_dd_prod_dir);
+        snprintf(ios_bin_dir, sizeof ios_bin_dir, "%s/bin", ios_tmp);
+        snprintf(mock_xcrun, sizeof mock_xcrun, "%s/xcrun", ios_bin_dir);
+        snprintf(mock_xb, sizeof mock_xb, "%s/xcodebuild", ios_bin_dir);
+        snprintf(mock_swb, sizeof mock_swb, "%s/swbuild", ios_bin_dir);
+        snprintf(swb_fail_flag, sizeof swb_fail_flag, "%s/swb_fail", ios_tmp);
+        snprintf(swb_crash_flag, sizeof swb_crash_flag, "%s/swb_crash", ios_tmp);
         snprintf(booted_flag, sizeof booted_flag, "%s/booted", ios_tmp);
         snprintf(boot_log, sizeof boot_log, "%s/boot.log", ios_tmp);
+        snprintf(run_log, sizeof run_log, "%s/run.log", ios_tmp);
+        (void)mkdir(ios_cache_dir, 0755);
         (void)mkdir(ios_proj_dir, 0755);
         (void)mkdir(ios_xcodeproj, 0755);
+        (void)mkdir(ios_dd_dir, 0755);
+        {
+            char d[MCODE_PATH_MAX + 128];
+            snprintf(d, sizeof d, "%s/Build", ios_dd_dir); (void)mkdir(d, 0755);
+            snprintf(d, sizeof d, "%s/Build/Products", ios_dd_dir); (void)mkdir(d, 0755);
+            (void)mkdir(ios_dd_prod_dir, 0755);
+            snprintf(d, sizeof d, "%s/Build/Intermediates.noindex", ios_dd_dir); (void)mkdir(d, 0755);
+            snprintf(d, sizeof d, "%s/Build/Intermediates.noindex/XCBuildData", ios_dd_dir); (void)mkdir(d, 0755);
+            snprintf(d, sizeof d, "%s/Build/Intermediates.noindex/XCBuildData/s1.xcbuilddata", ios_dd_dir); (void)mkdir(d, 0755);
+            snprintf(d, sizeof d, "%s/Build/Intermediates.noindex/XCBuildData/s1.xcbuilddata/build-request.json", ios_dd_dir);
+            FILE *rf = fopen(d, "wb");
+            if (rf) { fputs("{\"parameters\":{}}\n", rf); fclose(rf); }
+        }
+        (void)mkdir(ios_built_app, 0755);
+        (void)mkdir(ios_bin_dir, 0755);
+        {
+            char pbx[MCODE_PATH_MAX + 96];
+            snprintf(pbx, sizeof pbx, "%s/project.pbxproj", ios_xcodeproj);
+            FILE *pf = fopen(pbx, "wb");
+            if (pf) { fputs("// sample\n", pf); fclose(pf); }
+            char swf[MCODE_PATH_MAX + 96];
+            snprintf(swf, sizeof swf, "%s/SampleApp.swift", ios_proj_dir);
+            FILE *sf = fopen(swf, "wb");
+            if (sf) { fputs("struct SampleApp {}\n", sf); fclose(sf); }
+            char ip_plist[MCODE_PATH_MAX + 96];
+            snprintf(ip_plist, sizeof ip_plist, "%s/Info.plist", ios_built_app);
+            FILE *plf = fopen(ip_plist, "wb");
+            if (plf) {
+                fputs("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                      "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                      "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                      "<plist version=\"1.0\"><dict>"
+                      "<key>CFBundleIdentifier</key><string>com.example.sample</string>"
+                      "<key>CFBundleExecutable</key><string>SampleApp</string>"
+                      "</dict></plist>\n", plf);
+                fclose(plf);
+            }
+            char app_bin[MCODE_PATH_MAX + 96];
+            snprintf(app_bin, sizeof app_bin, "%s/SampleApp", ios_built_app);
+            FILE *abf = fopen(app_bin, "wb");
+            if (abf) { fputs("bin", abf); fclose(abf); }
+        }
 
         FILE *xf = fopen(mock_xcrun, "wb");
         CHECK(xf != NULL);
@@ -17926,15 +18123,89 @@ int main(int argc, char **argv) {
                     "fi\n"
                     "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"ui\" ]; then echo light; exit 0; fi\n"
                     "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"shutdown\" ]; then rm -f '%s'; exit 0; fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"get_app_container\" ]; then echo '%s'; exit 0; fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"bootstatus\" ]; then exit 0; fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"install\" ]; then echo \"install $3 $4\" >> '%s'; exit 0; fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"launch\" ]; then echo \"launch $*\" >> '%s'; exit 0; fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"spawn\" ] && [ \"$4\" = \"log\" ]; then\n"
+                    "  case \"$*\" in\n"
+                    "    *--predicate*)\n"
+                    "      printf '2026-12-29 12:00:00.100 Df SampleApp[900:1] SampleApp ready\\n'\n"
+                    "      ;;\n"
+                    "    *)\n"
+                    "      printf '2026-12-29 12:00:00.200 Df SpringBoard[100:1] All simulator logs\\n'\n"
+                    "      ;;\n"
+                    "  esac\n"
+                    "  sleep 2\n"
+                    "  exit 0\n"
+                    "fi\n"
                     "exit 1\n",
-                    mock_xcrun, booted_flag, boot_log, booted_flag, booted_flag);
+                    mock_xcrun, booted_flag, boot_log, booted_flag, booted_flag,
+                    ios_built_app, run_log, run_log);
             fclose(xf);
             (void)chmod(mock_xcrun, 0755);
         }
+        FILE *xbf = fopen(mock_xb, "wb");
+        CHECK(xbf != NULL);
+        if (xbf) {
+            fprintf(xbf,
+                    "#!/bin/sh\n"
+                    "prev=''\n"
+                    "for arg in \"$@\"; do\n"
+                    "  if [ \"$prev\" = \"-dumpPIF\" ]; then\n"
+                    "    printf '[{\"type\":\"workspace\"}]\\n' > \"$arg\"\n"
+                    "    exit 0\n"
+                    "  fi\n"
+                    "  if [ \"$arg\" = \"-showBuildSettings\" ]; then\n"
+                    "    printf 'Build settings for action build and target SampleApp:\\n'\n"
+                    "    printf '    FULL_PRODUCT_NAME = SampleApp.app\\n'\n"
+                    "    printf '    TARGET_BUILD_DIR = %s\\n'\n"
+                    "    exit 0\n"
+                    "  fi\n"
+                    "  prev=\"$arg\"\n"
+                    "done\n"
+                    "exit 0\n",
+                    ios_dd_prod_dir);
+            fclose(xbf);
+            (void)chmod(mock_xb, 0755);
+        }
+        FILE *swbf = fopen(mock_swb, "wb");
+        CHECK(swbf != NULL);
+        if (swbf) {
+            fprintf(swbf,
+                    "#!/bin/sh\n"
+                    "n=0\n"
+                    "while IFS= read -r line; do\n"
+                    "  case \"$line\" in\n"
+                    "    createSession*) printf 'S0\\n' ;;\n"
+                    "    build*)\n"
+                    "      n=$((n+1))\n"
+                    "      if [ -f '%s' ]; then\n"
+                    "        exit 1\n"
+                    "      elif [ -f '%s' ]; then\n"
+                    "        printf '{\"kind\":\"taskStarted\"}\\n'\n"
+                    "        printf '{\"kind\":\"error\",\"location\":{\"path\":\"%s/SampleApp.swift\",\"line\":7,\"column\":12},\"locationContext\":{\"locationType\":\"task\"},\"message\":\"cannot find badVar in scope\"}\\n'\n"
+                    "        printf '{\"kind\":\"buildCompleted\",\"result\":\"failed\"}\\n'\n"
+                    "      else\n"
+                    "        printf 'bin-swb-%%s\\n' \"$n\" > '%s/SampleApp'\n"
+                    "        printf '{\"kind\":\"taskStarted\"}\\n'\n"
+                    "        printf '{\"kind\":\"buildCompleted\",\"result\":\"ok\"}\\n'\n"
+                    "      fi\n"
+                    "      ;;\n"
+                    "    isAlive*) printf 'is alive? yes\\n' ;;\n"
+                    "    quit*|exit*) exit 0 ;;\n"
+                    "  esac\n"
+                    "done\n",
+                    swb_crash_flag, swb_fail_flag, ios_proj_dir, ios_built_app);
+            fclose(swbf);
+            (void)chmod(mock_swb, 0755);
+        }
 
-        /* Reset any prior iOS manager so the new mock xcrun is picked up */
+        /* Reset any prior iOS manager so the new mock xcrun, swbuild, & cache dir are picked up */
         mcode_ui_ios_shutdown(&h.mcode);
         setenv("MCODE_IOS_XCRUN_BIN", mock_xcrun, 1);
+        setenv("MCODE_IOS_CACHE_DIR", ios_cache_dir, 1);
+        setenv("MCODE_IOS_SWBUILD_BIN", mock_swb, 1);
 
         char ip_id[64] = "", it_id[64] = "";
         mcode_project *ip = mcode_store_add_project(&h.mcode.store, ios_proj_dir, "iOS Sample");
@@ -18010,8 +18281,8 @@ int main(int argc, char **argv) {
                             if (*src != '\n' && *src != '\r') *dst++ = *src;
                         }
                         *dst = '\0';
-                        if (strstr(txt, "SampleApp.xcodeproj") != NULL &&
-                            strstr(txt, "simctl install") != NULL &&
+                        if (strstr(txt, "run-v2.sh") != NULL &&
+                            strstr(txt, "SampleApp.xcodeproj") != NULL &&
                             strstr(txt, "BBBB2222-2222-2222-2222-222222222222") != NULL) {
                             saw_term_cmd = true;
                         }
@@ -18030,6 +18301,246 @@ int main(int argc, char **argv) {
         save_screenshot(&h, "206_ios_run_dispatched_light.png");
         h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
         step_frames(&h, 2);
+
+        /* Simulate completion of Run #1 so the run cache is populated, then click tb-ios-run
+         * a second time on the already-booted simulator and verify Xcode-style fast relaunch:
+         * skips xcodebuild & simctl install, does not force terminal open, and emits toast. */
+        {
+            char seed_cmd[4096] = "";
+            CHECK(mcode_ios_build_run_cmd_ex(ios_proj_dir, MCODE_IOS_PROJ_XCODE,
+                                             "BBBB2222-2222-2222-2222-222222222222",
+                                             true, false, seed_cmd, sizeof seed_cmd));
+            const char *old_p = getenv("PATH");
+            char new_p[4096];
+            snprintf(new_p, sizeof new_p, "%s:%s", ios_bin_dir, old_p ? old_p : "/usr/bin:/bin");
+            char env_p[4128], env_c[MCODE_PATH_MAX + 64];
+            snprintf(env_p, sizeof env_p, "PATH=%s", new_p);
+            snprintf(env_c, sizeof env_c, "MCODE_IOS_CACHE_DIR=%s", ios_cache_dir);
+            const char *seed_env[] = { env_p, env_c, NULL };
+            const char *seed_argv[] = { "/bin/sh", "-c", seed_cmd, NULL };
+            int seed_rc = -1;
+            char *seed_out = NULL;
+            CHECK(mcode_proc_run_capture_env(seed_argv, ios_proj_dir, seed_env, true,
+                                             &seed_rc, &seed_out, NULL));
+            CHECK(seed_rc == 0);
+            free(seed_out);
+
+            unlink(run_log);
+            h.mcode.store.show_terminal_panel = false;
+            h.chrome.last_notify_message[0] = '\0';
+            if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+            step_frames(&h, 3);
+
+            cui_rect run_r2 = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-ios-run"));
+            CHECK(run_r2.w > 24.0f && run_r2.h >= 22.0f);
+            click_rect_center(&h, run_r2);
+
+            bool fast_done = false;
+            for (int wi = 0; wi < 120; ++wi) {
+                step_frames(&h, 2);
+                if (!mcode_ui_ios_is_launching(&h.mcode) &&
+                    strstr(h.chrome.last_notify_message, "Relaunched SampleApp on Simulator") != NULL) {
+                    fast_done = true;
+                    break;
+                }
+                ui_sleep_ms(25);
+            }
+            CHECK(fast_done);
+            CHECK(!h.mcode.store.show_terminal_panel);
+
+            char rlog[1024] = "";
+            FILE *rf = fopen(run_log, "rb");
+            if (rf) {
+                size_t rn = fread(rlog, 1, sizeof(rlog) - 1, rf);
+                rlog[rn] = '\0';
+                fclose(rf);
+            }
+            CHECK(strstr(rlog, "install ") == NULL);
+            CHECK(strstr(rlog, "launch simctl launch --terminate-running-process BBBB2222-2222-2222-2222-222222222222 com.example.sample") != NULL);
+
+            /* Opening Simulator Logs after running SampleApp shows the active app filter chip
+             * and streams only predicate-filtered logs; clicking X restores all simulator logs. */
+            {
+                for (int th = 1; th <= h.chrome.last_notify_handle; ++th) {
+                    cui_toast_dismiss(h.ui, th);
+                }
+                cui_input_mouse_leave(h.ui);
+                step_frames(&h, 24);
+                cui_rect ilog_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-btn-logs"));
+                CHECK(ilog_btn.w >= 20.0f && ilog_btn.h >= 20.0f);
+                click_rect_center(&h, ilog_btn);
+                step_frames(&h, 3);
+
+                bool ios_filtered = false;
+                for (int wi = 0; wi < 120; ++wi) {
+                    step_frames(&h, 2);
+                    cui_rect ibar = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-log-app-bar"));
+                    if (ibar.w > 80.0f && ibar.h >= 18.0f) {
+                        s_fake_clip_set_buf[0] = '\0';
+                        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "ios-log-copy")));
+                        step_frames(&h, 2);
+                        if (strstr(s_fake_clip_set_buf, "SampleApp: SampleApp ready") != NULL &&
+                            strstr(s_fake_clip_set_buf, "SpringBoard") == NULL) {
+                            ios_filtered = true;
+                            break;
+                        }
+                    }
+                    ui_sleep_ms(25);
+                }
+                CHECK(ios_filtered);
+                if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+                step_frames(&h, 24);
+                save_screenshot(&h, "211_ios_filtered_logs_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 2);
+                save_screenshot(&h, "212_ios_filtered_logs_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                cui_rect iflt_before = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-log-filters"));
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "ios-log-app-clear")));
+                step_frames(&h, 4);
+                cui_rect iflt_after = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-log-filters"));
+                CHECK(iflt_after.y < iflt_before.y - 10.0f);
+
+                bool ios_all = false;
+                for (int wi = 0; wi < 120; ++wi) {
+                    step_frames(&h, 2);
+                    s_fake_clip_set_buf[0] = '\0';
+                    click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "ios-log-copy")));
+                    step_frames(&h, 2);
+                    if (strstr(s_fake_clip_set_buf, "SpringBoard: All simulator logs") != NULL) {
+                        ios_all = true;
+                        break;
+                    }
+                    ui_sleep_ms(25);
+                }
+                CHECK(ios_all);
+                click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "ios-log-close")));
+                if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+                step_frames(&h, 3);
+            }
+
+            /* Edit SampleApp.swift and click tb-ios-run: triggers persistent SWBBuildService
+             * fast incremental build + install + atomic launch without opening terminal. */
+            {
+                char swf[MCODE_PATH_MAX + 96];
+                snprintf(swf, sizeof swf, "%s/SampleApp.swift", ios_proj_dir);
+                FILE *sf = fopen(swf, "wb");
+                CHECK(sf != NULL);
+                if (sf) { fputs("struct SampleApp { let v = 2 }\n", sf); fclose(sf); }
+                unlink(run_log);
+                h.chrome.last_notify_message[0] = '\0';
+                if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+                step_frames(&h, 3);
+
+                cui_rect run_r3 = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-ios-run"));
+                click_rect_center(&h, run_r3);
+                bool swb_done = false;
+                for (int wi = 0; wi < 120; ++wi) {
+                    step_frames(&h, 2);
+                    if (!mcode_ui_ios_is_launching(&h.mcode) &&
+                        strstr(h.chrome.last_notify_message, "Built & relaunched SampleApp on Simulator") != NULL) {
+                        swb_done = true;
+                        break;
+                    }
+                    ui_sleep_ms(25);
+                }
+                CHECK(swb_done);
+                CHECK(!h.mcode.store.show_terminal_panel);
+                memset(rlog, 0, sizeof rlog);
+                rf = fopen(run_log, "rb");
+                if (rf) {
+                    size_t rn = fread(rlog, 1, sizeof(rlog) - 1, rf);
+                    rlog[rn] = '\0';
+                    fclose(rf);
+                }
+                CHECK(strstr(rlog, "install BBBB2222-2222-2222-2222-222222222222") != NULL);
+                CHECK(strstr(rlog, "launch simctl launch --terminate-running-process") != NULL);
+
+                /* Swift compile error during incremental build renders error banner in Simulator panel */
+                sf = fopen(swf, "wb");
+                if (sf) { fputs("struct SampleApp { let v = badVar }\n", sf); fclose(sf); }
+                FILE *ff = fopen(swb_fail_flag, "wb");
+                if (ff) { fputs("1", ff); fclose(ff); }
+                h.chrome.last_notify_message[0] = '\0';
+                if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+                step_frames(&h, 2);
+                click_rect_center(&h, run_r3);
+                bool err_done = false;
+                for (int wi = 0; wi < 120; ++wi) {
+                    step_frames(&h, 2);
+                    if (!mcode_ui_ios_is_launching(&h.mcode) &&
+                        strstr(h.chrome.last_notify_message, "SampleApp.swift:7: cannot find badVar in scope") != NULL) {
+                        err_done = true;
+                        break;
+                    }
+                    ui_sleep_ms(25);
+                }
+                CHECK(err_done);
+                CHECK(!h.mcode.store.show_terminal_panel);
+                step_frames(&h, 3);
+                save_screenshot(&h, "209_ios_swb_error_dark.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+                step_frames(&h, 2);
+                save_screenshot(&h, "210_ios_swb_error_light.png");
+                h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+                step_frames(&h, 2);
+
+                /* Copy error directly from the error banner, then dismiss and test fallback */
+                s_fake_clip_set_buf[0] = '\0';
+                cui_rect err_cp = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-err-copy"));
+                CHECK(err_cp.w >= 14.0f && err_cp.h >= 14.0f);
+                click_rect_center(&h, err_cp);
+                step_frames(&h, 2);
+                CHECK_STR(s_fake_clip_set_buf, "SampleApp.swift:7: cannot find badVar in scope");
+
+                cui_rect err_x = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-err-x"));
+                CHECK(err_x.w >= 14.0f && err_x.h >= 14.0f);
+                click_rect_center(&h, err_x);
+                step_frames(&h, 2);
+
+                unlink(swb_fail_flag);
+                FILE *cf = fopen(swb_crash_flag, "wb");
+                if (cf) { fputs("1", cf); fclose(cf); }
+                click_rect_center(&h, run_r3);
+                bool fb_done = false;
+                for (int wi = 0; wi < 120; ++wi) {
+                    step_frames(&h, 2);
+                    if (!mcode_ui_ios_is_launching(&h.mcode) && h.mcode.store.show_terminal_panel) {
+                        fb_done = true;
+                        break;
+                    }
+                    ui_sleep_ms(25);
+                }
+                CHECK(fb_done);
+                unlink(swb_crash_flag);
+                h.mcode.store.show_terminal_panel = false;
+                step_frames(&h, 2);
+            }
+
+            /* Open Simulator Tools popover to verify "Rebuild & Run iOS App" layout in both themes */
+            cui_rect more_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-more"));
+            CHECK(more_r.w >= 20.0f && more_r.h >= 20.0f);
+            click_rect_center(&h, more_r);
+            step_frames(&h, 3);
+            CHECK(cui_popover_is_open(h.ui, "ios-more-pop"));
+            save_screenshot(&h, "207_ios_fast_relaunch_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "208_ios_fast_relaunch_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Clicking "Rebuild & Run iOS App" forces a rebuild into the terminal */
+            cui_rect rebuild_r = get_popover_rect(h.ui, "ios-more-pop", "###ios-m-rebuild");
+            CHECK(rebuild_r.w > 120.0f && rebuild_r.h >= 22.0f);
+            click_rect_center(&h, rebuild_r);
+            step_frames(&h, 4);
+            CHECK(h.mcode.store.show_terminal_panel);
+            if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+            step_frames(&h, 2);
+        }
 
         /* Stopping the iOS simulator should not emit a notification on success */
         h.chrome.last_notify_message[0] = '\0';
@@ -18063,6 +18574,10 @@ int main(int argc, char **argv) {
         h.mcode.ios_tab_synced_path[0] = '\0';
         if (old_xcrun[0]) setenv("MCODE_IOS_XCRUN_BIN", old_xcrun, 1);
         else unsetenv("MCODE_IOS_XCRUN_BIN");
+        if (old_cache[0]) setenv("MCODE_IOS_CACHE_DIR", old_cache, 1);
+        else unsetenv("MCODE_IOS_CACHE_DIR");
+        if (old_swb[0]) setenv("MCODE_IOS_SWBUILD_BIN", old_swb, 1);
+        else unsetenv("MCODE_IOS_SWBUILD_BIN");
 
         if (it_id[0]) mcode_ui_delete_thread(&h.mcode, h.ui, it_id);
         if (ip_id[0]) mcode_ui_remove_project(&h.mcode, h.ui, ip_id);
