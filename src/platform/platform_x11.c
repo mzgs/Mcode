@@ -2069,3 +2069,19 @@ app_fs_watch *app_fs_watch_start(const char *root_path, app_fs_watch_cb on_chang
 }
 void app_fs_watch_stop(app_fs_watch *watch) { (void)watch; }
 #endif
+
+bool app_quick_preview_supported(void) { return false; }
+bool app_quick_preview_is_visible(void) { return false; }
+bool app_quick_preview_toggle(void *native_window, const char *backend,
+                              const char *const *paths, int count, int start_index,
+                              float src_x, float src_y, float src_w, float src_h) {
+    (void)native_window; (void)backend; (void)paths; (void)count; (void)start_index;
+    (void)src_x; (void)src_y; (void)src_w; (void)src_h;
+    return false;
+}
+void app_quick_preview_update(void *native_window, const char *backend,
+                              const char *const *paths, int count, int start_index,
+                              float src_x, float src_y, float src_w, float src_h) {
+    (void)native_window; (void)backend; (void)paths; (void)count; (void)start_index;
+    (void)src_x; (void)src_y; (void)src_w; (void)src_h;
+}

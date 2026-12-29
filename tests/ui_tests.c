@@ -392,6 +392,49 @@ static bool test_capture_reveal_file(const char *path, void *user) {
     return true;
 }
 
+typedef struct {
+    int toggle_calls;
+    int update_calls;
+    bool visible;
+    int count;
+    int start_index;
+    cui_rect src_rect;
+    char paths[8][MCODE_PATH_MAX];
+} test_quick_preview_capture;
+
+static bool test_quick_preview_is_visible(void *user) {
+    const test_quick_preview_capture *cap = (const test_quick_preview_capture *)user;
+    return cap && cap->visible;
+}
+
+static bool test_capture_quick_preview(bool update_only, const char *const *paths, int count,
+                                       int start_index, cui_rect src_rect, void *user) {
+    test_quick_preview_capture *cap = (test_quick_preview_capture *)user;
+    if (!cap || !paths || count <= 0) return false;
+    if (update_only) {
+        if (!cap->visible) return false;
+        cap->update_calls++;
+    } else {
+        cap->toggle_calls++;
+        bool same = cap->visible && cap->count == count && cap->start_index == start_index;
+        for (int i = 0; same && i < count && i < 8; ++i) {
+            if (strcmp(cap->paths[i], paths[i]) != 0) same = false;
+        }
+        if (same) {
+            cap->visible = false;
+            return true;
+        }
+        cap->visible = true;
+    }
+    cap->count = count;
+    cap->start_index = start_index;
+    cap->src_rect = src_rect;
+    for (int i = 0; i < count && i < 8; ++i) {
+        snprintf(cap->paths[i], sizeof cap->paths[i], "%s", paths[i] ? paths[i] : "");
+    }
+    return true;
+}
+
 static void focus_composer_and_type(ui_harness *h, mcode_thread *t, const char *txt) {
     mcode_str_clear(&t->composer_draft);
     mcode_ui_focus_composer(&h->mcode, h->ui);
@@ -8490,31 +8533,24 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
     }
 
-    /* TEST 35b: File Explorer Space key opens Quick Preview for selected file */
+    /* TEST 35b: File Explorer Space key triggers native Quick Look for selected file(s) */
     {
         if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
         step_frames(&h, 15);
+#ifdef __APPLE__
+        CHECK(app_quick_preview_supported());
+#endif
         char ferr[256] = "";
-        char qp_code_path[MCODE_PATH_MAX], qp_img_path[MCODE_PATH_MAX], qp_bin_path[MCODE_PATH_MAX];
+        char qp_code_path[MCODE_PATH_MAX], qp_img_path[MCODE_PATH_MAX];
         snprintf(qp_code_path, sizeof qp_code_path, "%s/aa_qp_sample.c", repo_dir);
         snprintf(qp_img_path, sizeof qp_img_path, "%s/aa_qp_img.png", repo_dir);
-        snprintf(qp_bin_path, sizeof qp_bin_path, "%s/aa_qp_bin.dat", repo_dir);
-        write_text_file(qp_code_path,
-                        "#include <stdio.h>\n\n"
-                        "int greet_quick_preview(const char *who) {\n"
-                        "    printf(\"hello %s\\n\", who ? who : \"world\");\n"
-                        "    return 0;\n"
-                        "}\n");
+        write_text_file(qp_code_path, "int quick_look_ok(void) { return 42; }\n");
         write_test_png(qp_img_path, 48, 128, 224, 240, 176, 48);
-        {
-            FILE *bf = fopen(qp_bin_path, "wb");
-            CHECK(bf != NULL);
-            if (bf) {
-                const unsigned char bytes[] = { 0x7f, 'E', 'L', 'F', 0x00, 0x01, 0x02, 0x00, 0xff };
-                fwrite(bytes, 1, sizeof bytes, bf);
-                fclose(bf);
-            }
-        }
+
+        test_quick_preview_capture qp_cap;
+        memset(&qp_cap, 0, sizeof qp_cap);
+        mcode_ui_set_test_quick_preview(test_capture_quick_preview,
+                                        test_quick_preview_is_visible, &qp_cap);
 
         h.mcode.store.show_sidebar = true;
         h.mcode.store.show_diff_panel = true;
@@ -8534,171 +8570,67 @@ int main(int argc, char **argv) {
 
         cui_rect r_code = file_tree_row_rect(&h, "aa_qp_sample.c");
         cui_rect r_img  = file_tree_row_rect(&h, "aa_qp_img.png");
-        cui_rect r_bin  = file_tree_row_rect(&h, "aa_qp_bin.dat");
         cui_rect r_dir  = file_tree_row_rect(&h, "src");
-        CHECK(r_code.w > 40.0f && r_img.w > 40.0f && r_bin.w > 40.0f && r_dir.w > 40.0f);
+        CHECK(r_code.w > 40.0f && r_img.w > 40.0f && r_dir.w > 40.0f);
 
-        if (r_code.w > 40.0f && r_img.w > 40.0f && r_bin.w > 40.0f && r_dir.w > 40.0f) {
-            /* 1. Cmd+click selects aa_qp_sample.c without opening a tab; Space opens Quick Preview */
+        if (r_code.w > 40.0f && r_img.w > 40.0f && r_dir.w > 40.0f) {
+            /* 1. Cmd+click selects aa_qp_sample.c without opening a tab; Space triggers native Quick Look */
             click_rect_center_mods(&h, r_code, CUI_MOD_PRIMARY);
             step_frames(&h, 2);
             CHECK(h.mcode.tab_count == 0);
-            CHECK(!h.mcode.quick_preview_open);
+            CHECK(qp_cap.toggle_calls == 0);
 
-            /* Send both key + space text input like real platforms */
             cui_input_key(h.ui, CUI_KEY_SPACE, true, 0);
             cui_input_text(h.ui, " ");
             step_frame(&h);
             cui_input_key(h.ui, CUI_KEY_SPACE, false, 0);
             step_frames(&h, 2);
-            CHECK(h.mcode.quick_preview_open);
-            CHECK(h.mcode.tab_count == 0);
-            CHECK_STR(h.mcode.quick_preview_rel_path, "aa_qp_sample.c");
-            CHECK(!h.mcode.quick_preview_is_binary);
-            CHECK(h.mcode.quick_preview_text != NULL &&
-                  strstr(h.mcode.quick_preview_text, "greet_quick_preview") != NULL);
-
-            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
-            step_frames(&h, 2);
-            save_screenshot(&h, "35b_quick_preview_code_dark.png");
-            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
-            step_frames(&h, 2);
-            save_screenshot(&h, "35b_quick_preview_code_light.png");
-            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
-            step_frames(&h, 2);
-
-            /* 2. Pressing Space again closes Quick Preview and restores focus to file tree row */
-            cui_input_key(h.ui, CUI_KEY_SPACE, true, 0);
-            cui_input_text(h.ui, " ");
-            step_frame(&h);
-            cui_input_key(h.ui, CUI_KEY_SPACE, false, 0);
-            step_frames(&h, 2);
-            CHECK(!h.mcode.quick_preview_open);
-            CHECK(h.mcode.quick_preview_text == NULL);
+            CHECK(qp_cap.toggle_calls == 1);
+            CHECK(qp_cap.visible);
+            CHECK(qp_cap.count == 1 && qp_cap.start_index == 0);
+            CHECK_STR(qp_cap.paths[0], qp_code_path);
+            CHECK(qp_cap.src_rect.w > 40.0f && qp_cap.src_rect.h >= 16.0f);
             CHECK(h.mcode.tab_count == 0);
 
-            /* 3. Pressing Space immediately again re-opens Quick Preview (proves focus was restored) */
-            press_key(&h, CUI_KEY_SPACE, 0);
-            step_frames(&h, 2);
-            CHECK(h.mcode.quick_preview_open);
-            CHECK_STR(h.mcode.quick_preview_rel_path, "aa_qp_sample.c");
-
-            /* 4. Click inside read-only code editor, open Find (Primary+F), type space in Find,
-             *    Escape closes Find bar first, second Escape closes Quick Preview. */
-            cui_push_id(h.ui, "quick-preview-modal");
-            cui_id qp_dlg_id = cui_make_id(h.ui, "###quick-preview") ^ 0xD1A106u;
-            cui_push_id_int(h.ui, (int)qp_dlg_id);
-            cui_push_id_int(h.ui, h.mcode.quick_preview_gen);
-            cui_rect ed_r = cui_get_rect(h.ui, cui_make_id(h.ui, "qp-editor"));
-            cui_pop_id(h.ui);
-            cui_rect open_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Open / Edit"));
-            cui_pop_id(h.ui);
-            cui_pop_id(h.ui);
-            CHECK(ed_r.w > 200.0f && ed_r.h > 100.0f);
-            CHECK(open_btn_r.w > 40.0f && open_btn_r.h > 16.0f);
-
-            if (ed_r.w > 200.0f && ed_r.h > 100.0f) {
-                click_rect_center(&h, ed_r);
-                step_frames(&h, 2);
-                press_key(&h, CUI_KEY_F, CUI_MOD_PRIMARY);
-                step_frames(&h, 2);
-                CHECK(h.mcode.quick_preview_open);
-                CHECK(h.mcode.quick_preview_find_focused);
-
-                /* Space while typing in Find bar must NOT dismiss Quick Preview */
-                cui_input_key(h.ui, CUI_KEY_SPACE, true, 0);
-                cui_input_text(h.ui, " ");
-                step_frame(&h);
-                cui_input_key(h.ui, CUI_KEY_SPACE, false, 0);
-                step_frames(&h, 2);
-                CHECK(h.mcode.quick_preview_open);
-                CHECK(h.mcode.quick_preview_find_focused);
-
-                /* First Escape closes Find bar; Quick Preview stays open */
-                press_key(&h, CUI_KEY_ESCAPE, 0);
-                step_frames(&h, 2);
-                CHECK(h.mcode.quick_preview_open);
-                CHECK(!h.mcode.quick_preview_find_focused);
-
-                /* Second Escape closes Quick Preview even while read-only editor body has focus */
-                press_key(&h, CUI_KEY_ESCAPE, 0);
-                step_frames(&h, 2);
-                CHECK(!h.mcode.quick_preview_open);
-            }
-
-            /* 5. Re-open with Space and click "Open / Edit" -> closes preview and opens editor tab */
-            press_key(&h, CUI_KEY_SPACE, 0);
-            step_frames(&h, 2);
-            CHECK(h.mcode.quick_preview_open);
-            cui_push_id(h.ui, "quick-preview-modal");
-            cui_push_id_int(h.ui, (int)(cui_make_id(h.ui, "###quick-preview") ^ 0xD1A106u));
-            open_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "Open / Edit"));
-            cui_pop_id(h.ui);
-            cui_pop_id(h.ui);
-            CHECK(open_btn_r.w > 40.0f && open_btn_r.h > 16.0f);
-            if (open_btn_r.w > 40.0f) {
-                click_rect_center(&h, open_btn_r);
-                step_frames(&h, 2);
-                CHECK(!h.mcode.quick_preview_open);
-                CHECK(h.mcode.active_tab >= 0 &&
-                      strcmp(h.mcode.tabs[h.mcode.active_tab].rel_path, "aa_qp_sample.c") == 0);
-            }
-            mcode_ui_close_inspector(&h.mcode);
-            step_frames(&h, 2);
-
-            /* 6. Image file Quick Preview via Space */
-            mcode_file_tree_clear_selection(&h.mcode.file_tree);
-            step_frames(&h, 2);
-            r_img = file_tree_row_rect(&h, "aa_qp_img.png");
+            /* 2. Clicking another file while Quick Look is visible live-updates Quick Look */
             click_rect_center_mods(&h, r_img, CUI_MOD_PRIMARY);
             step_frames(&h, 2);
-            press_key(&h, CUI_KEY_SPACE, 0);
-            step_frames(&h, 3);
-            CHECK(h.mcode.quick_preview_open);
-            CHECK_STR(h.mcode.quick_preview_rel_path, "aa_qp_img.png");
-            CHECK(h.mcode.quick_preview_is_binary);
-            CHECK(h.mcode.quick_preview_img_path[0] != '\0');
+            CHECK(qp_cap.update_calls == 1);
+            CHECK(qp_cap.visible);
+            CHECK(qp_cap.count == 2);
+            CHECK_STR(qp_cap.paths[qp_cap.start_index], qp_img_path);
 
-            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
-            step_frames(&h, 2);
-            save_screenshot(&h, "35b_quick_preview_image_dark.png");
-            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
-            step_frames(&h, 2);
-            save_screenshot(&h, "35b_quick_preview_image_light.png");
-            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
-            step_frames(&h, 2);
-
+            /* 3. Pressing Space again on the same selection toggles Quick Look closed */
             press_key(&h, CUI_KEY_SPACE, 0);
             step_frames(&h, 2);
-            CHECK(!h.mcode.quick_preview_open);
+            CHECK(qp_cap.toggle_calls == 2);
+            CHECK(!qp_cap.visible);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 2);
+            CHECK(h.mcode.tab_count == 0);
 
-            /* 7. Binary non-image file Quick Preview via Space */
-            mcode_file_tree_clear_selection(&h.mcode.file_tree);
+            /* 4. Multi-select including a folder + files only passes files to Quick Look */
+            click_rect_center_mods(&h, r_dir, CUI_MOD_PRIMARY);
             step_frames(&h, 2);
-            r_bin = file_tree_row_rect(&h, "aa_qp_bin.dat");
-            click_rect_center_mods(&h, r_bin, CUI_MOD_PRIMARY);
-            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 3);
             press_key(&h, CUI_KEY_SPACE, 0);
             step_frames(&h, 2);
-            CHECK(h.mcode.quick_preview_open);
-            CHECK_STR(h.mcode.quick_preview_rel_path, "aa_qp_bin.dat");
-            CHECK(h.mcode.quick_preview_is_binary);
-            CHECK(h.mcode.quick_preview_text == NULL);
-            press_key(&h, CUI_KEY_ESCAPE, 0);
-            step_frames(&h, 2);
-            CHECK(!h.mcode.quick_preview_open);
+            CHECK(qp_cap.toggle_calls == 3);
+            CHECK(qp_cap.visible);
+            CHECK(qp_cap.count == 2);
+            qp_cap.visible = false;
 
-            /* 8. Folder-only selection: Space does NOT open Quick Preview */
+            /* 5. Folder-only selection: Space does NOT trigger Quick Look */
             mcode_file_tree_clear_selection(&h.mcode.file_tree);
             step_frames(&h, 2);
             r_dir = file_tree_row_rect(&h, "src");
             click_rect_center_mods(&h, r_dir, CUI_MOD_PRIMARY);
             step_frames(&h, 2);
+            int prev_toggles = qp_cap.toggle_calls;
             press_key(&h, CUI_KEY_SPACE, 0);
             step_frames(&h, 2);
-            CHECK(!h.mcode.quick_preview_open);
+            CHECK(qp_cap.toggle_calls == prev_toggles);
 
-            /* 9. Composer focused while file is selected: Space must NOT open Quick Preview */
+            /* 6. Composer focused while file is selected: Space must NOT trigger Quick Look */
             mcode_file_tree_collapse_all(&h.mcode.file_tree);
             mcode_file_tree_clear_selection(&h.mcode.file_tree);
             step_frames(&h, 2);
@@ -8707,19 +8639,18 @@ int main(int argc, char **argv) {
             step_frames(&h, 2);
             mcode_ui_focus_composer(&h.mcode, h.ui);
             step_frames(&h, 2);
+            prev_toggles = qp_cap.toggle_calls;
             press_key(&h, CUI_KEY_SPACE, 0);
             step_frames(&h, 2);
-            CHECK(!h.mcode.quick_preview_open);
+            CHECK(qp_cap.toggle_calls == prev_toggles);
         }
 
-        mcode_ui_close_quick_preview(&h.mcode, h.ui, false);
+        mcode_ui_set_test_quick_preview(NULL, NULL, NULL);
         mcode_ui_close_inspector(&h.mcode);
         mcode_file_tree_collapse_all(&h.mcode.file_tree);
         mcode_file_tree_clear_selection(&h.mcode.file_tree);
         CHECK(mcode_file_delete(repo_dir, "aa_qp_sample.c", ferr, sizeof ferr));
         CHECK(mcode_file_delete(repo_dir, "aa_qp_img.png", ferr, sizeof ferr));
-        CHECK(mcode_file_delete(repo_dir, "aa_qp_bin.dat", ferr, sizeof ferr));
-        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
         h.mcode.store.changes_expanded = true;
         mcode_ui_refresh_workspace_git(&h.mcode);
         step_frames(&h, 4);

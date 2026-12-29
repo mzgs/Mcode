@@ -1820,3 +1820,19 @@ bool app_window_wake_event_loop(void *native_window, const char *backend) {
     PostMessageW((HWND)native_window, WM_NULL, 0, 0);
     return true;
 }
+
+bool app_quick_preview_supported(void) { return false; }
+bool app_quick_preview_is_visible(void) { return false; }
+bool app_quick_preview_toggle(void *native_window, const char *backend,
+                              const char *const *paths, int count, int start_index,
+                              float src_x, float src_y, float src_w, float src_h) {
+    (void)native_window; (void)backend; (void)paths; (void)count; (void)start_index;
+    (void)src_x; (void)src_y; (void)src_w; (void)src_h;
+    return false;
+}
+void app_quick_preview_update(void *native_window, const char *backend,
+                              const char *const *paths, int count, int start_index,
+                              float src_x, float src_y, float src_w, float src_h) {
+    (void)native_window; (void)backend; (void)paths; (void)count; (void)start_index;
+    (void)src_x; (void)src_y; (void)src_w; (void)src_h;
+}

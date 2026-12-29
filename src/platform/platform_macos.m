@@ -2,6 +2,7 @@
 #import <CoreServices/CoreServices.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
+#import <QuickLookUI/QuickLookUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
 #include "app_config.h"
@@ -181,6 +182,136 @@ static BOOL macos_content_view_cannot_move_window(id self, SEL _cmd) {
     return NO;
 }
 
+@interface AppQuickLookController : NSObject <QLPreviewPanelDataSource, QLPreviewPanelDelegate>
+@property(nonatomic, copy) NSArray<NSURL *> *items;
+@property(nonatomic, assign) NSInteger startIndex;
+@property(nonatomic, weak) NSWindow *sourceWindow;
+@property(nonatomic, assign) NSRect sourceLocalRect;
+@property(nonatomic, assign) BOOL controlling;
++ (instancetype)shared;
+- (void)beginControl:(QLPreviewPanel *)panel;
+- (void)endControl:(QLPreviewPanel *)panel;
+@end
+
+@implementation AppQuickLookController
++ (instancetype)shared {
+    static AppQuickLookController *s_ctrl = nil;
+    if (!s_ctrl) s_ctrl = [[AppQuickLookController alloc] init];
+    return s_ctrl;
+}
+
+- (void)beginControl:(QLPreviewPanel *)panel {
+    self.controlling = YES;
+    panel.dataSource = self;
+    panel.delegate = self;
+}
+
+- (void)endControl:(QLPreviewPanel *)panel {
+    self.controlling = NO;
+    if (panel.dataSource == self) panel.dataSource = nil;
+    if (panel.delegate == self) panel.delegate = nil;
+}
+
+- (NSInteger)numberOfPreviewItemsInPreviewPanel:(QLPreviewPanel *)panel {
+    (void)panel;
+    return (NSInteger)self.items.count;
+}
+
+- (id<QLPreviewItem>)previewPanel:(QLPreviewPanel *)panel previewItemAtIndex:(NSInteger)index {
+    (void)panel;
+    if (index < 0 || index >= (NSInteger)self.items.count) return nil;
+    return self.items[(NSUInteger)index];
+}
+
+- (BOOL)previewPanel:(QLPreviewPanel *)panel handleEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown) {
+        NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        if (mods == 0 && (event.keyCode == 0x31 || event.keyCode == 0x35)) {
+            [panel orderOut:nil];
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (NSRect)previewPanel:(QLPreviewPanel *)panel sourceFrameOnScreenForPreviewItem:(id<QLPreviewItem>)item {
+    (void)panel;
+    (void)item;
+    NSWindow *win = self.sourceWindow;
+    if (!win || !win.contentView || self.sourceLocalRect.size.width <= 0.0 ||
+        self.sourceLocalRect.size.height <= 0.0) {
+        return NSZeroRect;
+    }
+    NSRect winRect = [win.contentView convertRect:self.sourceLocalRect toView:nil];
+    return [win convertRectToScreen:winRect];
+}
+@end
+
+static BOOL macos_ql_accepts_control(id self, SEL _cmd, QLPreviewPanel *panel) {
+    (void)self; (void)_cmd; (void)panel;
+    return [AppQuickLookController shared].items.count > 0;
+}
+
+static void macos_ql_begin_control(id self, SEL _cmd, QLPreviewPanel *panel) {
+    (void)self; (void)_cmd;
+    [[AppQuickLookController shared] beginControl:panel];
+}
+
+static void macos_ql_end_control(id self, SEL _cmd, QLPreviewPanel *panel) {
+    (void)self; (void)_cmd;
+    [[AppQuickLookController shared] endControl:panel];
+}
+
+static void macos_ensure_ql_responder(NSWindow *win) {
+    if (!win || !win.contentView) return;
+    Class viewClass = [win.contentView class];
+    if (!viewClass || viewClass == [NSView class]) return;
+    class_addMethod(viewClass, @selector(acceptsPreviewPanelControl:),
+                    (IMP)macos_ql_accepts_control, "c@:@");
+    class_addMethod(viewClass, @selector(beginPreviewPanelControl:),
+                    (IMP)macos_ql_begin_control, "v@:@");
+    class_addMethod(viewClass, @selector(endPreviewPanelControl:),
+                    (IMP)macos_ql_end_control, "v@:@");
+}
+
+static NSArray<NSURL *> *macos_ql_urls_from_paths(const char *const *paths, int count,
+                                                  int start_index, NSInteger *out_start) {
+    if (out_start) *out_start = 0;
+    if (!paths || count <= 0) return @[];
+    NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSInteger mapped_start = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!paths[i] || !paths[i][0]) continue;
+        NSString *nsPath = [NSString stringWithUTF8String:paths[i]];
+        if (!nsPath.length) continue;
+        if (![fm fileExistsAtPath:nsPath] && ![fm attributesOfItemAtPath:nsPath error:nil]) {
+            continue;
+        }
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        if (!url) continue;
+        if (i == start_index) mapped_start = (NSInteger)urls.count;
+        [urls addObject:url];
+    }
+    if (out_start) *out_start = mapped_start;
+    return urls;
+}
+
+static NSRect macos_ql_local_rect(NSWindow *win, float src_x, float src_y, float src_w, float src_h) {
+    if (!win || src_w <= 0.0f || src_h <= 0.0f) return NSZeroRect;
+    float backing = (float)win.backingScaleFactor;
+    if (backing <= 0.0f) backing = 1.0f;
+    float scale = backing;
+    const char *env = getenv("CUI_SCALE");
+    if (env) {
+        float e = (float)atof(env);
+        if (e > 0.25f && e < 8.0f) scale = e;
+    }
+    float k = scale / backing;
+    return NSMakeRect((CGFloat)(src_x * k), (CGFloat)(src_y * k),
+                      (CGFloat)(src_w * k), (CGFloat)(src_h * k));
+}
+
 @interface AppCloseDelegateProxy : NSObject <NSWindowDelegate, NSApplicationDelegate>
 @property(nonatomic, weak) id target;
 @property(nonatomic, assign) bool (*onCloseRequest)(void *user);
@@ -208,9 +339,25 @@ static BOOL macos_content_view_cannot_move_window(id self, SEL _cmd) {
     return NSTerminateNow;
 }
 
+- (BOOL)acceptsPreviewPanelControl:(QLPreviewPanel *)panel {
+    (void)panel;
+    return [AppQuickLookController shared].items.count > 0;
+}
+
+- (void)beginPreviewPanelControl:(QLPreviewPanel *)panel {
+    [[AppQuickLookController shared] beginControl:panel];
+}
+
+- (void)endPreviewPanelControl:(QLPreviewPanel *)panel {
+    [[AppQuickLookController shared] endControl:panel];
+}
+
 - (BOOL)respondsToSelector:(SEL)aSelector {
     if (aSelector == @selector(windowShouldClose:) ||
-        aSelector == @selector(applicationShouldTerminate:)) {
+        aSelector == @selector(applicationShouldTerminate:) ||
+        aSelector == @selector(acceptsPreviewPanelControl:) ||
+        aSelector == @selector(beginPreviewPanelControl:) ||
+        aSelector == @selector(endPreviewPanelControl:)) {
         return YES;
     }
     return [super respondsToSelector:aSelector] || [self.target respondsToSelector:aSelector];
@@ -474,6 +621,16 @@ bool app_platform_is_keep_awake_active(void) {
 void app_platform_shutdown(void) {
     app_platform_set_keep_awake(false, NULL);
     @autoreleasepool {
+        if ([QLPreviewPanel sharedPreviewPanelExists]) {
+            QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+            AppQuickLookController *ctrl = [AppQuickLookController shared];
+            if (ctrl.controlling) {
+                [panel orderOut:nil];
+                [ctrl endControl:panel];
+            }
+            ctrl.items = @[];
+            ctrl.sourceWindow = nil;
+        }
         if (g_window_observer) {
             [g_window_observer detach];
             g_window_observer = nil;
@@ -785,6 +942,97 @@ bool app_reveal_in_file_manager(const char *path) {
         if (!url) return false;
         [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ url ]];
         return true;
+    }
+}
+
+bool app_quick_preview_supported(void) {
+    return true;
+}
+
+bool app_quick_preview_is_visible(void) {
+    @autoreleasepool {
+        return [QLPreviewPanel sharedPreviewPanelExists] &&
+               [[QLPreviewPanel sharedPreviewPanel] isVisible];
+    }
+}
+
+bool app_quick_preview_toggle(void *native_window, const char *backend,
+                              const char *const *paths, int count, int start_index,
+                              float src_x, float src_y, float src_w, float src_h) {
+    if (!paths || count <= 0) return false;
+    @autoreleasepool {
+        NSInteger mapped_start = 0;
+        NSArray<NSURL *> *urls = macos_ql_urls_from_paths(paths, count, start_index, &mapped_start);
+        if (urls.count == 0) return false;
+
+        NSWindow *win = (native_window && backend && strcmp(backend, "cocoa") == 0)
+            ? (__bridge NSWindow *)native_window
+            : (NSApp ? (NSApp.mainWindow ? NSApp.mainWindow : NSApp.keyWindow) : nil);
+        macos_ensure_ql_responder(win);
+
+        AppQuickLookController *ctrl = [AppQuickLookController shared];
+        if ([QLPreviewPanel sharedPreviewPanelExists]) {
+            QLPreviewPanel *existing = [QLPreviewPanel sharedPreviewPanel];
+            if ([existing isVisible] && [ctrl.items isEqualToArray:urls] &&
+                existing.currentPreviewItemIndex == mapped_start) {
+                [existing orderOut:nil];
+                if (win) [win makeKeyAndOrderFront:nil];
+                return true;
+            }
+        }
+
+        ctrl.items = urls;
+        ctrl.startIndex = mapped_start;
+        ctrl.sourceWindow = win;
+        ctrl.sourceLocalRect = macos_ql_local_rect(win, src_x, src_y, src_w, src_h);
+
+        QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+        if ([panel isVisible]) {
+            if (!ctrl.controlling) [panel updateController];
+            [panel reloadData];
+            panel.currentPreviewItemIndex = mapped_start;
+            [panel makeKeyAndOrderFront:nil];
+        } else {
+            [panel makeKeyAndOrderFront:nil];
+            if (!ctrl.controlling) [panel updateController];
+            if (ctrl.controlling) {
+                [panel reloadData];
+                panel.currentPreviewItemIndex = mapped_start;
+            }
+        }
+        return true;
+    }
+}
+
+void app_quick_preview_update(void *native_window, const char *backend,
+                              const char *const *paths, int count, int start_index,
+                              float src_x, float src_y, float src_w, float src_h) {
+    if (!paths || count <= 0) return;
+    @autoreleasepool {
+        if (![QLPreviewPanel sharedPreviewPanelExists]) return;
+        QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+        if (![panel isVisible]) return;
+
+        NSInteger mapped_start = 0;
+        NSArray<NSURL *> *urls = macos_ql_urls_from_paths(paths, count, start_index, &mapped_start);
+        if (urls.count == 0) return;
+
+        NSWindow *win = (native_window && backend && strcmp(backend, "cocoa") == 0)
+            ? (__bridge NSWindow *)native_window
+            : (NSApp ? (NSApp.mainWindow ? NSApp.mainWindow : NSApp.keyWindow) : nil);
+        macos_ensure_ql_responder(win);
+
+        AppQuickLookController *ctrl = [AppQuickLookController shared];
+        ctrl.items = urls;
+        ctrl.startIndex = mapped_start;
+        ctrl.sourceWindow = win;
+        ctrl.sourceLocalRect = macos_ql_local_rect(win, src_x, src_y, src_w, src_h);
+
+        if (!ctrl.controlling) [panel updateController];
+        if (ctrl.controlling) {
+            [panel reloadData];
+            panel.currentPreviewItemIndex = mapped_start;
+        }
     }
 }
 

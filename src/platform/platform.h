@@ -26,6 +26,16 @@ const char *app_open_folder_label(void);
 /* Reveal and select `path` in the OS file manager. */
 bool app_reveal_in_file_manager(const char *path);
 
+/* Native OS Quick Look file preview (macOS QLPreviewPanel; false on other platforms). */
+bool app_quick_preview_supported(void);
+bool app_quick_preview_is_visible(void);
+bool app_quick_preview_toggle(void *native_window, const char *backend,
+                              const char *const *paths, int count, int start_index,
+                              float src_x, float src_y, float src_w, float src_h);
+void app_quick_preview_update(void *native_window, const char *backend,
+                              const char *const *paths, int count, int start_index,
+                              float src_x, float src_y, float src_w, float src_h);
+
 /* Native file open/save dialog with an optional starting folder (`default_dir`).
  * `filter` is semicolon-separated extensions (e.g. "jks;keystore;p12;pfx").
  * Returns true and writes the chosen UTF-8 path to `out` on confirmation. */

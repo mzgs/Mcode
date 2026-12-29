@@ -5021,7 +5021,6 @@ void mcode_app_shutdown(mcode_app *app) {
     app->thread_search_hit_count = 0;
     app->thread_search_hit_cap = 0;
     mcode_file_tree_free(&app->file_tree);
-    mcode_ui_close_quick_preview(app, NULL, false);
     mcode_ui_close_inspector(app);
     clear_saved_workspaces(app);
     mcode_ui_invalidate_project_file_cache(app);
@@ -7265,7 +7264,6 @@ bool mcode_ui_any_modal_open(const mcode_app *app) {
            app->rename_project_open ||
            app->rename_thread_open ||
            app->image_lightbox_open ||
-           app->quick_preview_open ||
            app->git_tools_open ||
            app->fs_modal_open ||
            app->quick_open_open ||
@@ -7422,33 +7420,6 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
         }
         (void)mcode_file_tree_apply_dir(&app->file_tree, ev->rel_path, ev->entries, ev->entry_count);
     } else if (ev->kind == MCODE_REM_WS_FILE_READ) {
-        if (app->quick_preview_open && app->quick_preview_remote_req[0] && ev->req_id[0] &&
-            strcmp(app->quick_preview_remote_req, ev->req_id) == 0) {
-            app->quick_preview_remote_loading = false;
-            app->quick_preview_remote_req[0] = '\0';
-            if (!ev->ok) {
-                snprintf(app->quick_preview_err, sizeof app->quick_preview_err, "%s",
-                         ev->error[0] ? ev->error : "Could not read remote file.");
-                return;
-            }
-            free(app->quick_preview_text);
-            app->quick_preview_text = NULL;
-            app->quick_preview_cap = 0;
-            app->quick_preview_is_binary = ev->is_binary;
-            app->quick_preview_truncated = ev->truncated;
-            app->quick_preview_file_size = ev->file_size;
-            if (!ev->is_binary) {
-                if (ev->text) {
-                    app->quick_preview_text = ev->text;
-                    app->quick_preview_cap = ev->text_len + 1;
-                    ev->text = NULL;
-                } else {
-                    app->quick_preview_text = strdup("");
-                    app->quick_preview_cap = app->quick_preview_text ? 1 : 0;
-                }
-            }
-            return;
-        }
         mcode_workspace_state *tab_ws = NULL;
         int tab_idx = -1;
         mcode_inspector_tab *tab = find_remote_tab_any_ws(
@@ -8043,12 +8014,6 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
         if (ev->req_id[0] && strcmp(ev->req_id, app->project_search_req) == 0) {
             app->project_search_loading = false;
             app->project_search_req[0] = '\0';
-        }
-        if (ev->req_id[0] && strcmp(ev->req_id, app->quick_preview_remote_req) == 0) {
-            app->quick_preview_remote_loading = false;
-            app->quick_preview_remote_req[0] = '\0';
-            snprintf(app->quick_preview_err, sizeof app->quick_preview_err, "%s",
-                     ev->error[0] ? ev->error : "Could not read remote file.");
         }
         if (ev->req_id[0] && strcmp(ev->req_id, app->commit_gen_remote_req) == 0) {
             app->commit_gen_remote_pending = false;

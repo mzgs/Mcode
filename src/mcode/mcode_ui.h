@@ -337,27 +337,6 @@ typedef struct {
     char image_lightbox_title[256];
     cui_image_view image_lightbox_view;
 
-    /* File Explorer quick preview modal state (Space key) */
-    bool quick_preview_open;
-    bool quick_preview_is_binary;
-    bool quick_preview_truncated;
-    bool quick_preview_remote_loading;
-    bool quick_preview_find_focused;
-    int quick_preview_snap_frames;
-    int quick_preview_gen;
-    uint64_t quick_preview_opened_frame;
-    cui_id quick_preview_restore_focus;
-    char quick_preview_workdir[MCODE_PATH_MAX];
-    char quick_preview_rel_path[512];
-    mcode_remote_ws_ref quick_preview_remote;
-    char quick_preview_remote_req[32];
-    char quick_preview_img_path[MCODE_PATH_MAX];
-    cui_image_view quick_preview_img_view;
-    char *quick_preview_text;
-    size_t quick_preview_cap;
-    int64_t quick_preview_file_size;
-    char quick_preview_err[256];
-
     /* Sidebar search & filter (backed by SQLite FTS5 cache) */
     char thread_search[128];
     char thread_search_cached_query[128];
