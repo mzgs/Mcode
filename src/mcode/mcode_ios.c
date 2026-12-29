@@ -3082,18 +3082,19 @@ static void ios_swb_stop(mcode_ios_mgr *mgr, bool force) {
         mgr->swb_in_fd = -1;
     }
     if (pid > 0) {
+        const struct timespec ts = { 0, 10000000L };
         int st = 0;
         bool reaped = (waitpid((pid_t)pid, &st, WNOHANG) == (pid_t)pid);
         if (!reaped && !force) {
             for (int i = 0; i < 25 && !reaped; ++i) {
-                usleep(10000);
+                (void)nanosleep(&ts, NULL);
                 reaped = (waitpid((pid_t)pid, &st, WNOHANG) == (pid_t)pid);
             }
         }
         if (!reaped) {
             (void)kill(-(pid_t)pid, SIGTERM);
             for (int i = 0; i < 20 && !reaped; ++i) {
-                usleep(10000);
+                (void)nanosleep(&ts, NULL);
                 reaped = (waitpid((pid_t)pid, &st, WNOHANG) == (pid_t)pid);
             }
         }
