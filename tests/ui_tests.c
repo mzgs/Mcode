@@ -8656,6 +8656,248 @@ int main(int argc, char **argv) {
         step_frames(&h, 4);
     }
 
+    /* TEST 35c: File Explorer keyboard arrow navigation (Up/Down select, Left/Right expand/collapse, Shift range, scroll) */
+    {
+        if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+        step_frames(&h, 15);
+        char ferr[256] = "";
+        CHECK(mcode_dir_create(repo_dir, "aa_nav_dir", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_nav_dir/child1.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_nav_dir/child2.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_nav1.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_nav2.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_create(repo_dir, "aa_nav3.txt", ferr, sizeof ferr));
+        for (int i = 1; i <= 24; ++i) {
+            char name[32];
+            snprintf(name, sizeof name, "zz_nav%02d.txt", i);
+            CHECK(mcode_file_create(repo_dir, name, ferr, sizeof ferr));
+        }
+
+        h.mcode.store.show_sidebar = true;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.changes_expanded = false;
+        h.mcode.staged_expanded = false;
+        h.mcode.store.files_expanded = true;
+        mcode_ui_close_inspector(&h.mcode);
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        mcode_file_tree_collapse_all(&h.mcode.file_tree);
+        mcode_file_tree_clear_selection(&h.mcode.file_tree);
+        char exp_sc_id[48];
+        mcode_ui_ws_scroll_id(&h.mcode, "exp-files-scroll", exp_sc_id, sizeof exp_sc_id);
+        cui_scroll_jump(h.ui, exp_sc_id, 0.0f);
+        step_frames(&h, 4);
+
+        cui_rect r_dir = file_tree_row_rect(&h, "aa_nav_dir");
+        cui_rect r_n1  = file_tree_row_rect(&h, "aa_nav1.txt");
+        CHECK(r_dir.w > 40.0f && r_n1.w > 40.0f);
+
+        if (r_dir.w > 40.0f && r_n1.w > 40.0f) {
+            /* 1. Click aa_nav1.txt -> Down/Up select neighbors without opening new tabs */
+            click_rect_center(&h, r_n1);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 1);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav1.txt");
+            CHECK(h.mcode.tab_count == 1 && h.mcode.active_tab == 0 &&
+                  strcmp(h.mcode.tabs[0].rel_path, "aa_nav1.txt") == 0);
+
+            press_key(&h, CUI_KEY_DOWN, 0);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 1);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav2.txt");
+            CHECK(h.mcode.tab_count == 1 &&
+                  strcmp(h.mcode.tabs[h.mcode.active_tab].rel_path, "aa_nav1.txt") == 0);
+
+            /* Visual screenshots of arrow-selected file in dark & light themes */
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+            save_screenshot(&h, "35c_file_tree_arrow_nav_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "35c_file_tree_arrow_nav_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            press_key(&h, CUI_KEY_DOWN, 0);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 1);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav3.txt");
+
+            press_key(&h, CUI_KEY_UP, 0);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 1);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav2.txt");
+
+            /* 2. Enter opens the arrow-selected file and keeps focus in the tree */
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 2);
+            CHECK(h.mcode.active_tab >= 0 &&
+                  strcmp(h.mcode.tabs[h.mcode.active_tab].rel_path, "aa_nav2.txt") == 0);
+            press_key(&h, CUI_KEY_DOWN, 0);
+            step_frames(&h, 2);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav3.txt");
+
+            /* 3. Shift+Up / Shift+Down range selection */
+            click_rect_center_mods(&h, file_tree_row_rect(&h, "aa_nav1.txt"), CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            /* Select only aa_nav1.txt first */
+            click_rect_center(&h, file_tree_row_rect(&h, "aa_nav1.txt"));
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 1);
+            press_key(&h, CUI_KEY_DOWN, CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            press_key(&h, CUI_KEY_DOWN, CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 3);
+            press_key(&h, CUI_KEY_UP, CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 2);
+            press_key(&h, CUI_KEY_DOWN, 0);
+            step_frames(&h, 2);
+            CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 1);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav3.txt");
+
+            /* 4. Right/Left expand, move to first child, jump to parent, collapse */
+            mcode_file_tree_clear_selection(&h.mcode.file_tree);
+            step_frames(&h, 2);
+            click_rect_center_mods(&h, file_tree_row_rect(&h, "aa_nav_dir"), CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            int dir_idx = mcode_file_tree_find_node(&h.mcode.file_tree, "aa_nav_dir");
+            CHECK(dir_idx >= 0 && !h.mcode.file_tree.nodes[dir_idx].expanded);
+
+            press_key(&h, CUI_KEY_RIGHT, 0);
+            step_frames(&h, 2);
+            dir_idx = mcode_file_tree_find_node(&h.mcode.file_tree, "aa_nav_dir");
+            CHECK(dir_idx >= 0 && h.mcode.file_tree.nodes[dir_idx].expanded);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav_dir");
+
+            press_key(&h, CUI_KEY_RIGHT, 0);
+            step_frames(&h, 2);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav_dir/child1.txt");
+
+            press_key(&h, CUI_KEY_DOWN, 0);
+            step_frames(&h, 2);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav_dir/child2.txt");
+
+            press_key(&h, CUI_KEY_LEFT, 0);
+            step_frames(&h, 2);
+            dir_idx = mcode_file_tree_find_node(&h.mcode.file_tree, "aa_nav_dir");
+            CHECK(dir_idx >= 0 && h.mcode.file_tree.nodes[dir_idx].expanded);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav_dir");
+
+            press_key(&h, CUI_KEY_LEFT, 0);
+            step_frames(&h, 2);
+            dir_idx = mcode_file_tree_find_node(&h.mcode.file_tree, "aa_nav_dir");
+            CHECK(dir_idx >= 0 && !h.mcode.file_tree.nodes[dir_idx].expanded);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav_dir");
+
+            /* Left on collapsed root folder stays on aa_nav_dir */
+            press_key(&h, CUI_KEY_LEFT, 0);
+            step_frames(&h, 2);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav_dir");
+
+            /* 5. Quick Look live-updates when arrowing between files */
+            {
+                test_quick_preview_capture qp_cap;
+                memset(&qp_cap, 0, sizeof qp_cap);
+                mcode_ui_set_test_quick_preview(test_capture_quick_preview,
+                                                test_quick_preview_is_visible, &qp_cap);
+                mcode_file_tree_clear_selection(&h.mcode.file_tree);
+                step_frames(&h, 2);
+                click_rect_center_mods(&h, file_tree_row_rect(&h, "aa_nav1.txt"), CUI_MOD_PRIMARY);
+                step_frames(&h, 2);
+                press_key(&h, CUI_KEY_SPACE, 0);
+                step_frames(&h, 2);
+                CHECK(qp_cap.visible && qp_cap.toggle_calls == 1);
+                press_key(&h, CUI_KEY_DOWN, 0);
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav2.txt");
+                CHECK(qp_cap.update_calls == 1);
+                char exp_nav2[MCODE_PATH_MAX];
+                snprintf(exp_nav2, sizeof exp_nav2, "%s/aa_nav2.txt", repo_dir);
+                CHECK_STR(qp_cap.paths[qp_cap.start_index], exp_nav2);
+                mcode_ui_set_test_quick_preview(NULL, NULL, NULL);
+            }
+
+            /* 6. Arrowing past bottom scrolls into view and clamps; arrowing back up scrolls to top */
+            mcode_file_tree_collapse_all(&h.mcode.file_tree);
+            mcode_file_tree_clear_selection(&h.mcode.file_tree);
+            cui_scroll_jump(h.ui, exp_sc_id, 0.0f);
+            step_frames(&h, 3);
+
+            int vis_buf[128];
+            int vis_n = mcode_file_tree_collect_visible(&h.mcode.file_tree, vis_buf, 128);
+            CHECK(vis_n >= 28);
+            if (vis_n >= 28) {
+                const char *first_rel = h.mcode.file_tree.nodes[vis_buf[0]].rel_path;
+                const char *last_rel  = h.mcode.file_tree.nodes[vis_buf[vis_n - 1]].rel_path;
+                click_rect_center_mods(&h, file_tree_row_rect(&h, first_rel), CUI_MOD_PRIMARY);
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.file_tree.anchor_path, first_rel);
+
+                cui_rect view_r = cui_get_rect(h.ui, cui_make_id(h.ui, exp_sc_id));
+                cui_rect last_before = file_tree_row_rect(&h, last_rel);
+                CHECK(last_before.y + last_before.h > view_r.y + view_r.h);
+
+                for (int k = 0; k < vis_n + 2; ++k) {
+                    press_key(&h, CUI_KEY_DOWN, 0);
+                }
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.file_tree.anchor_path, last_rel);
+                cui_rect last_after = file_tree_row_rect(&h, last_rel);
+                CHECK(last_after.y >= view_r.y - 1.0f &&
+                      last_after.y + last_after.h <= view_r.y + view_r.h + 1.0f);
+
+                for (int k = 0; k < vis_n + 2; ++k) {
+                    press_key(&h, CUI_KEY_UP, 0);
+                }
+                step_frames(&h, 2);
+                CHECK_STR(h.mcode.file_tree.anchor_path, first_rel);
+                cui_rect first_after = file_tree_row_rect(&h, first_rel);
+                CHECK(first_after.y >= view_r.y - 1.0f &&
+                      first_after.y + first_after.h <= view_r.y + view_r.h + 1.0f);
+            }
+
+            /* 7. Does not hijack arrows when composer or context menu is active */
+            click_rect_center_mods(&h, file_tree_row_rect(&h, "aa_nav1.txt"), CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            mcode_ui_close_inspector(&h.mcode);
+            mcode_ui_focus_composer(&h.mcode, h.ui);
+            step_frames(&h, 2);
+            press_key(&h, CUI_KEY_DOWN, 0);
+            step_frames(&h, 2);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav1.txt");
+
+            cui_rect rn1 = file_tree_row_rect(&h, "aa_nav1.txt");
+            right_click_point(&h, rn1.x + rn1.w * 0.4f, rn1.y + rn1.h * 0.5f);
+            step_frames(&h, 2);
+            CHECK(h.mcode.file_ctx_open);
+            press_key(&h, CUI_KEY_DOWN, 0);
+            step_frames(&h, 2);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav1.txt");
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.file_ctx_open);
+        }
+
+        mcode_ui_set_test_quick_preview(NULL, NULL, NULL);
+        mcode_ui_close_inspector(&h.mcode);
+        mcode_file_tree_collapse_all(&h.mcode.file_tree);
+        mcode_file_tree_clear_selection(&h.mcode.file_tree);
+        cui_scroll_jump(h.ui, exp_sc_id, 0.0f);
+        CHECK(mcode_file_delete(repo_dir, "aa_nav_dir", ferr, sizeof ferr));
+        CHECK(mcode_file_delete(repo_dir, "aa_nav1.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_delete(repo_dir, "aa_nav2.txt", ferr, sizeof ferr));
+        CHECK(mcode_file_delete(repo_dir, "aa_nav3.txt", ferr, sizeof ferr));
+        for (int i = 1; i <= 24; ++i) {
+            char name[32];
+            snprintf(name, sizeof name, "zz_nav%02d.txt", i);
+            CHECK(mcode_file_delete(repo_dir, name, ferr, sizeof ferr));
+        }
+        h.mcode.store.changes_expanded = true;
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 4);
+    }
+
     /* TEST 36: Copy Path options in Files tree, Files header, Changes, Editor, and Project context menus */
     {
         uint64_t copy_notify_seq = h.chrome.last_notify_seq;

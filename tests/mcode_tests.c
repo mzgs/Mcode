@@ -1079,6 +1079,15 @@ static void test_files_crud_and_search(void) {
 
         /* Expand folder, select child, refresh preserves selection, collapse clears hidden selection */
         CHECK(mcode_file_tree_toggle(&ft, idx_folder));
+        {
+            int vis[16];
+            int vn = mcode_file_tree_collect_visible(&ft, vis, 16);
+            CHECK(vn == 6);
+            CHECK_STR(ft.nodes[vis[0]].rel_path, "folder");
+            CHECK_STR(ft.nodes[vis[1]].rel_path, "folder/child.txt");
+            CHECK_STR(ft.nodes[vis[2]].rel_path, "a.txt");
+            CHECK_STR(ft.nodes[vis[5]].rel_path, "d.txt");
+        }
         int idx_child = -1;
         for (int i = 0; i < ft.count; ++i) {
             if (strcmp(ft.nodes[i].rel_path, "folder/child.txt") == 0) idx_child = i;

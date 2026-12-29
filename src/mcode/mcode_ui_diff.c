@@ -2740,6 +2740,9 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
         if (clicked && !drag->active && !drag->cancelled &&
             (!drag->row || cui_mouse_released(ui, CUI_MOUSE_LEFT)) &&
             !app->file_ctx_open && !app->file_ctx_swallow_left) {
+            if (cui_is_focused(ui, row_id) && cui_key_pressed(ui, CUI_KEY_ENTER)) {
+                cui_key_consume(ui, CUI_KEY_ENTER);
+            }
             int mods = cui_key_mods(ui) | drag->click_mods;
             bool mod_toggle = (mods & CUI_MOD_PRIMARY) != 0;
             bool mod_range = (mods & CUI_MOD_SHIFT) != 0;
@@ -2782,6 +2785,128 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
 
         idx = next_sib;
     }
+}
+
+static cui_id file_tree_row_id(cui_ctx *ui, const char *rel_path) {
+    cui_push_id(ui, rel_path);
+    cui_id id = cui_make_id(ui, "fs-row");
+    cui_pop_id(ui);
+    return id;
+}
+
+static void handle_file_tree_arrow_nav(mcode_app *app, cui_ctx *ui,
+                                       const char *files_scroll_id,
+                                       tree_qp_action *qp) {
+    mcode_file_tree *tree = &app->file_tree;
+    if (tree->count <= 0 || tree->first_root < 0) return;
+
+    bool nav_down  = cui_key_pressed(ui, CUI_KEY_DOWN);
+    bool nav_up    = cui_key_pressed(ui, CUI_KEY_UP);
+    bool nav_right = cui_key_pressed(ui, CUI_KEY_RIGHT);
+    bool nav_left  = cui_key_pressed(ui, CUI_KEY_LEFT);
+    if (!nav_down && !nav_up && !nav_right && !nav_left) return;
+
+    int mods = cui_key_mods(ui) & (CUI_MOD_SHIFT | CUI_MOD_CTRL | CUI_MOD_ALT | CUI_MOD_SUPER);
+    bool vertical = (nav_down || nav_up) && (mods == 0 || mods == CUI_MOD_SHIFT);
+    bool horiz = (nav_right || nav_left) && mods == 0;
+    if (!vertical && !horiz) return;
+
+    int *vis = malloc((size_t)tree->count * sizeof *vis);
+    if (!vis) return;
+    int vis_count = mcode_file_tree_collect_visible(tree, vis, tree->count);
+    if (vis_count <= 0) {
+        free(vis);
+        return;
+    }
+
+    int focused_vis = -1;
+    for (int i = 0; i < vis_count; ++i) {
+        if (cui_is_focused(ui, file_tree_row_id(ui, tree->nodes[vis[i]].rel_path))) {
+            focused_vis = i;
+            break;
+        }
+    }
+
+    int cur_idx = -1;
+    int target_idx = -1;
+    bool range_sel = false;
+
+    if (focused_vis >= 0) {
+        cur_idx = vis[focused_vis];
+        if (vertical) {
+            cui_key_consume(ui, nav_down ? CUI_KEY_DOWN : CUI_KEY_UP);
+            int next_vis = nav_down
+                ? (focused_vis + 1 < vis_count ? focused_vis + 1 : focused_vis)
+                : (focused_vis > 0 ? focused_vis - 1 : 0);
+            target_idx = vis[next_vis];
+            range_sel = (mods == CUI_MOD_SHIFT);
+        } else if (nav_right) {
+            cui_key_consume(ui, CUI_KEY_RIGHT);
+            if (tree->nodes[cur_idx].is_dir) {
+                if (!tree->nodes[cur_idx].expanded) {
+                    mcode_ui_toggle_file_tree_node(app, cur_idx);
+                    if (cur_idx < tree->count) {
+                        mcode_file_tree_select_only(tree, cur_idx);
+                        cui_set_focus(ui, file_tree_row_id(ui, tree->nodes[cur_idx].rel_path));
+                    }
+                } else if (tree->nodes[cur_idx].first_child >= 0 &&
+                           tree->nodes[cur_idx].first_child < tree->count) {
+                    target_idx = tree->nodes[cur_idx].first_child;
+                }
+            }
+        } else if (nav_left) {
+            cui_key_consume(ui, CUI_KEY_LEFT);
+            if (tree->nodes[cur_idx].is_dir && tree->nodes[cur_idx].expanded) {
+                mcode_ui_toggle_file_tree_node(app, cur_idx);
+                if (cur_idx < tree->count) {
+                    mcode_file_tree_select_only(tree, cur_idx);
+                    cui_set_focus(ui, file_tree_row_id(ui, tree->nodes[cur_idx].rel_path));
+                }
+            } else if (tree->nodes[cur_idx].parent_idx >= 0 &&
+                       tree->nodes[cur_idx].parent_idx < tree->count) {
+                target_idx = tree->nodes[cur_idx].parent_idx;
+            }
+        }
+    } else if (nav_down && mods == 0 && cui_is_focused(ui, cui_make_id(ui, "exp-proj-hdr"))) {
+        cui_key_consume(ui, CUI_KEY_DOWN);
+        target_idx = vis[0];
+    }
+
+    if (target_idx >= 0 && target_idx < tree->count) {
+        if (range_sel) {
+            if (!tree->anchor_path[0] && cur_idx >= 0 && cur_idx < tree->count) {
+                snprintf(tree->anchor_path, sizeof tree->anchor_path, "%s",
+                         tree->nodes[cur_idx].rel_path);
+            }
+            mcode_file_tree_select_range(tree, target_idx, false);
+        } else {
+            mcode_file_tree_select_only(tree, target_idx);
+        }
+
+        cui_id target_id = file_tree_row_id(ui, tree->nodes[target_idx].rel_path);
+        cui_set_focus(ui, target_id);
+
+        cui_rect view_r = cui_get_rect(ui, cui_make_id(ui, files_scroll_id));
+        cui_rect list_r = cui_get_rect(ui, cui_make_id(ui, "exp-files-list"));
+        cui_rect row_r = cui_get_rect(ui, target_id);
+        if (view_r.h > 0.0f && list_r.h > 0.0f && row_r.h > 0.0f) {
+            float row_top = row_r.y - list_r.y;
+            float row_bot = row_top + row_r.h;
+            if (row_r.y < view_r.y) {
+                cui_scroll_jump(ui, files_scroll_id, fmaxf(0.0f, floorf(row_top - 2.0f)));
+            } else if (row_r.y + row_r.h > view_r.y + view_r.h) {
+                cui_scroll_jump(ui, files_scroll_id, fmaxf(0.0f, ceilf(row_bot - view_r.h + 4.0f)));
+            }
+        }
+
+        if (qp && !tree->is_remote && quick_preview_is_visible()) {
+            qp->update = true;
+            qp->focused_idx = target_idx;
+            qp->src_rect = row_r;
+        }
+    }
+
+    free(vis);
 }
 
 static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdir) {
@@ -2834,6 +2959,11 @@ static void draw_files_tree_body(mcode_app *app, cui_ctx *ui, const char *workdi
         }
         if (empty_bg.hovered && !empty_bg.covered && cui_mouse_clicked(ui, CUI_MOUSE_LEFT)) {
             empty_clicked = true;
+        }
+        /* Handle arrow navigation before rendering rows so selection, focus, and scroll update this frame. */
+        if (!empty_bg.covered && !app->file_drag.row && !mcode_ui_any_modal_open(app) &&
+            !app->file_ctx_open && !cui_wants_keyboard(ui)) {
+            handle_file_tree_arrow_nav(app, ui, files_scroll_id, &qp);
         }
         cui_scroll(ui, .id = files_scroll_id, .width = CUI_FILL, .height = CUI_FILL,
                    .gap = 0, .fade_edges = true, .fade_color = bg) {

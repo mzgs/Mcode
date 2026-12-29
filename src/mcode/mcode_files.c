@@ -728,6 +728,13 @@ void mcode_file_tree_collapse_all(mcode_file_tree *tree) {
     if (strchr(tree->anchor_path, '/')) tree->anchor_path[0] = '\0';
 }
 
+int mcode_file_tree_collect_visible(const mcode_file_tree *tree, int *out, int cap) {
+    if (!tree || !out || cap <= 0 || tree->first_root < 0 || tree->count <= 0) return 0;
+    int count = 0;
+    collect_visible_rec(tree, tree->first_root, 0, out, &count, cap);
+    return count;
+}
+
 int mcode_file_tree_selected_count(const mcode_file_tree *tree) {
     if (!tree) return 0;
     int n = 0;

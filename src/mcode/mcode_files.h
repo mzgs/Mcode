@@ -96,6 +96,9 @@ bool mcode_file_tree_toggle(mcode_file_tree *tree, int node_idx);
 /* Collapse all expanded directories in the tree. */
 void mcode_file_tree_collapse_all(mcode_file_tree *tree);
 
+/* Collect visible node indices in display order (returns count written, up to cap). */
+int mcode_file_tree_collect_visible(const mcode_file_tree *tree, int *out, int cap);
+
 /* Multi-select helpers (operate on visible nodes in display order). */
 int mcode_file_tree_selected_count(const mcode_file_tree *tree);
 void mcode_file_tree_clear_selection(mcode_file_tree *tree);
