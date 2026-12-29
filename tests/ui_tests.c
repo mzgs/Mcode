@@ -14957,6 +14957,7 @@ int main(int argc, char **argv) {
         {
             CHECK(mcode_ui_android_is_connected(&h.mcode));
             CHECK(!mcode_ui_android_is_stopping(&h.mcode));
+            h.chrome.last_notify_message[0] = '\0';
             remove(log_path);
             cui_rect stop_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-stop"));
             CHECK(stop_r.w >= 20.0f && stop_r.h >= 20.0f);
@@ -15015,6 +15016,7 @@ int main(int argc, char **argv) {
                 ui_sleep_ms(20);
             }
             CHECK(stop_cleared);
+            CHECK_STR(h.chrome.last_notify_message, "");
         }
 
         /* Close Android tab via its tab X button, then verify Cmd+Shift+M re-opens & toggles closed */
@@ -17389,6 +17391,9 @@ int main(int argc, char **argv) {
             mcode_ui_ios_set_test_state(&h.mcode, &isnap, NULL, 0);
             step_frames(&h, 4);
             CHECK(h.mcode.ios_open && h.mcode.ios_active);
+            /* Shutdown simulator toolbar shows Play (Boot) button instead of Refresh */
+            cui_rect ios_start_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-btn-start"));
+            CHECK(ios_start_r.w >= 24.0f && ios_start_r.h >= 24.0f);
             save_screenshot(&h, "199_ios_sim_list_dark.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
             step_frames(&h, 3);
@@ -17413,10 +17418,14 @@ int main(int argc, char **argv) {
             cui_rect ios_ctrl_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-controls"));
             cui_rect ios_home_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-btn-home"));
             cui_rect ios_lock_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-btn-lock"));
+            cui_rect ios_stop_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-btn-stop"));
+            cui_rect ios_more_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-more"));
             CHECK(ios_crash_r.w >= 16.0f && ios_crash_r.h >= 16.0f);
             CHECK(ios_ctrl_r.w > 180.0f && ios_ctrl_r.h >= 34.0f);
             CHECK(ios_home_r.w >= 24.0f && ios_home_r.h >= 24.0f);
             CHECK(ios_lock_r.w >= 24.0f && ios_lock_r.h >= 24.0f);
+            CHECK(ios_stop_r.w >= 24.0f && ios_stop_r.h >= 24.0f);
+            CHECK(ios_more_r.w >= 24.0f && ios_more_r.h >= 24.0f);
             if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
             step_frames(&h, 3);
             save_screenshot(&h, "201_ios_sim_logs_dark.png");
@@ -17424,6 +17433,20 @@ int main(int argc, char **argv) {
             step_frames(&h, 3);
             save_screenshot(&h, "202_ios_sim_logs_light.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Open 3-dot Simulator Tools menu and verify Refresh Simulators moved inside */
+            click_rect_center(&h, ios_more_r);
+            step_frames(&h, 3);
+            CHECK(cui_popover_is_open(h.ui, "ios-more-pop"));
+            cui_rect ios_ref_item = get_popover_rect(h.ui, "ios-more-pop", "###ios-m-refresh");
+            CHECK(ios_ref_item.w > 120.0f && ios_ref_item.h >= 22.0f);
+            save_screenshot(&h, "202b_ios_more_menu_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "202c_ios_more_menu_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            cui_popover_close(h.ui, "ios-more-pop");
             step_frames(&h, 2);
 
             mcode_thread *ft = mcode_store_find_thread(&h.mcode.store, ft_id);
@@ -18006,6 +18029,24 @@ int main(int argc, char **argv) {
         step_frames(&h, 2);
         save_screenshot(&h, "206_ios_run_dispatched_light.png");
         h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Stopping the iOS simulator should not emit a notification on success */
+        h.chrome.last_notify_message[0] = '\0';
+        cui_rect ios_stop_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-btn-stop"));
+        CHECK(ios_stop_btn.w >= 24.0f && ios_stop_btn.h >= 24.0f);
+        click_rect_center(&h, ios_stop_btn);
+        bool ios_stopped = false;
+        for (int wi = 0; wi < 100; ++wi) {
+            step_frames(&h, 2);
+            if (!mcode_ui_ios_is_connected(&h.mcode)) {
+                ios_stopped = true;
+                break;
+            }
+            ui_sleep_ms(25);
+        }
+        CHECK(ios_stopped);
+        CHECK_STR(h.chrome.last_notify_message, "");
 
         /* Close temporary terminal tabs belonging to this project before cleanup */
         for (int ti = h.mcode.term_count - 1; ti >= 0; --ti) {

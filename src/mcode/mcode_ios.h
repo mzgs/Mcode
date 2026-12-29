@@ -62,6 +62,8 @@ typedef struct {
     bool refreshing;
     bool booting;
     char booting_name[MCODE_IOS_NAME_MAX];
+    bool stopping;
+    char stopping_udid[MCODE_IOS_UDID_MAX];
     bool paused;
     bool connected;
     bool using_native;

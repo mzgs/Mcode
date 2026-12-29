@@ -116,7 +116,10 @@ static bool ios_draw_ctrl_icon_btn(cui_ctx *ui, const char *id, const char *icon
                             : (hov ? fg : cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY))));
     cui_color bg = active
         ? cui_alpha(cui_color_of(ui, CUI_COLOR_ACCENT), dark ? 0.20f : 0.14f)
-        : (hov ? ios_hover_bg(ui, dark ? 0.11f : 0.07f) : CUI_RGBA(0x00000001u));
+        : (hov ? (danger ? cui_mix(mcode_ui_chrome_bg(ui), cui_color_of(ui, CUI_COLOR_DANGER),
+                                   dark ? 0.20f : 0.12f)
+                         : ios_hover_bg(ui, dark ? 0.11f : 0.07f))
+               : CUI_RGBA(0x00000001u));
 
     cui_push_disabled(ui, disabled);
     bool clk = cui_card_begin(ui, &(cui_card_opts){
@@ -131,7 +134,11 @@ static bool ios_draw_ctrl_icon_btn(cui_ctx *ui, const char *id, const char *icon
     });
     cui_box(ui, .width = CUI_FILL, .height = CUI_FILL,
             .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-        cui_icon(ui, icon, icon_sz, ic_col);
+        if (!icon) {
+            cui_spinner(ui, icon_sz);
+        } else {
+            cui_icon(ui, icon, icon_sz, ic_col);
+        }
     }
     cui_card_end(ui);
     cui_pop_disabled(ui);
@@ -1103,7 +1110,8 @@ void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui) {
             }
         }
 
-        if (visible && (iu->snap.refreshing || iu->snap.booting || iu->snap.tool_busy ||
+        if (visible && (iu->snap.refreshing || iu->snap.booting || iu->snap.stopping ||
+                        iu->snap.tool_busy ||
                         (!iu->snap.using_native && iu->snap.connected && !iu->snap.paused))) {
             cui_request_wakeup(ui, 0.25f);
         }
@@ -1253,6 +1261,9 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
             cui_icon(ui, CUI_ICON_CHEVRON_DOWN, 11.5f, CUI_COLOR_TEXT_MUTED);
             cui_card_end(ui);
             if (dp_clk && !hover_blocked) {
+                if (cui_popover_is_open(ui, "ios-more-pop")) {
+                    cui_popover_close(ui, "ios-more-pop");
+                }
                 cui_popover_toggle(ui, "ios-dev-pop");
             }
 
@@ -1314,21 +1325,43 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
             }
             if (close_dev_pop) cui_popover_close(ui, "ios-dev-pop");
 
-            if (ios_draw_ctrl_icon_btn(ui, "ios-refresh", CUI_ICON_REFRESH_CW,
-                                       26.0f, 12.5f, false, snap->refreshing, false, hover_blocked,
-                                       "Refresh Simulators")) {
-                mcode_ios_refresh(iu->mgr);
+            bool stopping_sel = sel_dev && snap->stopping &&
+                                strcmp(snap->stopping_udid, sel_dev->udid) == 0;
+            if (sel_dev && (sel_dev->state == MCODE_IOS_DEV_BOOTED || snap->connected || stopping_sel)) {
+                bool stop_hov = !stopping_sel && !hover_blocked &&
+                                ios_pt_in_rect(cui_get_rect(ui, cui_make_id(ui, "ios-btn-stop")), mp);
+                if (ios_draw_ctrl_icon_btn(ui, "ios-btn-stop",
+                                           stopping_sel ? NULL : CUI_ICON_SQUARE,
+                                           26.0f, stopping_sel ? 12.0f : 11.0f,
+                                           false, stopping_sel, stop_hov, hover_blocked,
+                                           stopping_sel ? "Stopping Simulator..." : "Shutdown Simulator")) {
+                    (void)mcode_ios_shutdown_device(iu->mgr, sel_dev->udid);
+                    cui_request_redraw(ui);
+                }
+            } else if (!snap->booting && snap->has_simctl && snap->device_count > 0) {
+                const mcode_ios_device *start_dev = sel_dev ? sel_dev : &snap->devices[0];
+                char start_tip[160];
+                snprintf(start_tip, sizeof start_tip, "Boot %s",
+                         start_dev->name[0] ? start_dev->name : "Simulator");
+                if (ios_draw_ctrl_icon_btn(ui, "ios-btn-start", CUI_ICON_PLAY,
+                                           26.0f, 11.5f, false, false, false, hover_blocked,
+                                           start_tip)) {
+                    (void)mcode_ios_boot_device(iu->mgr, start_dev->udid);
+                }
             }
 
             bool more_open = cui_popover_is_open(ui, "ios-more-pop");
-            if (ios_draw_ctrl_icon_btn(ui, "ios-more", CUI_ICON_ELLIPSIS,
-                                       26.0f, 12.5f, more_open, !snap->has_simctl, false, hover_blocked,
-                                       "Simulator Tools")) {
+            if (ios_draw_ctrl_icon_btn(ui, "ios-more", CUI_ICON_ELLIPSIS_VERTICAL,
+                                       26.0f, 12.5f, more_open, false, false, hover_blocked,
+                                       more_open ? NULL : "Simulator Tools")) {
+                if (cui_popover_is_open(ui, "ios-dev-pop")) {
+                    cui_popover_close(ui, "ios-dev-pop");
+                }
                 cui_popover_toggle(ui, "ios-more-pop");
             }
             bool close_more = false;
             cui_popover(ui, "ios-more-pop", .placement = CUI_PLACE_BOTTOM_END,
-                        .width = 210, .pad = 6, .gap = 2) {
+                        .width = 216, .pad = 6, .gap = 2) {
                 cui_column(ui, .width = CUI_FILL, .gap = 2) {
                     if (mcode_ui_active_ios_project_kind(app) != MCODE_IOS_PROJ_NONE) {
                         if (cui_button(ui, iu->pending_run ? "Cancel iOS Run###ios-m-run"
@@ -1342,7 +1375,7 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
                     }
                     if (cui_button(ui, "Open Simulator.app###ios-m-app", .variant = CUI_BUTTON_GHOST,
                                    .size = CUI_SIZE_SM, .icon = CUI_ICON_EXTERNAL_LINK,
-                                   .full_width = true)) {
+                                   .disabled = !snap->has_simctl, .full_width = true)) {
                         (void)mcode_ios_open_simulator_app(iu->mgr);
                         close_more = true;
                     }
@@ -1364,11 +1397,19 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
                         (void)mcode_ios_toggle_appearance(iu->mgr);
                         close_more = true;
                     }
+                    cui_separator(ui);
+                    if (cui_button(ui, "Refresh Simulators###ios-m-refresh",
+                                   .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                                   .icon = CUI_ICON_REFRESH_CW, .disabled = snap->refreshing,
+                                   .full_width = true)) {
+                        mcode_ios_refresh(iu->mgr);
+                        close_more = true;
+                    }
                     if (snap->connected && sel_dev) {
-                        cui_separator(ui);
                         if (cui_button(ui, "Shutdown Simulator###ios-m-shut",
                                        .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
-                                       .icon = CUI_ICON_CIRCLE_X, .full_width = true)) {
+                                       .icon = CUI_ICON_CIRCLE_X, .disabled = stopping_sel,
+                                       .full_width = true)) {
                             (void)mcode_ios_shutdown_device(iu->mgr, sel_dev->udid);
                             close_more = true;
                         }

@@ -90,6 +90,8 @@ struct mcode_ios_mgr {
     bool refreshing;
     bool booting;
     char booting_name[MCODE_IOS_NAME_MAX];
+    bool stopping;
+    char stopping_udid[MCODE_IOS_UDID_MAX];
     bool connected;
     bool has_frame;
     int device_w;
@@ -1797,12 +1799,17 @@ static void *ios_op_worker(void *arg) {
             ok = ios_run_proc_cancellable(mgr, false, argv, true, 30000, &rc, &out) && rc == 0;
             mcode_mutex_lock(&mgr->mu);
             if (ok) ios_untrack_opened_udid_locked(mgr, op.udid);
+            if (strcmp(mgr->stopping_udid, op.udid) == 0) {
+                mgr->stopping = false;
+                mgr->stopping_udid[0] = '\0';
+            }
             bool shutting_down = mgr->shutdown;
             mgr->refresh_requested = true;
             mcode_cond_broadcast(&mgr->cond);
             mcode_mutex_unlock(&mgr->mu);
-            if (!shutting_down) {
-                ios_set_status(mgr, ok, ok ? "Simulator shut down." : "Could not shut down simulator.");
+            if (!shutting_down && !ok) {
+                ios_set_status(mgr, false,
+                               (out && out[0]) ? out : "Could not shut down simulator.");
             }
         } else if (op.kind == IOS_OP_TOGGLE_APPEARANCE && xcrun[0] && op.udid[0]) {
             const char *next = (cur_app == MCODE_IOS_APPEARANCE_DARK) ? "light" : "dark";
@@ -2177,6 +2184,10 @@ bool mcode_ios_boot_device(mcode_ios_mgr *mgr, const char *udid) {
     }
     mgr->booting = true;
     mgr->booting_name[0] = '\0';
+    if (strcmp(mgr->stopping_udid, udid) == 0) {
+        mgr->stopping = false;
+        mgr->stopping_udid[0] = '\0';
+    }
     for (int i = 0; i < mgr->device_count; ++i) {
         if (strcmp(mgr->devices[i].udid, udid) == 0) {
             snprintf(mgr->booting_name, sizeof mgr->booting_name, "%s", mgr->devices[i].name);
@@ -2194,7 +2205,13 @@ bool mcode_ios_shutdown_device(mcode_ios_mgr *mgr, const char *udid) {
     memset(&op, 0, sizeof op);
     op.kind = IOS_OP_SHUTDOWN;
     snprintf(op.udid, sizeof op.udid, "%s", udid);
-    return ios_enqueue_op(mgr, &op);
+    if (!ios_enqueue_op(mgr, &op)) return false;
+    mcode_mutex_lock(&mgr->mu);
+    mgr->stopping = true;
+    snprintf(mgr->stopping_udid, sizeof mgr->stopping_udid, "%s", udid);
+    ios_wake_ui_locked(mgr);
+    mcode_mutex_unlock(&mgr->mu);
+    return true;
 }
 
 bool mcode_ios_toggle_appearance(mcode_ios_mgr *mgr) {
@@ -2331,6 +2348,8 @@ void mcode_ios_get_snapshot(mcode_ios_mgr *mgr, mcode_ios_snapshot *out) {
     out->refreshing = mgr->refreshing;
     out->booting = mgr->booting;
     snprintf(out->booting_name, sizeof out->booting_name, "%s", mgr->booting_name);
+    out->stopping = mgr->stopping;
+    snprintf(out->stopping_udid, sizeof out->stopping_udid, "%s", mgr->stopping_udid);
     out->paused = mgr->paused;
     out->connected = mgr->connected;
     out->using_native = mgr->using_native;
