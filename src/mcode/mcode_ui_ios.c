@@ -32,6 +32,18 @@ struct mcode_ios_ui {
     bool wakeup_bound;
     bool file_drag_over;
 
+    /* Interactive touch / drag / virtual wheel-scroll state */
+    bool dragging;
+    cui_vec2 drag_start_pt;
+    cui_vec2 drag_cur_pt;
+    float last_sent_nx;
+    float last_sent_ny;
+    bool wheel_touch_active;
+    cui_vec2 wheel_pt;
+    float wheel_nx;
+    float wheel_ny;
+    double wheel_last_at;
+
     /* Live simulator log drawer state */
     bool log_open;
     float log_split_ratio;
@@ -47,6 +59,14 @@ struct mcode_ios_ui {
     bool url_dialog_open;
     bool url_want_focus;
     char url_buf[512];
+
+    /* Pending app run while discovering / booting simulator */
+    bool pending_run;
+    bool pending_run_booted;
+    int pending_run_kind;
+    char pending_run_workdir[MCODE_PATH_MAX];
+    double pending_run_started_at;
+    uint64_t pending_run_wait_gen;
 };
 
 static bool ios_pt_in_rect(cui_rect r, cui_vec2 p) {
@@ -201,40 +221,60 @@ typedef struct {
     cui_texture tex;
     int tex_w;
     int tex_h;
+    bool focused;
     bool paused;
     bool drag_over;
+    bool dragging;
+    cui_vec2 drag_cur;
     bool dark;
 } ios_viewport_paint;
 
-static void paint_ios_viewport(cui_ctx *ui, cui_rect rect, void *user) {
-    const ios_viewport_paint *p = (const ios_viewport_paint *)user;
-    if (!p || !p->tex || p->tex_w <= 0 || p->tex_h <= 0) return;
-
+static bool ios_compute_screen_rect(cui_rect rect, int tex_w, int tex_h, cui_rect *out_dst) {
+    if (tex_w <= 0 || tex_h <= 0) return false;
     float pad = 10.0f;
     float avail_w = rect.w - pad * 2.0f;
     float avail_h = rect.h - pad * 2.0f;
-    if (avail_w < 32.0f || avail_h < 32.0f) return;
+    if (avail_w < 32.0f || avail_h < 32.0f) return false;
 
-    float aspect = (float)p->tex_w / (float)p->tex_h;
+    float aspect = (float)tex_w / (float)tex_h;
     float dw = avail_w;
     float dh = dw / aspect;
     if (dh > avail_h) {
         dh = avail_h;
         dw = dh * aspect;
     }
-    cui_rect dst = {
-        rect.x + (rect.w - dw) * 0.5f,
-        rect.y + (rect.h - dh) * 0.5f,
-        dw,
-        dh,
-    };
-    float rad = fminf(dw * 0.08f, 22.0f);
+    if (out_dst) {
+        *out_dst = (cui_rect){
+            rect.x + (rect.w - dw) * 0.5f,
+            rect.y + (rect.h - dh) * 0.5f,
+            dw,
+            dh,
+        };
+    }
+    return true;
+}
 
+static void paint_ios_viewport(cui_ctx *ui, cui_rect rect, void *user) {
+    const ios_viewport_paint *p = (const ios_viewport_paint *)user;
+    if (!p || !p->tex || p->tex_w <= 0 || p->tex_h <= 0) return;
+
+    cui_rect dst = { 0 };
+    if (!ios_compute_screen_rect(rect, p->tex_w, p->tex_h, &dst)) return;
+    float rad = fminf(dst.w * 0.08f, 22.0f);
+
+    cui_color bezel = (p->drag_over || p->focused)
+        ? cui_alpha(cui_color_of(ui, CUI_COLOR_ACCENT), p->drag_over ? 0.85f : 0.45f)
+        : cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), p->dark ? 0.14f : 0.12f);
     cui_draw_rect(ui, (cui_rect){ dst.x - 2.0f, dst.y - 2.0f, dst.w + 4.0f, dst.h + 4.0f },
-                  CUI_CORNERS(rad + 2.0f),
-                  cui_alpha(cui_color_of(ui, CUI_COLOR_FOREGROUND), p->dark ? 0.14f : 0.12f));
+                  CUI_CORNERS(rad + 2.0f), bezel);
     cui_draw_image(ui, p->tex, dst, (cui_rect){ 0.0f, 0.0f, 1.0f, 1.0f },
                    CUI_CORNERS(rad), (cui_color){ 255, 255, 255, 255 });
+
+    if (!p->drag_over && p->dragging) {
+        cui_color acc = cui_color_of(ui, CUI_COLOR_ACCENT);
+        cui_draw_circle(ui, p->drag_cur, 7.5f, cui_alpha(acc, 0.24f));
+        cui_draw_circle(ui, p->drag_cur, 3.5f, cui_alpha(acc, 0.72f));
+    }
 
     if (p->paused) {
         cui_draw_rect(ui, dst, CUI_CORNERS(rad), cui_alpha((cui_color){ 0, 0, 0, 255 }, 0.35f));
@@ -257,6 +297,191 @@ static void paint_ios_viewport(cui_ctx *ui, cui_rect rect, void *user) {
         cui_color acc = cui_color_of(ui, CUI_COLOR_ACCENT);
         cui_draw_rect_border(ui, dst, CUI_CORNERS(rad), CUI_TRANSPARENT,
                              cui_alpha(acc, 0.9f), 2.0f);
+    }
+}
+
+static void handle_ios_viewport_input(mcode_ios_ui *iu, cui_ctx *ui,
+                                      const cui_canvas_state *cs, cui_rect screen_r,
+                                      bool hover_blocked) {
+    if (!iu || !iu->mgr || !cs) return;
+    bool interactive = iu->snap.connected && iu->snap.has_hid && !iu->snap.paused &&
+                       !cs->covered && !hover_blocked && !iu->file_drag_over;
+    cui_vec2 mp = cui_mouse_pos(ui);
+
+    if (interactive && cs->hovered && ios_pt_in_rect(screen_r, mp)) {
+        cui_set_cursor(ui, CUI_CURSOR_HAND);
+    }
+
+    /* Release virtual wheel-scroll finger when idle or interrupted */
+    if (iu->wheel_touch_active &&
+        (!interactive || iu->dragging || (cui_time(ui) - iu->wheel_last_at) >= 0.09)) {
+        mcode_ios_touch_up(iu->mgr, iu->wheel_nx, iu->wheel_ny);
+        iu->wheel_touch_active = false;
+    }
+
+    if (interactive && cs->hovered && cui_mouse_clicked(ui, CUI_MOUSE_LEFT) &&
+        ios_pt_in_rect(screen_r, mp)) {
+        if (iu->wheel_touch_active) {
+            mcode_ios_touch_up(iu->mgr, iu->wheel_nx, iu->wheel_ny);
+            iu->wheel_touch_active = false;
+        }
+        float nx = 0.5f, ny = 0.5f;
+        mcode_ios_map_point(screen_r.x, screen_r.y, screen_r.w, screen_r.h, mp.x, mp.y, &nx, &ny);
+        iu->dragging = true;
+        iu->drag_start_pt = mp;
+        iu->drag_cur_pt = mp;
+        iu->last_sent_nx = nx;
+        iu->last_sent_ny = ny;
+        mcode_ios_touch_down(iu->mgr, nx, ny);
+        cui_set_focus(ui, cs->id);
+        cui_request_redraw(ui);
+    }
+
+    if (iu->dragging) {
+        cui_vec2 clamped = mp;
+        if (clamped.x < screen_r.x) clamped.x = screen_r.x;
+        if (clamped.x > screen_r.x + screen_r.w) clamped.x = screen_r.x + screen_r.w;
+        if (clamped.y < screen_r.y) clamped.y = screen_r.y;
+        if (clamped.y > screen_r.y + screen_r.h) clamped.y = screen_r.y + screen_r.h;
+        iu->drag_cur_pt = clamped;
+
+        float nx = iu->last_sent_nx, ny = iu->last_sent_ny;
+        mcode_ios_map_point(screen_r.x, screen_r.y, screen_r.w, screen_r.h,
+                            clamped.x, clamped.y, &nx, &ny);
+        if (interactive && (fabsf(nx - iu->last_sent_nx) > 0.0005f ||
+                            fabsf(ny - iu->last_sent_ny) > 0.0005f)) {
+            iu->last_sent_nx = nx;
+            iu->last_sent_ny = ny;
+            mcode_ios_touch_move(iu->mgr, nx, ny);
+            cui_request_redraw(ui);
+        }
+
+        if (!cui_mouse_down(ui, CUI_MOUSE_LEFT) || !interactive) {
+            mcode_ios_touch_up(iu->mgr, iu->last_sent_nx, iu->last_sent_ny);
+            iu->dragging = false;
+            cui_request_redraw(ui);
+        }
+    }
+
+    /* Smooth trackpad / mouse-wheel scrolling via virtual touch drag */
+    if (interactive && cs->wheel_hovered && !iu->dragging) {
+        cui_vec2 sd = cui_scroll_delta(ui);
+        if (fabsf(sd.y) > 0.02f || fabsf(sd.x) > 0.02f) {
+            cui_scroll_consume(ui);
+            double now = cui_time(ui);
+            if (!iu->wheel_touch_active) {
+                cui_vec2 anchor = ios_pt_in_rect(screen_r, mp)
+                    ? mp
+                    : (cui_vec2){ screen_r.x + screen_r.w * 0.5f,
+                                  screen_r.y + screen_r.h * 0.5f };
+                float min_y = screen_r.y + screen_r.h * 0.22f;
+                float max_y = screen_r.y + screen_r.h * 0.78f;
+                if (anchor.y < min_y) anchor.y = min_y;
+                if (anchor.y > max_y) anchor.y = max_y;
+                iu->wheel_pt = anchor;
+                mcode_ios_map_point(screen_r.x, screen_r.y, screen_r.w, screen_r.h,
+                                    anchor.x, anchor.y, &iu->wheel_nx, &iu->wheel_ny);
+                mcode_ios_touch_down(iu->mgr, iu->wheel_nx, iu->wheel_ny);
+                iu->wheel_touch_active = true;
+            }
+            float step_y = sd.y * screen_r.h * 0.055f;
+            float step_x = sd.x * screen_r.w * 0.055f;
+            iu->wheel_pt.y += step_y;
+            iu->wheel_pt.x += step_x;
+            float edge_top = screen_r.y + screen_r.h * 0.10f;
+            float edge_bot = screen_r.y + screen_r.h * 0.90f;
+            if (iu->wheel_pt.y < edge_top || iu->wheel_pt.y > edge_bot) {
+                mcode_ios_touch_up(iu->mgr, iu->wheel_nx, iu->wheel_ny);
+                iu->wheel_pt.y = screen_r.y + screen_r.h * 0.5f;
+                mcode_ios_map_point(screen_r.x, screen_r.y, screen_r.w, screen_r.h,
+                                    iu->wheel_pt.x, iu->wheel_pt.y, &iu->wheel_nx, &iu->wheel_ny);
+                mcode_ios_touch_down(iu->mgr, iu->wheel_nx, iu->wheel_ny);
+                iu->wheel_pt.y += step_y;
+            }
+            if (iu->wheel_pt.x < screen_r.x + 8.0f) iu->wheel_pt.x = screen_r.x + 8.0f;
+            if (iu->wheel_pt.x > screen_r.x + screen_r.w - 8.0f) iu->wheel_pt.x = screen_r.x + screen_r.w - 8.0f;
+            mcode_ios_map_point(screen_r.x, screen_r.y, screen_r.w, screen_r.h,
+                                iu->wheel_pt.x, iu->wheel_pt.y, &iu->wheel_nx, &iu->wheel_ny);
+            mcode_ios_touch_move(iu->mgr, iu->wheel_nx, iu->wheel_ny);
+            iu->wheel_last_at = now;
+        }
+    }
+    if (iu->wheel_touch_active) {
+        cui_request_wakeup(ui, 0.03f);
+    }
+
+    /* Hardware keyboard forwarding when focused (never swallows Cmd/Primary shortcuts) */
+    if (interactive && cs->focused) {
+        cui_claim_text_input(ui, cs->id, false, (cui_rect){ 0 });
+        int mods = cui_key_mods(ui);
+        bool primary = (mods & CUI_MOD_PRIMARY) != 0;
+        if (!primary) {
+            int tlen = 0;
+            const char *txt = cui_input_text_get(ui, &tlen);
+            if (txt && tlen > 0) {
+                char copy[256];
+                size_t take = (size_t)tlen < sizeof(copy) - 1 ? (size_t)tlen : sizeof(copy) - 1;
+                memcpy(copy, txt, take);
+                copy[take] = '\0';
+                mcode_ios_send_text(iu->mgr, copy);
+                cui_input_text_consume(ui);
+            }
+
+            static const struct { cui_key key; uint32_t usage; } k_keys[] = {
+                { CUI_KEY_ENTER,     0x28u },
+                { CUI_KEY_BACKSPACE, 0x2Au },
+                { CUI_KEY_TAB,       0x2Bu },
+                { CUI_KEY_DELETE,    0x4Cu },
+                { CUI_KEY_RIGHT,     0x4Fu },
+                { CUI_KEY_LEFT,      0x50u },
+                { CUI_KEY_DOWN,      0x51u },
+                { CUI_KEY_UP,        0x52u },
+            };
+            for (size_t i = 0; i < sizeof k_keys / sizeof k_keys[0]; ++i) {
+                if (cui_key_pressed(ui, k_keys[i].key)) {
+                    cui_key_consume(ui, k_keys[i].key);
+                    mcode_ios_send_key(iu->mgr, k_keys[i].usage, (mods & CUI_MOD_SHIFT) != 0);
+                }
+            }
+            if (cui_key_pressed(ui, CUI_KEY_ESCAPE)) {
+                cui_key_consume(ui, CUI_KEY_ESCAPE);
+                cui_set_focus(ui, 0);
+            }
+        }
+    }
+}
+
+static void draw_ios_viewport_body(mcode_ios_ui *iu, cui_ctx *ui,
+                                   bool dark, bool file_drag_over, bool hover_blocked) {
+    cui_id vp_id = cui_make_id(ui, "ios-viewport");
+    cui_rect prev_vp = cui_get_rect(ui, vp_id);
+    bool vp_focused = cui_is_focused(ui, vp_id);
+    if (prev_vp.w > 60.0f && prev_vp.h > 100.0f && iu->mgr) {
+        mcode_ios_set_viewport_hint(iu->mgr, (int)(prev_vp.w * 2.0f), (int)(prev_vp.h * 2.0f));
+    }
+
+    ios_viewport_paint vp = {
+        .tex = iu->tex,
+        .tex_w = iu->tex_w,
+        .tex_h = iu->tex_h,
+        .focused = vp_focused,
+        .paused = iu->snap.paused,
+        .drag_over = file_drag_over,
+        .dragging = iu->dragging,
+        .drag_cur = iu->drag_cur_pt,
+        .dark = dark,
+    };
+    cui_canvas_opts copts = {
+        .focusable = true,
+        .text_input = true,
+        .capture_wheel = true,
+    };
+    cui_canvas_state cs = cui_canvas_ex(ui, "ios-viewport", CUI_FILL, CUI_FILL,
+                                        paint_ios_viewport, &vp, sizeof vp, &copts);
+    cui_rect screen_r = { 0 };
+    if (prev_vp.w > 0.0f && prev_vp.h > 0.0f &&
+        ios_compute_screen_rect(prev_vp, iu->tex_w, iu->tex_h, &screen_r)) {
+        handle_ios_viewport_input(iu, ui, &cs, screen_r, hover_blocked);
     }
 }
 
@@ -489,6 +714,7 @@ int mcode_ui_active_ios_project_kind(mcode_app *app) {
         if (app->ios_tab_synced_path[0]) {
             app->ios_tab_synced_path[0] = '\0';
             if (app->ios_auto_opened && !app->ios_active &&
+                !mcode_ui_ios_is_starting_run(app) &&
                 (!app->ios_ui || !app->ios_ui->snap.connected)) {
                 app->ios_open = false;
                 app->ios_auto_opened = false;
@@ -510,6 +736,7 @@ int mcode_ui_active_ios_project_kind(mcode_app *app) {
                 app->ios_auto_opened = true;
             }
         } else if (app->ios_auto_opened && !app->ios_active &&
+                   !mcode_ui_ios_is_starting_run(app) &&
                    (!app->ios_ui || !app->ios_ui->snap.connected)) {
             app->ios_open = false;
             app->ios_auto_opened = false;
@@ -552,6 +779,68 @@ void mcode_ui_toggle_ios_simulator(mcode_app *app, cui_ctx *ui) {
     }
 }
 
+bool mcode_ui_ios_is_starting_run(const mcode_app *app) {
+    return app && app->ios_ui && app->ios_ui->pending_run;
+}
+
+static bool ios_ui_udid_safe(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t len = strlen(s);
+    if (len < 4 || len >= MCODE_IOS_UDID_MAX) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '-')) return false;
+    }
+    return true;
+}
+
+static void dispatch_ios_run(mcode_app *app, cui_ctx *ui, mcode_ios_ui *iu,
+                             const char *workdir, mcode_ios_project_kind kind,
+                             bool wait_bootstatus) {
+    if (!app || !iu || !workdir || !workdir[0]) return;
+    const char *udid = iu->snap.selected_udid;
+    char cmd[2048] = "";
+    if (!mcode_ios_build_run_cmd(workdir, kind, udid, cmd, sizeof cmd)) {
+        if (ui && app->chrome) {
+            app_chrome_notify(app->chrome, ui, "Could not build iOS run command.", CUI_TONE_DANGER);
+        }
+        return;
+    }
+    /* Framework CLIs (Flutter/RN/Expo/Capacitor) fail if invoked before SpringBoard finishes booting. */
+    if (kind != MCODE_IOS_PROJ_XCODE && wait_bootstatus && ios_ui_udid_safe(udid)) {
+        char full[2304] = "";
+        int n = snprintf(full, sizeof full, "xcrun simctl bootstatus '%s' -b && %s", udid, cmd);
+        if (n > 0 && (size_t)n < sizeof full) {
+            mcode_ui_run_terminal_cmd(app, ui, full, workdir);
+            return;
+        }
+    }
+    mcode_ui_run_terminal_cmd(app, ui, cmd, workdir);
+}
+
+static bool ios_start_boot_for_run(mcode_app *app, cui_ctx *ui, mcode_ios_ui *iu,
+                                   const mcode_ios_device *target) {
+    if (!iu || !iu->mgr || !target || !target->udid[0]) return false;
+    char udid[MCODE_IOS_UDID_MAX];
+    char name[MCODE_IOS_NAME_MAX];
+    snprintf(udid, sizeof udid, "%s", target->udid);
+    snprintf(name, sizeof name, "%s", target->name[0] ? target->name : "iOS Simulator");
+    if (!mcode_ios_boot_device(iu->mgr, udid)) {
+        if (ui && app->chrome) {
+            app_chrome_notify(app->chrome, ui, "Could not boot iOS Simulator.", CUI_TONE_DANGER);
+        }
+        return false;
+    }
+    iu->pending_run_booted = true;
+    if (!iu->test_override) mcode_ios_get_snapshot(iu->mgr, &iu->snap);
+    if (ui && app->chrome) {
+        char msg[192];
+        snprintf(msg, sizeof msg, "Booting %.120s and running iOS app...", name);
+        app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
+    }
+    return true;
+}
+
 void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui) {
     if (!app) return;
     char workdir[MCODE_PATH_MAX] = "";
@@ -559,26 +848,78 @@ void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui) {
     memset(&rem, 0, sizeof rem);
     (void)mcode_ui_active_workspace(app, workdir, sizeof workdir, NULL, &rem, NULL, NULL);
     if (!workdir[0] || mcode_remote_ws_is_set(&rem)) {
-        if (ui) app_chrome_notify(app->chrome, ui, "Open a local iOS project to run.", CUI_TONE_WARNING);
+        if (ui && app->chrome) {
+            app_chrome_notify(app->chrome, ui, "Open a local iOS project to run.", CUI_TONE_WARNING);
+        }
         return;
     }
     mcode_ios_project_kind kind = mcode_ios_detect_project(workdir);
     if (kind == MCODE_IOS_PROJ_NONE) {
-        if (ui) app_chrome_notify(app->chrome, ui, "No iOS project detected in active workspace.", CUI_TONE_WARNING);
+        if (ui && app->chrome) {
+            app_chrome_notify(app->chrome, ui, "No iOS project detected in active workspace.", CUI_TONE_WARNING);
+        }
         return;
     }
 
-    mcode_ui_open_ios_simulator(app, ui);
-    const char *udid = "";
-    if (app->ios_ui && app->ios_ui->snap.selected_udid[0]) {
-        udid = app->ios_ui->snap.selected_udid;
-    }
-    char cmd[1024] = "";
-    if (!mcode_ios_build_run_cmd(workdir, kind, udid, cmd, sizeof cmd)) {
-        if (ui) app_chrome_notify(app->chrome, ui, "Could not build iOS run command.", CUI_TONE_DANGER);
+    bool already_active = app->store.show_diff_panel && app->ios_open && app->ios_active;
+    mcode_ios_ui *iu = ensure_ios_ui(app);
+    if (!iu || !iu->mgr) return;
+    if (!iu->test_override) mcode_ios_get_snapshot(iu->mgr, &iu->snap);
+
+    if (iu->pending_run) {
+        if (!already_active) {
+            mcode_ui_open_ios_simulator(app, ui);
+        } else {
+            iu->pending_run = false;
+            iu->pending_run_booted = false;
+            if (ui) cui_request_redraw(ui);
+        }
         return;
     }
-    mcode_ui_run_terminal_cmd(app, ui, cmd, workdir);
+
+    uint64_t prev_gen = iu->snap.discover_gen;
+    mcode_ui_open_ios_simulator(app, ui);
+    if (!iu->test_override) mcode_ios_get_snapshot(iu->mgr, &iu->snap);
+
+    if (iu->snap.connected && iu->snap.selected_udid[0]) {
+        dispatch_ios_run(app, ui, iu, workdir, kind, !iu->snap.has_frame);
+        return;
+    }
+
+    if (iu->snap.has_simctl && iu->snap.device_count > 0) {
+        for (int i = 0; i < iu->snap.device_count; ++i) {
+            if (iu->snap.devices[i].state == MCODE_IOS_DEV_BOOTED) {
+                if (!iu->test_override) mcode_ios_select_device(iu->mgr, iu->snap.devices[i].udid);
+                snprintf(iu->snap.selected_udid, sizeof iu->snap.selected_udid, "%s",
+                         iu->snap.devices[i].udid);
+                iu->snap.connected = true;
+                dispatch_ios_run(app, ui, iu, workdir, kind, true);
+                return;
+            }
+        }
+        const mcode_ios_device *target = ios_find_selected(&iu->snap);
+        if (!target) target = &iu->snap.devices[0];
+        iu->pending_run = true;
+        iu->pending_run_booted = iu->snap.booting;
+        iu->pending_run_kind = (int)kind;
+        snprintf(iu->pending_run_workdir, sizeof iu->pending_run_workdir, "%s", workdir);
+        iu->pending_run_started_at = mcode_now_mono();
+        iu->pending_run_wait_gen = prev_gen;
+        if (!iu->snap.booting && !ios_start_boot_for_run(app, ui, iu, target)) {
+            iu->pending_run = false;
+            iu->pending_run_booted = false;
+        }
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+
+    iu->pending_run = true;
+    iu->pending_run_booted = iu->snap.booting;
+    iu->pending_run_kind = (int)kind;
+    snprintf(iu->pending_run_workdir, sizeof iu->pending_run_workdir, "%s", workdir);
+    iu->pending_run_started_at = mcode_now_mono();
+    iu->pending_run_wait_gen = prev_gen;
+    if (ui) cui_request_redraw(ui);
 }
 
 bool mcode_ui_ios_is_connected(const mcode_app *app) {
@@ -636,10 +977,76 @@ void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui) {
         iu->wakeup_bound = true;
     }
 
+    if (!app->ios_open) {
+        iu->pending_run = false;
+        iu->pending_run_booted = false;
+    }
+
     if (!iu->test_override && iu->mgr) {
         bool visible = app->store.show_diff_panel && app->ios_open && app->ios_active;
-        mcode_ios_set_active(iu->mgr, visible);
+        mcode_ios_set_active(iu->mgr, visible || iu->pending_run);
         mcode_ios_get_snapshot(iu->mgr, &iu->snap);
+
+        /* Drive pending app run once simulator is discovered and booted */
+        if (iu->pending_run) {
+            if (iu->snap.connected && iu->snap.selected_udid[0]) {
+                char run_dir[MCODE_PATH_MAX];
+                snprintf(run_dir, sizeof run_dir, "%s", iu->pending_run_workdir);
+                mcode_ios_project_kind run_kind = (mcode_ios_project_kind)iu->pending_run_kind;
+                bool wait_boot = iu->pending_run_booted || !iu->snap.has_frame;
+                iu->pending_run = false;
+                iu->pending_run_booted = false;
+                dispatch_ios_run(app, ui, iu, run_dir, run_kind, wait_boot);
+                cui_request_redraw(ui);
+            } else if ((mcode_now_mono() - iu->pending_run_started_at) > 120.0) {
+                iu->pending_run = false;
+                iu->pending_run_booted = false;
+                if (app->chrome) {
+                    app_chrome_notify(app->chrome, ui,
+                                      "Timed out waiting for iOS Simulator to boot.",
+                                      CUI_TONE_WARNING);
+                }
+                cui_request_redraw(ui);
+            } else if (iu->snap.discover_gen > iu->pending_run_wait_gen && !iu->snap.refreshing) {
+                if (!iu->snap.has_simctl) {
+                    iu->pending_run = false;
+                    iu->pending_run_booted = false;
+                    if (app->chrome) {
+                        app_chrome_notify(app->chrome, ui,
+                                          "Xcode Simulator not detected. Install Xcode and select it with xcode-select.",
+                                          CUI_TONE_WARNING);
+                    }
+                    cui_request_redraw(ui);
+                } else if (!iu->snap.booting) {
+                    if (!iu->pending_run_booted && iu->snap.device_count > 0) {
+                        const mcode_ios_device *target = ios_find_selected(&iu->snap);
+                        if (!target) target = &iu->snap.devices[0];
+                        iu->pending_run_wait_gen = iu->snap.discover_gen;
+                        if (!ios_start_boot_for_run(app, ui, iu, target)) {
+                            iu->pending_run = false;
+                            iu->pending_run_booted = false;
+                        }
+                        cui_request_redraw(ui);
+                    } else if (iu->pending_run_booted) {
+                        iu->pending_run = false;
+                        iu->pending_run_booted = false;
+                        cui_request_redraw(ui);
+                    } else {
+                        iu->pending_run = false;
+                        iu->pending_run_booted = false;
+                        if (app->chrome) {
+                            app_chrome_notify(app->chrome, ui,
+                                              "No iOS Simulator available. Download an iOS Simulator runtime in Xcode.",
+                                              CUI_TONE_WARNING);
+                        }
+                        cui_request_redraw(ui);
+                    }
+                }
+            }
+            if (iu->pending_run) {
+                cui_request_wakeup(ui, 0.12f);
+            }
+        }
 
         if (iu->snap.status_seq != iu->seen_status_seq) {
             iu->seen_status_seq = iu->snap.status_seq;
@@ -697,7 +1104,7 @@ void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui) {
         }
 
         if (visible && (iu->snap.refreshing || iu->snap.booting || iu->snap.tool_busy ||
-                        (iu->snap.connected && !iu->snap.paused))) {
+                        (!iu->snap.using_native && iu->snap.connected && !iu->snap.paused))) {
             cui_request_wakeup(ui, 0.25f);
         }
     }
@@ -731,6 +1138,8 @@ void mcode_ui_ios_set_test_state(mcode_app *app, const void *snap_ptr,
         iu->test_override = false;
         iu->log_open = false;
         iu->log_cache_count = 0;
+        iu->pending_run = false;
+        iu->pending_run_booted = false;
         memset(&iu->snap, 0, sizeof iu->snap);
         return;
     }
@@ -803,6 +1212,7 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
             cui_id dpid = cui_make_id(ui, "ios-dev-picker");
             bool dphov = !hover_blocked && ios_pt_in_rect(cui_get_rect(ui, dpid), mp);
 
+            bool initial_scan = !iu->test_override && snap->discover_gen == 0;
             char dev_lbl[160];
             if (sel_dev) {
                 if (sel_dev->runtime[0]) {
@@ -810,10 +1220,10 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
                 } else {
                     snprintf(dev_lbl, sizeof dev_lbl, "%s", sel_dev->name);
                 }
+            } else if (initial_scan || snap->refreshing) {
+                snprintf(dev_lbl, sizeof dev_lbl, "Scanning simulators...");
             } else if (!snap->has_simctl) {
                 snprintf(dev_lbl, sizeof dev_lbl, "Xcode Not Detected");
-            } else if (snap->refreshing) {
-                snprintf(dev_lbl, sizeof dev_lbl, "Scanning simulators...");
             } else {
                 snprintf(dev_lbl, sizeof dev_lbl, "No Simulator");
             }
@@ -921,8 +1331,10 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
                         .width = 210, .pad = 6, .gap = 2) {
                 cui_column(ui, .width = CUI_FILL, .gap = 2) {
                     if (mcode_ui_active_ios_project_kind(app) != MCODE_IOS_PROJ_NONE) {
-                        if (cui_button(ui, "Run iOS App###ios-m-run", .variant = CUI_BUTTON_GHOST,
-                                       .size = CUI_SIZE_SM, .icon = CUI_ICON_PLAY,
+                        if (cui_button(ui, iu->pending_run ? "Cancel iOS Run###ios-m-run"
+                                                           : "Run iOS App###ios-m-run",
+                                       .variant = CUI_BUTTON_GHOST, .size = CUI_SIZE_SM,
+                                       .icon = iu->pending_run ? CUI_ICON_SQUARE : CUI_ICON_PLAY,
                                        .full_width = true)) {
                             mcode_ui_run_ios_app(app, ui);
                             close_more = true;
@@ -987,26 +1399,16 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
         /* Main body */
         bool has_live_viewport = snap->connected && iu->tex != 0 && iu->tex_w > 0 && iu->tex_h > 0;
         if (has_live_viewport) {
-            ios_viewport_paint vp = {
-                .tex = iu->tex,
-                .tex_w = iu->tex_w,
-                .tex_h = iu->tex_h,
-                .paused = snap->paused,
-                .drag_over = file_drag_over,
-                .dark = dark,
-            };
             if (iu->log_open) {
                 cui_split(ui, "ios-log-split", &iu->log_split_ratio,
                           .vertical = true, .min_first = 140, .min_second = 120,
                           .width = CUI_FILL, .height = CUI_FILL) {
-                    cui_canvas(ui, "ios-viewport", CUI_FILL, CUI_FILL,
-                               paint_ios_viewport, &vp, sizeof vp);
+                    draw_ios_viewport_body(iu, ui, dark, file_drag_over, hover_blocked);
                     cui_split_next(ui);
                     draw_ios_log_pane(app, ui, iu, hover_blocked);
                 }
             } else {
-                cui_canvas(ui, "ios-viewport", CUI_FILL, CUI_FILL,
-                           paint_ios_viewport, &vp, sizeof vp);
+                draw_ios_viewport_body(iu, ui, dark, file_drag_over, hover_blocked);
             }
         } else if (iu->test_override && iu->log_open) {
             draw_ios_log_pane(app, ui, iu, hover_blocked);
@@ -1043,6 +1445,16 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
                     cui_text(ui, "Waiting for the first frame from CoreSimulator.",
                              .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED, .align = CUI_TEXT_CENTER);
                 }
+            }
+        } else if (!iu->test_override && snap->discover_gen == 0) {
+            cui_column(ui, .id = "ios-scanning-state", .width = CUI_FILL, .height = CUI_FILL,
+                       .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER,
+                       .pad = 20, .gap = 8) {
+                cui_spinner(ui, 22.0f);
+                cui_text(ui, "Scanning iOS Simulators...", .font = CUI_FONT_MEDIUM, .size = 13.0f,
+                         .color = CUI_COLOR_FOREGROUND, .align = CUI_TEXT_CENTER);
+                cui_text(ui, "Checking Xcode and available simulator runtimes.",
+                         .size = 11.5f, .color = CUI_COLOR_TEXT_MUTED, .align = CUI_TEXT_CENTER);
             }
         } else {
             cui_scroll(ui, .id = "ios-empty-scroll", .width = CUI_FILL, .height = CUI_FILL,
@@ -1133,6 +1545,18 @@ void mcode_ui_draw_ios(mcode_app *app, cui_ctx *ui) {
             cui_row(ui, .id = "ios-controls", .width = CUI_FILL, .height = CUI_PX(38),
                     .pad_left = 8, .pad_right = 8, .gap = 4,
                     .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                if (snap->has_hid) {
+                    if (ios_draw_ctrl_icon_btn(ui, "ios-btn-home", CUI_ICON_HOUSE,
+                                               28.0f, 12.5f, false, false, false, hover_blocked,
+                                               "Home Button")) {
+                        mcode_ios_press_home(iu->mgr);
+                    }
+                    if (ios_draw_ctrl_icon_btn(ui, "ios-btn-lock", CUI_ICON_LOCK,
+                                               28.0f, 12.0f, false, false, false, hover_blocked,
+                                               "Lock / Wake Button")) {
+                        mcode_ios_press_lock(iu->mgr);
+                    }
+                }
                 bool is_dark = (snap->appearance == MCODE_IOS_APPEARANCE_DARK);
                 if (ios_draw_ctrl_icon_btn(ui, "ios-btn-theme",
                                            is_dark ? CUI_ICON_SUN : CUI_ICON_MOON,

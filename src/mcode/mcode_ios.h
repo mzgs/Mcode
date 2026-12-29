@@ -64,6 +64,8 @@ typedef struct {
     char booting_name[MCODE_IOS_NAME_MAX];
     bool paused;
     bool connected;
+    bool using_native;
+    bool has_hid;
     bool has_frame;
     int device_w;
     int device_h;
@@ -104,6 +106,9 @@ bool mcode_ios_build_run_cmd(const char *root, mcode_ios_project_kind kind,
                              const char *udid, char *out, size_t cap);
 bool mcode_ios_is_app_bundle(const char *path);
 bool mcode_ios_is_media_path(const char *path);
+bool mcode_ios_ascii_to_hid(unsigned char ch, uint32_t *out_usage, bool *out_shift);
+void mcode_ios_map_point(float rx, float ry, float rw, float rh,
+                         float px, float py, float *out_nx, float *out_ny);
 
 /* Lifecycle */
 mcode_ios_mgr *mcode_ios_create(void);
@@ -114,6 +119,7 @@ void mcode_ios_destroy(mcode_ios_mgr *mgr);
 /* Control (non-blocking, thread-safe) */
 void mcode_ios_set_active(mcode_ios_mgr *mgr, bool active);
 void mcode_ios_set_paused(mcode_ios_mgr *mgr, bool paused);
+void mcode_ios_set_viewport_hint(mcode_ios_mgr *mgr, int px_w, int px_h);
 void mcode_ios_refresh(mcode_ios_mgr *mgr);
 void mcode_ios_select_device(mcode_ios_mgr *mgr, const char *udid);
 bool mcode_ios_boot_device(mcode_ios_mgr *mgr, const char *udid);
@@ -124,6 +130,15 @@ bool mcode_ios_open_url(mcode_ios_mgr *mgr, const char *url);
 bool mcode_ios_install_app(mcode_ios_mgr *mgr, const char *app_path);
 bool mcode_ios_add_media(mcode_ios_mgr *mgr, const char *const *paths, int count);
 void mcode_ios_clear_error(mcode_ios_mgr *mgr);
+
+/* Real-time HID input (<1ms via SimulatorKit when connected) */
+void mcode_ios_touch_down(mcode_ios_mgr *mgr, float nx, float ny);
+void mcode_ios_touch_move(mcode_ios_mgr *mgr, float nx, float ny);
+void mcode_ios_touch_up(mcode_ios_mgr *mgr, float nx, float ny);
+void mcode_ios_press_home(mcode_ios_mgr *mgr);
+void mcode_ios_press_lock(mcode_ios_mgr *mgr);
+void mcode_ios_send_key(mcode_ios_mgr *mgr, uint32_t hid_usage, bool shift);
+void mcode_ios_send_text(mcode_ios_mgr *mgr, const char *utf8);
 
 /* Live iOS Simulator log streaming */
 void mcode_ios_set_log_enabled(mcode_ios_mgr *mgr, bool enabled);

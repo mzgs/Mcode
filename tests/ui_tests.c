@@ -17395,9 +17395,11 @@ int main(int argc, char **argv) {
             save_screenshot(&h, "200_ios_sim_list_light.png");
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
 
-            /* Connected + live simulator log stream with crash */
+            /* Connected + live simulator log stream with crash + native HID controls */
             isnap.devices[0].state = MCODE_IOS_DEV_BOOTED;
             isnap.connected = true;
+            isnap.using_native = true;
+            isnap.has_hid = true;
             isnap.appearance = MCODE_IOS_APPEARANCE_DARK;
             mcode_ios_log_entry ilogs[3];
             CHECK(mcode_ios_parse_log_line("2026-12-25 14:30:00.100 Df DemoApp[401:900] Scene active", &ilogs[0]));
@@ -17409,8 +17411,12 @@ int main(int argc, char **argv) {
             step_frames(&h, 4);
             cui_rect ios_crash_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-log-send-crash"));
             cui_rect ios_ctrl_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-controls"));
+            cui_rect ios_home_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-btn-home"));
+            cui_rect ios_lock_r = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-btn-lock"));
             CHECK(ios_crash_r.w >= 16.0f && ios_crash_r.h >= 16.0f);
-            CHECK(ios_ctrl_r.w > 120.0f && ios_ctrl_r.h >= 34.0f);
+            CHECK(ios_ctrl_r.w > 180.0f && ios_ctrl_r.h >= 34.0f);
+            CHECK(ios_home_r.w >= 24.0f && ios_home_r.h >= 24.0f);
+            CHECK(ios_lock_r.w >= 24.0f && ios_lock_r.h >= 24.0f);
             if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
             step_frames(&h, 3);
             save_screenshot(&h, "201_ios_sim_logs_dark.png");
@@ -17842,6 +17848,198 @@ int main(int argc, char **argv) {
         cui_input_mouse_leave(h.ui);
         step_frames(&h, 4);
     }
+
+#ifdef __APPLE__
+    /* iOS Run App end-to-end UI flow: clicking topbar iOS button auto-boots an iPhone simulator
+     * (preferring iPhone over iPad) and dispatches Xcode build+install+launch to the terminal. */
+    {
+        char saved_sel_pid[64] = "", saved_sel_tid[64] = "";
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+        char old_xcrun[1024] = "";
+        const char *ex = getenv("MCODE_IOS_XCRUN_BIN");
+        if (ex) snprintf(old_xcrun, sizeof old_xcrun, "%s", ex);
+
+        char ios_tmp[MCODE_PATH_MAX];
+        snprintf(ios_tmp, sizeof ios_tmp, "%s/iosrun", settings_dir);
+        (void)mkdir(ios_tmp, 0755);
+        char ios_proj_dir[MCODE_PATH_MAX + 32];
+        char ios_xcodeproj[MCODE_PATH_MAX + 64];
+        char mock_xcrun[MCODE_PATH_MAX + 32];
+        char booted_flag[MCODE_PATH_MAX + 32];
+        char boot_log[MCODE_PATH_MAX + 32];
+        snprintf(ios_proj_dir, sizeof ios_proj_dir, "%s/app", ios_tmp);
+        snprintf(ios_xcodeproj, sizeof ios_xcodeproj, "%s/SampleApp.xcodeproj", ios_proj_dir);
+        snprintf(mock_xcrun, sizeof mock_xcrun, "%s/mock_xcrun.sh", ios_tmp);
+        snprintf(booted_flag, sizeof booted_flag, "%s/booted", ios_tmp);
+        snprintf(boot_log, sizeof boot_log, "%s/boot.log", ios_tmp);
+        (void)mkdir(ios_proj_dir, 0755);
+        (void)mkdir(ios_xcodeproj, 0755);
+
+        FILE *xf = fopen(mock_xcrun, "wb");
+        CHECK(xf != NULL);
+        if (xf) {
+            fprintf(xf,
+                    "#!/bin/sh\n"
+                    "if [ \"$1\" = \"--find\" ] && [ \"$2\" = \"simctl\" ]; then echo '%s'; exit 0; fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ]; then\n"
+                    "  st=Shutdown\n"
+                    "  [ -f '%s' ] && st=Booted\n"
+                    "  printf '{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-26-3\":["
+                    "{\"udid\":\"AAAA1111-1111-1111-1111-111111111111\",\"name\":\"iPad (A16)\",\"state\":\"Shutdown\",\"isAvailable\":true},"
+                    "{\"udid\":\"BBBB2222-2222-2222-2222-222222222222\",\"name\":\"iPhone 17\",\"state\":\"%%s\",\"isAvailable\":true}"
+                    "]}}\\n' \"$st\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"boot\" ]; then\n"
+                    "  echo \"boot $3\" >> '%s'\n"
+                    "  sleep 0.15\n"
+                    "  : > '%s'\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"ui\" ]; then echo light; exit 0; fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"shutdown\" ]; then rm -f '%s'; exit 0; fi\n"
+                    "exit 1\n",
+                    mock_xcrun, booted_flag, boot_log, booted_flag, booted_flag);
+            fclose(xf);
+            (void)chmod(mock_xcrun, 0755);
+        }
+
+        /* Reset any prior iOS manager so the new mock xcrun is picked up */
+        mcode_ui_ios_shutdown(&h.mcode);
+        setenv("MCODE_IOS_XCRUN_BIN", mock_xcrun, 1);
+
+        char ip_id[64] = "", it_id[64] = "";
+        mcode_project *ip = mcode_store_add_project(&h.mcode.store, ios_proj_dir, "iOS Sample");
+        CHECK(ip != NULL);
+        if (ip) {
+            snprintf(ip_id, sizeof ip_id, "%s", ip->id);
+            mcode_thread *it = mcode_store_add_thread(&h.mcode.store, ip, "iOS Run Test",
+                                                      APP_AGENT_CLAUDE, "", false, ios_proj_dir, "main");
+            CHECK(it != NULL);
+            if (it) {
+                snprintf(it_id, sizeof it_id, "%s", it->id);
+                mcode_ui_select_thread(&h.mcode, it->id);
+            }
+        }
+        h.mcode.store.show_terminal_panel = false;
+        h.mcode.ios_open = false;
+        h.mcode.ios_active = false;
+        h.mcode.ios_project_checked_path[0] = '\0';
+        h.mcode.ios_tab_synced_path[0] = '\0';
+        step_frames(&h, 4);
+
+        cui_rect ios_run_r = cui_get_rect(h.ui, cui_make_id(h.ui, "tb-ios-run"));
+        CHECK(ios_run_r.w > 24.0f && ios_run_r.h >= 22.0f);
+        click_rect_center(&h, ios_run_r);
+        step_frames(&h, 3);
+        CHECK(h.mcode.ios_open && h.mcode.ios_active);
+        CHECK(mcode_ui_ios_is_starting_run(&h.mcode));
+        save_screenshot(&h, "203_ios_run_booting_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "204_ios_run_booting_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+
+        /* Poll until mock simulator boots and run command opens & dispatches to terminal */
+        bool dispatched = false;
+        for (int wi = 0; wi < 120; ++wi) {
+            step_frames(&h, 2);
+            if (!mcode_ui_ios_is_starting_run(&h.mcode) &&
+                mcode_ui_ios_is_connected(&h.mcode) &&
+                h.mcode.store.show_terminal_panel) {
+                dispatched = true;
+                break;
+            }
+            ui_sleep_ms(30);
+        }
+        CHECK(dispatched);
+
+        /* Verify the iPhone (not iPad) simulator was auto-booted */
+        {
+            char blog[512] = "";
+            FILE *bf = fopen(boot_log, "rb");
+            if (bf) {
+                size_t bn = fread(blog, 1, sizeof(blog) - 1, bf);
+                blog[bn] = '\0';
+                fclose(bf);
+            }
+            CHECK(strstr(blog, "boot BBBB2222-2222-2222-2222-222222222222") != NULL);
+            CHECK(strstr(blog, "AAAA1111") == NULL);
+        }
+
+        /* Verify terminal received the Xcode build+install+launch command for SampleApp */
+        bool saw_term_cmd = false;
+        for (int wi = 0; wi < 80 && !saw_term_cmd; ++wi) {
+            step_frames(&h, 2);
+            if (h.mcode.active_term >= 0 && h.mcode.active_term < h.mcode.term_count) {
+                cui_vterm_session *ts = h.mcode.terms[h.mcode.active_term].session;
+                if (ts) {
+                    char *txt = cui_vterm_copy_screen(ts);
+                    if (txt) {
+                        /* Strip line-wrap newlines so long commands match reliably at any terminal width */
+                        char *dst = txt;
+                        for (const char *src = txt; *src; ++src) {
+                            if (*src != '\n' && *src != '\r') *dst++ = *src;
+                        }
+                        *dst = '\0';
+                        if (strstr(txt, "SampleApp.xcodeproj") != NULL &&
+                            strstr(txt, "simctl install") != NULL &&
+                            strstr(txt, "BBBB2222-2222-2222-2222-222222222222") != NULL) {
+                            saw_term_cmd = true;
+                        }
+                        free(txt);
+                    }
+                }
+            }
+            ui_sleep_ms(30);
+        }
+        CHECK(saw_term_cmd);
+        if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+        step_frames(&h, 3);
+        save_screenshot(&h, "205_ios_run_dispatched_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "206_ios_run_dispatched_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+
+        /* Close temporary terminal tabs belonging to this project before cleanup */
+        for (int ti = h.mcode.term_count - 1; ti >= 0; --ti) {
+            if (strcmp(h.mcode.terms[ti].project_id, ip_id) == 0 ||
+                strcmp(h.mcode.terms[ti].cwd, ios_proj_dir) == 0) {
+                mcode_ui_close_terminal_tab(&h.mcode, ti);
+            }
+        }
+        mcode_ui_ios_shutdown(&h.mcode);
+        h.mcode.ios_open = false;
+        h.mcode.ios_active = false;
+        h.mcode.ios_auto_opened = false;
+        h.mcode.ios_project_checked_path[0] = '\0';
+        h.mcode.ios_tab_synced_path[0] = '\0';
+        if (old_xcrun[0]) setenv("MCODE_IOS_XCRUN_BIN", old_xcrun, 1);
+        else unsetenv("MCODE_IOS_XCRUN_BIN");
+
+        if (it_id[0]) mcode_ui_delete_thread(&h.mcode, h.ui, it_id);
+        if (ip_id[0]) mcode_ui_remove_project(&h.mcode, h.ui, ip_id);
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        h.chrome.last_notify_message[0] = '\0';
+        if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
+#endif
 
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);

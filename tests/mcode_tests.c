@@ -11052,6 +11052,7 @@ static void test_ios_simulator_helpers(void) {
         "],"
         "\"com.apple.CoreSimulator.SimRuntime.iOS-18-2\":["
         "  {\"udid\":\"33333333-3333-3333-3333-333333333333\",\"name\":\"iPhone 16 Pro\",\"state\":\"Booted\",\"isAvailable\":true},"
+        "  {\"udid\":\"66666666-6666-6666-6666-666666666666\",\"name\":\"iPad (A16)\",\"state\":\"Shutdown\",\"isAvailable\":true},"
         "  {\"udid\":\"44444444-4444-4444-4444-444444444444\",\"name\":\"iPhone 16\",\"state\":\"Shutdown\",\"isAvailable\":true}"
         "],"
         "\"com.apple.CoreSimulator.SimRuntime.watchOS-11-0\":["
@@ -11059,15 +11060,17 @@ static void test_ios_simulator_helpers(void) {
         "]}}";
     mcode_ios_device devs[8];
     int dn = mcode_ios_parse_devices_json(sim_json, strlen(sim_json), devs, 8);
-    CHECK(dn == 3);
-    if (dn == 3) {
+    CHECK(dn == 4);
+    if (dn == 4) {
         CHECK_STR(devs[0].name, "iPhone 16 Pro");
         CHECK(devs[0].state == MCODE_IOS_DEV_BOOTED);
         CHECK_STR(devs[0].runtime, "iOS 18.2");
         CHECK_STR(devs[1].name, "iPhone 16");
         CHECK_STR(devs[1].runtime, "iOS 18.2");
-        CHECK_STR(devs[2].name, "iPhone 15");
-        CHECK_STR(devs[2].runtime, "iOS 17.5");
+        CHECK_STR(devs[2].name, "iPad (A16)");
+        CHECK_STR(devs[2].runtime, "iOS 18.2");
+        CHECK_STR(devs[3].name, "iPhone 15");
+        CHECK_STR(devs[3].runtime, "iOS 17.5");
     }
 
     CHECK(mcode_ios_parse_appearance("dark\n") == MCODE_IOS_APPEARANCE_DARK);
@@ -11107,7 +11110,7 @@ static void test_ios_simulator_helpers(void) {
     char root[MCODE_PATH_MAX];
     char sub[MCODE_PATH_MAX + 64];
     char ferr[128] = "";
-    char cmd[512] = "";
+    char cmd[2048] = "";
 
     make_temp_dir(root, sizeof root, "ios-flutter");
     snprintf(sub, sizeof sub, "%s/ios", root);
@@ -11139,12 +11142,141 @@ static void test_ios_simulator_helpers(void) {
     CHECK(mcode_ios_detect_project(root) == MCODE_IOS_PROJ_XCODE);
     CHECK(mcode_ios_build_run_cmd(root, MCODE_IOS_PROJ_XCODE,
                                   "33333333-3333-3333-3333-333333333333", cmd, sizeof cmd));
-    CHECK(strstr(cmd, "xcodebuild -project 'DemoApp.xcodeproj' -scheme 'DemoApp'") != NULL);
-    CHECK(strstr(cmd, "id=33333333-3333-3333-3333-333333333333") != NULL);
+    CHECK(strstr(cmd, "xcodebuild") != NULL);
+    CHECK(strstr(cmd, "-project 'DemoApp.xcodeproj' 'DemoApp' '33333333-3333-3333-3333-333333333333'") != NULL);
+    CHECK(strstr(cmd, "simctl bootstatus") != NULL);
+    CHECK(strstr(cmd, "simctl install") != NULL);
+    CHECK(strstr(cmd, "simctl launch") != NULL);
+    /* Fallback without UDID still builds for iphonesimulator */
+    CHECK(mcode_ios_build_run_cmd(root, MCODE_IOS_PROJ_XCODE, "", cmd, sizeof cmd));
+    CHECK(strstr(cmd, "xcodebuild -project 'DemoApp.xcodeproj' -scheme 'DemoApp' -sdk iphonesimulator build") != NULL);
+
+    /* Custom shared scheme name inside xcshareddata/xcschemes overrides container stem, skipping Tests */
+    snprintf(sub, sizeof sub, "%s/DemoApp.xcodeproj/xcshareddata", root);
+#ifdef _WIN32
+    (void)_mkdir(sub);
+    snprintf(sub, sizeof sub, "%s/DemoApp.xcodeproj/xcshareddata/xcschemes", root);
+    (void)_mkdir(sub);
+#else
+    (void)mkdir(sub, 0755);
+    snprintf(sub, sizeof sub, "%s/DemoApp.xcodeproj/xcshareddata/xcschemes", root);
+    (void)mkdir(sub, 0755);
+#endif
+    CHECK(mcode_file_write(root, "DemoApp.xcodeproj/xcshareddata/xcschemes/AppTests.xcscheme",
+                           "<Scheme/>", 9, ferr, sizeof ferr));
+    CHECK(mcode_file_write(root, "DemoApp.xcodeproj/xcshareddata/xcschemes/MyCustomApp.xcscheme",
+                           "<Scheme/>", 9, ferr, sizeof ferr));
+    CHECK(mcode_ios_build_run_cmd(root, MCODE_IOS_PROJ_XCODE,
+                                  "33333333-3333-3333-3333-333333333333", cmd, sizeof cmd));
+    CHECK(strstr(cmd, "-project 'DemoApp.xcodeproj' 'MyCustomApp' '33333333-3333-3333-3333-333333333333'") != NULL);
+
+#ifdef __APPLE__
+    /* Execute the generated Xcode run command against mock xcodebuild/xcrun + real PlistBuddy
+     * to verify .framework skipping, space handling, Info.plist bundle ID lookup, install, and launch. */
+    {
+        char mdir[MCODE_PATH_MAX];
+        make_temp_dir(mdir, sizeof mdir, "ios-run-exec");
+        char bin_dir[MCODE_PATH_MAX + 32];
+        char app_dir[MCODE_PATH_MAX + 64];
+        char log_file[MCODE_PATH_MAX + 32];
+        snprintf(bin_dir, sizeof bin_dir, "%s/bin", mdir);
+        snprintf(app_dir, sizeof app_dir, "%s/Out Dir/My App.app", mdir);
+        snprintf(log_file, sizeof log_file, "%s/calls.log", mdir);
+        (void)mkdir(bin_dir, 0755);
+        snprintf(sub, sizeof sub, "%s/Out Dir", mdir);
+        (void)mkdir(sub, 0755);
+        (void)mkdir(app_dir, 0755);
+        CHECK(mcode_file_write(app_dir, "Info.plist",
+                               "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                               "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                               "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                               "<plist version=\"1.0\"><dict>"
+                               "<key>CFBundleIdentifier</key><string>com.example.myapp</string>"
+                               "</dict></plist>\n",
+                               257, ferr, sizeof ferr));
+
+        char mock_xb[MCODE_PATH_MAX + 64];
+        char mock_xc[MCODE_PATH_MAX + 64];
+        snprintf(mock_xb, sizeof mock_xb, "%s/xcodebuild", bin_dir);
+        snprintf(mock_xc, sizeof mock_xc, "%s/xcrun", bin_dir);
+        FILE *fxb = fopen(mock_xb, "wb");
+        CHECK(fxb != NULL);
+        if (fxb) {
+            fprintf(fxb,
+                    "#!/bin/sh\n"
+                    "printf 'xcodebuild: %%s\\n' \"$*\" >> '%s'\n"
+                    "for arg in \"$@\"; do\n"
+                    "  if [ \"$arg\" = \"-showBuildSettings\" ]; then\n"
+                    "    printf 'Build settings for action build and target HelperKit:\\n'\n"
+                    "    printf '    FULL_PRODUCT_NAME = HelperKit.framework\\n'\n"
+                    "    printf '    TARGET_BUILD_DIR = %s/Out Dir\\n'\n"
+                    "    printf 'Build settings for action build and target MyApp:\\n'\n"
+                    "    printf '    FULL_PRODUCT_NAME = My App.app\\n'\n"
+                    "    printf '    TARGET_BUILD_DIR = %s/Out Dir\\n'\n"
+                    "    exit 0\n"
+                    "  fi\n"
+                    "done\n"
+                    "exit 0\n",
+                    log_file, mdir, mdir);
+            fclose(fxb);
+            (void)chmod(mock_xb, 0755);
+        }
+        FILE *fxc = fopen(mock_xc, "wb");
+        CHECK(fxc != NULL);
+        if (fxc) {
+            fprintf(fxc,
+                    "#!/bin/sh\n"
+                    "printf 'xcrun: %%s\\n' \"$*\" >> '%s'\n"
+                    "exit 0\n",
+                    log_file);
+            fclose(fxc);
+            (void)chmod(mock_xc, 0755);
+        }
+
+        const char *old_path = getenv("PATH");
+        char new_path[4096];
+        snprintf(new_path, sizeof new_path, "%s:%s", bin_dir, old_path ? old_path : "/usr/bin:/bin");
+        char env_path[4128];
+        snprintf(env_path, sizeof env_path, "PATH=%s", new_path);
+        const char *envp[] = { env_path, NULL };
+        const char *sh_argv[] = { "/bin/sh", "-c", cmd, NULL };
+        int rc = -1;
+        char *out = NULL;
+        CHECK(mcode_proc_run_capture_env(sh_argv, root, envp, true, &rc, &out, NULL));
+        CHECK(rc == 0);
+        free(out);
+
+        char calls[4096] = "";
+        read_small_file(log_file, calls, sizeof calls);
+        CHECK(strstr(calls, "xcodebuild: -project DemoApp.xcodeproj -scheme MyCustomApp -destination platform=iOS Simulator,id=33333333-3333-3333-3333-333333333333 build") != NULL);
+        CHECK(strstr(calls, "xcrun: simctl bootstatus 33333333-3333-3333-3333-333333333333 -b") != NULL);
+        char expected_install[MCODE_PATH_MAX + 128];
+        snprintf(expected_install, sizeof expected_install,
+                 "xcrun: simctl install 33333333-3333-3333-3333-333333333333 %s", app_dir);
+        CHECK(strstr(calls, expected_install) != NULL);
+        CHECK(strstr(calls, "xcrun: simctl launch 33333333-3333-3333-3333-333333333333 com.example.myapp") != NULL);
+    }
+#endif
 
     CHECK(mcode_ios_is_media_path("/tmp/photo.HEIC"));
     CHECK(mcode_ios_is_media_path("/tmp/clip.mp4"));
     CHECK(!mcode_ios_is_media_path("/tmp/readme.txt"));
+
+    /* HID ASCII mapping & viewport coordinate mapping */
+    uint32_t hid_u = 0;
+    bool hid_sh = false;
+    CHECK(mcode_ios_ascii_to_hid('a', &hid_u, &hid_sh) && hid_u == 0x04u && !hid_sh);
+    CHECK(mcode_ios_ascii_to_hid('Z', &hid_u, &hid_sh) && hid_u == 0x1Du && hid_sh);
+    CHECK(mcode_ios_ascii_to_hid('0', &hid_u, &hid_sh) && hid_u == 0x27u && !hid_sh);
+    CHECK(mcode_ios_ascii_to_hid('@', &hid_u, &hid_sh) && hid_u == 0x1Fu && hid_sh);
+    CHECK(mcode_ios_ascii_to_hid('\n', &hid_u, &hid_sh) && hid_u == 0x28u && !hid_sh);
+    CHECK(!mcode_ios_ascii_to_hid(0xC3u, &hid_u, &hid_sh));
+
+    float nx = -1.0f, ny = -1.0f;
+    mcode_ios_map_point(100.0f, 50.0f, 200.0f, 400.0f, 200.0f, 250.0f, &nx, &ny);
+    CHECK(nx > 0.49f && nx < 0.51f && ny > 0.49f && ny < 0.51f);
+    mcode_ios_map_point(100.0f, 50.0f, 200.0f, 400.0f, 50.0f, 999.0f, &nx, &ny);
+    CHECK(nx == 0.0f && ny == 1.0f);
 }
 
 static void test_emulator_and_ios_detached_shutdown(void) {

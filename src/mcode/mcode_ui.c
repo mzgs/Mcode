@@ -6322,6 +6322,7 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
 #ifdef __APPLE__
         if (mcode_ui_active_ios_project_kind(app) != MCODE_IOS_PROJ_NONE) {
             bool ios_dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+            bool ios_busy = mcode_ui_ios_is_starting_run(app);
             bool ios_hover_blocked = mcode_ui_any_modal_open(app) || app->file_ctx_open;
             cui_id icid = cui_make_id(ui, "tb-ios-run");
             cui_rect ir = cui_get_rect(ui, icid);
@@ -6330,8 +6331,10 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
                         imp.x >= ir.x && imp.x <= ir.x + ir.w &&
                         imp.y >= ir.y && imp.y <= ir.y + ir.h;
             cui_color acc = cui_color_of(ui, CUI_COLOR_INFO);
-            cui_color ibg = ihov ? cui_alpha(acc, ios_dark ? 0.20f : 0.14f)
-                                 : cui_alpha(acc, ios_dark ? 0.12f : 0.08f);
+            cui_color ibg = ios_busy
+                ? cui_alpha(acc, ios_dark ? 0.16f : 0.12f)
+                : (ihov ? cui_alpha(acc, ios_dark ? 0.20f : 0.14f)
+                        : cui_alpha(acc, ios_dark ? 0.12f : 0.08f));
             cui_color ibdr = cui_alpha(acc, ihov ? (ios_dark ? 0.45f : 0.38f)
                                                  : (ios_dark ? 0.28f : 0.24f));
             bool iclk = cui_card_begin(ui, &(cui_card_opts){
@@ -6341,11 +6344,20 @@ static void draw_topbar_right_controls(mcode_app *app, cui_ctx *ui, mcode_thread
                 .hoverable = true, .radius = 6.0f,
                 .border = 1.0f, .border_color = ibdr, .bg = ibg,
             });
-            cui_icon(ui, CUI_ICON_PLAY, 11.5f, acc);
+            if (ios_busy) {
+                cui_spinner(ui, 11.5f);
+            } else {
+                cui_icon(ui, CUI_ICON_PLAY, 11.5f, acc);
+            }
             cui_text(ui, "iOS", .font = CUI_FONT_MEDIUM, .size = 12.0f,
                      .color = CUI_COLOR_FOREGROUND, .nowrap = true);
             cui_card_end(ui);
-            if (!ios_hover_blocked) cui_tooltip(ui, "Run App on iOS Simulator");
+            if (!ios_hover_blocked) {
+                bool ios_vis = app->store.show_diff_panel && app->ios_open && app->ios_active;
+                cui_tooltip(ui, ios_busy
+                                ? (ios_vis ? "Cancel iOS Run" : "Show iOS Simulator")
+                                : "Run App on iOS Simulator");
+            }
             if (iclk && !ios_hover_blocked) mcode_ui_run_ios_app(app, ui);
         }
 #endif
