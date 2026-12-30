@@ -278,6 +278,30 @@ typedef struct mcode_provider_test_setup mcode_provider_test_setup;
 typedef struct mcode_android_ui mcode_android_ui;
 typedef struct mcode_ios_ui mcode_ios_ui;
 
+typedef enum {
+    MCODE_RUN_STATUS_IDLE = 0,
+    MCODE_RUN_STATUS_RUNNING,
+    MCODE_RUN_STATUS_SUCCESS,
+    MCODE_RUN_STATUS_ERROR,
+} mcode_run_status_kind;
+
+typedef enum {
+    MCODE_RUN_TARGET_NONE = 0,
+    MCODE_RUN_TARGET_ANDROID,
+    MCODE_RUN_TARGET_IOS,
+} mcode_run_target_kind;
+
+typedef struct {
+    mcode_run_status_kind state;
+    mcode_run_target_kind target;
+    char text[160];
+    char detail[256];
+    char action_path[MCODE_PATH_MAX];
+    char *error_log;
+    double finished_at;
+    double copied_at;
+} mcode_mobile_run_status;
+
 typedef struct {
     app_chrome *chrome;
     mcode_store store;
@@ -503,6 +527,7 @@ typedef struct {
     char ios_tab_synced_path[MCODE_PATH_MAX];
     int ios_project_kind; /* mcode_ios_project_kind */
     mcode_ios_ui *ios_ui;
+    mcode_mobile_run_status mobile_run;
     bool project_search_want_focus;
     bool project_search_show_replace;
     bool project_search_show_filters;

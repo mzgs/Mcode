@@ -125,8 +125,6 @@ struct mcode_android_ui {
     char aab_err[256];
     char aab_aliases[MCODE_ANDROID_MAX_ALIASES][128];
     int aab_alias_count;
-    int aab_toast_handle;
-    char aab_toast_path[1024];
 
     char ks_path[1024];
     char ks_pass[128];
@@ -153,7 +151,7 @@ void mcode_ui_set_test_reveal_file(mcode_reveal_file_fn fn, void *user) {
     s_test_reveal_file_user = user;
 }
 
-static bool android_reveal_file(const char *path) {
+bool mcode_ui_android_reveal_file(const char *path) {
     if (!path || !path[0]) return false;
     if (s_test_reveal_file_fn) return s_test_reveal_file_fn(path, s_test_reveal_file_user);
     return app_reveal_in_file_manager(path);
@@ -758,15 +756,17 @@ static bool start_signed_aab_build(mcode_app *app, cui_ctx *ui, mcode_android_ui
     bool started = mcode_android_build_aab(au->mgr, project_id, workdir, kind, signing);
     if (started) {
         mcode_android_get_snapshot(au->mgr, &au->snap);
-        if (ui && app->chrome) {
-            app_chrome_notify(app->chrome, ui, "Building signed release AAB...", CUI_TONE_INFO);
-        }
+        mcode_ui_mobile_run_set_running(
+            app, MCODE_RUN_TARGET_ANDROID,
+            au->snap.aab_build_stage[0] ? au->snap.aab_build_stage : "Building signed release AAB...");
         if (ui) cui_request_redraw(ui);
-    } else if (ui && app->chrome) {
-        app_chrome_notify(app->chrome, ui,
-                          au->snap.aab_building ? "A release AAB build is already running."
-                                                : "Could not start release AAB build.",
-                          CUI_TONE_WARNING);
+    } else {
+        mcode_ui_mobile_run_set_error(
+            app, MCODE_RUN_TARGET_ANDROID, "AAB build failed",
+            au->snap.aab_building ? "A release AAB build is already running."
+                                  : "Could not start release AAB build.",
+            NULL);
+        if (ui) cui_request_redraw(ui);
     }
     return started;
 }
@@ -844,7 +844,7 @@ static void draw_android_more_popover(mcode_app *app, cui_ctx *ui, mcode_android
                     cui_card_end(ui);
                     cui_tooltip(ui, app->android_release_aab_path);
                     if (rclk) {
-                        if (!android_reveal_file(app->android_release_aab_path) && app->chrome) {
+                        if (!mcode_ui_android_reveal_file(app->android_release_aab_path) && app->chrome) {
                             app_chrome_notify(app->chrome, ui,
                                               "Could not open release AAB location.",
                                               CUI_TONE_WARNING);
@@ -2367,6 +2367,15 @@ bool mcode_ui_android_is_starting_run(const mcode_app *app) {
            (app->android_ui->pending_run || app->android_ui->snap.app_running);
 }
 
+static const char *android_run_error_label(const char *status) {
+    if (status) {
+        if (strncmp(status, "Build failed", 12) == 0) return "Android build failed";
+        if (strncmp(status, "Install failed", 14) == 0) return "Android install failed";
+        if (strncmp(status, "Launch failed", 13) == 0) return "Android launch failed";
+    }
+    return "Android run failed";
+}
+
 static void dispatch_android_debug_run(mcode_app *app, cui_ctx *ui, mcode_android_ui *au,
                                        const char *workdir, mcode_android_project_kind kind) {
     if (!app || !au || !workdir || !workdir[0]) return;
@@ -2391,13 +2400,13 @@ static void dispatch_android_debug_run(mcode_app *app, cui_ctx *ui, mcode_androi
                                      au->snap.adb_path,
                                      au->snap.sdk_root,
                                      shell, cmd, sizeof cmd)) {
-        if (ui && app->chrome) {
-            app_chrome_notify(app->chrome, ui,
-                              "Could not build Android debug run command.",
-                              CUI_TONE_DANGER);
-        }
+        mcode_ui_mobile_run_set_error(app, MCODE_RUN_TARGET_ANDROID,
+                                      "Android run failed",
+                                      "Could not build Android debug run command.", NULL);
+        if (ui) cui_request_redraw(ui);
         return;
     }
+    mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_ANDROID);
     mcode_ui_run_terminal_cmd(app, ui, cmd, workdir);
 }
 
@@ -2433,6 +2442,7 @@ void mcode_ui_run_android_debug(mcode_app *app, cui_ctx *ui) {
         if (was_running) {
             au->pending_run = false;
             if (au->snap.app_running) mcode_android_cancel_run(au->mgr);
+            mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_ANDROID);
             if (ui) cui_request_redraw(ui);
             return;
         }
@@ -2453,6 +2463,9 @@ void mcode_ui_run_android_debug(mcode_app *app, cui_ctx *ui) {
         }
         if (mcode_android_run_debug(au->mgr, workdir)) {
             mcode_android_get_snapshot(au->mgr, &au->snap);
+            mcode_ui_mobile_run_set_running(
+                app, MCODE_RUN_TARGET_ANDROID,
+                au->snap.app_run_stage[0] ? au->snap.app_run_stage : "Starting Android run...");
         }
         if (ui) cui_request_redraw(ui);
         return;
@@ -2472,6 +2485,9 @@ void mcode_ui_run_android_debug(mcode_app *app, cui_ctx *ui) {
     au->pending_run_started_at = mcode_now_mono();
     au->pending_run_avd_launched = au->snap.launching;
     au->pending_run_wait_gen = au->snap.discover_gen;
+    mcode_ui_mobile_run_set_running(
+        app, MCODE_RUN_TARGET_ANDROID,
+        au->snap.launching ? "Starting Android emulator..." : "Checking Android device...");
     if (already_active && !au->snap.refreshing && !au->snap.launching) {
         mcode_android_refresh(au->mgr);
     }
@@ -2501,6 +2517,7 @@ void mcode_ui_build_android_aab(mcode_app *app, cui_ctx *ui) {
     mcode_android_get_snapshot(au->mgr, &au->snap);
     if (au->snap.aab_building) {
         mcode_android_cancel_aab(au->mgr);
+        mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_ANDROID);
         if (ui) cui_request_redraw(ui);
         return;
     }
@@ -3138,16 +3155,10 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
         au->retired_tex = 0;
     }
 
-    if (au->aab_toast_handle > 0 && cui_toast_action_clicked(ui, au->aab_toast_handle)) {
-        au->aab_toast_handle = 0;
-        if (!android_reveal_file(au->aab_toast_path) && app->chrome) {
-            app_chrome_notify(app->chrome, ui,
-                              "Could not open release AAB location.",
-                              CUI_TONE_WARNING);
-        }
-    }
-
     if (!app->emulator_open) {
+        if (au->pending_run || au->snap.app_running) {
+            mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_ANDROID);
+        }
         au->pending_run = false;
         if (au->snap.app_running && au->mgr) {
             mcode_android_cancel_run(au->mgr);
@@ -3180,44 +3191,48 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
                 cui_request_redraw(ui);
             } else if ((mcode_now_mono() - au->pending_run_started_at) > 120.0) {
                 au->pending_run = false;
-                if (app->chrome) {
-                    app_chrome_notify(app->chrome, ui,
-                                      "Timed out waiting for Android emulator to start.",
-                                      CUI_TONE_WARNING);
-                }
+                mcode_ui_mobile_run_set_error(app, MCODE_RUN_TARGET_ANDROID,
+                                              "Android run failed",
+                                              "Timed out waiting for Android emulator to start.",
+                                              NULL);
                 cui_request_redraw(ui);
             } else if (au->snap.discover_gen > au->pending_run_wait_gen && !au->snap.refreshing) {
                 if (!au->snap.has_adb) {
                     au->pending_run = false;
-                    if (app->chrome) {
-                        app_chrome_notify(app->chrome, ui,
-                                          "Android SDK not found. Configure SDK path in Settings.",
-                                          CUI_TONE_WARNING);
-                    }
+                    mcode_ui_mobile_run_set_error(app, MCODE_RUN_TARGET_ANDROID,
+                                                  "Android run failed",
+                                                  "Android SDK not found. Configure SDK path in Settings.",
+                                                  NULL);
                     cui_request_redraw(ui);
                 } else if (!au->snap.launching) {
                     if (!au->pending_run_avd_launched && au->snap.avd_count > 0) {
                         au->pending_run_avd_launched = true;
                         mcode_android_launch_avd(au->mgr, au->snap.avds[0].name);
-                        if (app->chrome) {
-                            const char *label = au->snap.avds[0].display_name[0]
-                                ? au->snap.avds[0].display_name
-                                : au->snap.avds[0].name;
-                            char msg[192];
-                            snprintf(msg, sizeof msg, "Starting %.120s and running debug app...", label);
-                            app_chrome_notify(app->chrome, ui, msg, CUI_TONE_INFO);
-                        }
+                        const char *label = au->snap.avds[0].display_name[0]
+                            ? au->snap.avds[0].display_name
+                            : au->snap.avds[0].name;
+                        char msg[128];
+                        snprintf(msg, sizeof msg, "Starting %.96s...", label);
+                        mcode_ui_mobile_run_set_running(app, MCODE_RUN_TARGET_ANDROID, msg);
                         cui_request_redraw(ui);
                     } else if (au->pending_run_avd_launched) {
                         au->pending_run = false;
+                        if (au->snap.error[0]) {
+                            mcode_ui_mobile_run_set_error(app, MCODE_RUN_TARGET_ANDROID,
+                                                          "Android run failed",
+                                                          au->snap.error, NULL);
+                            mcode_android_clear_error(au->mgr);
+                            au->snap.error[0] = '\0';
+                        } else {
+                            mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_ANDROID);
+                        }
                         cui_request_redraw(ui);
                     } else {
                         au->pending_run = false;
-                        if (app->chrome) {
-                            app_chrome_notify(app->chrome, ui,
-                                              "No Android device or AVD found. Create an AVD or connect a device.",
-                                              CUI_TONE_WARNING);
-                        }
+                        mcode_ui_mobile_run_set_error(
+                            app, MCODE_RUN_TARGET_ANDROID, "Android run failed",
+                            "No Android device or AVD found. Create an AVD or connect a device.",
+                            NULL);
                         cui_request_redraw(ui);
                     }
                 }
@@ -3273,33 +3288,34 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             cui_request_redraw(ui);
         }
 
-        /* Surface async native Gradle debug run completion toast */
+        /* Surface async native Gradle debug run completion in the bottom status bar */
         if (au->snap.app_run_status_seq != au->seen_run_seq) {
             au->seen_run_seq = au->snap.app_run_status_seq;
-            if (au->snap.app_run_status[0] && app->chrome) {
-                cui_tone tone = au->snap.app_run_status_ok
-                    ? CUI_TONE_SUCCESS
-                    : (strcmp(au->snap.app_run_status, "Run cancelled.") == 0
-                           ? CUI_TONE_INFO
-                           : (strstr(au->snap.app_run_status, "not found") != NULL ||
-                              strstr(au->snap.app_run_status, "No Android device") != NULL
-                                  ? CUI_TONE_WARNING
-                                  : CUI_TONE_DANGER));
-                app_chrome_notify(app->chrome, ui, au->snap.app_run_status, tone);
+            if (au->snap.app_run_status_ok) {
+                mcode_ui_mobile_run_set_success(app, ui, MCODE_RUN_TARGET_ANDROID,
+                                                NULL, au->snap.app_run_status, NULL);
+            } else if (au->snap.app_run_cancelled) {
+                mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_ANDROID);
+            } else if (au->snap.app_run_status[0]) {
+                char *full_log = mcode_android_copy_run_error_log(au->mgr);
+                mcode_ui_mobile_run_set_error(app, MCODE_RUN_TARGET_ANDROID,
+                                              android_run_error_label(au->snap.app_run_status),
+                                              au->snap.app_run_status, full_log);
+                free(full_log);
             }
             cui_request_redraw(ui);
         }
 
-        /* Surface async signed release AAB build completion and persist signing on success */
+        /* Surface async signed release AAB build completion in bottom status bar & persist signing */
         {
-            bool aab_ok = false, aab_sign_err = false;
+            bool aab_ok = false, aab_sign_err = false, aab_cancelled = false;
             char aab_pid[MCODE_ID_MAX] = "";
             char aab_path[1024] = "";
             char aab_status[MCODE_ANDROID_ERR_MAX] = "";
             mcode_android_signing aab_sign;
             memset(&aab_sign, 0, sizeof aab_sign);
             if (mcode_android_take_aab_result(au->mgr, &au->seen_aab_seq,
-                                              &aab_ok, &aab_sign_err,
+                                              &aab_ok, &aab_sign_err, &aab_cancelled,
                                               aab_pid, sizeof aab_pid,
                                               aab_path, sizeof aab_path,
                                               aab_status, sizeof aab_status,
@@ -3322,36 +3338,47 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
                         snprintf(app->android_release_aab_path, sizeof app->android_release_aab_path,
                                  "%s", aab_path);
                     }
-                } else if (aab_sign_err && aab_pid[0]) {
-                    mcode_project *cur_p = NULL;
-                    char cur_wd[MCODE_PATH_MAX] = "";
-                    if (mcode_ui_active_workspace(app, cur_wd, sizeof cur_wd, NULL, NULL, &cur_p, NULL) &&
-                        cur_p && strcmp(cur_p->id, aab_pid) == 0) {
-                        mcode_android_project_kind k =
-                            (mcode_android_project_kind)mcode_ui_active_android_project_kind(app);
-                        if (k != MCODE_ANDROID_PROJ_NONE) {
-                            open_aab_signing_dialog(app, ui, au, cur_p, cur_wd, k,
-                                                    aab_status[0] ? aab_status : "Keystore signing failed.");
+                    mcode_ui_mobile_run_set_success(
+                        app, ui, MCODE_RUN_TARGET_ANDROID,
+                        aab_status[0] ? aab_status : "Built release AAB",
+                        aab_path[0] ? aab_path : aab_status,
+                        aab_path[0] ? aab_path : NULL);
+                } else if (aab_cancelled) {
+                    mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_ANDROID);
+                } else {
+                    if (aab_sign_err && aab_pid[0]) {
+                        mcode_project *cur_p = NULL;
+                        char cur_wd[MCODE_PATH_MAX] = "";
+                        if (mcode_ui_active_workspace(app, cur_wd, sizeof cur_wd, NULL, NULL, &cur_p, NULL) &&
+                            cur_p && strcmp(cur_p->id, aab_pid) == 0) {
+                            mcode_android_project_kind k =
+                                (mcode_android_project_kind)mcode_ui_active_android_project_kind(app);
+                            if (k != MCODE_ANDROID_PROJ_NONE) {
+                                open_aab_signing_dialog(app, ui, au, cur_p, cur_wd, k,
+                                                        aab_status[0] ? aab_status : "Keystore signing failed.");
+                            }
                         }
                     }
+                    char *full_log = mcode_android_copy_aab_error_log(au->mgr);
+                    mcode_ui_mobile_run_set_error(
+                        app, MCODE_RUN_TARGET_ANDROID, "AAB build failed",
+                        aab_status[0] ? aab_status : "Release AAB build failed.",
+                        full_log);
+                    free(full_log);
                 }
                 memset(&aab_sign, 0, sizeof aab_sign);
-                if (aab_status[0] && app->chrome) {
-                    if (aab_ok && aab_path[0]) {
-                        snprintf(au->aab_toast_path, sizeof au->aab_toast_path, "%s", aab_path);
-                        au->aab_toast_handle = app_chrome_notify_action(
-                            app->chrome, ui, aab_status, CUI_TONE_SUCCESS,
-                            app_reveal_in_file_manager_label(), 10.0f);
-                    } else {
-                        cui_tone tone = aab_ok
-                            ? CUI_TONE_SUCCESS
-                            : (strcmp(aab_status, "AAB build cancelled.") == 0
-                                   ? CUI_TONE_INFO : CUI_TONE_DANGER);
-                        app_chrome_notify(app->chrome, ui, aab_status, tone);
-                    }
-                }
                 cui_request_redraw(ui);
             }
+        }
+
+        if (au->snap.app_running) {
+            mcode_ui_mobile_run_set_running(
+                app, MCODE_RUN_TARGET_ANDROID,
+                au->snap.app_run_stage[0] ? au->snap.app_run_stage : "Running Android debug app...");
+        } else if (au->snap.aab_building) {
+            mcode_ui_mobile_run_set_running(
+                app, MCODE_RUN_TARGET_ANDROID,
+                au->snap.aab_build_stage[0] ? au->snap.aab_build_stage : "Building signed release AAB...");
         }
 
         /* Sync logcat ring buffer into UI cache only while following live so scrolled-up
@@ -3460,7 +3487,9 @@ void mcode_ui_android_begin_shutdown(mcode_app *app) {
 }
 
 void mcode_ui_android_shutdown(mcode_app *app) {
-    if (!app || !app->android_ui) return;
+    if (!app) return;
+    mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_ANDROID);
+    if (!app->android_ui) return;
     mcode_android_ui *au = app->android_ui;
     app->android_ui = NULL;
     if (au->mgr) {
@@ -3736,38 +3765,6 @@ void mcode_ui_draw_android(mcode_app *app, cui_ctx *ui) {
                     if (draw_ctrl_icon_btn(ui, "an-err-close", CUI_ICON_X, 18.0f, 10.5f,
                                            false, false, false, hover_blocked, "Dismiss")) {
                         mcode_android_clear_error(au->mgr);
-                    }
-                }
-            }
-        }
-
-        if (snap->app_running) {
-            cui_box(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8, .pad_bottom = 6) {
-                cui_row(ui, .id = "an-run-banner", .width = CUI_FILL, .pad_x = 8, .pad_y = 6,
-                        .gap = 6, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
-                        .align = CUI_ALIGN_CENTER) {
-                    cui_spinner(ui, 12.0f);
-                    cui_text(ui, snap->app_run_stage[0] ? snap->app_run_stage : "Running Android debug app...",
-                             .size = 11.5f, .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL);
-                    if (draw_ctrl_icon_btn(ui, "an-run-cancel", CUI_ICON_X, 18.0f, 10.5f,
-                                           false, false, true, hover_blocked, "Cancel Run")) {
-                        mcode_android_cancel_run(au->mgr);
-                    }
-                }
-            }
-        }
-
-        if (snap->aab_building) {
-            cui_box(ui, .width = CUI_FILL, .pad_left = 8, .pad_right = 8, .pad_bottom = 6) {
-                cui_row(ui, .id = "an-aab-banner", .width = CUI_FILL, .pad_x = 8, .pad_y = 6,
-                        .gap = 6, .radius = 6.0f, .bg = CUI_COLOR_SURFACE,
-                        .align = CUI_ALIGN_CENTER) {
-                    cui_spinner(ui, 12.0f);
-                    cui_text(ui, snap->aab_build_stage[0] ? snap->aab_build_stage : "Building signed release AAB...",
-                             .size = 11.5f, .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL);
-                    if (draw_ctrl_icon_btn(ui, "an-aab-cancel", CUI_ICON_X, 18.0f, 10.5f,
-                                           false, false, true, hover_blocked, "Cancel AAB Build")) {
-                        mcode_android_cancel_aab(au->mgr);
                     }
                 }
             }

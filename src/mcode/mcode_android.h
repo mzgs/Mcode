@@ -110,6 +110,7 @@ typedef struct {
     char app_run_stage[128];
     char app_run_status[MCODE_ANDROID_ERR_MAX];
     bool app_run_status_ok;
+    bool app_run_cancelled;
     uint64_t app_run_status_seq;
 
     /* Async signed release AAB build status */
@@ -269,12 +270,15 @@ bool mcode_android_run_adb_tool(mcode_android_mgr *mgr, mcode_android_adb_tool t
                                 const char *app_id);
 bool mcode_android_run_debug(mcode_android_mgr *mgr, const char *project_root);
 void mcode_android_cancel_run(mcode_android_mgr *mgr);
+char *mcode_android_copy_run_error_log(mcode_android_mgr *mgr);
 bool mcode_android_build_aab(mcode_android_mgr *mgr, const char *project_id,
                              const char *project_root, mcode_android_project_kind kind,
                              const mcode_android_signing *signing);
 void mcode_android_cancel_aab(mcode_android_mgr *mgr);
+char *mcode_android_copy_aab_error_log(mcode_android_mgr *mgr);
 bool mcode_android_take_aab_result(mcode_android_mgr *mgr, uint64_t *io_seen_seq,
                                    bool *out_ok, bool *out_signing_err,
+                                   bool *out_cancelled,
                                    char *out_project_id, size_t pid_cap,
                                    char *out_aab_path, size_t aab_cap,
                                    char *out_status, size_t status_cap,

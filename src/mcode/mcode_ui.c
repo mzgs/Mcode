@@ -5023,6 +5023,7 @@ void mcode_app_shutdown(mcode_app *app) {
     mcode_cli_updates_begin_shutdown(&app->cli_updates);
     mcode_ui_android_begin_shutdown(app);
     mcode_ui_ios_begin_shutdown(app);
+    mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_NONE);
     mcode_ui_images_shutdown(app);
     mcode_ui_file_icons_reset();
     if (app->clone_proc) {
@@ -6095,6 +6096,349 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
 
 static void draw_status_attention_pill(mcode_app *app, cui_ctx *ui);
 
+void mcode_ui_mobile_run_clear(mcode_app *app, mcode_run_target_kind target) {
+    if (!app) return;
+    if (target != MCODE_RUN_TARGET_NONE && app->mobile_run.target != target) return;
+    free(app->mobile_run.error_log);
+    memset(&app->mobile_run, 0, sizeof app->mobile_run);
+}
+
+void mcode_ui_mobile_run_set_running(mcode_app *app, mcode_run_target_kind target, const char *stage) {
+    if (!app) return;
+    mcode_mobile_run_status *mr = &app->mobile_run;
+    free(mr->error_log);
+    mr->error_log = NULL;
+    mr->state = MCODE_RUN_STATUS_RUNNING;
+    mr->target = target;
+    snprintf(mr->text, sizeof mr->text, "%s",
+             (stage && stage[0])
+                 ? stage
+                 : (target == MCODE_RUN_TARGET_IOS ? "Running iOS app..." : "Running Android app..."));
+    mr->detail[0] = '\0';
+    mr->action_path[0] = '\0';
+    mr->finished_at = 0.0;
+    mr->copied_at = 0.0;
+}
+
+void mcode_ui_mobile_run_set_success(mcode_app *app, cui_ctx *ui, mcode_run_target_kind target,
+                                     const char *text, const char *detail, const char *reveal_path) {
+    if (!app) return;
+    mcode_mobile_run_status *mr = &app->mobile_run;
+    free(mr->error_log);
+    mr->error_log = NULL;
+    mr->state = MCODE_RUN_STATUS_SUCCESS;
+    mr->target = target;
+    snprintf(mr->text, sizeof mr->text, "%s", (text && text[0]) ? text : "Launched successfully");
+    snprintf(mr->detail, sizeof mr->detail, "%s", detail ? detail : "");
+    snprintf(mr->action_path, sizeof mr->action_path, "%s", reveal_path ? reveal_path : "");
+    mr->finished_at = (reveal_path && reveal_path[0]) ? 0.0 : (ui ? cui_time(ui) : 0.0);
+    mr->copied_at = 0.0;
+    if (ui && (!reveal_path || !reveal_path[0])) cui_request_wakeup(ui, 2.01f);
+}
+
+void mcode_ui_mobile_run_set_error(mcode_app *app, mcode_run_target_kind target,
+                                   const char *label, const char *summary, const char *full_log) {
+    if (!app) return;
+    mcode_mobile_run_status *mr = &app->mobile_run;
+    free(mr->error_log);
+    mr->error_log = NULL;
+    mr->state = MCODE_RUN_STATUS_ERROR;
+    mr->target = target;
+    snprintf(mr->text, sizeof mr->text, "%s",
+             (label && label[0])
+                 ? label
+                 : (target == MCODE_RUN_TARGET_IOS ? "iOS run failed" : "Android run failed"));
+    snprintf(mr->detail, sizeof mr->detail, "%s", summary ? summary : "");
+    mr->action_path[0] = '\0';
+    const char *src = (full_log && full_log[0]) ? full_log : (mr->detail[0] ? mr->detail : mr->text);
+    size_t slen = strlen(src);
+    mr->error_log = (char *)malloc(slen + 1);
+    if (mr->error_log) memcpy(mr->error_log, src, slen + 1);
+    mr->finished_at = 0.0;
+    mr->copied_at = 0.0;
+}
+
+void mcode_ui_draw_status_mobile_run(mcode_app *app, cui_ctx *ui) {
+    if (!app || !ui) return;
+    mcode_mobile_run_status *mr = &app->mobile_run;
+
+    if (mr->state != MCODE_RUN_STATUS_ERROR && cui_popover_is_open(ui, "mcode-mobile-run-pop")) {
+        cui_popover_close(ui, "mcode-mobile-run-pop");
+    }
+    if (mr->state == MCODE_RUN_STATUS_IDLE) return;
+
+    bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    float text_sz = cui_theme_get(ui)->text_sm;
+    cui_color fg_col = cui_color_of(ui, CUI_COLOR_FOREGROUND);
+
+    if (mr->state == MCODE_RUN_STATUS_SUCCESS) {
+        cui_color ok_col = cui_color_of(ui, CUI_COLOR_SUCCESS);
+        if (mr->action_path[0]) {
+            cui_vec2 mp = cui_mouse_pos(ui);
+            cui_rect rev_r = cui_get_rect(ui, cui_make_id(ui, "sb-mobile-run-reveal"));
+            bool rev_hov = rev_r.w > 0.0f &&
+                           mp.x >= rev_r.x && mp.x <= rev_r.x + rev_r.w &&
+                           mp.y >= rev_r.y && mp.y <= rev_r.y + rev_r.h;
+            bool rev_prs = rev_hov && cui_mouse_down(ui, CUI_MOUSE_LEFT);
+
+            cui_rect close_r = cui_get_rect(ui, cui_make_id(ui, "sb-mobile-run-close"));
+            bool close_hov = close_r.w > 0.0f &&
+                             mp.x >= close_r.x && mp.x <= close_r.x + close_r.w &&
+                             mp.y >= close_r.y && mp.y <= close_r.y + close_r.h;
+            bool close_prs = close_hov && cui_mouse_down(ui, CUI_MOUSE_LEFT);
+
+            cui_color wrap_bg = cui_alpha(ok_col, dark ? 0.14f : 0.10f);
+            cui_color rev_bg = rev_prs ? cui_alpha(ok_col, dark ? 0.28f : 0.20f)
+                             : rev_hov ? cui_alpha(ok_col, dark ? 0.18f : 0.13f)
+                                       : CUI_RGBA(0x00000001u);
+            cui_color close_bg = close_prs ? cui_alpha(ok_col, dark ? 0.28f : 0.20f)
+                               : close_hov ? cui_alpha(ok_col, dark ? 0.18f : 0.13f)
+                                           : CUI_RGBA(0x00000001u);
+            bool reveal_now = false;
+            bool dismiss_now = false;
+            cui_row(ui, .id = "sb-mobile-run-wrap", .align = CUI_ALIGN_CENTER,
+                    .height = CUI_PX(22), .pad = 0, .gap = 0, .radius = 4.0f, .bg = wrap_bg) {
+                cui_card_begin(ui, &(cui_card_opts){
+                    .id = "sb-mobile-run",
+                    .dir = CUI_ROW,
+                    .align = CUI_ALIGN_CENTER,
+                    .height = CUI_PX(22),
+                    .max_width = 220.0f,
+                    .pad_x = 7,
+                    .pad_y = 1,
+                    .gap = 5,
+                    .border = -1.0f,
+                    .radius = 4.0f,
+                    .bg = CUI_RGBA(0x00000001u),
+                });
+                cui_icon(ui, CUI_ICON_CHECK, 11.5f, ok_col);
+                cui_text(ui, mr->text[0] ? mr->text : "Built release AAB",
+                         .font = CUI_FONT_MEDIUM, .size = text_sz, .color = fg_col, .nowrap = true);
+                cui_card_end(ui);
+
+                cui_box(ui, .width = CUI_PX(1), .height = CUI_PX(11),
+                        .bg = cui_alpha(ok_col, dark ? 0.30f : 0.24f)) {}
+
+                bool rev_clk = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "sb-mobile-run-reveal",
+                    .dir = CUI_ROW,
+                    .align = CUI_ALIGN_CENTER,
+                    .height = CUI_PX(22),
+                    .pad_x = 6,
+                    .pad_y = 1,
+                    .gap = 4,
+                    .hoverable = true,
+                    .border = -1.0f,
+                    .radius = 4.0f,
+                    .bg = rev_bg,
+                });
+                cui_text(ui, app_reveal_in_file_manager_label(),
+                         .font = CUI_FONT_MEDIUM, .size = text_sz,
+                         .color = rev_hov ? fg_col : ok_col, .nowrap = true);
+                cui_card_end(ui);
+                cui_tooltip(ui, mr->action_path);
+                if (rev_clk) reveal_now = true;
+
+                bool close_clk = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "sb-mobile-run-close",
+                    .dir = CUI_ROW,
+                    .align = CUI_ALIGN_CENTER,
+                    .width = CUI_PX(20),
+                    .height = CUI_PX(22),
+                    .pad_x = 5,
+                    .pad_y = 1,
+                    .gap = 0,
+                    .hoverable = true,
+                    .border = -1.0f,
+                    .radius = 4.0f,
+                    .bg = close_bg,
+                });
+                cui_icon(ui, CUI_ICON_X, 10.5f,
+                         close_hov ? fg_col : cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY));
+                cui_card_end(ui);
+                cui_tooltip(ui, "Dismiss");
+                if (close_clk) dismiss_now = true;
+            }
+            if (reveal_now) {
+                (void)mcode_ui_android_reveal_file(mr->action_path);
+            }
+            if (dismiss_now) {
+                mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_NONE);
+            }
+            return;
+        }
+
+        if (mr->finished_at <= 0.0) mr->finished_at = cui_time(ui);
+        double elapsed = cui_time(ui) - mr->finished_at;
+        if (elapsed >= 2.0) {
+            mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_NONE);
+            return;
+        }
+        cui_request_wakeup(ui, (float)(2.0 - elapsed) + 0.01f);
+
+        cui_card_begin(ui, &(cui_card_opts){
+            .id = "sb-mobile-run",
+            .dir = CUI_ROW,
+            .align = CUI_ALIGN_CENTER,
+            .height = CUI_PX(22),
+            .pad_x = 7,
+            .pad_y = 1,
+            .gap = 5,
+            .border = -1.0f,
+            .radius = 4.0f,
+            .bg = cui_alpha(ok_col, dark ? 0.14f : 0.10f),
+        });
+        cui_icon(ui, CUI_ICON_CHECK, 11.5f, ok_col);
+        cui_text(ui, mr->text[0] ? mr->text : "Launched successfully",
+                 .font = CUI_FONT_MEDIUM, .size = text_sz, .color = fg_col, .nowrap = true);
+        cui_card_end(ui);
+        return;
+    }
+
+    if (mr->state == MCODE_RUN_STATUS_RUNNING) {
+        cui_card_begin(ui, &(cui_card_opts){
+            .id = "sb-mobile-run",
+            .dir = CUI_ROW,
+            .align = CUI_ALIGN_CENTER,
+            .height = CUI_PX(22),
+            .max_width = 280.0f,
+            .pad_x = 7,
+            .pad_y = 1,
+            .gap = 5,
+            .border = -1.0f,
+            .radius = 4.0f,
+            .bg = cui_alpha(fg_col, dark ? 0.06f : 0.045f),
+        });
+        cui_spinner(ui, 10.0f);
+        cui_text(ui, mr->text, .font = CUI_FONT_MEDIUM, .size = text_sz,
+                 .color = cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY), .nowrap = true);
+        cui_card_end(ui);
+        return;
+    }
+
+    /* MCODE_RUN_STATUS_ERROR: persistent pill with popover + copy all errors + X dismiss */
+    bool open = cui_popover_is_open(ui, "mcode-mobile-run-pop");
+    cui_color err_col = cui_color_of(ui, CUI_COLOR_DANGER);
+    cui_vec2 mp = cui_mouse_pos(ui);
+
+    cui_rect main_r = cui_get_rect(ui, cui_make_id(ui, "sb-mobile-run"));
+    bool main_hov = main_r.w > 0.0f &&
+                    mp.x >= main_r.x && mp.x <= main_r.x + main_r.w &&
+                    mp.y >= main_r.y && mp.y <= main_r.y + main_r.h;
+    bool main_prs = main_hov && cui_mouse_down(ui, CUI_MOUSE_LEFT);
+
+    cui_rect close_r = cui_get_rect(ui, cui_make_id(ui, "sb-mobile-run-close"));
+    bool close_hov = close_r.w > 0.0f &&
+                     mp.x >= close_r.x && mp.x <= close_r.x + close_r.w &&
+                     mp.y >= close_r.y && mp.y <= close_r.y + close_r.h;
+    bool close_prs = close_hov && cui_mouse_down(ui, CUI_MOUSE_LEFT);
+
+    cui_color wrap_bg = cui_alpha(err_col, dark ? 0.14f : 0.10f);
+    cui_color main_bg = main_prs ? cui_alpha(err_col, dark ? 0.24f : 0.18f)
+                      : (open || main_hov) ? cui_alpha(err_col, dark ? 0.15f : 0.10f)
+                                           : CUI_RGBA(0x00000001u);
+    cui_color close_bg = close_prs ? cui_alpha(err_col, dark ? 0.28f : 0.20f)
+                       : close_hov ? cui_alpha(err_col, dark ? 0.18f : 0.12f)
+                                   : CUI_RGBA(0x00000001u);
+
+    bool dismiss_now = false;
+    cui_row(ui, .id = "sb-mobile-run-wrap", .align = CUI_ALIGN_CENTER,
+            .height = CUI_PX(22), .pad = 0, .gap = 0, .radius = 4.0f, .bg = wrap_bg) {
+        bool clicked = cui_card_begin(ui, &(cui_card_opts){
+            .id = "sb-mobile-run",
+            .dir = CUI_ROW,
+            .align = CUI_ALIGN_CENTER,
+            .height = CUI_PX(22),
+            .max_width = 240.0f,
+            .pad_x = 7,
+            .pad_y = 1,
+            .gap = 5,
+            .hoverable = true,
+            .border = -1.0f,
+            .radius = 4.0f,
+            .bg = main_bg,
+        });
+        cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 11.5f, err_col);
+        cui_text(ui, mr->text, .font = CUI_FONT_MEDIUM, .size = text_sz,
+                 .color = fg_col, .nowrap = true);
+        cui_card_end(ui);
+
+        if (!open) {
+            cui_tooltip(ui, mr->detail[0] ? mr->detail : "Click to view errors");
+        }
+        if (clicked) {
+            cui_popover_toggle(ui, "mcode-mobile-run-pop");
+        }
+
+        cui_popover(ui, "mcode-mobile-run-pop", .placement = CUI_PLACE_TOP_END,
+                    .width = 460, .pad = 12, .gap = 8) {
+            const char *title = (strncmp(mr->text, "AAB", 3) == 0)
+                ? "Release AAB Build Errors"
+                : (mr->target == MCODE_RUN_TARGET_IOS ? "iOS Run Errors" : "Android Run Errors");
+            const char *full_err = (mr->error_log && mr->error_log[0])
+                ? mr->error_log
+                : (mr->detail[0] ? mr->detail : mr->text);
+            bool copied = (mr->copied_at > 0.0 && (cui_time(ui) - mr->copied_at) < 1.6);
+            if (copied) {
+                cui_request_wakeup(ui, (float)(1.6 - (cui_time(ui) - mr->copied_at)) + 0.01f);
+            }
+            cui_column(ui, .width = CUI_FILL, .gap = 8) {
+                cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
+                    cui_icon(ui, CUI_ICON_CIRCLE_ALERT, 14.0f, CUI_COLOR_DANGER);
+                    cui_text(ui, title, .font = CUI_FONT_MEDIUM, .size = 13.0f,
+                             .color = CUI_COLOR_FOREGROUND, .nowrap = true);
+                    cui_spacer(ui);
+                    cui_box(ui, .id = "sb-run-err-copy") {
+                        if (cui_icon_button(ui, copied ? CUI_ICON_CHECK : CUI_ICON_COPY,
+                                            .size = CUI_SIZE_SM,
+                                            .variant = CUI_BUTTON_GHOST,
+                                            .color = copied ? CUI_COLOR_SUCCESS : CUI_COLOR_TEXT_SECONDARY,
+                                            .tooltip = copied ? "Copied" : "Copy all errors")) {
+                            cui_clipboard_set(ui, full_err);
+                            mr->copied_at = cui_time(ui);
+                            cui_request_wakeup(ui, 1.61f);
+                        }
+                    }
+                }
+                cui_column(ui, .id = "sb-run-err-scroll", .width = CUI_FILL,
+                           .max_height = 280.0f, .scroll_y = true,
+                           .pad = 10, .radius = 8.0f,
+                           .bg = CUI_COLOR_SURFACE_MUTED,
+                           .border = 1.0f, .border_color = CUI_COLOR_BORDER) {
+                    cui_text(ui, full_err, .font = CUI_FONT_MONO, .size = 11.5f,
+                             .color = CUI_COLOR_FOREGROUND, .width = CUI_FILL,
+                             .selectable = true);
+                }
+            }
+        }
+
+        bool close_clk = cui_card_begin(ui, &(cui_card_opts){
+            .id = "sb-mobile-run-close",
+            .dir = CUI_ROW,
+            .align = CUI_ALIGN_CENTER,
+            .width = CUI_PX(20),
+            .height = CUI_PX(22),
+            .pad_x = 5,
+            .pad_y = 1,
+            .gap = 0,
+            .hoverable = true,
+            .border = -1.0f,
+            .radius = 4.0f,
+            .bg = close_bg,
+        });
+        cui_icon(ui, CUI_ICON_X, 10.5f,
+                 close_hov ? fg_col : cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY));
+        cui_card_end(ui);
+        cui_tooltip(ui, "Dismiss error");
+        if (close_clk) dismiss_now = true;
+    }
+
+    if (dismiss_now) {
+        cui_popover_close(ui, "mcode-mobile-run-pop");
+        mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_NONE);
+    }
+}
+
 static void draw_status_bar(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
     cui_box(ui, .width = CUI_FILL, .bg = mcode_ui_chrome_bg(ui)) {
         cui_status_bar(ui, "mcode-status") {
@@ -6103,6 +6447,7 @@ static void draw_status_bar(mcode_app *app, cui_ctx *ui, mcode_thread *thread) {
 
             cui_status_bar_spacer(ui);
 
+            mcode_ui_draw_status_mobile_run(app, ui);
             mcode_ui_draw_status_cli_updates(app, ui);
         }
     }

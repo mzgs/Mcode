@@ -16070,21 +16070,31 @@ int main(int argc, char **argv) {
                                65, NULL, 0));
 
         char run_log[MCODE_PATH_MAX];
+        char gradle_fail_flag[MCODE_PATH_MAX];
         snprintf(run_log, sizeof run_log, "%s/run.log", android_dir);
+        snprintf(gradle_fail_flag, sizeof gradle_fail_flag, "%s/fail_gradle", android_dir);
         /* Mock gradlew creates app/build/outputs/apk/debug/{app-debug.apk,output-metadata.json} on assembleDebug */
         {
 #ifdef _WIN32
             char gw_path[MCODE_PATH_MAX];
             snprintf(gw_path, sizeof gw_path, "%s/gradlew.bat", android_dir);
-            char rl_win[MCODE_PATH_MAX];
+            char rl_win[MCODE_PATH_MAX], ff_win[MCODE_PATH_MAX];
             snprintf(rl_win, sizeof rl_win, "%s", run_log);
+            snprintf(ff_win, sizeof ff_win, "%s", gradle_fail_flag);
             for (char *p = rl_win; *p; ++p) if (*p == '/') *p = '\\';
+            for (char *p = ff_win; *p; ++p) if (*p == '/') *p = '\\';
             FILE *gf = fopen(gw_path, "wb");
             CHECK(gf != NULL);
             if (gf) {
                 fprintf(gf,
                         "@echo off\r\n"
                         ">> \"%s\" echo %%*\r\n"
+                        "if exist \"%s\" (\r\n"
+                        "  echo e: file:///app/MainActivity.kt:18:12 Unresolved reference: missingSymbol\r\n"
+                        "  echo e: file:///app/MainActivity.kt:24:5 Type mismatch: expected Int\r\n"
+                        "  echo ^> Task :app:compileDebugKotlin FAILED\r\n"
+                        "  exit /b 1\r\n"
+                        ")\r\n"
                         "echo %%* | findstr /i \"bundleRelease\" >nul\r\n"
                         "if not errorlevel 1 (\r\n"
                         "  if not exist \"app\\build\\outputs\\bundle\\release\" mkdir \"app\\build\\outputs\\bundle\\release\"\r\n"
@@ -16095,7 +16105,7 @@ int main(int argc, char **argv) {
                         "> \"app\\build\\outputs\\apk\\debug\\app-debug.apk\" echo mockapk\r\n"
                         "> \"app\\build\\outputs\\apk\\debug\\output-metadata.json\" echo {\"variantName\":\"debug\",\"applicationId\":\"com.example.demo\",\"elements\":[{\"outputFile\":\"app-debug.apk\"}]}\r\n"
                         "exit /b 0\r\n",
-                        rl_win);
+                        rl_win, ff_win);
                 fclose(gf);
             }
 #else
@@ -16108,6 +16118,12 @@ int main(int argc, char **argv) {
                 fprintf(gf,
                         "#!/bin/sh\n"
                         "echo \"$@\" >> '%s'\n"
+                        "if [ -f '%s' ]; then\n"
+                        "  printf 'e: file:///app/MainActivity.kt:18:12 Unresolved reference: missingSymbol\\n'\n"
+                        "  printf 'e: file:///app/MainActivity.kt:24:5 Type mismatch: expected Int\\n'\n"
+                        "  printf '> Task :app:compileDebugKotlin FAILED\\n'\n"
+                        "  exit 1\n"
+                        "fi\n"
                         "case \"$*\" in\n"
                         "  *bundleRelease*)\n"
                         "    mkdir -p app/build/outputs/bundle/release\n"
@@ -16119,7 +16135,7 @@ int main(int argc, char **argv) {
                         "printf 'mockapk' > app/build/outputs/apk/debug/app-debug.apk\n"
                         "printf '{\"variantName\":\"debug\",\"applicationId\":\"com.example.demo\",\"elements\":[{\"outputFile\":\"app-debug.apk\"}]}' > app/build/outputs/apk/debug/output-metadata.json\n"
                         "exit 0\n",
-                        run_log);
+                        run_log, gradle_fail_flag);
                 fclose(gf);
                 chmod(gw_path, 0644);
             }
@@ -16205,19 +16221,24 @@ int main(int argc, char **argv) {
         h.mcode.store.diff_ratio = saved_diff_ratio;
         step_frames(&h, 2);
 
-        /* 3. Clicking Run without SDK opens emulator tab and notifies cleanly */
+        /* 3. Clicking Run without SDK opens emulator tab and reports error in bottom status bar (no toast) */
         h.chrome.last_notify_message[0] = '\0';
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android-run")));
         for (int i = 0; i < 60; ++i) {
             step_frame(&h);
             if (!mcode_ui_android_is_starting_run(&h.mcode) &&
+                h.mcode.mobile_run.state == MCODE_RUN_STATUS_ERROR &&
                 cui_get_rect(h.ui, cui_make_id(h.ui, "an-no-sdk")).w > 100.0f) break;
             ui_sleep_ms(15);
         }
         CHECK(h.mcode.emulator_open && h.mcode.emulator_active);
         CHECK(!mcode_ui_android_is_starting_run(&h.mcode));
-        CHECK(strstr(h.chrome.last_notify_message, "Android SDK not found") != NULL);
+        CHECK(h.chrome.last_notify_message[0] == '\0');
+        CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_ERROR);
+        CHECK(strstr(h.mcode.mobile_run.detail, "Android SDK not found") != NULL);
         CHECK(!h.mcode.store.show_terminal_panel);
+        mcode_ui_mobile_run_clear(&h.mcode, MCODE_RUN_TARGET_NONE);
+        step_frames(&h, 2);
 
         /* 4. Configure mock SDK (1 AVD, initially offline -> mock emulator boots -> connects -> runs debug app!) */
         char mock_adb[MCODE_PATH_MAX], mock_emu[MCODE_PATH_MAX], mock_kt[MCODE_PATH_MAX];
@@ -16480,14 +16501,31 @@ int main(int argc, char **argv) {
         h.mcode.emulator_active = false;
         step_frames(&h, 2);
 
-        /* Click Run while emulator tab is closed -> opens tab, boots AVD, builds :app:assembleDebug, installs -r -t, force-stops & launches am start -W */
+        /* Click Run while emulator tab is closed -> opens tab, boots AVD, builds :app:assembleDebug,
+         * installs -r -t, force-stops & launches am start -W, shows "Launched successfully" in bottom
+         * status bar (left of CLI updates, NO toast), and auto-hides after 2 seconds. */
+        bool saved_cl_avail = h.mcode.cli_status.available[APP_AGENT_CLAUDE];
+        mcode_cli_update_info saved_cl_upd;
+        mcode_mutex_lock(&h.mcode.cli_updates.mu);
+        saved_cl_upd = h.mcode.cli_updates.items[APP_AGENT_CLAUDE];
+        mcode_cli_update_info *cl_upd = &h.mcode.cli_updates.items[APP_AGENT_CLAUDE];
+        memset(cl_upd, 0, sizeof *cl_upd);
+        cl_upd->state = MCODE_CLI_UPD_AVAILABLE;
+        cl_upd->installed = true;
+        cl_upd->update_available = true;
+        snprintf(cl_upd->installed_version, sizeof cl_upd->installed_version, "1.0.0");
+        snprintf(cl_upd->latest_version, sizeof cl_upd->latest_version, "1.1.0");
+        mcode_mutex_unlock(&h.mcode.cli_updates.mu);
+        h.mcode.cli_status.available[APP_AGENT_CLAUDE] = true;
+
         h.chrome.last_notify_message[0] = '\0';
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android-run")));
         bool saw_first_run = false;
         for (int i = 0; i < 300; ++i) {
             step_frame(&h);
             if (!mcode_ui_android_is_starting_run(&h.mcode) &&
-                strstr(h.chrome.last_notify_message, "Launched com.example.demo on emulator-5554") != NULL) {
+                h.mcode.mobile_run.state == MCODE_RUN_STATUS_SUCCESS &&
+                strstr(h.mcode.mobile_run.detail, "Launched com.example.demo on emulator-5554") != NULL) {
                 saw_first_run = true;
                 break;
             }
@@ -16496,6 +16534,20 @@ int main(int argc, char **argv) {
         CHECK(h.mcode.emulator_open && h.mcode.emulator_active);
         CHECK(!h.mcode.store.show_terminal_panel);
         CHECK(saw_first_run);
+        CHECK(h.chrome.last_notify_message[0] == '\0');
+        CHECK_STR(h.mcode.mobile_run.text, "Launched successfully");
+        /* Confirm no in-panel an-run-banner was ever rendered */
+        CHECK(cui_get_rect(h.ui, cui_make_id(h.ui, "an-run-banner")).w == 0.0f);
+        step_frames(&h, 2);
+        {
+            cui_push_id(h.ui, "mcode-status");
+            cui_rect sb_run_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run"));
+            cui_rect sb_upd_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-cli-updates"));
+            cui_pop_id(h.ui);
+            CHECK(sb_run_r.w > 100.0f && sb_run_r.h >= 20.0f);
+            CHECK(sb_upd_r.w > 24.0f);
+            CHECK(sb_run_r.x + sb_run_r.w <= sb_upd_r.x + 1.0f);
+        }
         {
             FILE *rf = fopen(run_log, "rb");
             CHECK(rf != NULL);
@@ -16521,6 +16573,106 @@ int main(int argc, char **argv) {
             }
         }
         save_screenshot(&h, "176_android_run_active_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "176_android_run_active_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+
+        /* Success status hides automatically after 2 seconds */
+        step_frames(&h, 125);
+        CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_IDLE);
+
+        /* Verify running-state status bar pill left of CLI updates in both themes */
+        mcode_ui_mobile_run_set_running(&h.mcode, MCODE_RUN_TARGET_ANDROID, "Building :app:assembleDebug...");
+        step_frames(&h, 3);
+        {
+            cui_push_id(h.ui, "mcode-status");
+            cui_rect sb_build_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run"));
+            cui_rect sb_upd_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-cli-updates"));
+            cui_pop_id(h.ui);
+            CHECK(sb_build_r.w > 120.0f && sb_build_r.h >= 20.0f);
+            CHECK(sb_build_r.x + sb_build_r.w <= sb_upd_r.x + 1.0f);
+        }
+        save_screenshot(&h, "176a_android_run_building_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "176a_android_run_building_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        mcode_ui_mobile_run_clear(&h.mcode, MCODE_RUN_TARGET_NONE);
+        step_frames(&h, 2);
+
+        /* Failed Android build: no toast, no in-panel error banner, persistent error in status bar
+         * with X close button, click opens popover with all errors + Copy button */
+        {
+            FILE *ff = fopen(gradle_fail_flag, "wb");
+            CHECK(ff != NULL);
+            if (ff) { fputs("1", ff); fclose(ff); }
+            h.chrome.last_notify_message[0] = '\0';
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "tb-android-run")));
+            bool saw_err = false;
+            for (int i = 0; i < 240; ++i) {
+                step_frame(&h);
+                if (!mcode_ui_android_is_starting_run(&h.mcode) &&
+                    h.mcode.mobile_run.state == MCODE_RUN_STATUS_ERROR) {
+                    saw_err = true;
+                    break;
+                }
+                ui_sleep_ms(20);
+            }
+            CHECK(saw_err);
+            CHECK(h.chrome.last_notify_message[0] == '\0');
+            /* Stays visible past 2 seconds (does NOT auto-hide on failure) */
+            step_frames(&h, 130);
+            CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_ERROR);
+
+            cui_push_id(h.ui, "mcode-status");
+            cui_rect sb_err_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run"));
+            cui_rect sb_err_x = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run-close"));
+            cui_rect sb_upd_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-cli-updates"));
+            cui_pop_id(h.ui);
+            CHECK(sb_err_r.w > 80.0f && sb_err_r.h >= 20.0f);
+            CHECK(sb_err_x.w >= 18.0f && sb_err_x.h >= 20.0f);
+            CHECK(sb_err_x.x + sb_err_x.w <= sb_upd_r.x + 1.0f);
+
+            /* Click error pill -> opens popover showing all errors */
+            click_rect_center(&h, sb_err_r);
+            step_frames(&h, 4);
+            cui_push_id(h.ui, "mcode-status");
+            CHECK(cui_popover_is_open(h.ui, "mcode-mobile-run-pop"));
+            cui_rect copy_r = get_popover_rect(h.ui, "mcode-mobile-run-pop", "sb-run-err-copy");
+            cui_pop_id(h.ui);
+            CHECK(copy_r.w >= 20.0f && copy_r.h >= 20.0f);
+            save_screenshot(&h, "176b_android_run_err_pop_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "176c_android_run_err_pop_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            /* Click Copy icon -> copies ALL build errors */
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, copy_r);
+            step_frames(&h, 2);
+            CHECK(strstr(s_fake_clip_set_buf, "Unresolved reference: missingSymbol") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "Type mismatch: expected Int") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "Task :app:compileDebugKotlin FAILED") != NULL);
+
+            /* Click X close button -> dismisses error and closes popover */
+            click_rect_center(&h, sb_err_x);
+            step_frames(&h, 4);
+            CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_IDLE);
+            cui_push_id(h.ui, "mcode-status");
+            CHECK(!cui_popover_is_open(h.ui, "mcode-mobile-run-pop"));
+            cui_pop_id(h.ui);
+            remove(gradle_fail_flag);
+        }
+
+        /* Restore mock CLI update state */
+        mcode_mutex_lock(&h.mcode.cli_updates.mu);
+        h.mcode.cli_updates.items[APP_AGENT_CLAUDE] = saved_cl_upd;
+        mcode_mutex_unlock(&h.mcode.cli_updates.mu);
+        h.mcode.cli_status.available[APP_AGENT_CLAUDE] = saved_cl_avail;
+        step_frames(&h, 2);
 
         /* 5. Switch to Files tab (emulator tab still exists in background), clear logs, click Run -> switches back & runs again */
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-files")));
@@ -16537,13 +16689,17 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 240; ++i) {
             step_frame(&h);
             if (!mcode_ui_android_is_starting_run(&h.mcode) &&
-                strstr(h.chrome.last_notify_message, "Launched com.example.demo on emulator-5554") != NULL) {
+                h.mcode.mobile_run.state == MCODE_RUN_STATUS_SUCCESS &&
+                strstr(h.mcode.mobile_run.detail, "Launched com.example.demo on emulator-5554") != NULL) {
                 saw_second_run = true;
                 break;
             }
             ui_sleep_ms(20);
         }
         CHECK(saw_second_run);
+        CHECK(h.chrome.last_notify_message[0] == '\0');
+        mcode_ui_mobile_run_clear(&h.mcode, MCODE_RUN_TARGET_NONE);
+        step_frames(&h, 2);
 
         /* 5b. Emulator toolbar vertical 3-dot menu next to Stop Emulator:
          *     Release AAB signing dialog -> Create New Key Store -> wrong-password rejection ->
@@ -16729,7 +16885,8 @@ int main(int argc, char **argv) {
         bool saw_aab_build = false;
         for (int i = 0; i < 300; ++i) {
             step_frame(&h);
-            if (strstr(h.chrome.last_notify_message, "Built signed app-release.aab") != NULL) {
+            if (h.mcode.mobile_run.state == MCODE_RUN_STATUS_SUCCESS &&
+                strstr(h.mcode.mobile_run.action_path, "app-release.aab") != NULL) {
                 saw_aab_build = true;
                 break;
             }
@@ -16737,6 +16894,8 @@ int main(int argc, char **argv) {
         }
         step_frames(&h, 3);
         CHECK(saw_aab_build);
+        CHECK(h.chrome.last_notify_message[0] == '\0');
+        CHECK(cui_get_rect(h.ui, cui_make_id(h.ui, "an-aab-banner")).w == 0.0f);
         CHECK(!mcode_ui_android_has_modal_open(&h.mcode));
         CHECK(!h.mcode.store.show_terminal_panel);
         {
@@ -16765,6 +16924,7 @@ int main(int argc, char **argv) {
             CHECK_STR(ap->android_sign_key_alias, "upload");
             CHECK_STR(ap->android_sign_key_pass, "releasepass1");
         }
+        mcode_ui_mobile_run_clear(&h.mcode, MCODE_RUN_TARGET_NONE);
 
         /* Re-opening 3-dot menu now surfaces Release Signing… and Reveal Release AAB alongside ADB tools */
         step_frames(&h, 3);
@@ -16790,7 +16950,8 @@ int main(int argc, char **argv) {
         h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
         step_frames(&h, 2);
 
-        /* Second Build Release AAB click reuses saved project signing directly without opening dialog */
+        /* Second Build Release AAB click reuses saved project signing directly without opening dialog,
+         * shows success + clickable Show in Finder link + X button in bottom status bar (no toast) */
         remove(run_log);
         remove(built_aab);
         h.chrome.last_notify_message[0] = '\0';
@@ -16800,31 +16961,100 @@ int main(int argc, char **argv) {
         bool saw_second_aab = false;
         for (int i = 0; i < 300; ++i) {
             step_frame(&h);
-            if (strstr(h.chrome.last_notify_message, "Built signed app-release.aab") != NULL) {
+            if (h.mcode.mobile_run.state == MCODE_RUN_STATUS_SUCCESS &&
+                strstr(h.mcode.mobile_run.action_path, "app-release.aab") != NULL) {
                 saw_second_aab = true;
                 break;
             }
             ui_sleep_ms(20);
         }
         CHECK(saw_second_aab);
+        CHECK(h.chrome.last_notify_message[0] == '\0');
         CHECK(!mcode_ui_android_has_modal_open(&h.mcode));
-        /* Success toast includes clickable Show in Finder/Explorer action that reveals the built .aab */
+        /* Stays visible past 2s so user can click Show in Finder, then dismisses via X */
+        step_frames(&h, 130);
+        CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_SUCCESS);
+        save_screenshot(&h, "183a_android_aab_success_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "183b_android_aab_success_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
         {
             test_reveal_file_capture rev_cap;
             memset(&rev_cap, 0, sizeof rev_cap);
             mcode_ui_set_test_reveal_file(test_capture_reveal_file, &rev_cap);
-            step_frames(&h, 6);
-            int th = h.chrome.last_notify_handle;
-            CHECK(th > 0);
-            cui_push_id_int(h.ui, th);
-            cui_rect reveal_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, app_reveal_in_file_manager_label()));
+            cui_push_id(h.ui, "mcode-status");
+            cui_rect reveal_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run-reveal"));
+            cui_rect close_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run-close"));
             cui_pop_id(h.ui);
-            CHECK(reveal_btn_r.w > 70.0f && reveal_btn_r.h >= 22.0f);
+            CHECK(reveal_btn_r.w > 60.0f && reveal_btn_r.h >= 20.0f);
+            CHECK(close_btn_r.w >= 18.0f && close_btn_r.h >= 20.0f);
             click_rect_center(&h, reveal_btn_r);
             step_frames(&h, 3);
             mcode_ui_set_test_reveal_file(NULL, NULL);
             CHECK(rev_cap.calls == 1);
             CHECK(strstr(rev_cap.last_path, "app-release.aab") != NULL);
+            click_rect_center(&h, close_btn_r);
+            step_frames(&h, 3);
+            CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_IDLE);
+        }
+
+        /* Failed Release AAB build: no toast, persistent error in status bar with X button,
+         * clicking opens popover showing all errors + Copy icon */
+        {
+            FILE *ff = fopen(gradle_fail_flag, "wb");
+            CHECK(ff != NULL);
+            if (ff) { fputs("1", ff); fclose(ff); }
+            h.chrome.last_notify_message[0] = '\0';
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-btn-more")));
+            step_frames(&h, 4);
+            click_rect_center(&h, get_popover_rect(h.ui, "an-more-pop", "an-more-aab"));
+            bool saw_aab_err = false;
+            for (int i = 0; i < 300; ++i) {
+                step_frame(&h);
+                if (h.mcode.mobile_run.state == MCODE_RUN_STATUS_ERROR) {
+                    saw_aab_err = true;
+                    break;
+                }
+                ui_sleep_ms(20);
+            }
+            CHECK(saw_aab_err);
+            CHECK(h.chrome.last_notify_message[0] == '\0');
+            CHECK_STR(h.mcode.mobile_run.text, "AAB build failed");
+            step_frames(&h, 3);
+
+            cui_push_id(h.ui, "mcode-status");
+            cui_rect aab_err_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run"));
+            cui_rect aab_err_x = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run-close"));
+            cui_pop_id(h.ui);
+            click_rect_center(&h, aab_err_r);
+            step_frames(&h, 4);
+            cui_push_id(h.ui, "mcode-status");
+            CHECK(cui_popover_is_open(h.ui, "mcode-mobile-run-pop"));
+            cui_rect aab_cp_r = get_popover_rect(h.ui, "mcode-mobile-run-pop", "sb-run-err-copy");
+            cui_pop_id(h.ui);
+            CHECK(aab_cp_r.w >= 20.0f && aab_cp_r.h >= 20.0f);
+            save_screenshot(&h, "183c_android_aab_error_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "183d_android_aab_error_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            s_fake_clip_set_buf[0] = '\0';
+            click_rect_center(&h, aab_cp_r);
+            step_frames(&h, 2);
+            CHECK(strstr(s_fake_clip_set_buf, "Unresolved reference: missingSymbol") != NULL);
+            CHECK(strstr(s_fake_clip_set_buf, "Type mismatch: expected Int") != NULL);
+
+            click_rect_center(&h, aab_err_x);
+            step_frames(&h, 4);
+            CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_IDLE);
+            cui_push_id(h.ui, "mcode-status");
+            CHECK(!cui_popover_is_open(h.ui, "mcode-mobile-run-pop"));
+            cui_pop_id(h.ui);
+            remove(gradle_fail_flag);
         }
 
         /* Release Signing… opens pre-filled dialog with Clear Saved button */
@@ -18704,6 +18934,7 @@ int main(int argc, char **argv) {
                     "      elif [ -f '%s' ]; then\n"
                     "        printf '{\"kind\":\"taskStarted\"}\\n'\n"
                     "        printf '{\"kind\":\"error\",\"location\":{\"path\":\"%s/SampleApp.swift\",\"line\":7,\"column\":12},\"locationContext\":{\"locationType\":\"task\"},\"message\":\"cannot find badVar in scope\"}\\n'\n"
+                    "        printf '{\"kind\":\"error\",\"location\":{\"path\":\"%s/SampleApp.swift\",\"line\":11,\"column\":14},\"locationContext\":{\"locationType\":\"task\"},\"message\":\"cannot convert value of type String to Int\"}\\n'\n"
                     "        printf '{\"kind\":\"buildCompleted\",\"result\":\"failed\"}\\n'\n"
                     "      else\n"
                     "        printf 'bin-swb-%%s\\n' \"$n\" > '%s/SampleApp'\n"
@@ -18715,7 +18946,7 @@ int main(int argc, char **argv) {
                     "    quit*|exit*) exit 0 ;;\n"
                     "  esac\n"
                     "done\n",
-                    swb_crash_flag, swb_fail_flag, ios_proj_dir, ios_built_app);
+                    swb_crash_flag, swb_fail_flag, ios_proj_dir, ios_proj_dir, ios_built_app);
             fclose(swbf);
             (void)chmod(mock_swb, 0755);
         }
@@ -18858,14 +19089,20 @@ int main(int argc, char **argv) {
             for (int wi = 0; wi < 120; ++wi) {
                 step_frames(&h, 2);
                 if (!mcode_ui_ios_is_launching(&h.mcode) &&
-                    strstr(h.chrome.last_notify_message, "Relaunched SampleApp on Simulator") != NULL) {
+                    h.mcode.mobile_run.state == MCODE_RUN_STATUS_SUCCESS &&
+                    strstr(h.mcode.mobile_run.detail, "Relaunched SampleApp on Simulator") != NULL) {
                     fast_done = true;
                     break;
                 }
                 ui_sleep_ms(25);
             }
             CHECK(fast_done);
+            CHECK(h.chrome.last_notify_message[0] == '\0');
+            CHECK_STR(h.mcode.mobile_run.text, "Launched successfully");
             CHECK(!h.mcode.store.show_terminal_panel);
+            /* Auto-hides after 2 seconds */
+            step_frames(&h, 125);
+            CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_IDLE);
 
             char rlog[1024] = "";
             FILE *rf = fopen(run_log, "rb");
@@ -18959,14 +19196,19 @@ int main(int argc, char **argv) {
                 for (int wi = 0; wi < 120; ++wi) {
                     step_frames(&h, 2);
                     if (!mcode_ui_ios_is_launching(&h.mcode) &&
-                        strstr(h.chrome.last_notify_message, "Built & relaunched SampleApp on Simulator") != NULL) {
+                        h.mcode.mobile_run.state == MCODE_RUN_STATUS_SUCCESS &&
+                        strstr(h.mcode.mobile_run.detail, "Built & relaunched SampleApp on Simulator") != NULL) {
                         swb_done = true;
                         break;
                     }
                     ui_sleep_ms(25);
                 }
                 CHECK(swb_done);
+                CHECK(h.chrome.last_notify_message[0] == '\0');
+                CHECK_STR(h.mcode.mobile_run.text, "Launched successfully");
                 CHECK(!h.mcode.store.show_terminal_panel);
+                step_frames(&h, 125);
+                CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_IDLE);
                 memset(rlog, 0, sizeof rlog);
                 rf = fopen(run_log, "rb");
                 if (rf) {
@@ -18977,7 +19219,8 @@ int main(int argc, char **argv) {
                 CHECK(strstr(rlog, "install BBBB2222-2222-2222-2222-222222222222") != NULL);
                 CHECK(strstr(rlog, "launch simctl launch --terminate-running-process") != NULL);
 
-                /* Swift compile error during incremental build renders error banner in Simulator panel */
+                /* Swift compile errors during incremental build stay in status bar (no toast, no panel banner),
+                 * open popover with ALL errors, copy all errors, and dismiss via X button */
                 sf = fopen(swf, "wb");
                 if (sf) { fputs("struct SampleApp { let v = badVar }\n", sf); fclose(sf); }
                 FILE *ff = fopen(swb_fail_flag, "wb");
@@ -18990,15 +19233,33 @@ int main(int argc, char **argv) {
                 for (int wi = 0; wi < 120; ++wi) {
                     step_frames(&h, 2);
                     if (!mcode_ui_ios_is_launching(&h.mcode) &&
-                        strstr(h.chrome.last_notify_message, "SampleApp.swift:7: cannot find badVar in scope") != NULL) {
+                        h.mcode.mobile_run.state == MCODE_RUN_STATUS_ERROR &&
+                        strstr(h.mcode.mobile_run.detail, "SampleApp.swift:7: cannot find badVar in scope") != NULL) {
                         err_done = true;
                         break;
                     }
                     ui_sleep_ms(25);
                 }
                 CHECK(err_done);
+                CHECK(h.chrome.last_notify_message[0] == '\0');
                 CHECK(!h.mcode.store.show_terminal_panel);
-                step_frames(&h, 3);
+                step_frames(&h, 130);
+                CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_ERROR);
+
+                cui_push_id(h.ui, "mcode-status");
+                cui_rect ios_err_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run"));
+                cui_rect ios_err_x = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run-close"));
+                cui_pop_id(h.ui);
+                CHECK(ios_err_r.w > 70.0f && ios_err_r.h >= 20.0f);
+                CHECK(ios_err_x.w >= 18.0f && ios_err_x.h >= 20.0f);
+
+                click_rect_center(&h, ios_err_r);
+                step_frames(&h, 4);
+                cui_push_id(h.ui, "mcode-status");
+                CHECK(cui_popover_is_open(h.ui, "mcode-mobile-run-pop"));
+                cui_rect ios_copy_r = get_popover_rect(h.ui, "mcode-mobile-run-pop", "sb-run-err-copy");
+                cui_pop_id(h.ui);
+                CHECK(ios_copy_r.w >= 20.0f && ios_copy_r.h >= 20.0f);
                 save_screenshot(&h, "209_ios_swb_error_dark.png");
                 h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
                 step_frames(&h, 2);
@@ -19006,18 +19267,19 @@ int main(int argc, char **argv) {
                 h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
                 step_frames(&h, 2);
 
-                /* Copy error directly from the error banner, then dismiss and test fallback */
+                /* Copy all errors from popover, then dismiss via X button and test fallback */
                 s_fake_clip_set_buf[0] = '\0';
-                cui_rect err_cp = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-err-copy"));
-                CHECK(err_cp.w >= 14.0f && err_cp.h >= 14.0f);
-                click_rect_center(&h, err_cp);
+                click_rect_center(&h, ios_copy_r);
                 step_frames(&h, 2);
-                CHECK_STR(s_fake_clip_set_buf, "SampleApp.swift:7: cannot find badVar in scope");
+                CHECK(strstr(s_fake_clip_set_buf, "SampleApp.swift:7: cannot find badVar in scope") != NULL);
+                CHECK(strstr(s_fake_clip_set_buf, "SampleApp.swift:11: cannot convert value of type String to Int") != NULL);
 
-                cui_rect err_x = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-err-x"));
-                CHECK(err_x.w >= 14.0f && err_x.h >= 14.0f);
-                click_rect_center(&h, err_x);
-                step_frames(&h, 2);
+                click_rect_center(&h, ios_err_x);
+                step_frames(&h, 4);
+                CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_IDLE);
+                cui_push_id(h.ui, "mcode-status");
+                CHECK(!cui_popover_is_open(h.ui, "mcode-mobile-run-pop"));
+                cui_pop_id(h.ui);
 
                 unlink(swb_fail_flag);
                 FILE *cf = fopen(swb_crash_flag, "wb");

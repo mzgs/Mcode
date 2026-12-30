@@ -86,6 +86,12 @@ typedef struct {
     bool status_ok;
     uint64_t status_seq;
 
+    /* Async app build/install/launch run status */
+    char app_run_stage[128];
+    char app_run_status[MCODE_IOS_ERR_MAX];
+    bool app_run_status_ok;
+    uint64_t app_run_status_seq;
+
     char fallback_workdir[1024];
     uint64_t fallback_seq;
 
@@ -153,6 +159,7 @@ bool mcode_ios_open_simulator_app(mcode_ios_mgr *mgr);
 bool mcode_ios_open_url(mcode_ios_mgr *mgr, const char *url);
 bool mcode_ios_install_app(mcode_ios_mgr *mgr, const char *app_path);
 bool mcode_ios_try_fast_relaunch(mcode_ios_mgr *mgr, const char *root, const char *udid);
+char *mcode_ios_copy_run_error_log(mcode_ios_mgr *mgr);
 bool mcode_ios_add_media(mcode_ios_mgr *mgr, const char *const *paths, int count);
 void mcode_ios_clear_error(mcode_ios_mgr *mgr);
 

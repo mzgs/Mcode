@@ -347,6 +347,7 @@ typedef bool (*mcode_file_dialog_fn)(bool save, const char *title, const char *d
 void mcode_ui_set_test_file_dialog(mcode_file_dialog_fn fn, void *user);
 typedef bool (*mcode_reveal_file_fn)(const char *path, void *user);
 void mcode_ui_set_test_reveal_file(mcode_reveal_file_fn fn, void *user);
+bool mcode_ui_android_reveal_file(const char *path);
 /* Test hook for native Quick Look. `paths == NULL && count == 0` signals close (!update_only)
  * or step by `start_index` (update_only). */
 typedef bool (*mcode_quick_preview_fn)(bool update_only, const char *const *paths, int count,
@@ -368,6 +369,13 @@ void mcode_ui_open_logcat_context_menu(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_terminal(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
 void mcode_ui_draw_status_usage(mcode_app *app, cui_ctx *ui, mcode_thread *thread);
+void mcode_ui_mobile_run_set_running(mcode_app *app, mcode_run_target_kind target, const char *stage);
+void mcode_ui_mobile_run_set_success(mcode_app *app, cui_ctx *ui, mcode_run_target_kind target,
+                                     const char *text, const char *detail, const char *reveal_path);
+void mcode_ui_mobile_run_set_error(mcode_app *app, mcode_run_target_kind target,
+                                   const char *label, const char *summary, const char *full_log);
+void mcode_ui_mobile_run_clear(mcode_app *app, mcode_run_target_kind target);
+void mcode_ui_draw_status_mobile_run(mcode_app *app, cui_ctx *ui);
 void mcode_ui_draw_status_cli_updates(mcode_app *app, cui_ctx *ui);
 const mcode_cli_install_plan *mcode_ui_cli_install_plan(mcode_app *app, app_agent_kind agent);
 bool mcode_ui_start_cli_install(mcode_app *app, cui_ctx *ui, app_agent_kind agent);

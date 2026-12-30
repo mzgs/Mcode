@@ -185,7 +185,9 @@ struct mcode_android_mgr {
     char app_run_stage[128];
     char app_run_status[MCODE_ANDROID_ERR_MAX];
     bool app_run_status_ok;
+    bool app_run_cancelled;
     uint64_t app_run_status_seq;
+    char *app_run_error_log;
 
     /* Async signed release AAB build worker */
     mcode_thread_handle aab_thread;
@@ -204,7 +206,9 @@ struct mcode_android_mgr {
     mcode_android_signing aab_result_signing;
     bool aab_build_ok;
     bool aab_build_signing_err;
+    bool aab_build_cancelled;
     uint64_t aab_build_seq;
+    char *aab_error_log;
 
     /* Live logcat stream & bounded ring buffer (heap-allocated on demand) */
     bool logcat_enabled;
@@ -5838,6 +5842,8 @@ void mcode_android_destroy(mcode_android_mgr *mgr) {
     launched_emu_slot *leftover[ANDROID_MAX_LAUNCHED_EMUS];
     int leftover_count = android_take_launched_slots_locked(mgr, leftover);
     android_stop_launched_slots(leftover, leftover_count, mgr->adb_path);
+    free(mgr->app_run_error_log);
+    free(mgr->aab_error_log);
     free(mgr->logcat_ring);
     mcode_str_free(&mgr->logcat_partial);
     free(mgr->frame_rgba);
@@ -6460,16 +6466,82 @@ static bool extract_aapt_package_id(mcode_android_mgr *mgr, const char *sdk_root
     return false;
 }
 
-static void run_finish(mcode_android_mgr *mgr, bool ok, const char *status, bool set_error) {
+static char *android_copy_error_log_trimmed(const char *raw, const char *fallback) {
+    const char *src = (raw && raw[0]) ? raw : fallback;
+    if (!src || !src[0]) return NULL;
+
+    /* Strip ANSI CSI escapes and normalize \r\n so the popover shows clean error text. */
+    size_t slen = strlen(src);
+    char *clean = (char *)malloc(slen + 1);
+    if (!clean) return NULL;
+    size_t w = 0;
+    for (size_t i = 0; i < slen; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == 0x1b && i + 1 < slen && src[i + 1] == '[') {
+            i += 2;
+            while (i < slen && !((unsigned char)src[i] >= 0x40 && (unsigned char)src[i] <= 0x7e)) {
+                ++i;
+            }
+            continue;
+        }
+        if (c == '\r') {
+            if (i + 1 < slen && src[i + 1] == '\n') continue;
+            clean[w++] = '\n';
+            continue;
+        }
+        clean[w++] = (char)c;
+    }
+    clean[w] = '\0';
+
+    const char *s = clean;
+    const char *e = clean + w;
+    while (s < e && (*s == ' ' || *s == '\t' || *s == '\n')) ++s;
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\n')) --e;
+    if (s == e) {
+        free(clean);
+        if (fallback && fallback[0] && src != fallback) {
+            return android_copy_error_log_trimmed(fallback, NULL);
+        }
+        return NULL;
+    }
+
+    static const size_t k_max_log = 16384;
+    size_t len = (size_t)(e - s);
+    bool truncated = false;
+    if (len > k_max_log) {
+        s = e - k_max_log;
+        const char *nl = (const char *)memchr(s, '\n', (size_t)(e - s));
+        if (nl && nl + 1 < e) s = nl + 1;
+        len = (size_t)(e - s);
+        truncated = true;
+    }
+
+    static const char k_prefix[] = "... (truncated)\n";
+    size_t plen = truncated ? (sizeof(k_prefix) - 1) : 0;
+    char *out = (char *)malloc(plen + len + 1);
+    if (!out) {
+        free(clean);
+        return NULL;
+    }
+    if (plen > 0) memcpy(out, k_prefix, plen);
+    memcpy(out + plen, s, len);
+    out[plen + len] = '\0';
+    free(clean);
+    return out;
+}
+
+static void run_finish(mcode_android_mgr *mgr, bool ok, bool cancelled,
+                       const char *status, const char *full_log) {
+    char *log_copy = (!ok && !cancelled) ? android_copy_error_log_trimmed(full_log, status) : NULL;
     mcode_mutex_lock(&mgr->mu);
     mgr->app_running = false;
     mgr->run_thread_done = true;
     mgr->app_run_stage[0] = '\0';
     mgr->app_run_status_ok = ok;
+    mgr->app_run_cancelled = cancelled;
     snprintf(mgr->app_run_status, sizeof mgr->app_run_status, "%s", status ? status : "");
-    if (!ok && set_error && status && status[0]) {
-        snprintf(mgr->error, sizeof mgr->error, "%s", status);
-    }
+    free(mgr->app_run_error_log);
+    mgr->app_run_error_log = log_copy;
     mgr->app_run_status_seq++;
     mcode_mutex_unlock(&mgr->mu);
     wake_ui(mgr);
@@ -6499,7 +6571,7 @@ static void *app_run_thread_main(void *arg) {
     mcode_android_mgr *mgr = (mcode_android_mgr *)arg;
     android_run_work *w = (android_run_work *)calloc(1, sizeof *w);
     if (!w) {
-        run_finish(mgr, false, "Out of memory starting Android run.", true);
+        run_finish(mgr, false, false, "Out of memory starting Android run.", NULL);
         return NULL;
     }
 
@@ -6546,7 +6618,7 @@ static void *app_run_thread_main(void *arg) {
 
     if (run_is_cancelled(mgr)) {
         free(w);
-        run_finish(mgr, false, "Run cancelled.", false);
+        run_finish(mgr, false, true, "Run cancelled.", NULL);
         return NULL;
     }
 
@@ -6565,7 +6637,7 @@ static void *app_run_thread_main(void *arg) {
     }
     if (!has_adb || !w->adb_path[0]) {
         free(w);
-        run_finish(mgr, false, "Android SDK not found. Configure SDK path in Settings.", false);
+        run_finish(mgr, false, false, "Android SDK not found. Configure SDK path in Settings.", NULL);
         return NULL;
     }
 
@@ -6607,9 +6679,9 @@ static void *app_run_thread_main(void *arg) {
         } else if (!launching && avd_count == 0) {
             free(w->env_path);
             free(w);
-            run_finish(mgr, false,
+            run_finish(mgr, false, false,
                        "No Android device or AVD found. Create an AVD or connect a device.",
-                       false);
+                       NULL);
             return NULL;
         } else {
             run_set_stage(mgr, "Waiting for Android emulator...");
@@ -6625,6 +6697,9 @@ static void *app_run_thread_main(void *arg) {
             bool still_launching = mgr->launching;
             char launch_err[MCODE_ANDROID_ERR_MAX];
             snprintf(launch_err, sizeof launch_err, "%s", mgr->error);
+            if (launched_here && !connected && !still_launching && launch_err[0]) {
+                mgr->error[0] = '\0';
+            }
             if (!connected && !mgr->shutdown && !mgr->run_cancel) {
                 (void)mcode_cond_timedwait_ms(&mgr->cond, &mgr->mu, 300);
             }
@@ -6633,20 +6708,20 @@ static void *app_run_thread_main(void *arg) {
             if (launched_here && !still_launching && launch_err[0]) {
                 free(w->env_path);
                 free(w);
-                run_finish(mgr, false, launch_err, false);
+                run_finish(mgr, false, false, launch_err, NULL);
                 return NULL;
             }
         }
         if (run_is_cancelled(mgr)) {
             free(w->env_path);
             free(w);
-            run_finish(mgr, false, "Run cancelled.", false);
+            run_finish(mgr, false, true, "Run cancelled.", NULL);
             return NULL;
         }
         if (!connected || !w->serial[0]) {
             free(w->env_path);
             free(w);
-            run_finish(mgr, false, "Timed out waiting for Android emulator to start.", true);
+            run_finish(mgr, false, false, "Timed out waiting for Android emulator to start.", NULL);
             return NULL;
         }
     }
@@ -6693,15 +6768,15 @@ static void *app_run_thread_main(void *arg) {
     if (run_is_cancelled(mgr)) {
         free(w->env_path);
         free(w);
-        run_finish(mgr, false, "Run cancelled.", false);
+        run_finish(mgr, false, true, "Run cancelled.", NULL);
         return NULL;
     }
     if (!dev_ready) {
         free(w->env_path);
         free(w);
-        run_finish(mgr, false,
+        run_finish(mgr, false, false,
                    "Android package manager did not become ready. Wait for the device to finish starting.",
-                   true);
+                   NULL);
         return NULL;
     }
 
@@ -6750,7 +6825,7 @@ static void *app_run_thread_main(void *arg) {
         free(gout);
         free(w->env_path);
         free(w);
-        run_finish(mgr, false, "Run cancelled.", false);
+        run_finish(mgr, false, true, "Run cancelled.", NULL);
         return NULL;
     }
     if (!gok || gec != 0) {
@@ -6758,10 +6833,10 @@ static void *app_run_thread_main(void *arg) {
         char summary[192];
         summarize_failure_output(gout, "Gradle build failed.", summary, sizeof summary);
         snprintf(err, sizeof err, "Build failed: %s", summary);
+        run_finish(mgr, false, false, err, gout);
         free(gout);
         free(w->env_path);
         free(w);
-        run_finish(mgr, false, err, true);
         return NULL;
     }
     free(gout);
@@ -6798,9 +6873,9 @@ static void *app_run_thread_main(void *arg) {
     if (!found_apk) {
         free(w->env_path);
         free(w);
-        run_finish(mgr, false,
+        run_finish(mgr, false, false,
                    "Build succeeded, but no debug APK metadata was found in build/outputs/apk.",
-                   true);
+                   NULL);
         return NULL;
     }
     if (!w->app_id[0]) {
@@ -6813,7 +6888,7 @@ static void *app_run_thread_main(void *arg) {
     if (!is_valid_android_app_id(w->app_id)) {
         free(w->env_path);
         free(w);
-        run_finish(mgr, false, "Could not determine application ID from built debug APK.", true);
+        run_finish(mgr, false, false, "Could not determine application ID from built debug APK.", NULL);
         return NULL;
     }
 
@@ -6838,7 +6913,7 @@ static void *app_run_thread_main(void *arg) {
             free(out);
             free(w->env_path);
             free(w);
-            run_finish(mgr, false, "Run cancelled.", false);
+            run_finish(mgr, false, true, "Run cancelled.", NULL);
             return NULL;
         }
         if (!ok || ec != 0 || !mcode_android_install_output_ok(out)) {
@@ -6846,10 +6921,10 @@ static void *app_run_thread_main(void *arg) {
             char summary[192];
             summarize_failure_output(out, "APK installation failed.", summary, sizeof summary);
             snprintf(err, sizeof err, "Install failed: %s", summary);
+            run_finish(mgr, false, false, err, out);
             free(out);
             free(w->env_path);
             free(w);
-            run_finish(mgr, false, err, true);
             return NULL;
         }
         free(out);
@@ -6880,7 +6955,7 @@ static void *app_run_thread_main(void *arg) {
     if (run_is_cancelled(mgr)) {
         free(w->env_path);
         free(w);
-        run_finish(mgr, false, "Run cancelled.", false);
+        run_finish(mgr, false, true, "Run cancelled.", NULL);
         return NULL;
     }
 
@@ -6894,7 +6969,7 @@ static void *app_run_thread_main(void *arg) {
     if (run_is_cancelled(mgr)) {
         free(w->env_path);
         free(w);
-        run_finish(mgr, false, "Run cancelled.", false);
+        run_finish(mgr, false, true, "Run cancelled.", NULL);
         return NULL;
     }
 
@@ -6911,7 +6986,7 @@ static void *app_run_thread_main(void *arg) {
             free(out);
             free(w->env_path);
             free(w);
-            run_finish(mgr, false, "Run cancelled.", false);
+            run_finish(mgr, false, true, "Run cancelled.", NULL);
             return NULL;
         }
         if (!ok || ec != 0 || !mcode_android_launch_output_ok(out)) {
@@ -6919,10 +6994,10 @@ static void *app_run_thread_main(void *arg) {
             char summary[192];
             summarize_failure_output(out, "Could not launch app.", summary, sizeof summary);
             snprintf(err, sizeof err, "Launch failed: %s", summary);
+            run_finish(mgr, false, false, err, out);
             free(out);
             free(w->env_path);
             free(w);
-            run_finish(mgr, false, err, true);
             return NULL;
         }
         free(out);
@@ -6939,16 +7014,16 @@ static void *app_run_thread_main(void *arg) {
             free(out);
             free(w->env_path);
             free(w);
-            run_finish(mgr, false, "Run cancelled.", false);
+            run_finish(mgr, false, true, "Run cancelled.", NULL);
             return NULL;
         }
         if (!ok || ec != 0) {
             char err[MCODE_ANDROID_ERR_MAX];
             snprintf(err, sizeof err, "No valid launcher activity found for %s.", w->app_id);
+            run_finish(mgr, false, false, err, out);
             free(out);
             free(w->env_path);
             free(w);
-            run_finish(mgr, false, err, true);
             return NULL;
         }
         free(out);
@@ -6961,7 +7036,7 @@ static void *app_run_thread_main(void *arg) {
     snprintf(done_msg, sizeof done_msg, "Launched %.160s on %.48s", w->app_id, w->serial);
     free(w->env_path);
     free(w);
-    run_finish(mgr, true, done_msg, false);
+    run_finish(mgr, true, false, done_msg, NULL);
     return NULL;
 }
 
@@ -6991,6 +7066,9 @@ bool mcode_android_run_debug(mcode_android_mgr *mgr, const char *project_root) {
     mgr->app_running = true;
     mgr->run_cancel = false;
     mgr->run_thread_done = false;
+    mgr->app_run_cancelled = false;
+    free(mgr->app_run_error_log);
+    mgr->app_run_error_log = NULL;
     snprintf(mgr->run_pending_root, sizeof mgr->run_pending_root, "%s", project_root);
     snprintf(mgr->app_run_stage, sizeof mgr->app_run_stage, "Starting Android run...");
     bool spawned = mcode_thread_create(&mgr->run_thread, app_run_thread_main, mgr);
@@ -7002,11 +7080,25 @@ bool mcode_android_run_debug(mcode_android_mgr *mgr, const char *project_root) {
         mgr->app_run_status_ok = false;
         snprintf(mgr->app_run_status, sizeof mgr->app_run_status,
                  "Failed to start Android run worker thread.");
+        mgr->app_run_error_log = android_copy_error_log_trimmed(mgr->app_run_status, NULL);
         mgr->app_run_status_seq++;
     }
     mcode_mutex_unlock(&mgr->mu);
     wake_ui(mgr);
     return spawned;
+}
+
+char *mcode_android_copy_run_error_log(mcode_android_mgr *mgr) {
+    if (!mgr) return NULL;
+    char *copy = NULL;
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->app_run_error_log && mgr->app_run_error_log[0]) {
+        size_t len = strlen(mgr->app_run_error_log);
+        copy = (char *)malloc(len + 1);
+        if (copy) memcpy(copy, mgr->app_run_error_log, len + 1);
+    }
+    mcode_mutex_unlock(&mgr->mu);
+    return copy;
 }
 
 void mcode_android_cancel_run(mcode_android_mgr *mgr) {
@@ -7492,19 +7584,24 @@ static bool aab_is_cancelled(mcode_android_mgr *mgr) {
     return c;
 }
 
-static void aab_finish(mcode_android_mgr *mgr, bool ok, bool signing_err,
+static void aab_finish(mcode_android_mgr *mgr, bool ok, bool signing_err, bool cancelled,
                        const char *project_id, const char *aab_path,
-                       const char *status, const mcode_android_signing *signing) {
+                       const char *status, const char *full_log,
+                       const mcode_android_signing *signing) {
+    char *log_copy = (!ok && !cancelled) ? android_copy_error_log_trimmed(full_log, status) : NULL;
     mcode_mutex_lock(&mgr->mu);
     mgr->aab_building = false;
     mgr->aab_thread_done = true;
     mgr->aab_build_stage[0] = '\0';
     mgr->aab_build_ok = ok;
     mgr->aab_build_signing_err = signing_err;
+    mgr->aab_build_cancelled = cancelled;
     snprintf(mgr->aab_build_status, sizeof mgr->aab_build_status, "%s", status ? status : "");
     snprintf(mgr->aab_built_path, sizeof mgr->aab_built_path, "%s", aab_path ? aab_path : "");
     snprintf(mgr->aab_result_project_id, sizeof mgr->aab_result_project_id,
              "%s", project_id ? project_id : "");
+    free(mgr->aab_error_log);
+    mgr->aab_error_log = log_copy;
     memset(&mgr->aab_result_signing, 0, sizeof mgr->aab_result_signing);
     if (ok && signing) {
         mgr->aab_result_signing = *signing;
@@ -7563,7 +7660,7 @@ static void *aab_build_thread_main(void *arg) {
     mcode_android_mgr *mgr = (mcode_android_mgr *)arg;
     android_aab_work *w = (android_aab_work *)calloc(1, sizeof *w);
     if (!w) {
-        aab_finish(mgr, false, false, "", "", "Out of memory starting AAB build.", NULL);
+        aab_finish(mgr, false, false, false, "", "", "Out of memory starting AAB build.", NULL, NULL);
         return NULL;
     }
 
@@ -7585,7 +7682,7 @@ static void *aab_build_thread_main(void *arg) {
         char pid[MCODE_ID_MAX];
         snprintf(pid, sizeof pid, "%s", w->project_id);
         free_aab_work(w);
-        aab_finish(mgr, false, true, pid, "", "Keystore file not found.", NULL);
+        aab_finish(mgr, false, true, false, pid, "", "Keystore file not found.", NULL, NULL);
         return NULL;
     }
 
@@ -7604,7 +7701,7 @@ static void *aab_build_thread_main(void *arg) {
                 ? "Managed Expo project has no android/ folder. Run 'npx expo prebuild --platform android' or use EAS Build."
                 : "Android Gradle folder (android/) not found in this project.";
             free_aab_work(w);
-            aab_finish(mgr, false, false, pid, "", msg, NULL);
+            aab_finish(mgr, false, false, false, pid, "", msg, NULL, NULL);
             return NULL;
         }
         snprintf(w->gradle_root, sizeof w->gradle_root, "%s", adir);
@@ -7683,18 +7780,18 @@ static void *aab_build_thread_main(void *arg) {
             char pid[MCODE_ID_MAX];
             snprintf(pid, sizeof pid, "%s", w->project_id);
             free_aab_work(w);
-            aab_finish(mgr, false, false, pid, "", "AAB build cancelled.", NULL);
+            aab_finish(mgr, false, false, true, pid, "", "AAB build cancelled.", NULL, NULL);
             return NULL;
         }
         char msg[MCODE_ANDROID_ERR_MAX] = "";
         bool missing_java = false;
         if (!classify_keytool_verify_result(kran, kec, kout, w->signing.key_alias,
                                             &missing_java, msg, sizeof msg)) {
-            free(kout);
             char pid[MCODE_ID_MAX];
             snprintf(pid, sizeof pid, "%s", w->project_id);
+            aab_finish(mgr, false, !missing_java, false, pid, "", msg, kout, NULL);
+            free(kout);
             free_aab_work(w);
-            aab_finish(mgr, false, !missing_java, pid, "", msg, NULL);
             return NULL;
         }
         free(kout);
@@ -7716,18 +7813,18 @@ static void *aab_build_thread_main(void *arg) {
             char pid[MCODE_ID_MAX];
             snprintf(pid, sizeof pid, "%s", w->project_id);
             free_aab_work(w);
-            aab_finish(mgr, false, false, pid, "", "AAB build cancelled.", NULL);
+            aab_finish(mgr, false, false, true, pid, "", "AAB build cancelled.", NULL, NULL);
             return NULL;
         }
         if (!cok || cec != 0) {
             char err[MCODE_ANDROID_ERR_MAX], summary[192];
             summarize_failure_output(cout, "npx cap sync android failed.", summary, sizeof summary);
             snprintf(err, sizeof err, "Capacitor sync failed: %s", summary);
-            free(cout);
             char pid[MCODE_ID_MAX];
             snprintf(pid, sizeof pid, "%s", w->project_id);
+            aab_finish(mgr, false, false, false, pid, "", err, cout, NULL);
+            free(cout);
             free_aab_work(w);
-            aab_finish(mgr, false, false, pid, "", err, NULL);
             return NULL;
         }
         free(cout);
@@ -7786,7 +7883,7 @@ static void *aab_build_thread_main(void *arg) {
         char pid[MCODE_ID_MAX];
         snprintf(pid, sizeof pid, "%s", w->project_id);
         free_aab_work(w);
-        aab_finish(mgr, false, false, pid, "", "AAB build cancelled.", NULL);
+        aab_finish(mgr, false, false, true, pid, "", "AAB build cancelled.", NULL, NULL);
         return NULL;
     }
     if (!gok || gec != 0) {
@@ -7794,11 +7891,11 @@ static void *aab_build_thread_main(void *arg) {
         bool sign_err = output_looks_like_signing_error(gout);
         summarize_failure_output(gout, "Release AAB build failed.", summary, sizeof summary);
         snprintf(err, sizeof err, "AAB build failed: %s", summary);
-        free(gout);
         char pid[MCODE_ID_MAX];
         snprintf(pid, sizeof pid, "%s", w->project_id);
+        aab_finish(mgr, false, sign_err, false, pid, "", err, gout, NULL);
+        free(gout);
         free_aab_work(w);
-        aab_finish(mgr, false, sign_err, pid, "", err, NULL);
         return NULL;
     }
     free(gout);
@@ -7806,16 +7903,16 @@ static void *aab_build_thread_main(void *arg) {
     bool found = mcode_android_find_release_aab(w->project_root, w->aab_path, sizeof w->aab_path);
     char done_msg[MCODE_ANDROID_ERR_MAX];
     if (found) {
-        snprintf(done_msg, sizeof done_msg, "Built signed %.180s.", path_basename(w->aab_path));
+        snprintf(done_msg, sizeof done_msg, "Built %.180s", path_basename(w->aab_path));
     } else {
-        snprintf(done_msg, sizeof done_msg, "Built signed release AAB.");
+        snprintf(done_msg, sizeof done_msg, "Built release AAB");
     }
     char pid[MCODE_ID_MAX], built[1024];
     mcode_android_signing ok_sign = w->signing;
     snprintf(pid, sizeof pid, "%s", w->project_id);
     snprintf(built, sizeof built, "%s", w->aab_path);
     free_aab_work(w);
-    aab_finish(mgr, true, false, pid, built, done_msg, &ok_sign);
+    aab_finish(mgr, true, false, false, pid, built, done_msg, NULL, &ok_sign);
     memset(&ok_sign, 0, sizeof ok_sign);
     return NULL;
 }
@@ -7852,6 +7949,9 @@ bool mcode_android_build_aab(mcode_android_mgr *mgr, const char *project_id,
     mgr->aab_building = true;
     mgr->aab_cancel = false;
     mgr->aab_thread_done = false;
+    mgr->aab_build_cancelled = false;
+    free(mgr->aab_error_log);
+    mgr->aab_error_log = NULL;
     snprintf(mgr->aab_pending_project_id, sizeof mgr->aab_pending_project_id,
              "%s", project_id ? project_id : "");
     snprintf(mgr->aab_pending_root, sizeof mgr->aab_pending_root, "%s", project_root);
@@ -7869,11 +7969,25 @@ bool mcode_android_build_aab(mcode_android_mgr *mgr, const char *project_id,
         mgr->aab_build_signing_err = false;
         snprintf(mgr->aab_build_status, sizeof mgr->aab_build_status,
                  "Failed to start release AAB worker thread.");
+        mgr->aab_error_log = android_copy_error_log_trimmed(mgr->aab_build_status, NULL);
         mgr->aab_build_seq++;
     }
     mcode_mutex_unlock(&mgr->mu);
     wake_ui(mgr);
     return spawned;
+}
+
+char *mcode_android_copy_aab_error_log(mcode_android_mgr *mgr) {
+    if (!mgr) return NULL;
+    char *copy = NULL;
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->aab_error_log && mgr->aab_error_log[0]) {
+        size_t len = strlen(mgr->aab_error_log);
+        copy = (char *)malloc(len + 1);
+        if (copy) memcpy(copy, mgr->aab_error_log, len + 1);
+    }
+    mcode_mutex_unlock(&mgr->mu);
+    return copy;
 }
 
 void mcode_android_cancel_aab(mcode_android_mgr *mgr) {
@@ -7888,6 +8002,7 @@ void mcode_android_cancel_aab(mcode_android_mgr *mgr) {
 
 bool mcode_android_take_aab_result(mcode_android_mgr *mgr, uint64_t *io_seen_seq,
                                    bool *out_ok, bool *out_signing_err,
+                                   bool *out_cancelled,
                                    char *out_project_id, size_t pid_cap,
                                    char *out_aab_path, size_t aab_cap,
                                    char *out_status, size_t status_cap,
@@ -7901,6 +8016,7 @@ bool mcode_android_take_aab_result(mcode_android_mgr *mgr, uint64_t *io_seen_seq
     *io_seen_seq = mgr->aab_build_seq;
     if (out_ok) *out_ok = mgr->aab_build_ok;
     if (out_signing_err) *out_signing_err = mgr->aab_build_signing_err;
+    if (out_cancelled) *out_cancelled = mgr->aab_build_cancelled;
     if (out_project_id && pid_cap > 0) {
         snprintf(out_project_id, pid_cap, "%s", mgr->aab_result_project_id);
     }
@@ -8113,6 +8229,7 @@ void mcode_android_get_snapshot(mcode_android_mgr *mgr, mcode_android_snapshot *
     snprintf(out->app_run_stage, sizeof out->app_run_stage, "%s", mgr->app_run_stage);
     snprintf(out->app_run_status, sizeof out->app_run_status, "%s", mgr->app_run_status);
     out->app_run_status_ok = mgr->app_run_status_ok;
+    out->app_run_cancelled = mgr->app_run_cancelled;
     out->app_run_status_seq = mgr->app_run_status_seq;
     out->aab_building = mgr->aab_building;
     snprintf(out->aab_build_stage, sizeof out->aab_build_stage, "%s", mgr->aab_build_stage);

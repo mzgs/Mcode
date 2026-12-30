@@ -11515,11 +11515,12 @@ static void test_ios_simulator_helpers(void) {
                 bool done = false;
                 for (int wi = 0; wi < 120; ++wi) {
                     mcode_ios_get_snapshot(mgr, &sn);
-                    if (!sn.launching && sn.status_seq > 0) { done = true; break; }
+                    if (!sn.launching && sn.app_run_status_seq > 0) { done = true; break; }
                     usleep(15000);
                 }
-                CHECK(done && sn.status_ok);
-                CHECK(strstr(sn.status_msg, "Relaunched MyCustomApp on Simulator") != NULL);
+                CHECK(done && sn.app_run_status_ok);
+                CHECK(strstr(sn.app_run_status, "Relaunched MyCustomApp on Simulator") != NULL);
+                CHECK(sn.status_seq == 0);
                 CHECK_STR(sn.log_app_name, "MyApp");
                 CHECK_STR(sn.log_bundle_id, "com.example.myapp");
 
@@ -11584,17 +11585,17 @@ static void test_ios_simulator_helpers(void) {
                 CHECK(strstr(calls, "xcrun: simctl launch --terminate-running-process 33333333-3333-3333-3333-333333333333 com.example.myapp") != NULL);
 
                 /* Simulate app uninstalled externally: launch fails once -> auto install + retry */
-                uint64_t prev_seq = sn.status_seq;
+                uint64_t prev_seq = sn.app_run_status_seq;
                 unlink(log_file);
                 CHECK(mcode_file_write(mdir, "fail_launch_once", "1", 1, ferr, sizeof ferr));
                 CHECK(mcode_ios_try_fast_relaunch(mgr, root, "33333333-3333-3333-3333-333333333333"));
                 done = false;
                 for (int wi = 0; wi < 120; ++wi) {
                     mcode_ios_get_snapshot(mgr, &sn);
-                    if (!sn.launching && sn.status_seq > prev_seq) { done = true; break; }
+                    if (!sn.launching && sn.app_run_status_seq > prev_seq) { done = true; break; }
                     usleep(15000);
                 }
-                CHECK(done && sn.status_ok);
+                CHECK(done && sn.app_run_status_ok);
                 memset(calls, 0, sizeof calls);
                 read_small_file(log_file, calls, sizeof calls);
                 CHECK(strstr(calls, expected_install) != NULL);
@@ -11759,6 +11760,7 @@ static void test_ios_simulator_helpers(void) {
                         "      elif [ -f '%s' ]; then\n"
                         "        printf '{\"kind\":\"taskStarted\"}\\n'\n"
                         "        printf '{\"kind\":\"error\",\"location\":{\"path\":\"/tmp/Main.swift\",\"line\":12,\"column\":5},\"locationContext\":{\"locationType\":\"task\"},\"message\":\"cannot find oops in scope\"}\\n'\n"
+                        "        printf '{\"kind\":\"error\",\"location\":{\"path\":\"/tmp/Other.swift\",\"line\":24,\"column\":9},\"locationContext\":{\"locationType\":\"task\"},\"message\":\"type Int has no member bogus\"}\\n'\n"
                         "        printf '{\"kind\":\"buildCompleted\",\"result\":\"failed\"}\\n'\n"
                         "      else\n"
                         "        printf 'bin-%%s-%%s\\n' \"$$\" \"$n\" > '%s/MyApp'\n"
@@ -11816,11 +11818,11 @@ static void test_ios_simulator_helpers(void) {
                 bool done = false;
                 for (int wi = 0; wi < 160; ++wi) {
                     mcode_ios_get_snapshot(smgr, &sn);
-                    if (!sn.launching && sn.status_seq > 0) { done = true; break; }
+                    if (!sn.launching && sn.app_run_status_seq > 0) { done = true; break; }
                     usleep(15000);
                 }
-                CHECK(done && sn.status_ok);
-                CHECK(strstr(sn.status_msg, "Built & relaunched MyCustomApp on Simulator") != NULL);
+                CHECK(done && sn.app_run_status_ok);
+                CHECK(strstr(sn.app_run_status, "Built & relaunched MyCustomApp on Simulator") != NULL);
                 CHECK(sn.fallback_seq == 0);
                 memset(calls, 0, sizeof calls);
                 read_small_file(log_file, calls, sizeof calls);
@@ -11829,16 +11831,16 @@ static void test_ios_simulator_helpers(void) {
                 CHECK(strstr(calls, "simctl launch --terminate-running-process") != NULL);
 
                 /* Edit #2: reuses the SAME persistent swbuild daemon (only 1 createSession!) */
-                uint64_t prev_seq = sn.status_seq;
+                uint64_t prev_seq = sn.app_run_status_seq;
                 CHECK(mcode_file_write(root, "Main.swift", "let v = 200\n", 12, ferr, sizeof ferr));
                 CHECK(mcode_ios_try_fast_relaunch(smgr, root, "33333333-3333-3333-3333-333333333333"));
                 done = false;
                 for (int wi = 0; wi < 160; ++wi) {
                     mcode_ios_get_snapshot(smgr, &sn);
-                    if (!sn.launching && sn.status_seq > prev_seq) { done = true; break; }
+                    if (!sn.launching && sn.app_run_status_seq > prev_seq) { done = true; break; }
                     usleep(15000);
                 }
-                CHECK(done && sn.status_ok);
+                CHECK(done && sn.app_run_status_ok);
                 char slog[4096] = "";
                 read_small_file(swb_log, slog, sizeof slog);
                 const char *first_cs = strstr(slog, "cmd=createSession");
@@ -11847,35 +11849,49 @@ static void test_ios_simulator_helpers(void) {
                 CHECK(strstr(slog, "cmd=build n=1") != NULL);
                 CHECK(strstr(slog, "cmd=build n=2") != NULL);
 
-                /* Edit #3 with compiler error: reports diagnostic, keeps session warm, no fallback */
-                prev_seq = sn.status_seq;
+                /* Edit #3 with compiler errors: collects ALL diagnostics without polluting sn.error, keeps session warm, no fallback */
+                prev_seq = sn.app_run_status_seq;
                 CHECK(mcode_file_write(root, "Main.swift", "let v = oops\n", 13, ferr, sizeof ferr));
                 CHECK(mcode_file_write(mdir, "swb_fail", "1", 1, ferr, sizeof ferr));
                 CHECK(mcode_ios_try_fast_relaunch(smgr, root, "33333333-3333-3333-3333-333333333333"));
                 done = false;
                 for (int wi = 0; wi < 160; ++wi) {
                     mcode_ios_get_snapshot(smgr, &sn);
-                    if (!sn.launching && sn.status_seq > prev_seq) { done = true; break; }
+                    if (!sn.launching && sn.app_run_status_seq > prev_seq) { done = true; break; }
                     usleep(15000);
                 }
-                CHECK(done && !sn.status_ok);
+                CHECK(done && !sn.app_run_status_ok);
                 CHECK(sn.fallback_seq == 0);
-                CHECK(strstr(sn.status_msg, "Main.swift:12: cannot find oops in scope") != NULL);
-                CHECK(strstr(sn.error, "Main.swift:12: cannot find oops in scope") != NULL);
+                CHECK(strstr(sn.app_run_status, "Main.swift:12: cannot find oops in scope") != NULL);
+                CHECK(sn.error[0] == '\0');
+                {
+                    char *elog = mcode_ios_copy_run_error_log(smgr);
+                    CHECK(elog != NULL);
+                    if (elog) {
+                        CHECK(strstr(elog, "Main.swift:12: cannot find oops in scope") != NULL);
+                        CHECK(strstr(elog, "Other.swift:24: type Int has no member bogus") != NULL);
+                        free(elog);
+                    }
+                }
 
-                /* Fix error: rebuilds in SAME warm swbuild session (n=4), succeeds & clears error */
-                prev_seq = sn.status_seq;
+                /* Fix error: rebuilds in SAME warm swbuild session (n=4), succeeds & clears error log */
+                prev_seq = sn.app_run_status_seq;
                 unlink(swb_err_flag);
                 CHECK(mcode_file_write(root, "Main.swift", "let v = 3000\n", 13, ferr, sizeof ferr));
                 CHECK(mcode_ios_try_fast_relaunch(smgr, root, "33333333-3333-3333-3333-333333333333"));
                 done = false;
                 for (int wi = 0; wi < 160; ++wi) {
                     mcode_ios_get_snapshot(smgr, &sn);
-                    if (!sn.launching && sn.status_seq > prev_seq) { done = true; break; }
+                    if (!sn.launching && sn.app_run_status_seq > prev_seq) { done = true; break; }
                     usleep(15000);
                 }
-                CHECK(done && sn.status_ok);
+                CHECK(done && sn.app_run_status_ok);
                 CHECK(sn.error[0] == '\0');
+                {
+                    char *elog = mcode_ios_copy_run_error_log(smgr);
+                    CHECK(elog == NULL);
+                    free(elog);
+                }
                 memset(slog, 0, sizeof slog);
                 read_small_file(swb_log, slog, sizeof slog);
                 CHECK(strstr(slog, "cmd=build n=4") != NULL);
