@@ -63,14 +63,24 @@ void mcode_ui_open_drop_stash_dialog(mcode_app *app, const char *workdir, const 
 void mcode_ui_perform_discard(mcode_app *app, cui_ctx *ui);
 void mcode_ui_invalidate_project_file_cache(mcode_app *app);
 void mcode_ui_ensure_project_file_cache(mcode_app *app, const char *root_path, bool is_git);
+typedef enum {
+    MCODE_OPEN_FILE_ERROR = 0,
+    MCODE_OPEN_FILE_OPENED,
+    MCODE_OPEN_FILE_UNPREVIEWABLE,
+} mcode_open_file_status;
+
 void mcode_ui_open_diff_file(mcode_app *app, int file_idx);
-void mcode_ui_open_file_preview(mcode_app *app, cui_ctx *ui, const char *root_path,
-                                const char *rel_path);
-void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_path,
-                                const char *rel_path, int line);
-void mcode_ui_open_file_at_line_ex(mcode_app *app, cui_ctx *ui, const char *root_path,
-                                   const mcode_remote_ws_ref *remote,
-                                   const char *rel_path, int line);
+bool mcode_ui_local_file_can_preview(mcode_app *app, cui_ctx *ui,
+                                     const char *root_path, const char *rel_path);
+mcode_open_file_status mcode_ui_open_file_preview(mcode_app *app, cui_ctx *ui,
+                                                  const char *root_path, const char *rel_path);
+mcode_open_file_status mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui,
+                                                  const char *root_path, const char *rel_path,
+                                                  int line);
+mcode_open_file_status mcode_ui_open_file_at_line_ex(mcode_app *app, cui_ctx *ui,
+                                                     const char *root_path,
+                                                     const mcode_remote_ws_ref *remote,
+                                                     const char *rel_path, int line);
 void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
                               const char *hash, const char *subject);
 bool mcode_ui_save_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx);

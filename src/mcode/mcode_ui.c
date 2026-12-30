@@ -1788,17 +1788,74 @@ static tab_disk_state check_tab_disk_state(const mcode_inspector_tab *tab) {
     return TAB_DISK_UNCHANGED;
 }
 
-static bool load_file_into_tab_ex(mcode_inspector_tab *tab, const char *root_path,
-                                  const char *rel_path, size_t max_bytes) {
+typedef struct {
+    char *buf;
+    size_t cap;
+    bool is_bin;
+    bool trunc;
+    int64_t fsz;
+} loaded_file_preview;
+
+static bool local_file_image_can_preview(mcode_app *app, cui_ctx *ui,
+                                         const char *root_path, const char *rel_path) {
+    if (!rel_path || !mcode_image_has_supported_ext(rel_path)) return false;
+    if (!app || !ui || !root_path || !root_path[0]) return true;
+    char full_img[MCODE_PATH_MAX];
+    int n = snprintf(full_img, sizeof full_img, "%s/%s", root_path, rel_path);
+    if (n <= 0 || (size_t)n >= sizeof full_img) return false;
+    const mcode_image_cache_entry *pimg = mcode_ui_image_get(app, ui, full_img);
+    return pimg && pimg->tex != 0;
+}
+
+static mcode_open_file_status read_previewable_local_file(
+    mcode_app *app, cui_ctx *ui, const char *root_path, const char *rel_path,
+    size_t max_bytes, loaded_file_preview *out) {
+    if (out) memset(out, 0, sizeof *out);
+    if (!root_path || !root_path[0] || !rel_path || !rel_path[0]) {
+        return MCODE_OPEN_FILE_ERROR;
+    }
+    if (mcode_media_has_external_ext(rel_path)) {
+        return MCODE_OPEN_FILE_UNPREVIEWABLE;
+    }
     char *buf = NULL;
     size_t cap = 0;
     bool is_bin = false;
     bool trunc = false;
     int64_t fsz = 0;
     if (!mcode_file_read_preview_ex(root_path, rel_path, max_bytes,
-                                    &buf, &cap, &is_bin, &trunc, &fsz)) {
-        return false;
+                                    out ? &buf : NULL, &cap, &is_bin, &trunc, &fsz)) {
+        return MCODE_OPEN_FILE_ERROR;
     }
+    if (is_bin && !local_file_image_can_preview(app, ui, root_path, rel_path)) {
+        free(buf);
+        return MCODE_OPEN_FILE_UNPREVIEWABLE;
+    }
+    if (out) {
+        out->buf = buf;
+        out->cap = cap;
+        out->is_bin = is_bin;
+        out->trunc = trunc;
+        out->fsz = fsz;
+    } else {
+        free(buf);
+    }
+    return MCODE_OPEN_FILE_OPENED;
+}
+
+bool mcode_ui_local_file_can_preview(mcode_app *app, cui_ctx *ui,
+                                     const char *root_path, const char *rel_path) {
+    return read_previewable_local_file(app, ui, root_path, rel_path,
+                                       MCODE_FS_DEFAULT_MAX_BYTES, NULL) == MCODE_OPEN_FILE_OPENED;
+}
+
+static void apply_loaded_preview_to_tab(mcode_inspector_tab *tab, const char *root_path,
+                                        const char *rel_path, size_t max_bytes,
+                                        loaded_file_preview *lp) {
+    char *buf = lp->buf;
+    size_t cap = lp->cap;
+    lp->buf = NULL;
+    bool is_bin = lp->is_bin;
+    bool trunc = lp->trunc;
     size_t text_len = (!is_bin && !trunc && buf) ? strlen(buf) : 0;
     bool do_hash = (!is_bin && !trunc && text_len <= 1024 * 1024);
     uint64_t content_hash = (do_hash && buf) ? fnv1a_bytes(buf, text_len) : 0;
@@ -1819,7 +1876,7 @@ static bool load_file_into_tab_ex(mcode_inspector_tab *tab, const char *root_pat
     tab->is_binary = is_bin;
     tab->truncated = trunc;
     tab->full_loaded = (max_bytes > (size_t)MCODE_FS_DEFAULT_MAX_BYTES && !trunc);
-    tab->file_size = fsz;
+    tab->file_size = lp->fsz;
     tab->has_disk_stat = mcode_file_stat(root_path, rel_path, &tab->disk_size,
                                          &tab->disk_mtime_sec, &tab->disk_mtime_nsec);
     tab->has_disk_hash = do_hash;
@@ -1840,13 +1897,26 @@ static bool load_file_into_tab_ex(mcode_inspector_tab *tab, const char *root_pat
     }
     const char *base = strrchr(tab->rel_path, '/');
     snprintf(tab->title, sizeof tab->title, "%s", base ? base + 1 : tab->rel_path);
-    return true;
 }
 
-static bool load_file_into_tab(mcode_inspector_tab *tab, const char *root_path, const char *rel_path) {
+static mcode_open_file_status load_file_into_tab_ex(mcode_app *app, cui_ctx *ui,
+                                                    mcode_inspector_tab *tab,
+                                                    const char *root_path, const char *rel_path,
+                                                    size_t max_bytes) {
+    loaded_file_preview lp;
+    mcode_open_file_status st = read_previewable_local_file(app, ui, root_path, rel_path,
+                                                            max_bytes, &lp);
+    if (st != MCODE_OPEN_FILE_OPENED) return st;
+    apply_loaded_preview_to_tab(tab, root_path, rel_path, max_bytes, &lp);
+    return MCODE_OPEN_FILE_OPENED;
+}
+
+static mcode_open_file_status load_file_into_tab(mcode_app *app, cui_ctx *ui,
+                                                 mcode_inspector_tab *tab,
+                                                 const char *root_path, const char *rel_path) {
     size_t max_bytes = (tab && tab->full_loaded)
         ? (size_t)MCODE_FS_FULL_MAX_BYTES : (size_t)MCODE_FS_DEFAULT_MAX_BYTES;
-    return load_file_into_tab_ex(tab, root_path, rel_path, max_bytes);
+    return load_file_into_tab_ex(app, ui, tab, root_path, rel_path, max_bytes);
 }
 
 void mcode_ui_sync_open_file_tabs(mcode_app *app, const char *workdir_filter) {
@@ -1868,7 +1938,8 @@ void mcode_ui_sync_open_file_tabs(mcode_app *app, const char *workdir_filter) {
             }
         } else if (st == TAB_DISK_CHANGED) {
             if (!tab->dirty) {
-                if (!load_file_into_tab(tab, tab->workdir, tab->rel_path)) {
+                if (load_file_into_tab(app, NULL, tab, tab->workdir, tab->rel_path) !=
+                    MCODE_OPEN_FILE_OPENED) {
                     mcode_ui_close_inspector_tab(app, i);
                 }
             } else {
@@ -1879,15 +1950,21 @@ void mcode_ui_sync_open_file_tabs(mcode_app *app, const char *workdir_filter) {
     }
 }
 
-void mcode_ui_open_file_preview(mcode_app *app, cui_ctx *ui, const char *root_path,
-                                const char *rel_path) {
-    mcode_ui_open_file_at_line(app, ui, root_path, rel_path, 0);
+mcode_open_file_status mcode_ui_open_file_preview(mcode_app *app, cui_ctx *ui,
+                                                  const char *root_path, const char *rel_path) {
+    return mcode_ui_open_file_at_line(app, ui, root_path, rel_path, 0);
 }
 
-void mcode_ui_open_file_at_line_ex(mcode_app *app, cui_ctx *ui, const char *root_path,
-                                   const mcode_remote_ws_ref *remote,
-                                   const char *rel_path, int line) {
-    if (!app || !root_path || !root_path[0] || !rel_path || !rel_path[0]) return;
+mcode_open_file_status mcode_ui_open_file_at_line_ex(mcode_app *app, cui_ctx *ui,
+                                                     const char *root_path,
+                                                     const mcode_remote_ws_ref *remote,
+                                                     const char *rel_path, int line) {
+    if (!app || !root_path || !root_path[0] || !rel_path || !rel_path[0]) {
+        return MCODE_OPEN_FILE_ERROR;
+    }
+    if (mcode_media_has_external_ext(rel_path)) {
+        return MCODE_OPEN_FILE_UNPREVIEWABLE;
+    }
     (void)sync_active_workspace(app, false, false, false);
     mcode_remote_ws_ref rem;
     memset(&rem, 0, sizeof rem);
@@ -1912,13 +1989,30 @@ void mcode_ui_open_file_at_line_ex(mcode_app *app, cui_ctx *ui, const char *root
                     if (!tab->dirty) {
                         mcode_ui_close_inspector_tab(app, i);
                         if (ui) app_chrome_notify(app->chrome, ui, "File no longer exists.", CUI_TONE_WARNING);
-                        return;
+                        return MCODE_OPEN_FILE_ERROR;
                     }
                     tab->disk_changed = true;
                     tab->disk_deleted = true;
                 } else if (st == TAB_DISK_CHANGED) {
-                    if (!tab->dirty) (void)load_file_into_tab(tab, root_path, rel_path);
-                    else { tab->disk_changed = true; tab->disk_deleted = false; }
+                    if (!tab->dirty) {
+                        mcode_open_file_status r = load_file_into_tab(app, ui, tab, root_path, rel_path);
+                        if (r != MCODE_OPEN_FILE_OPENED) {
+                            mcode_ui_close_inspector_tab(app, i);
+                            if (r == MCODE_OPEN_FILE_ERROR && ui) {
+                                app_chrome_notify(app->chrome, ui, "Could not read file.", CUI_TONE_DANGER);
+                            }
+                            if (ui) cui_request_redraw(ui);
+                            return r;
+                        }
+                    } else {
+                        tab->disk_changed = true;
+                        tab->disk_deleted = false;
+                    }
+                } else if (tab->is_binary &&
+                           !local_file_image_can_preview(app, ui, root_path, rel_path)) {
+                    mcode_ui_close_inspector_tab(app, i);
+                    if (ui) cui_request_redraw(ui);
+                    return MCODE_OPEN_FILE_UNPREVIEWABLE;
                 }
             } else if (!tab->dirty && !tab->remote_loading && mcode_ui_remote_ws_is_ready(app, &rem)) {
                 (void)mcode_remote_fs_read(app->remote, &rem, rel_path, 0,
@@ -1927,20 +2021,19 @@ void mcode_ui_open_file_at_line_ex(mcode_app *app, cui_ctx *ui, const char *root
             if (line > 0) tab->pending_goto_line = line;
             app->active_tab = i;
             if (ui) cui_request_redraw(ui);
-            return;
+            return MCODE_OPEN_FILE_OPENED;
         }
     }
 
-    int idx = alloc_or_evict_inspector_tab(app, ui);
-    if (idx < 0) return;
-    mcode_inspector_tab *tab = &app->tabs[idx];
-    tab->kind = MCODE_TAB_FILE;
     if (is_rem) {
         if (!mcode_ui_remote_ws_is_ready(app, &rem)) {
-            mcode_ui_close_inspector_tab(app, idx);
             if (ui) app_chrome_notify(app->chrome, ui, "Remote machine is not connected.", CUI_TONE_DANGER);
-            return;
+            return MCODE_OPEN_FILE_ERROR;
         }
+        int idx = alloc_or_evict_inspector_tab(app, ui);
+        if (idx < 0) return MCODE_OPEN_FILE_ERROR;
+        mcode_inspector_tab *tab = &app->tabs[idx];
+        tab->kind = MCODE_TAB_FILE;
         tab->remote = rem;
         snprintf(tab->workdir, sizeof tab->workdir, "%s", root_path);
         snprintf(tab->rel_path, sizeof tab->rel_path, "%s", rel_path);
@@ -1951,27 +2044,42 @@ void mcode_ui_open_file_at_line_ex(mcode_app *app, cui_ctx *ui, const char *root
                                   tab->remote_req_id, sizeof tab->remote_req_id)) {
             mcode_ui_close_inspector_tab(app, idx);
             if (ui) app_chrome_notify(app->chrome, ui, "Could not request remote file.", CUI_TONE_DANGER);
-            return;
+            return MCODE_OPEN_FILE_ERROR;
         }
         if (line > 0) tab->pending_goto_line = line;
         app->active_tab = idx;
         if (ui) cui_request_redraw(ui);
-        return;
+        return MCODE_OPEN_FILE_OPENED;
     }
 
-    if (!load_file_into_tab(tab, root_path, rel_path)) {
-        mcode_ui_close_inspector_tab(app, idx);
-        if (ui) app_chrome_notify(app->chrome, ui, "Could not read file.", CUI_TONE_DANGER);
-        return;
+    /* Read and verify previewability before allocating/evicting an inspector tab. */
+    loaded_file_preview lp;
+    mcode_open_file_status st = read_previewable_local_file(
+        app, ui, root_path, rel_path, MCODE_FS_DEFAULT_MAX_BYTES, &lp);
+    if (st != MCODE_OPEN_FILE_OPENED) {
+        if (st == MCODE_OPEN_FILE_ERROR && ui) {
+            app_chrome_notify(app->chrome, ui, "Could not read file.", CUI_TONE_DANGER);
+        }
+        return st;
     }
+    int idx = alloc_or_evict_inspector_tab(app, ui);
+    if (idx < 0) {
+        free(lp.buf);
+        return MCODE_OPEN_FILE_ERROR;
+    }
+    mcode_inspector_tab *tab = &app->tabs[idx];
+    tab->kind = MCODE_TAB_FILE;
+    apply_loaded_preview_to_tab(tab, root_path, rel_path, MCODE_FS_DEFAULT_MAX_BYTES, &lp);
     if (line > 0) tab->pending_goto_line = line;
     app->active_tab = idx;
     if (ui) cui_request_redraw(ui);
+    return MCODE_OPEN_FILE_OPENED;
 }
 
-void mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui, const char *root_path,
-                                const char *rel_path, int line) {
-    mcode_ui_open_file_at_line_ex(app, ui, root_path, NULL, rel_path, line);
+mcode_open_file_status mcode_ui_open_file_at_line(mcode_app *app, cui_ctx *ui,
+                                                  const char *root_path, const char *rel_path,
+                                                  int line) {
+    return mcode_ui_open_file_at_line_ex(app, ui, root_path, NULL, rel_path, line);
 }
 
 void mcode_ui_open_commit_tab(mcode_app *app, cui_ctx *ui, const char *workdir,
@@ -2134,9 +2242,12 @@ void mcode_ui_reload_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) {
         if (ui) cui_request_redraw(ui);
         return;
     }
-    if (!load_file_into_tab(tab, tab->workdir, tab->rel_path)) {
+    mcode_open_file_status st = load_file_into_tab(app, ui, tab, tab->workdir, tab->rel_path);
+    if (st != MCODE_OPEN_FILE_OPENED) {
         mcode_ui_close_inspector_tab(app, tab_idx);
-        if (ui) app_chrome_notify(app->chrome, ui, "File no longer exists.", CUI_TONE_WARNING);
+        if (st == MCODE_OPEN_FILE_ERROR && ui) {
+            app_chrome_notify(app->chrome, ui, "File no longer exists.", CUI_TONE_WARNING);
+        }
     }
 }
 
@@ -2144,7 +2255,14 @@ void mcode_ui_load_full_inspector_tab(mcode_app *app, cui_ctx *ui, int tab_idx) 
     if (!app || tab_idx < 0 || tab_idx >= app->tab_count) return;
     mcode_inspector_tab *tab = &app->tabs[tab_idx];
     if (tab->kind != MCODE_TAB_FILE) return;
-    if (!load_file_into_tab_ex(tab, tab->workdir, tab->rel_path, MCODE_FS_FULL_MAX_BYTES)) {
+    mcode_open_file_status st = load_file_into_tab_ex(
+        app, ui, tab, tab->workdir, tab->rel_path, MCODE_FS_FULL_MAX_BYTES);
+    if (st == MCODE_OPEN_FILE_UNPREVIEWABLE) {
+        mcode_ui_close_inspector_tab(app, tab_idx);
+        if (ui) cui_request_redraw(ui);
+        return;
+    }
+    if (st != MCODE_OPEN_FILE_OPENED) {
         if (ui) app_chrome_notify(app->chrome, ui, "Could not load full file.", CUI_TONE_DANGER);
         return;
     }
@@ -7447,6 +7565,13 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
                 tab->disk_changed = true;
                 tab->disk_deleted = false;
             }
+            return;
+        }
+        if (mcode_media_has_external_ext(tab->rel_path) ||
+            (ev->is_binary && !mcode_image_has_supported_ext(tab->rel_path))) {
+            if (tab_ws) close_tab_in_array(tab_ws->tabs, &tab_ws->tab_count, &tab_ws->active_tab, tab_idx);
+            else mcode_ui_close_inspector_tab(app, tab_idx);
+            if (ui) cui_request_redraw(ui);
             return;
         }
         size_t text_len = (!ev->is_binary && ev->text) ? ev->text_len : 0;

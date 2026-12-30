@@ -974,6 +974,7 @@ static void open_file_context_menu(mcode_app *app, cui_ctx *ui, mcode_file_ctx_k
     app->file_ctx_line = 0;
     app->file_ctx_is_dir = is_dir;
     app->file_ctx_is_image = false;
+    app->file_ctx_is_external = false;
     app->file_ctx_is_expanded = is_expanded;
     app->file_ctx_is_staged = is_staged;
     app->file_ctx_is_deleted = is_deleted;
@@ -992,6 +993,14 @@ static void open_file_context_menu(mcode_app *app, cui_ctx *ui, mcode_file_ctx_k
     app->file_ctx_full_path[0] = '\0';
     app->file_ctx_remote_path[0] = '\0';
     app->file_ctx_label[0] = '\0';
+    if ((kind == MCODE_FILE_CTX_TREE || kind == MCODE_FILE_CTX_CHANGE) &&
+        !is_dir && !is_deleted && rel_path && rel_path[0]) {
+        if (mcode_remote_ws_is_set(&app->file_ctx_remote)) {
+            app->file_ctx_is_external = mcode_media_has_external_ext(rel_path);
+        } else if (workdir && workdir[0]) {
+            app->file_ctx_is_external = !mcode_ui_local_file_can_preview(app, ui, workdir, rel_path);
+        }
+    }
 }
 
 static bool match_rel_prefix(const char *full, const char *root, char *rel_out, size_t rel_cap) {
@@ -1069,33 +1078,49 @@ static bool resolve_chat_file_target(mcode_app *app, const char *full_path, cons
     return true;
 }
 
-static void open_chat_file_in_editor(mcode_app *app, cui_ctx *ui,
-                                     const char *full_path, const char *workdir,
-                                     const char *rel_path, int line) {
-    if (!app || !full_path || !full_path[0]) return;
+static bool split_chat_file_root_rel(const char *full_path, const char *workdir,
+                                     const char *rel_path, char *dir_buf, size_t dir_cap,
+                                     const char **out_root, const char **out_rel) {
+    if (!full_path || !full_path[0] || !dir_buf || dir_cap == 0 || !out_root || !out_rel) {
+        return false;
+    }
     if (workdir && workdir[0] && rel_path && rel_path[0]) {
-        mcode_ui_open_file_at_line(app, ui, workdir, rel_path, line);
-        return;
+        *out_root = workdir;
+        *out_rel = rel_path;
+        return true;
     }
     const char *slash = strrchr(full_path, '/');
     const char *bslash = strrchr(full_path, '\\');
     const char *sep = (bslash && (!slash || bslash > slash)) ? bslash : slash;
     if (!sep || !sep[1] || !mcode_rel_path_is_safe(sep + 1)) {
-        cui_app_open_url(full_path);
-        return;
+        return false;
     }
-    char dir[MCODE_PATH_MAX];
     if (sep == full_path) {
-        snprintf(dir, sizeof dir, "/");
+        snprintf(dir_buf, dir_cap, "/");
     } else if (sep == full_path + 2 && isalpha((unsigned char)full_path[0]) && full_path[1] == ':') {
-        snprintf(dir, sizeof dir, "%c:/", full_path[0]);
+        snprintf(dir_buf, dir_cap, "%c:/", full_path[0]);
     } else {
         size_t dlen = (size_t)(sep - full_path);
-        if (dlen >= sizeof dir) dlen = sizeof dir - 1;
-        memcpy(dir, full_path, dlen);
-        dir[dlen] = '\0';
+        if (dlen >= dir_cap) dlen = dir_cap - 1;
+        memcpy(dir_buf, full_path, dlen);
+        dir_buf[dlen] = '\0';
     }
-    mcode_ui_open_file_at_line(app, ui, dir, sep + 1, line);
+    *out_root = dir_buf;
+    *out_rel = sep + 1;
+    return true;
+}
+
+static mcode_open_file_status open_chat_file_in_editor(mcode_app *app, cui_ctx *ui,
+                                                       const char *full_path, const char *workdir,
+                                                       const char *rel_path, int line) {
+    if (!app || !full_path || !full_path[0]) return MCODE_OPEN_FILE_ERROR;
+    char dir[MCODE_PATH_MAX];
+    const char *root = NULL;
+    const char *rel = NULL;
+    if (!split_chat_file_root_rel(full_path, workdir, rel_path, dir, sizeof dir, &root, &rel)) {
+        return MCODE_OPEN_FILE_UNPREVIEWABLE;
+    }
+    return mcode_ui_open_file_at_line(app, ui, root, rel, line);
 }
 
 static mcode_open_url_fn s_test_open_url_fn = NULL;
@@ -1130,7 +1155,12 @@ bool mcode_ui_open_chat_file(mcode_app *app, cui_ctx *ui,
         }
         return true;
     }
-    open_chat_file_in_editor(app, ui, norm_full, rel[0] ? norm_wd : "", rel, line);
+    if (open_chat_file_in_editor(app, ui, norm_full, rel[0] ? norm_wd : "", rel, line) ==
+        MCODE_OPEN_FILE_UNPREVIEWABLE) {
+        if (!open_external_url(norm_full)) {
+            app_chrome_notify(app->chrome, ui, "Could not open file externally.", CUI_TONE_WARNING);
+        }
+    }
     return true;
 }
 
@@ -1154,6 +1184,18 @@ bool mcode_ui_open_chat_file_context_menu(mcode_app *app, cui_ctx *ui,
                            -1, is_dir, false, false, false, false, false,
                            rel[0] ? norm_wd : "", rel);
     app->file_ctx_is_image = !is_dir && is_image;
+    app->file_ctx_is_external = false;
+    if (!is_dir && !app->file_ctx_is_image) {
+        char dir[MCODE_PATH_MAX];
+        const char *root = NULL;
+        const char *rpath = NULL;
+        if (split_chat_file_root_rel(norm_full, rel[0] ? norm_wd : "", rel,
+                                     dir, sizeof dir, &root, &rpath)) {
+            app->file_ctx_is_external = !mcode_ui_local_file_can_preview(app, ui, root, rpath);
+        } else {
+            app->file_ctx_is_external = true;
+        }
+    }
     app->file_ctx_line = line > 0 ? line : 0;
     snprintf(app->file_ctx_full_path, sizeof app->file_ctx_full_path, "%s", norm_full);
     snprintf(app->file_ctx_label, sizeof app->file_ctx_label, "%s", label ? label : "");
@@ -2791,6 +2833,9 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
             int mods = cui_key_mods(ui) | drag->click_mods;
             bool mod_toggle = (mods & CUI_MOD_PRIMARY) != 0;
             bool mod_range = (mods & CUI_MOD_SHIFT) != 0;
+            bool was_same_row = (strcmp(app->file_tree.anchor_path, node.rel_path) == 0);
+            bool is_dblclick = cui_mouse_released(ui, CUI_MOUSE_LEFT) &&
+                               cui_mouse_clicks(ui) == 2 && was_same_row;
             if (mod_range) {
                 mcode_file_tree_select_range(&app->file_tree, idx, mod_toggle);
             } else if (mod_toggle) {
@@ -2799,8 +2844,17 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
                 mcode_file_tree_select_only(&app->file_tree, idx);
                 if (node.is_dir) {
                     mcode_ui_toggle_file_tree_node(app, idx);
-                } else {
-                    mcode_ui_open_file_preview(app, ui, workdir, node.rel_path);
+                } else if (mcode_ui_open_file_preview(app, ui, workdir, node.rel_path) ==
+                               MCODE_OPEN_FILE_UNPREVIEWABLE &&
+                           is_dblclick && !app->file_tree.is_remote &&
+                           workdir && workdir[0]) {
+                    char full[MCODE_PATH_MAX + 512];
+                    snprintf(full, sizeof full, "%s/%s", workdir, node.rel_path);
+                    if (!open_external_url(full)) {
+                        app_chrome_notify(app->chrome, ui,
+                                          "Could not open file externally.",
+                                          CUI_TONE_WARNING);
+                    }
                 }
             }
             if (qp && !app->file_tree.is_remote && quick_preview_is_visible()) {
@@ -4373,11 +4427,16 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
     int tree_sel_files = 0;
     if (tree_multi) {
         for (int i = 0; i < app->file_tree.count; ++i) {
-            if (app->file_tree.nodes[i].selected && !app->file_tree.nodes[i].is_dir) {
+            if (app->file_tree.nodes[i].selected && !app->file_tree.nodes[i].is_dir &&
+                !mcode_media_has_external_ext(app->file_tree.nodes[i].rel_path)) {
                 ++tree_sel_files;
             }
         }
     }
+
+    bool tree_ext = !app->file_ctx_is_dir && app->file_ctx_is_external;
+    bool chg_can_open = !app->file_ctx_is_deleted && has_workdir && !app->file_ctx_is_external;
+    bool chat_ext = !app->file_ctx_is_dir && !app->file_ctx_is_image && app->file_ctx_is_external;
 
     int item_count = 0;
     int sep_count = 0;
@@ -4386,15 +4445,18 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
             item_count = (tree_sel_files > 0 ? 1 : 0) + 1 + 2 + 1;
             sep_count = 2;
         } else {
-            item_count = (app->file_ctx_is_dir ? (has_workdir ? 3 : 1)
-                                               : (tree_diff_idx >= 0 ? 2 : 1)) + 1;
+            int top_primary = app->file_ctx_is_dir
+                ? (has_workdir ? 3 : 1)
+                : ((tree_ext ? (has_workdir && !ctx_remote ? 1 : 0) : 1) +
+                   (tree_diff_idx >= 0 ? 1 : 0));
+            item_count = top_primary + 1;
             if (has_workdir) {
-                item_count += 2 + (ctx_remote ? 0 : 3) + (has_rel ? 2 : 0);
+                item_count += 2 + (ctx_remote ? 0 : (tree_ext ? 1 : 3)) + (has_rel ? 2 : 0);
                 sep_count = 1 + (ctx_remote ? 0 : 1) + (has_rel ? 1 : 0);
             }
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHANGE) {
-        item_count = 1 + (!app->file_ctx_is_deleted && has_workdir ? 1 : 0) + 1;
+        item_count = 1 + (chg_can_open ? 1 : 0) + 1;
         if (has_workdir) {
             sep_count = 1 + (has_rel ? 1 : 0);
             item_count += 1 + (!app->file_ctx_is_staged ? 1 : 0) +
@@ -4411,7 +4473,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
             sep_count = 1;
         } else {
             if (!app->file_ctx_is_dir) item_count += 1 + (tree_diff_idx >= 0 ? 1 : 0);
-            item_count += 5 + (has_rel ? 1 : 0);
+            item_count += 3 + (chat_ext ? 0 : 2) + (has_rel ? 1 : 0);
             sep_count += 2;
         }
     } else if (app->file_ctx_kind == MCODE_FILE_CTX_EDITOR) {
@@ -4500,8 +4562,10 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                                 opened < MCODE_MAX_INSPECTOR_TABS; ++i) {
                                     const mcode_fs_node *n = &app->file_tree.nodes[i];
                                     if (!n->selected || n->is_dir) continue;
-                                    mcode_ui_open_file_preview(app, ui, workdir, n->rel_path);
-                                    ++opened;
+                                    if (mcode_ui_open_file_preview(app, ui, workdir, n->rel_path) ==
+                                        MCODE_OPEN_FILE_OPENED) {
+                                        ++opened;
+                                    }
                                 }
                                 close_now = true;
                             }
@@ -4579,8 +4643,21 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                 }
                             }
                         } else {
-                            if (draw_context_menu_item(ui, "fs-preview", CUI_ICON_FILE_TEXT,
-                                                       "Open / Edit", false)) {
+                            if (tree_ext) {
+                                if (has_workdir && !ctx_remote &&
+                                    draw_context_menu_item(ui, "fs-ext", CUI_ICON_EXTERNAL_LINK,
+                                                           "Open Externally", false)) {
+                                    char full[MCODE_PATH_MAX + 512];
+                                    snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
+                                    if (!open_external_url(full)) {
+                                        app_chrome_notify(app->chrome, ui,
+                                                          "Could not open file externally.",
+                                                          CUI_TONE_WARNING);
+                                    }
+                                    close_now = true;
+                                }
+                            } else if (draw_context_menu_item(ui, "fs-preview", CUI_ICON_FILE_TEXT,
+                                                              "Open / Edit", false)) {
                                 mcode_ui_open_file_preview(app, ui, workdir, rel_path);
                                 close_now = true;
                             }
@@ -4626,18 +4703,24 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                     reveal_in_file_manager(app, ui, full);
                                     close_now = true;
                                 }
-                                if (draw_context_menu_item(ui, "fs-editor", CUI_ICON_CODE,
+                                if (!tree_ext &&
+                                    draw_context_menu_item(ui, "fs-editor", CUI_ICON_CODE,
                                                            ed_lbl, false)) {
                                     char full[MCODE_PATH_MAX + 512];
                                     snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
                                     mcode_ui_open_in_editor(app, ui, full, workdir, 0, app->file_ctx_is_dir);
                                     close_now = true;
                                 }
-                                if (draw_context_menu_item(ui, "fs-ext", CUI_ICON_EXTERNAL_LINK,
+                                if (!tree_ext &&
+                                    draw_context_menu_item(ui, "fs-ext", CUI_ICON_EXTERNAL_LINK,
                                                            "Open Externally", false)) {
                                     char full[MCODE_PATH_MAX + 512];
                                     snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
-                                    cui_app_open_url(full);
+                                    if (!open_external_url(full)) {
+                                        app_chrome_notify(app->chrome, ui,
+                                                          "Could not open file externally.",
+                                                          CUI_TONE_WARNING);
+                                    }
                                     close_now = true;
                                 }
                             }
@@ -4665,7 +4748,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         }
                         close_now = true;
                     }
-                    if (!app->file_ctx_is_deleted && has_workdir) {
+                    if (chg_can_open) {
                         if (draw_context_menu_item(ui, "chg-open", CUI_ICON_FILE_TEXT, "Open / Edit File", false)) {
                             mcode_ui_open_file_preview(app, ui, workdir, rel_path);
                             close_now = true;
@@ -4775,7 +4858,11 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                                        "Open Externally", false)) {
                                 char full[MCODE_PATH_MAX + 512];
                                 snprintf(full, sizeof full, "%s/%s", workdir, rel_path);
-                                cui_app_open_url(full);
+                                if (!open_external_url(full)) {
+                                    app_chrome_notify(app->chrome, ui,
+                                                      "Could not open file externally.",
+                                                      CUI_TONE_WARNING);
+                                }
                                 close_now = true;
                             }
                         }
@@ -4856,8 +4943,6 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         close_now = true;
                     }
                 } else if (app->file_ctx_kind == MCODE_FILE_CTX_CHAT && full_path[0]) {
-                    bool is_ext_media = !app->file_ctx_is_dir && !app->file_ctx_is_image &&
-                                        mcode_media_has_external_ext(full_path);
                     if (!app->file_ctx_is_dir) {
                         if (app->file_ctx_is_image) {
                             if (draw_context_menu_item(ui, "chat-preview", CUI_ICON_MAXIMIZE_2,
@@ -4867,7 +4952,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                     app->file_ctx_label[0] ? app->file_ctx_label : NULL);
                                 close_now = true;
                             }
-                        } else if (is_ext_media) {
+                        } else if (chat_ext) {
                             if (draw_context_menu_item(ui, "chat-ext", CUI_ICON_EXTERNAL_LINK,
                                                        "Open Externally", false)) {
                                 if (!open_external_url(full_path)) {
@@ -4880,8 +4965,15 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         } else {
                             if (draw_context_menu_item(ui, "chat-open", CUI_ICON_FILE_TEXT,
                                                        "Open / Edit", false)) {
-                                open_chat_file_in_editor(app, ui, full_path, workdir, rel_path,
-                                                         app->file_ctx_line);
+                                if (open_chat_file_in_editor(app, ui, full_path, workdir, rel_path,
+                                                             app->file_ctx_line) ==
+                                    MCODE_OPEN_FILE_UNPREVIEWABLE) {
+                                    if (!open_external_url(full_path)) {
+                                        app_chrome_notify(app->chrome, ui,
+                                                          "Could not open file externally.",
+                                                          CUI_TONE_WARNING);
+                                    }
+                                }
                                 close_now = true;
                             }
                         }
@@ -4909,14 +5001,14 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                         reveal_in_file_manager(app, ui, full_path);
                         close_now = true;
                     }
-                    if (!is_ext_media &&
+                    if (!chat_ext &&
                         draw_context_menu_item(ui, "chat-editor", CUI_ICON_CODE,
                                                ed_lbl, false)) {
                         mcode_ui_open_in_editor(app, ui, full_path, workdir,
                                                 app->file_ctx_line, app->file_ctx_is_dir);
                         close_now = true;
                     }
-                    if (!is_ext_media &&
+                    if (!chat_ext &&
                         draw_context_menu_item(ui, "chat-ext", CUI_ICON_EXTERNAL_LINK,
                                                "Open Externally", false)) {
                         if (!open_external_url(full_path)) {
@@ -5799,7 +5891,11 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                     }
 
                     if (strcmp(cur->diff_status, "D") != 0 && cur->workdir[0]) {
-                        if (cui_icon_button(ui, CUI_ICON_FILE_TEXT, .size = CUI_SIZE_SM,
+                        bool diff_is_binary = !is_img &&
+                            (mcode_media_has_external_ext(cur->rel_path) ||
+                             (cur->diff_new && strcmp(cur->diff_new, "[binary file]\n") == 0));
+                        if (!diff_is_binary &&
+                            cui_icon_button(ui, CUI_ICON_FILE_TEXT, .size = CUI_SIZE_SM,
                                             .variant = CUI_BUTTON_GHOST,
                                             .tooltip = "Open / Edit Full File")) {
                             char wd[MCODE_PATH_MAX], rp[512];
@@ -6102,7 +6198,10 @@ void mcode_ui_draw_workspace_main(mcode_app *app, cui_ctx *ui, mcode_thread *thr
                                        .size = CUI_SIZE_SM, .icon = CUI_ICON_EXTERNAL_LINK)) {
                             char full[MCODE_PATH_MAX + 512];
                             snprintf(full, sizeof full, "%s/%s", cur->workdir, cur->rel_path);
-                            cui_app_open_url(full);
+                            if (!open_external_url(full)) {
+                                app_chrome_notify(app->chrome, ui, "Could not open file externally.",
+                                                  CUI_TONE_WARNING);
+                            }
                         }
                     }
                 }

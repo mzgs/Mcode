@@ -1044,32 +1044,47 @@ bool mcode_file_read_preview_ex(const char *root_path, const char *rel_path,
     if (!f) return false;
     if (out_file_size) *out_file_size = sz;
 
-    bool truncated = false;
-    size_t to_read = (uint64_t)sz > (uint64_t)max_bytes ? max_bytes : (size_t)sz;
-    if ((uint64_t)sz > (uint64_t)max_bytes) truncated = true;
+    bool truncated = ((uint64_t)sz > (uint64_t)max_bytes);
+    size_t to_read = truncated ? max_bytes : (size_t)sz;
 
-    size_t alloc_cap = to_read + 1;
-    char *buf = malloc(alloc_cap);
-    if (!buf) {
-        fclose(f);
-        return false;
-    }
+    /* Probe the first 8 KB before allocating/reading up to max_bytes so large binaries bail fast. */
+    char probe[8192];
+    size_t probe_want = to_read < sizeof probe ? to_read : sizeof probe;
+    size_t pn = (probe_want > 0) ? fread(probe, 1, probe_want, f) : 0;
+    bool is_binary = (pn > 0 && memchr(probe, '\0', pn) != NULL);
 
-    size_t n = (to_read > 0) ? fread(buf, 1, to_read, f) : 0;
-    buf[n] = '\0';
-    fclose(f);
-
-    /* Detect binary files by scanning for NUL bytes in the first 8KB (or full read). */
-    size_t probe_len = n < 8192 ? n : 8192;
-    bool is_binary = (probe_len > 0 && memchr(buf, '\0', probe_len) != NULL);
-    if (!is_binary && n > probe_len && memchr(buf + probe_len, '\0', n - probe_len) != NULL) {
-        is_binary = true;
-    }
-
+    char *buf = NULL;
+    size_t alloc_cap = 0;
     if (is_binary) {
-        free(buf);
-        buf = strdup("");
+        fclose(f);
+        if (out_buf) {
+            buf = strdup("");
+            if (!buf) return false;
+        }
         alloc_cap = 1;
+    } else {
+        alloc_cap = to_read + 1;
+        buf = malloc(alloc_cap);
+        if (!buf) {
+            fclose(f);
+            return false;
+        }
+        if (pn > 0) memcpy(buf, probe, pn);
+        size_t rest = (to_read > pn) ? fread(buf + pn, 1, to_read - pn, f) : 0;
+        size_t n = pn + rest;
+        buf[n] = '\0';
+        fclose(f);
+
+        if (rest > 0 && memchr(buf + pn, '\0', rest) != NULL) {
+            is_binary = true;
+            free(buf);
+            buf = NULL;
+            if (out_buf) {
+                buf = strdup("");
+                if (!buf) return false;
+            }
+            alloc_cap = 1;
+        }
     }
 
     if (out_buf) *out_buf = buf;

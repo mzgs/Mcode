@@ -982,6 +982,50 @@ static void test_files_crud_and_search(void) {
     CHECK_STR(buf, src);
     free(buf);
 
+    /* Early 8 KB binary probe and post-8 KB NUL detection */
+    {
+        size_t sz12k = 12288;
+        char *payload = malloc(sz12k);
+        CHECK(payload != NULL);
+        if (payload) {
+            memset(payload, 'A', sz12k);
+            CHECK(mcode_file_write(dir, "sub/text12k.txt", payload, sz12k, err, sizeof err));
+            CHECK(mcode_file_read_preview(dir, "sub/text12k.txt", &buf, &cap, &is_bin, &trunc, &fsz));
+            CHECK(!is_bin && !trunc && fsz == (int64_t)sz12k && buf && strlen(buf) == sz12k);
+            free(buf);
+
+            /* NUL inside first 8 KB bails early with exact file size and truncated flag */
+            payload[64] = '\0';
+            CHECK(mcode_file_write(dir, "sub/bin_head.bin", payload, sz12k, err, sizeof err));
+            CHECK(mcode_file_read_preview_ex(dir, "sub/bin_head.bin", 10240,
+                                             &buf, &cap, &is_bin, &trunc, &fsz));
+            CHECK(is_bin && trunc && fsz == (int64_t)sz12k && buf && buf[0] == '\0');
+            free(buf);
+            CHECK(mcode_file_read_preview(dir, "sub/bin_head.bin", NULL, NULL, &is_bin, NULL, &fsz));
+            CHECK(is_bin && fsz == (int64_t)sz12k);
+
+            /* NUL after first 8 KB is still detected as binary */
+            payload[64] = 'A';
+            payload[10000] = '\0';
+            CHECK(mcode_file_write(dir, "sub/bin_tail.bin", payload, sz12k, err, sizeof err));
+            CHECK(mcode_file_read_preview(dir, "sub/bin_tail.bin", &buf, &cap, &is_bin, &trunc, &fsz));
+            CHECK(is_bin && !trunc && fsz == (int64_t)sz12k && buf && buf[0] == '\0');
+            free(buf);
+
+            /* Empty file stays non-binary */
+            CHECK(mcode_file_write(dir, "sub/empty.txt", "", 0, err, sizeof err));
+            CHECK(mcode_file_read_preview(dir, "sub/empty.txt", &buf, &cap, &is_bin, &trunc, &fsz));
+            CHECK(!is_bin && !trunc && fsz == 0 && buf && buf[0] == '\0');
+            free(buf);
+
+            free(payload);
+            CHECK(mcode_file_delete(dir, "sub/text12k.txt", err, sizeof err));
+            CHECK(mcode_file_delete(dir, "sub/bin_head.bin", err, sizeof err));
+            CHECK(mcode_file_delete(dir, "sub/bin_tail.bin", err, sizeof err));
+            CHECK(mcode_file_delete(dir, "sub/empty.txt", err, sizeof err));
+        }
+    }
+
     /* Path traversal, root delete, and directory preview rejected */
     CHECK(!mcode_file_write(dir, "../escape.txt", "x", 1, err, sizeof err));
     CHECK(!mcode_file_delete(dir, ".", err, sizeof err));

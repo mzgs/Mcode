@@ -661,6 +661,7 @@ typedef struct {
     int file_ctx_line;
     bool file_ctx_is_dir;
     bool file_ctx_is_image;
+    bool file_ctx_is_external;
     bool file_ctx_is_expanded;
     bool file_ctx_is_staged;
     bool file_ctx_is_deleted;

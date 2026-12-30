@@ -12535,6 +12535,60 @@ int main(int argc, char **argv) {
                                 step_frames(&h, 2);
                             }
 
+                            /* Remote non-previewable files (.mp4 immediate skip, .bin auto-closed on read) */
+                            {
+                                char rem_mp4[MCODE_PATH_MAX], rem_bin[MCODE_PATH_MAX];
+                                snprintf(rem_mp4, sizeof rem_mp4, "%s/assets/clip.mp4", rem_ws_dir);
+                                snprintf(rem_bin, sizeof rem_bin, "%s/assets/data.bin", rem_ws_dir);
+                                FILE *rf = fopen(rem_mp4, "wb");
+                                CHECK(rf != NULL);
+                                if (rf) {
+                                    const uint8_t ftyp[] = { 0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p' };
+                                    (void)fwrite(ftyp, 1, sizeof ftyp, rf);
+                                    fclose(rf);
+                                }
+                                rf = fopen(rem_bin, "wb");
+                                CHECK(rf != NULL);
+                                if (rf) {
+                                    const uint8_t raw[] = { 0x7F, 'E', 'L', 'F', 0x00, 0x01, 0x02, 0x03 };
+                                    (void)fwrite(raw, 1, sizeof raw, rf);
+                                    fclose(rf);
+                                }
+                                int tabs_before_rem_bin = h.mcode.tab_count;
+                                CHECK(mcode_ui_open_file_at_line(&h.mcode, h.ui, h.mcode.git_workdir,
+                                                                 "assets/clip.mp4", 0) ==
+                                      MCODE_OPEN_FILE_UNPREVIEWABLE);
+                                CHECK(h.mcode.tab_count == tabs_before_rem_bin);
+
+                                CHECK(mcode_ui_open_file_at_line(&h.mcode, h.ui, h.mcode.git_workdir,
+                                                                 "assets/data.bin", 0) ==
+                                      MCODE_OPEN_FILE_OPENED);
+                                bool bin_closed = false;
+                                for (int i = 0; i < 150 && !bin_closed; ++i) {
+                                    step_frames(&h, 1);
+                                    bool still_open = false;
+                                    for (int ti = 0; ti < h.mcode.tab_count; ++ti) {
+                                        if (h.mcode.tabs[ti].kind == MCODE_TAB_FILE &&
+                                            strcmp(h.mcode.tabs[ti].rel_path, "assets/data.bin") == 0) {
+                                            still_open = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!still_open) bin_closed = true;
+                                    else {
+#ifdef _WIN32
+                                        Sleep(20);
+#else
+                                        usleep(20000);
+#endif
+                                    }
+                                }
+                                CHECK(bin_closed);
+                                CHECK(h.mcode.tab_count == tabs_before_rem_bin);
+                                (void)remove(rem_mp4);
+                                (void)remove(rem_bin);
+                            }
+
                             /* Remote Git Visual Image Diff (Before HEAD blue vs After working tree green) */
                             int png_di = -1;
                             for (int i = 0; i < 150 && png_di < 0; ++i) {
@@ -19061,6 +19115,409 @@ int main(int argc, char **argv) {
         step_frames(&h, 4);
     }
 #endif
+
+    /* Interactive test: Non-previewable files never open in Mcode tabs (File Explorer, Quick Open,
+     * context menus, sync reload) and open directly externally from chat links. */
+    {
+        char saved_sel_pid[MCODE_ID_MAX];
+        char saved_sel_tid[MCODE_ID_MAX];
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        bool saved_chg_exp = h.mcode.store.changes_expanded;
+        bool saved_files_exp = h.mcode.store.files_expanded;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+
+        char np_dir[MCODE_PATH_MAX];
+        make_temp_dir(np_dir, sizeof np_dir, "non-preview-files");
+
+        char mp4_path[MCODE_PATH_MAX + 64];
+        char pdf_path[MCODE_PATH_MAX + 64];
+        char zip_path[MCODE_PATH_MAX + 64];
+        char bad_png_path[MCODE_PATH_MAX + 64];
+        char ok_png_path[MCODE_PATH_MAX + 64];
+        char code_path[MCODE_PATH_MAX + 64];
+        char mut_path[MCODE_PATH_MAX + 64];
+        snprintf(mp4_path, sizeof mp4_path, "%s/aa_video.mp4", np_dir);
+        snprintf(pdf_path, sizeof pdf_path, "%s/aa_ascii.pdf", np_dir);
+        snprintf(zip_path, sizeof zip_path, "%s/aa_archive.zip", np_dir);
+        snprintf(bad_png_path, sizeof bad_png_path, "%s/aa_corrupt.png", np_dir);
+        snprintf(ok_png_path, sizeof ok_png_path, "%s/aa_valid.png", np_dir);
+        snprintf(code_path, sizeof code_path, "%s/aa_code.c", np_dir);
+        snprintf(mut_path, sizeof mut_path, "%s/aa_mutable.dat", np_dir);
+
+        {
+            FILE *f = fopen(mp4_path, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                const uint8_t b[] = { 0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm' };
+                (void)fwrite(b, 1, sizeof b, f);
+                fclose(f);
+            }
+            /* ASCII-only PDF (no NUL bytes) must still be treated as non-previewable */
+            write_text_file(pdf_path, "%PDF-1.4\n%%EOF\n");
+            f = fopen(zip_path, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                const uint8_t b[] = { 'P', 'K', 0x03, 0x04, 0x00, 0x00, 0x08, 0x00 };
+                (void)fwrite(b, 1, sizeof b, f);
+                fclose(f);
+            }
+            f = fopen(bad_png_path, "wb");
+            CHECK(f != NULL);
+            if (f) {
+                const uint8_t b[] = { 0x89, 'P', 'N', 'G', 0x00, 0xDE, 0xAD, 0xBE, 0xEF };
+                (void)fwrite(b, 1, sizeof b, f);
+                fclose(f);
+            }
+            write_test_png(ok_png_path, 48, 128, 224, 240, 200, 80);
+            write_text_file(code_path, "int preview_ok(void) { return 7; }\n");
+            write_text_file(mut_path, "plain text initially\n");
+        }
+
+        mcode_project *np_proj = mcode_store_add_project(&h.mcode.store, np_dir, "non-preview-files");
+        CHECK(np_proj != NULL);
+        char np_pid[MCODE_ID_MAX] = "";
+        if (np_proj) snprintf(np_pid, sizeof np_pid, "%s", np_proj->id);
+        mcode_thread *np_thr = np_proj ? mcode_store_add_thread(
+            &h.mcode.store, np_proj, "Non-preview files", APP_AGENT_CLAUDE, "", false, np_dir, "") : NULL;
+        CHECK(np_thr != NULL);
+        char np_tid[MCODE_ID_MAX] = "";
+        if (np_thr) {
+            snprintf(np_tid, sizeof np_tid, "%s", np_thr->id);
+            np_thr->is_draft = false;
+            mcode_turn *turn = mcode_thread_add_turn(np_thr, "show generated build outputs");
+            CHECK(turn != NULL);
+            if (turn) {
+                turn->running = false;
+                mcode_block *tb = mcode_turn_add_block(turn, MCODE_BLOCK_TEXT);
+                CHECK(tb != NULL);
+                if (tb) {
+                    const char *md = "[aa_archive.zip](aa_archive.zip)";
+                    mcode_str_append(&tb->text, md, strlen(md));
+                }
+            }
+        }
+
+        test_open_url_capture ext_cap;
+        memset(&ext_cap, 0, sizeof ext_cap);
+        ext_cap.allow = true;
+        mcode_ui_set_test_open_url(test_capture_open_url, &ext_cap);
+
+        test_quick_preview_capture qp_cap;
+        memset(&qp_cap, 0, sizeof qp_cap);
+        mcode_ui_set_test_quick_preview(test_capture_quick_preview,
+                                        test_quick_preview_is_visible, &qp_cap);
+
+        h.mcode.store.show_sidebar = true;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.show_terminal_panel = false;
+        h.mcode.store.changes_expanded = false;
+        h.mcode.store.files_expanded = true;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        if (np_tid[0]) mcode_ui_select_thread(&h.mcode, np_tid);
+        mcode_ui_close_inspector(&h.mcode);
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        mcode_file_tree_clear_selection(&h.mcode.file_tree);
+        {
+            char sc_id[48];
+            mcode_ui_ws_scroll_id(&h.mcode, "exp-files-scroll", sc_id, sizeof sc_id);
+            cui_scroll_jump(h.ui, sc_id, 0.0f);
+        }
+        step_frames(&h, 4);
+
+        cui_rect r_mp4 = file_tree_row_rect(&h, "aa_video.mp4");
+        cui_rect r_pdf = file_tree_row_rect(&h, "aa_ascii.pdf");
+        cui_rect r_zip = file_tree_row_rect(&h, "aa_archive.zip");
+        cui_rect r_bad = file_tree_row_rect(&h, "aa_corrupt.png");
+        cui_rect r_img = file_tree_row_rect(&h, "aa_valid.png");
+        cui_rect r_src = file_tree_row_rect(&h, "aa_code.c");
+        CHECK(r_mp4.w > 40.0f && r_pdf.w > 40.0f && r_zip.w > 40.0f &&
+              r_bad.w > 40.0f && r_img.w > 40.0f && r_src.w > 40.0f);
+
+        if (r_mp4.w > 40.0f && r_pdf.w > 40.0f && r_zip.w > 40.0f &&
+            r_bad.w > 40.0f && r_img.w > 40.0f && r_src.w > 40.0f) {
+            /* 1. Single-clicking video/PDF/zip/corrupt-image selects only: no tab, no external app */
+            click_rect_center(&h, r_mp4);
+            step_frames(&h, 2);
+            CHECK(h.mcode.tab_count == 0 && h.mcode.active_tab == -1);
+            CHECK(ext_cap.calls == 0);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_video.mp4");
+
+            /* Space immediately triggers Quick Look on the selected video file */
+            cui_input_key(h.ui, CUI_KEY_SPACE, true, 0);
+            cui_input_text(h.ui, " ");
+            step_frame(&h);
+            cui_input_key(h.ui, CUI_KEY_SPACE, false, 0);
+            step_frames(&h, 2);
+            CHECK(qp_cap.toggle_calls == 1 && qp_cap.visible && qp_cap.count == 1);
+            CHECK(strstr(qp_cap.paths[0], "aa_video.mp4") != NULL);
+            CHECK(h.mcode.tab_count == 0);
+            press_key(&h, CUI_KEY_SPACE, 0);
+            step_frames(&h, 2);
+            CHECK(!qp_cap.visible);
+
+            click_rect_center(&h, r_pdf);
+            step_frames(&h, 2);
+            CHECK(h.mcode.tab_count == 0 && h.mcode.active_tab == -1 && ext_cap.calls == 0);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_ascii.pdf");
+
+            click_rect_center(&h, r_zip);
+            step_frames(&h, 2);
+            CHECK(h.mcode.tab_count == 0 && h.mcode.active_tab == -1 && ext_cap.calls == 0);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_archive.zip");
+
+            click_rect_center(&h, r_bad);
+            step_frames(&h, 2);
+            CHECK(h.mcode.tab_count == 0 && h.mcode.active_tab == -1 && ext_cap.calls == 0);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_corrupt.png");
+
+            /* 1b. Double-clicking non-previewable files in File Explorer opens them externally */
+            step_frames(&h, 30); /* > 0.4s so double-click counter resets */
+            click_rect_center(&h, r_mp4);
+            CHECK(ext_cap.calls == 0 && h.mcode.tab_count == 0);
+            click_rect_center(&h, r_mp4);
+            step_frames(&h, 2);
+            CHECK(ext_cap.calls == 1 && strstr(ext_cap.last_url, "aa_video.mp4") != NULL);
+            CHECK(h.mcode.tab_count == 0 && h.mcode.active_tab == -1);
+            /* Triple-click does not double-launch, and Enter after double-click does not launch */
+            click_rect_center(&h, r_mp4);
+            step_frames(&h, 2);
+            CHECK(ext_cap.calls == 1);
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 2);
+            CHECK(ext_cap.calls == 1 && h.mcode.tab_count == 0);
+
+            /* Double-clicking a non-media binary (.zip) opens externally; failure warns */
+            step_frames(&h, 30);
+            click_rect_center(&h, r_zip);
+            CHECK(ext_cap.calls == 1);
+            click_rect_center(&h, r_zip);
+            step_frames(&h, 2);
+            CHECK(ext_cap.calls == 2 && strstr(ext_cap.last_url, "aa_archive.zip") != NULL);
+            CHECK(h.mcode.tab_count == 0);
+
+            step_frames(&h, 30);
+            ext_cap.allow = false;
+            {
+                uint64_t dbl_nseq = h.chrome.last_notify_seq;
+                click_rect_center(&h, r_pdf);
+                click_rect_center(&h, r_pdf);
+                step_frames(&h, 2);
+                CHECK(ext_cap.calls == 3 && h.chrome.last_notify_seq > dbl_nseq);
+                CHECK_STR(h.chrome.last_notify_message, "Could not open file externally.");
+                CHECK(h.mcode.tab_count == 0);
+                if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+            }
+            ext_cap.allow = true;
+            ext_cap.calls = 0;
+            ext_cap.last_url[0] = '\0';
+
+            /* Slow second click (> 0.4s) on same file is a single-click, not external open */
+            step_frames(&h, 30);
+            click_rect_center(&h, r_mp4);
+            step_frames(&h, 30);
+            click_rect_center(&h, r_mp4);
+            step_frames(&h, 2);
+            CHECK(ext_cap.calls == 0 && h.mcode.tab_count == 0);
+
+            /* 2. Previewable image and text files still open in Mcode tabs (even on double-click) */
+            step_frames(&h, 30);
+            click_rect_center(&h, r_img);
+            click_rect_center(&h, r_img);
+            step_frames(&h, 3);
+            CHECK(ext_cap.calls == 0);
+            CHECK(h.mcode.tab_count == 1 && h.mcode.active_tab == 0);
+            CHECK(h.mcode.tabs[0].kind == MCODE_TAB_FILE && h.mcode.tabs[0].is_binary);
+            CHECK(h.mcode.tabs[0].img_path[0] != '\0');
+
+            step_frames(&h, 30);
+            click_rect_center(&h, r_src);
+            click_rect_center(&h, r_src);
+            step_frames(&h, 2);
+            CHECK(ext_cap.calls == 0);
+            CHECK(h.mcode.tab_count == 2 && h.mcode.active_tab == 1);
+            CHECK_STR(h.mcode.tabs[1].rel_path, "aa_code.c");
+
+            /* Clicking a non-previewable file while a tab is active keeps the current tab untouched */
+            click_rect_center(&h, r_zip);
+            step_frames(&h, 2);
+            CHECK(h.mcode.tab_count == 2 && h.mcode.active_tab == 1);
+            CHECK_STR(h.mcode.file_tree.anchor_path, "aa_archive.zip");
+            CHECK(ext_cap.calls == 0);
+
+            mcode_ui_close_inspector(&h.mcode);
+            step_frames(&h, 2);
+
+            /* 3. File Explorer right-click on video & zip shows Open Externally at top (no Open / Edit) */
+            r_mp4 = file_tree_row_rect(&h, "aa_video.mp4");
+            right_click_point(&h, r_mp4.x + r_mp4.w * 0.4f, r_mp4.y + r_mp4.h * 0.5f);
+            cui_rect mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            step_frames(&h, 2);
+            cui_rect mr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            cui_rect ext_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-ext"));
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_is_external);
+            CHECK(mf1.h > 0.0f && fabsf(mf1.h - mr.h) < 0.5f && fabsf(mf1.y - mr.y) < 0.5f);
+            CHECK(ext_r.w > 80.0f && ext_r.h >= 20.0f && ext_r.y - mr.y < 14.0f);
+
+            save_screenshot(&h, "213_file_tree_video_ctx_dark.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+            step_frames(&h, 2);
+            save_screenshot(&h, "214_file_tree_video_ctx_light.png");
+            h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+            step_frames(&h, 2);
+
+            click_rect_center(&h, ext_r);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.file_ctx_open);
+            CHECK(ext_cap.calls == 1 && strstr(ext_cap.last_url, "aa_video.mp4") != NULL);
+            CHECK(h.mcode.tab_count == 0);
+
+            r_zip = file_tree_row_rect(&h, "aa_archive.zip");
+            right_click_point(&h, r_zip.x + r_zip.w * 0.4f, r_zip.y + r_zip.h * 0.5f);
+            mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            step_frames(&h, 2);
+            mr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+            ext_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-ext"));
+            CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_is_external);
+            CHECK(mf1.h > 0.0f && fabsf(mf1.h - mr.h) < 0.5f && fabsf(mf1.y - mr.y) < 0.5f);
+            CHECK(ext_r.w > 80.0f && ext_r.y - mr.y < 14.0f);
+            press_key(&h, CUI_KEY_ESCAPE, 0);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.file_ctx_open);
+
+            /* 4. Multi-select "Open N Files" opens only previewable files */
+            mcode_file_tree_clear_selection(&h.mcode.file_tree);
+            step_frames(&h, 2);
+            click_rect_center_mods(&h, file_tree_row_rect(&h, "aa_code.c"), CUI_MOD_PRIMARY);
+            click_rect_center_mods(&h, file_tree_row_rect(&h, "aa_video.mp4"), CUI_MOD_PRIMARY);
+            click_rect_center_mods(&h, file_tree_row_rect(&h, "aa_archive.zip"), CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            r_zip = file_tree_row_rect(&h, "aa_archive.zip");
+            right_click_point(&h, r_zip.x + r_zip.w * 0.4f, r_zip.y + r_zip.h * 0.5f);
+            step_frames(&h, 2);
+            cui_rect open_multi_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-open-multi"));
+            CHECK(open_multi_r.w > 80.0f && open_multi_r.h >= 20.0f);
+            click_rect_center(&h, open_multi_r);
+            step_frames(&h, 2);
+            CHECK(h.mcode.tab_count == 1 && h.mcode.active_tab == 0);
+            CHECK_STR(h.mcode.tabs[0].rel_path, "aa_code.c");
+            mcode_ui_close_inspector(&h.mcode);
+            step_frames(&h, 2);
+
+            /* 5. Quick Open (Cmd+P) on non-previewable files closes popover without opening a tab */
+            press_key(&h, CUI_KEY_P, CUI_MOD_PRIMARY);
+            step_frames(&h, 2);
+            CHECK(h.mcode.quick_open_open);
+            type_text(&h, "aa_archive.zip");
+            step_frames(&h, 2);
+            press_key(&h, CUI_KEY_ENTER, 0);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.quick_open_open && h.mcode.tab_count == 0 && ext_cap.calls == 1);
+
+            /* 6. Chat links to ANY non-previewable file open directly externally (no Mcode tab) */
+            cui_rect md_r = { 0 };
+            if (np_tid[0]) {
+                cui_push_id(h.ui, "thread-transcript");
+                cui_push_id(h.ui, np_tid);
+                cui_push_id_int(h.ui, 0);
+                md_r = cui_get_rect(h.ui, cui_make_id(h.ui, "blk-0-0"));
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+                cui_pop_id(h.ui);
+            }
+            CHECK(md_r.w > 40.0f && md_r.h > 10.0f);
+            if (md_r.w > 40.0f) {
+                float lx = md_r.x + 28.0f;
+                float ly = md_r.y + md_r.h * 0.5f;
+                cui_input_mouse_move(h.ui, lx, ly);
+                step_frame(&h);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+                step_frame(&h);
+                cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+                step_frames(&h, 2);
+                CHECK(ext_cap.calls == 2 && strstr(ext_cap.last_url, "aa_archive.zip") != NULL);
+                CHECK(h.mcode.tab_count == 0 && h.mcode.active_tab == -1);
+
+                /* Right-click non-media binary chat link -> Open Externally at top + frame-1 height */
+                right_click_point(&h, lx, ly);
+                mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                step_frames(&h, 2);
+                mr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                cui_rect cext_r = cui_get_rect(h.ui, cui_make_id(h.ui, "chat-ext"));
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_is_external);
+                CHECK(mf1.h > 0.0f && fabsf(mf1.h - mr.h) < 0.5f && fabsf(mf1.y - mr.y) < 0.5f);
+                CHECK(cext_r.w > 80.0f && cext_r.y - mr.y < 14.0f);
+                click_rect_center(&h, cext_r);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open && ext_cap.calls == 3 && h.mcode.tab_count == 0);
+            }
+
+            CHECK(mcode_ui_open_chat_file(&h.mcode, h.ui, pdf_path, np_dir, 0));
+            CHECK(ext_cap.calls == 4 && strstr(ext_cap.last_url, "aa_ascii.pdf") != NULL);
+            CHECK(h.mcode.tab_count == 0);
+
+            CHECK(mcode_ui_open_chat_file(&h.mcode, h.ui, bad_png_path, np_dir, 0));
+            CHECK(ext_cap.calls == 5 && strstr(ext_cap.last_url, "aa_corrupt.png") != NULL);
+            CHECK(h.mcode.tab_count == 0);
+
+            ext_cap.allow = false;
+            uint64_t nseq = h.chrome.last_notify_seq;
+            CHECK(mcode_ui_open_chat_file(&h.mcode, h.ui, zip_path, np_dir, 0));
+            step_frames(&h, 2);
+            CHECK(ext_cap.calls == 6 && h.chrome.last_notify_seq > nseq);
+            CHECK_STR(h.chrome.last_notify_message, "Could not open file externally.");
+            CHECK(h.mcode.tab_count == 0);
+            ext_cap.allow = true;
+
+            /* Text file in chat still opens in Mcode tab without external launch */
+            CHECK(mcode_ui_open_chat_file(&h.mcode, h.ui, code_path, np_dir, 0));
+            step_frames(&h, 2);
+            CHECK(ext_cap.calls == 6 && h.mcode.tab_count == 1 && h.mcode.active_tab == 0);
+            mcode_ui_close_inspector(&h.mcode);
+            step_frames(&h, 2);
+
+            /* 7. Open text tab overwritten on disk with binary bytes closes on sync instead of showing binary tab */
+            CHECK(mcode_ui_open_file_preview(&h.mcode, h.ui, np_dir, "aa_mutable.dat") ==
+                  MCODE_OPEN_FILE_OPENED);
+            CHECK(h.mcode.tab_count == 1 && !h.mcode.tabs[0].is_binary);
+            {
+                FILE *mf = fopen(mut_path, "wb");
+                CHECK(mf != NULL);
+                if (mf) {
+                    const uint8_t b[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05 };
+                    (void)fwrite(b, 1, sizeof b, mf);
+                    fclose(mf);
+                }
+            }
+            mcode_ui_sync_open_file_tabs(&h.mcode, np_dir);
+            step_frames(&h, 2);
+            CHECK(h.mcode.tab_count == 0 && h.mcode.active_tab == -1);
+        }
+
+        mcode_ui_set_test_open_url(NULL, NULL);
+        mcode_ui_set_test_quick_preview(NULL, NULL, NULL);
+        mcode_ui_close_inspector(&h.mcode);
+        if (np_tid[0]) mcode_ui_delete_thread(&h.mcode, h.ui, np_tid);
+        if (np_pid[0]) mcode_ui_remove_project(&h.mcode, h.ui, np_pid);
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.mcode.store.changes_expanded = saved_chg_exp;
+        h.mcode.store.files_expanded = saved_files_exp;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        h.chrome.last_notify_message[0] = '\0';
+        if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
 
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
