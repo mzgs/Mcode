@@ -210,6 +210,16 @@ static BOOL macos_content_view_cannot_move_window(id self, SEL _cmd) {
     self.controlling = NO;
     if (panel.dataSource == self) panel.dataSource = nil;
     if (panel.delegate == self) panel.delegate = nil;
+    if (self.sourceWindow && (!NSApp.keyWindow || NSApp.keyWindow == panel) && [NSApp isActive]) {
+        [self.sourceWindow makeKeyAndOrderFront:nil];
+    }
+}
+
+- (void)forwardKeyEventToSource:(NSEvent *)event {
+    NSView *view = self.sourceWindow ? self.sourceWindow.contentView : nil;
+    if (!view) return;
+    [view keyDown:event];
+    [view keyUp:event];
 }
 
 - (NSInteger)numberOfPreviewItemsInPreviewPanel:(QLPreviewPanel *)panel {
@@ -225,9 +235,25 @@ static BOOL macos_content_view_cannot_move_window(id self, SEL _cmd) {
 
 - (BOOL)previewPanel:(QLPreviewPanel *)panel handleEvent:(NSEvent *)event {
     if (event.type == NSEventTypeKeyDown) {
-        NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
-        if (mods == 0 && (event.keyCode == 0x31 || event.keyCode == 0x35)) {
+        /* Mask only user modifiers: macOS sets NumericPad|Function on arrow keys. */
+        NSEventModifierFlags mods = event.modifierFlags &
+            (NSEventModifierFlagShift | NSEventModifierFlagControl |
+             NSEventModifierFlagOption | NSEventModifierFlagCommand);
+        unsigned short code = event.keyCode;
+        if (mods == 0 && (code == 0x31 || code == 0x35)) {
             [panel orderOut:nil];
+            if (self.sourceWindow && [NSApp isActive]) {
+                [self.sourceWindow makeKeyAndOrderFront:nil];
+            }
+            return YES;
+        }
+        if ((code == 0x7D || code == 0x7E) &&
+            (mods == 0 || mods == NSEventModifierFlagShift)) {
+            [self forwardKeyEventToSource:event];
+            return YES;
+        }
+        if ((code == 0x7B || code == 0x7C) && mods == 0 && self.items.count <= 1) {
+            [self forwardKeyEventToSource:event];
             return YES;
         }
     }
@@ -973,10 +999,11 @@ bool app_quick_preview_toggle(void *native_window, const char *backend,
         AppQuickLookController *ctrl = [AppQuickLookController shared];
         if ([QLPreviewPanel sharedPreviewPanelExists]) {
             QLPreviewPanel *existing = [QLPreviewPanel sharedPreviewPanel];
-            if ([existing isVisible] && [ctrl.items isEqualToArray:urls] &&
-                existing.currentPreviewItemIndex == mapped_start) {
+            if ([existing isVisible] && [ctrl.items isEqualToArray:urls]) {
                 [existing orderOut:nil];
-                if (win) [win makeKeyAndOrderFront:nil];
+                if (win && !win.isKeyWindow && [NSApp isActive]) {
+                    [win makeKeyAndOrderFront:nil];
+                }
                 return true;
             }
         }
@@ -986,20 +1013,54 @@ bool app_quick_preview_toggle(void *native_window, const char *backend,
         ctrl.sourceWindow = win;
         ctrl.sourceLocalRect = macos_ql_local_rect(win, src_x, src_y, src_w, src_h);
 
+        /* Order front without stealing key focus so File Explorer arrows keep working. */
         QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
         if ([panel isVisible]) {
             if (!ctrl.controlling) [panel updateController];
             [panel reloadData];
             panel.currentPreviewItemIndex = mapped_start;
-            [panel makeKeyAndOrderFront:nil];
+            [panel orderFront:nil];
         } else {
-            [panel makeKeyAndOrderFront:nil];
+            [panel orderFront:nil];
             if (!ctrl.controlling) [panel updateController];
             if (ctrl.controlling) {
                 [panel reloadData];
                 panel.currentPreviewItemIndex = mapped_start;
             }
         }
+        return true;
+    }
+}
+
+void app_quick_preview_close(void *native_window, const char *backend) {
+    @autoreleasepool {
+        if (![QLPreviewPanel sharedPreviewPanelExists]) return;
+        QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+        if ([panel isVisible]) {
+            [panel orderOut:nil];
+        }
+        NSWindow *win = (native_window && backend && strcmp(backend, "cocoa") == 0)
+            ? (__bridge NSWindow *)native_window
+            : [AppQuickLookController shared].sourceWindow;
+        if (win && !win.isKeyWindow && [NSApp isActive]) {
+            [win makeKeyAndOrderFront:nil];
+        }
+    }
+}
+
+bool app_quick_preview_step(int delta) {
+    @autoreleasepool {
+        if (![QLPreviewPanel sharedPreviewPanelExists]) return false;
+        QLPreviewPanel *panel = [QLPreviewPanel sharedPreviewPanel];
+        AppQuickLookController *ctrl = [AppQuickLookController shared];
+        if (![panel isVisible] || !ctrl.controlling || ctrl.items.count <= 1) return false;
+        NSInteger count = (NSInteger)ctrl.items.count;
+        NSInteger cur = panel.currentPreviewItemIndex;
+        if (cur < 0 || cur >= count) cur = 0;
+        NSInteger next = cur + delta;
+        if (next < 0) next = 0;
+        if (next >= count) next = count - 1;
+        panel.currentPreviewItemIndex = next;
         return true;
     }
 }

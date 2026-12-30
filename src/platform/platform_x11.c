@@ -2085,3 +2085,10 @@ void app_quick_preview_update(void *native_window, const char *backend,
     (void)native_window; (void)backend; (void)paths; (void)count; (void)start_index;
     (void)src_x; (void)src_y; (void)src_w; (void)src_h;
 }
+void app_quick_preview_close(void *native_window, const char *backend) {
+    (void)native_window; (void)backend;
+}
+bool app_quick_preview_step(int delta) {
+    (void)delta;
+    return false;
+}

@@ -35,6 +35,8 @@ bool app_quick_preview_toggle(void *native_window, const char *backend,
 void app_quick_preview_update(void *native_window, const char *backend,
                               const char *const *paths, int count, int start_index,
                               float src_x, float src_y, float src_w, float src_h);
+void app_quick_preview_close(void *native_window, const char *backend);
+bool app_quick_preview_step(int delta);
 
 /* Native file open/save dialog with an optional starting folder (`default_dir`).
  * `filter` is semicolon-separated extensions (e.g. "jks;keystore;p12;pfx").

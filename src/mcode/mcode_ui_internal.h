@@ -337,6 +337,8 @@ typedef bool (*mcode_file_dialog_fn)(bool save, const char *title, const char *d
 void mcode_ui_set_test_file_dialog(mcode_file_dialog_fn fn, void *user);
 typedef bool (*mcode_reveal_file_fn)(const char *path, void *user);
 void mcode_ui_set_test_reveal_file(mcode_reveal_file_fn fn, void *user);
+/* Test hook for native Quick Look. `paths == NULL && count == 0` signals close (!update_only)
+ * or step by `start_index` (update_only). */
 typedef bool (*mcode_quick_preview_fn)(bool update_only, const char *const *paths, int count,
                                        int start_index, cui_rect src_rect, void *user);
 void mcode_ui_set_test_quick_preview(mcode_quick_preview_fn fn, bool (*is_visible)(void *user), void *user);

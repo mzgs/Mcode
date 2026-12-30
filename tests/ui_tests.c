@@ -410,13 +410,26 @@ static bool test_quick_preview_is_visible(void *user) {
 static bool test_capture_quick_preview(bool update_only, const char *const *paths, int count,
                                        int start_index, cui_rect src_rect, void *user) {
     test_quick_preview_capture *cap = (test_quick_preview_capture *)user;
-    if (!cap || !paths || count <= 0) return false;
+    if (!cap) return false;
+    if (!paths && count == 0) {
+        if (!update_only) {
+            cap->visible = false;
+            return true;
+        }
+        if (!cap->visible || cap->count <= 1) return false;
+        int next = cap->start_index + start_index;
+        if (next < 0) next = 0;
+        if (next >= cap->count) next = cap->count - 1;
+        cap->start_index = next;
+        return true;
+    }
+    if (!paths || count <= 0) return false;
     if (update_only) {
         if (!cap->visible) return false;
         cap->update_calls++;
     } else {
         cap->toggle_calls++;
-        bool same = cap->visible && cap->count == count && cap->start_index == start_index;
+        bool same = cap->visible && cap->count == count;
         for (int i = 0; same && i < count && i < 8; ++i) {
             if (strcmp(cap->paths[i], paths[i]) != 0) same = false;
         }
@@ -8795,7 +8808,7 @@ int main(int argc, char **argv) {
             step_frames(&h, 2);
             CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav_dir");
 
-            /* 5. Quick Look live-updates when arrowing between files */
+            /* 5. Quick Look live-updates on arrows (files, multi-file Left/Right step, folder preview, Esc/Space close) */
             {
                 test_quick_preview_capture qp_cap;
                 memset(&qp_cap, 0, sizeof qp_cap);
@@ -8812,9 +8825,53 @@ int main(int argc, char **argv) {
                 step_frames(&h, 2);
                 CHECK_STR(h.mcode.file_tree.anchor_path, "aa_nav2.txt");
                 CHECK(qp_cap.update_calls == 1);
-                char exp_nav2[MCODE_PATH_MAX];
+                char exp_nav2[MCODE_PATH_MAX], exp_nav3[MCODE_PATH_MAX], exp_dir[MCODE_PATH_MAX];
                 snprintf(exp_nav2, sizeof exp_nav2, "%s/aa_nav2.txt", repo_dir);
+                snprintf(exp_nav3, sizeof exp_nav3, "%s/aa_nav3.txt", repo_dir);
+                snprintf(exp_dir,  sizeof exp_dir,  "%s/aa_nav_dir",  repo_dir);
                 CHECK_STR(qp_cap.paths[qp_cap.start_index], exp_nav2);
+
+                /* Shift+Down adds aa_nav3.txt -> Quick Look holds 2 items; Left/Right step between them */
+                press_key(&h, CUI_KEY_DOWN, CUI_MOD_SHIFT);
+                step_frames(&h, 2);
+                CHECK(qp_cap.count == 2 && qp_cap.start_index == 1);
+                CHECK_STR(qp_cap.paths[qp_cap.start_index], exp_nav3);
+                press_key(&h, CUI_KEY_LEFT, 0);
+                step_frames(&h, 2);
+                CHECK(qp_cap.visible && qp_cap.count == 2 && qp_cap.start_index == 0);
+                CHECK_STR(qp_cap.paths[qp_cap.start_index], exp_nav2);
+                press_key(&h, CUI_KEY_RIGHT, 0);
+                step_frames(&h, 2);
+                CHECK(qp_cap.visible && qp_cap.count == 2 && qp_cap.start_index == 1);
+                CHECK_STR(qp_cap.paths[qp_cap.start_index], exp_nav3);
+
+                /* Escape closes Quick Look while preserving file selection and focus */
+                press_key(&h, CUI_KEY_ESCAPE, 0);
+                step_frames(&h, 2);
+                CHECK(!qp_cap.visible);
+                CHECK(mcode_file_tree_selected_count(&h.mcode.file_tree) == 2);
+
+                /* Re-open on aa_nav1.txt, arrow up onto folder -> updates preview to folder, Space closes without expanding */
+                mcode_file_tree_clear_selection(&h.mcode.file_tree);
+                step_frames(&h, 2);
+                click_rect_center_mods(&h, file_tree_row_rect(&h, "aa_nav1.txt"), CUI_MOD_PRIMARY);
+                step_frames(&h, 2);
+                press_key(&h, CUI_KEY_SPACE, 0);
+                step_frames(&h, 2);
+                CHECK(qp_cap.visible);
+                press_key(&h, CUI_KEY_UP, 0);
+                step_frames(&h, 2);
+                int prev_folder_idx = mcode_file_tree_find_node(&h.mcode.file_tree,
+                                                                h.mcode.file_tree.anchor_path);
+                CHECK(prev_folder_idx >= 0 && h.mcode.file_tree.nodes[prev_folder_idx].is_dir);
+                snprintf(exp_dir, sizeof exp_dir, "%s/%s", repo_dir, h.mcode.file_tree.anchor_path);
+                CHECK(qp_cap.visible && qp_cap.count == 1);
+                CHECK_STR(qp_cap.paths[0], exp_dir);
+                press_key(&h, CUI_KEY_SPACE, 0);
+                step_frames(&h, 2);
+                CHECK(!qp_cap.visible);
+                CHECK(!h.mcode.file_tree.nodes[prev_folder_idx].expanded);
+
                 mcode_ui_set_test_quick_preview(NULL, NULL, NULL);
             }
 
