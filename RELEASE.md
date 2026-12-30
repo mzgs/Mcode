@@ -26,7 +26,7 @@ git push origin HEAD
 
 `release.sh` auto-increments the patch version in `CMakeLists.txt` (or pass an explicit `MAJOR.MINOR.PATCH`), syncs macOS signing secrets if `~/.macos-codesign` is present, commits `Release v<version>`, creates annotated tag `v<version>`, and pushes the branch and tag atomically to trigger `.github/workflows/ci.yml` (`Release CI`).
 
-## 3. Monitor GitHub CI every minute until released
+## 3. Monitor GitHub CI every 5 minutes until released
 
 Find the workflow run for the new tag (`TAG=v<version>`):
 
@@ -34,7 +34,7 @@ Find the workflow run for the new tag (`TAG=v<version>`):
 gh run list --workflow=ci.yml --branch "$TAG" --limit 1 --json databaseId,status,conclusion,url
 ```
 
-Check job status every minute until `status` is `completed`:
+Check job status every 5 minutes until `status` is `completed`:
 
 ```sh
 gh run view <run-id> --json status,conclusion,attempt,jobs \
@@ -65,7 +65,7 @@ If `--failed` does not re-queue a cancelled job, re-run the macOS job directly u
 gh run rerun <run-id> --job <macos-job-id>
 ```
 
-Keep checking every minute (repeating the failed-only rerun if macOS times out in the queue again) until all jobs and the `release` job succeed.
+Keep checking every 5 minutes (repeating the failed-only rerun if macOS times out in the queue again) until all jobs and the `release` job succeed.
 
 ### Case B: Actual build, test, signing, or packaging error
 
