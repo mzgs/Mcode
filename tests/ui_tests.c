@@ -790,6 +790,47 @@ static int mock_test_provider(bool agy) {
     return 0;
 }
 
+static int mock_codex_exec(const char *mode) {
+    char buf[4096];
+    while (fread(buf, 1, sizeof buf, stdin) > 0) {}
+    if (strcmp(mode, "ok") == 0) {
+        puts("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"feat: auto-generated and pushed\"}}");
+        fflush(stdout);
+        return 0;
+    }
+    if (strcmp(mode, "slow") == 0) {
+        ui_sleep_ms(5000);
+        puts("{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"chore: late\"}}");
+        fflush(stdout);
+        return 0;
+    }
+    return 1;
+}
+
+static void set_test_env(const char *name, const char *val) {
+#ifdef _WIN32
+    (void)_putenv_s(name, val ? val : "");
+#else
+    if (val && val[0]) (void)setenv(name, val, 1);
+    else (void)unsetenv(name);
+#endif
+}
+
+static bool resolve_self_exe(const char *exe_arg, char *out, size_t cap) {
+#ifdef _WIN32
+    (void)exe_arg;
+    DWORD len = GetModuleFileNameA(NULL, out, (DWORD)cap);
+    return len > 0 && len < (DWORD)cap;
+#else
+    char *resolved = realpath(exe_arg, NULL);
+    if (!resolved) return false;
+    bool ok = strlen(resolved) < cap;
+    if (ok) snprintf(out, cap, "%s", resolved);
+    free(resolved);
+    return ok;
+#endif
+}
+
 static cui_rect provider_test_rect(ui_harness *h, int row, const char *label) {
     cui_push_id_int(h->ui, (int)(cui_make_id(h->ui, "Multi-Provider Test") ^ 0xD1A106u));
     if (row >= 0) cui_push_id_int(h->ui, h->mcode.provider_test_runs[row].id);
@@ -1052,18 +1093,9 @@ static void test_settings_skills(ui_harness *h) {
 static void test_provider_comparison(ui_harness *h, const char *tmp_base, const char *exe_arg) {
     mcode_app *app = &h->mcode;
     char exe[APP_CLI_PATH_MAX];
-#ifdef _WIN32
-    (void)exe_arg;
-    DWORD exe_len = GetModuleFileNameA(NULL, exe, sizeof exe);
-    CHECK(exe_len > 0 && exe_len < sizeof exe);
-    if (exe_len == 0 || exe_len >= sizeof exe) return;
-#else
-    char *resolved = realpath(exe_arg, NULL);
-    CHECK(resolved && strlen(resolved) < sizeof exe);
-    if (!resolved) return;
-    snprintf(exe, sizeof exe, "%s", resolved);
-    free(resolved);
-#endif
+    bool exe_ok = resolve_self_exe(exe_arg, exe, sizeof exe);
+    CHECK(exe_ok);
+    if (!exe_ok) return;
     snprintf(h->chrome.settings.mcode.codex_bin, sizeof h->chrome.settings.mcode.codex_bin, "%s", exe);
     snprintf(h->chrome.settings.mcode.agy_bin, sizeof h->chrome.settings.mcode.agy_bin, "%s", exe);
     h->chrome.settings.mcode.default_agent = APP_AGENT_CODEX;
@@ -1419,6 +1451,10 @@ static void test_provider_comparison(ui_harness *h, const char *tmp_base, const 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "app-server") == 0) return mock_test_provider(false);
     if (argc > 1 && strcmp(argv[1], "acp") == 0) return mock_test_provider(true);
+    if (argc > 1 && strcmp(argv[1], "exec") == 0) {
+        const char *mode = getenv("MCODE_TEST_CODEX_EXEC_MODE");
+        if (mode && mode[0]) return mock_codex_exec(mode);
+    }
     const char *screenshot_dir = NULL;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--screenshots") == 0 && i + 1 < argc) screenshot_dir = argv[++i];
@@ -19811,7 +19847,7 @@ int main(int argc, char **argv) {
         make_temp_dir(ap_bare, sizeof ap_bare, "ui-ap-bare");
         make_temp_dir(ap_loc, sizeof ap_loc, "ui-ap-loc");
 
-        const char *init_bare[] = { "git", "init", "--bare", NULL };
+        const char *init_bare[] = { "git", "init", "--bare", "-b", "main", NULL };
         const char *set_main[] = { "git", "checkout", "-B", "main", NULL };
         const char *cfg_name[] = { "git", "config", "user.name", "Mcode UI Test", NULL };
         const char *cfg_mail[] = { "git", "config", "user.email", "ui@mcode.local", NULL };
@@ -19827,45 +19863,12 @@ int main(int argc, char **argv) {
         CHECK(mcode_git_commit_all(ap_loc, "chore: initial commit", err, sizeof err));
         CHECK(run_git(ap_loc, push_init));
 
-        char mock_ok[MCODE_PATH_MAX], mock_fail[MCODE_PATH_MAX], mock_slow[MCODE_PATH_MAX];
-#ifdef _WIN32
-        snprintf(mock_ok, sizeof mock_ok, "%s/mock-ap-ok.cmd", tmp_base);
-        snprintf(mock_fail, sizeof mock_fail, "%s/mock-ap-fail.cmd", tmp_base);
-        snprintf(mock_slow, sizeof mock_slow, "%s/mock-ap-slow.cmd", tmp_base);
-        write_text_file(mock_ok,
-            "@echo off\r\n"
-            "findstr /r \".*\" >nul\r\n"
-            "echo {\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"feat: auto-generated and pushed\"}}\r\n");
-        write_text_file(mock_fail,
-            "@echo off\r\n"
-            "findstr /r \".*\" >nul\r\n"
-            "exit /b 1\r\n");
-        write_text_file(mock_slow,
-            "@echo off\r\n"
-            "ping -n 6 127.0.0.1 >nul\r\n"
-            "echo {\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"chore: late\"}}\r\n");
-#else
-        snprintf(mock_ok, sizeof mock_ok, "%s/mock-ap-ok.sh", tmp_base);
-        snprintf(mock_fail, sizeof mock_fail, "%s/mock-ap-fail.sh", tmp_base);
-        snprintf(mock_slow, sizeof mock_slow, "%s/mock-ap-slow.sh", tmp_base);
-        write_text_file(mock_ok,
-            "#!/bin/sh\n"
-            "cat >/dev/null\n"
-            "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"feat: auto-generated and pushed\"}}\\n'\n");
-        write_text_file(mock_fail,
-            "#!/bin/sh\n"
-            "cat >/dev/null\n"
-            "exit 1\n");
-        write_text_file(mock_slow,
-            "#!/bin/sh\n"
-            "sleep 5\n"
-            "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"chore: late\"}}\\n'\n");
-        (void)chmod(mock_ok, 0755);
-        (void)chmod(mock_fail, 0755);
-        (void)chmod(mock_slow, 0755);
-#endif
+        /* Reuse ui_tests itself as the mock Codex binary so Windows avoids cmd.exe quoting rejection on -c args. */
+        char mock_codex_exe[APP_CLI_PATH_MAX] = "";
+        CHECK(resolve_self_exe(argv[0], mock_codex_exe, sizeof mock_codex_exe));
+        set_test_env("MCODE_TEST_CODEX_EXEC_MODE", "ok");
 
-        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", mock_ok);
+        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", mock_codex_exe);
         snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin, "%s", "/nonexistent-ap-claude");
         snprintf(h.chrome.settings.mcode.agy_bin, sizeof h.chrome.settings.mcode.agy_bin, "%s", "/nonexistent-ap-agy");
         h.chrome.settings.mcode.text_gen_agent = APP_TEXT_GEN_CODEX;
@@ -19936,13 +19939,9 @@ int main(int argc, char **argv) {
             click_rect_center(&h, push_r);
             CHECK(h.mcode.commit_gen_run != NULL);
             CHECK(h.mcode.commit_gen_post_action == MCODE_POST_COMMIT_PUSH);
-            for (int w = 0; w < 400 && (h.mcode.commit_gen_run != NULL || h.mcode.git_op != NULL ||
+            for (int w = 0; w < 800 && (h.mcode.commit_gen_run != NULL || h.mcode.git_op != NULL ||
                                         h.chrome.last_notify_seq == seq0); ++w) {
-#ifdef _WIN32
-                Sleep(10);
-#else
-                usleep(10000);
-#endif
+                ui_sleep_ms(10);
                 step_frame(&h);
             }
             CHECK(h.mcode.commit_gen_run == NULL);
@@ -19963,8 +19962,7 @@ int main(int argc, char **argv) {
         }
 
         /* 3. Clicking push icon when generation fails warns and does not commit or push */
-        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", mock_fail);
-        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+        set_test_env("MCODE_TEST_CODEX_EXEC_MODE", "fail");
         CHECK(mcode_file_write(ap_loc, "fail.txt", "do not commit\n", 14, err, sizeof err));
         mcode_ui_refresh_workspace_git(&h.mcode);
         step_frames(&h, 3);
@@ -19975,12 +19973,8 @@ int main(int argc, char **argv) {
         if (push_r.w >= 20.0f && push_r.h >= 20.0f) {
             uint64_t seq0 = h.chrome.last_notify_seq;
             click_rect_center(&h, push_r);
-            for (int w = 0; w < 300 && (h.mcode.commit_gen_run != NULL || h.chrome.last_notify_seq == seq0); ++w) {
-#ifdef _WIN32
-                Sleep(10);
-#else
-                usleep(10000);
-#endif
+            for (int w = 0; w < 600 && (h.mcode.commit_gen_run != NULL || h.chrome.last_notify_seq == seq0); ++w) {
+                ui_sleep_ms(10);
                 step_frame(&h);
             }
             CHECK(h.mcode.commit_gen_run == NULL);
@@ -19991,8 +19985,7 @@ int main(int argc, char **argv) {
         }
 
         /* 4. Clicking push icon again while generating cancels auto-gen & push */
-        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", mock_slow);
-        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+        set_test_env("MCODE_TEST_CODEX_EXEC_MODE", "slow");
         step_frames(&h, 2);
         cui_push_id(h.ui, "sc-commit-msg");
         push_r = cui_get_rect(h.ui, cui_make_id(h.ui, "autogen-push"));
@@ -20028,6 +20021,7 @@ int main(int argc, char **argv) {
 
         /* Cleanup */
         mcode_ui_cancel_commit_msg_gen(&h.mcode);
+        set_test_env("MCODE_TEST_CODEX_EXEC_MODE", NULL);
         snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", prev_codex);
         snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin, "%s", prev_claude);
         snprintf(h.chrome.settings.mcode.agy_bin, sizeof h.chrome.settings.mcode.agy_bin, "%s", prev_agy);
