@@ -1250,8 +1250,8 @@ static void format_sync_changes_text(const mcode_git_sync_status *sync, char *ou
     }
 }
 
-static void perform_sidebar_commit(mcode_app *app, cui_ctx *ui, const char *workdir,
-                                   mcode_post_commit_action post_action) {
+void mcode_ui_perform_sidebar_commit(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                     mcode_post_commit_action post_action) {
     if (!app || !workdir || !workdir[0]) return;
     if (mcode_ui_str_is_blank(app->sidebar_commit_msg)) {
         if (ui) app_chrome_notify(app->chrome, ui, "Enter a commit message first.", CUI_TONE_WARNING);
@@ -1377,9 +1377,17 @@ int mcode_ui_draw_commit_msg_input(mcode_app *app, cui_ctx *ui, const char *id,
                                    const char *workdir, bool staged_only, bool has_changes,
                                    mcode_commit_gen_target target) {
     bool dark = (cui_get_theme_mode(ui) == CUI_THEME_DARK);
+    bool show_auto_push = (target == MCODE_COMMIT_GEN_SIDEBAR);
     bool generating = mcode_ui_is_generating_commit_msg(app, target);
+    bool gen_is_auto_push = generating && (app->commit_gen_post_action == MCODE_POST_COMMIT_PUSH);
+    bool gen_is_plain = generating && !gen_is_auto_push;
     bool can_generate = has_changes && workdir && workdir[0];
-    bool btn_disabled = !generating && !can_generate;
+    bool btn_disabled = !gen_is_plain && (!can_generate || gen_is_auto_push);
+    bool op_busy = show_auto_push && mcode_ui_is_git_op_running(app, workdir);
+    bool no_remote = show_auto_push && app->git_sync.valid && workdir &&
+                     strcmp(app->git_workdir, workdir) == 0 && !app->git_sync.has_remote;
+    bool can_auto_push = show_auto_push && can_generate && !op_busy && !no_remote;
+    bool push_disabled = !gen_is_auto_push && !can_auto_push;
     float btn_sz = (size == CUI_SIZE_SM) ? 24.0f : 26.0f;
     float icon_sz = (size == CUI_SIZE_SM) ? 13.5f : 14.5f;
     float right_inset = (size == CUI_SIZE_SM) ? 4.0f : 5.0f;
@@ -1391,8 +1399,12 @@ int mcode_ui_draw_commit_msg_input(mcode_app *app, cui_ctx *ui, const char *id,
 
     cui_push_id(ui, id);
     cui_id gen_id = cui_make_id(ui, "autogen");
+    cui_id push_id = cui_make_id(ui, "autogen-push");
+    cui_vec2 mp = cui_mouse_pos(ui);
     bool gen_hov = !btn_disabled && !hover_blocked &&
-                   rect_contains(cui_get_rect(ui, gen_id), cui_mouse_pos(ui));
+                   rect_contains(cui_get_rect(ui, gen_id), mp);
+    bool push_hov = show_auto_push && !push_disabled && !hover_blocked &&
+                    rect_contains(cui_get_rect(ui, push_id), mp);
 
     cui_box(ui, .dir = CUI_STACK, .width = CUI_FILL,
             .align = CUI_ALIGN_END, .justify = CUI_JUSTIFY_CENTER) {
@@ -1401,14 +1413,14 @@ int mcode_ui_draw_commit_msg_input(mcode_app *app, cui_ctx *ui, const char *id,
                           .size = size,
                           .font_size = font_size,
                           .width = CUI_FILL,
-                          .suffix = "     ",
+                          .suffix = show_auto_push ? "            " : "     ",
                           .bg = bg,
                           .border_color = border_color,
                           .radius = radius);
         input_cid = cui_last_id(ui);
 
-        cui_box(ui, .pad_right = right_inset,
-                .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+        cui_row(ui, .pad_right = right_inset, .gap = 2,
+                .align = CUI_ALIGN_CENTER) {
             cui_color fg = cui_color_of(ui, CUI_COLOR_FOREGROUND);
             cui_color hover_bg = cui_alpha(fg, dark ? 0.12f : 0.08f);
             cui_color icon_col = btn_disabled
@@ -1432,7 +1444,7 @@ int mcode_ui_draw_commit_msg_input(mcode_app *app, cui_ctx *ui, const char *id,
             });
             cui_box(ui, .width = CUI_FILL, .height = CUI_FILL,
                     .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
-                if (generating) {
+                if (gen_is_plain) {
                     cui_spinner(ui, icon_sz - 1.5f);
                 } else {
                     cui_icon(ui, CUI_ICON_SPARKLES, icon_sz, icon_col);
@@ -1441,17 +1453,74 @@ int mcode_ui_draw_commit_msg_input(mcode_app *app, cui_ctx *ui, const char *id,
             cui_card_end(ui);
             cui_pop_disabled(ui);
 
-            cui_tooltip(ui, generating
+            cui_tooltip(ui, gen_is_plain
                             ? "Generating commit message... (Click to cancel)"
-                            : (can_generate
-                                   ? "Generate Commit Message"
-                                   : "No changes to generate commit message"));
+                            : (gen_is_auto_push
+                                   ? "Auto-commit & push in progress..."
+                                   : (can_generate
+                                          ? "Generate Commit Message"
+                                          : "No changes to generate commit message")));
 
             if (clicked) {
-                if (generating) {
+                if (gen_is_plain) {
                     mcode_ui_cancel_commit_msg_gen(app);
-                } else if (can_generate) {
+                } else if (can_generate && !gen_is_auto_push) {
                     mcode_ui_start_commit_msg_gen(app, ui, workdir, staged_only, target);
+                }
+            }
+
+            if (show_auto_push) {
+                cui_color push_col = push_disabled
+                    ? cui_alpha(fg, dark ? 0.28f : 0.30f)
+                    : (push_hov
+                           ? (app_theme_has_accent(ui)
+                                  ? CUI_COLOR_ACCENT
+                                  : CUI_COLOR_FOREGROUND)
+                           : CUI_COLOR_TEXT_SECONDARY);
+
+                cui_push_disabled(ui, push_disabled);
+                bool push_clicked = cui_card_begin(ui, &(cui_card_opts){
+                    .id = "autogen-push",
+                    .width = CUI_PX(btn_sz),
+                    .height = CUI_PX(btn_sz),
+                    .pad = 1,
+                    .hoverable = true,
+                    .border = -1.0f,
+                    .radius = 4.5f,
+                    .bg = push_hov ? hover_bg : CUI_RGBA(0x00000001u),
+                });
+                cui_box(ui, .width = CUI_FILL, .height = CUI_FILL,
+                        .align = CUI_ALIGN_CENTER, .justify = CUI_JUSTIFY_CENTER) {
+                    if (gen_is_auto_push) {
+                        cui_spinner(ui, icon_sz - 1.5f);
+                    } else {
+                        cui_icon(ui, CUI_ICON_UPLOAD, icon_sz, push_col);
+                    }
+                }
+                cui_card_end(ui);
+                cui_pop_disabled(ui);
+
+                cui_tooltip(ui, gen_is_auto_push
+                                ? "Generating commit message to push... (Click to cancel)"
+                                : (op_busy
+                                       ? "Git operation in progress"
+                                       : (!can_generate
+                                              ? "No changes to commit & push"
+                                              : (no_remote
+                                                     ? "No Git remote configured"
+                                                     : "Generate Commit Message, Commit & Push"))));
+
+                if (push_clicked) {
+                    if (gen_is_auto_push) {
+                        mcode_ui_cancel_commit_msg_gen(app);
+                    } else if (gen_is_plain && can_auto_push &&
+                               strcmp(app->commit_gen_workdir, workdir) == 0) {
+                        app->commit_gen_post_action = MCODE_POST_COMMIT_PUSH;
+                        cui_request_redraw(ui);
+                    } else if (can_auto_push) {
+                        (void)mcode_ui_start_commit_msg_gen_ex(app, ui, workdir, staged_only,
+                                                               target, MCODE_POST_COMMIT_PUSH);
+                    }
                 }
             }
         }
@@ -1520,11 +1589,20 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
             placeholder, CUI_SIZE_SM, 13.0f, input_bg, input_bdr, 6.0f,
             workdir, staged_count > 0, has_changes && !commit_busy, MCODE_COMMIT_GEN_SIDEBAR);
 
-        bool can_commit = (!mcode_ui_str_is_blank(app->sidebar_commit_msg) && has_changes && !op_busy);
+        bool gen_auto_push_busy = mcode_ui_is_generating_commit_msg(app, MCODE_COMMIT_GEN_SIDEBAR) &&
+                                  app->commit_gen_post_action != MCODE_POST_COMMIT_NONE &&
+                                  strcmp(app->commit_gen_workdir, workdir) == 0;
+        if ((flags & CUI_CHANGED) && gen_auto_push_busy) {
+            mcode_ui_cancel_commit_msg_gen(app);
+            gen_auto_push_busy = false;
+        }
+
+        bool can_commit = (!mcode_ui_str_is_blank(app->sidebar_commit_msg) && has_changes &&
+                           !op_busy && !gen_auto_push_busy);
         if (can_commit && ((flags & CUI_SUBMITTED) ||
                            ((flags & CUI_FOCUSED) &&
                             cui_shortcut(ui, CUI_MOD_PRIMARY, CUI_KEY_ENTER)))) {
-            perform_sidebar_commit(app, ui, workdir, MCODE_POST_COMMIT_NONE);
+            mcode_ui_perform_sidebar_commit(app, ui, workdir, MCODE_POST_COMMIT_NONE);
         }
 
         /* VS Code Source Control primary action button:
@@ -1533,7 +1611,7 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
          * - No changes + ahead/behind upstream -> Sync Changes [N↓] [M↑]
          * - No changes + clean & up to date -> disabled Commit split button */
         sc_primary_btn_mode mode = SC_BTN_COMMIT;
-        if (op_busy) {
+        if (op_busy || gen_auto_push_busy) {
             mode = SC_BTN_BUSY;
         } else if (has_changes) {
             mode = SC_BTN_COMMIT;
@@ -1560,7 +1638,9 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
 
             if (mode == SC_BTN_BUSY) {
                 const char *busy_text = "Syncing Changes...";
-                if (commit_busy) {
+                if (gen_auto_push_busy) {
+                    busy_text = "Generating Message...";
+                } else if (commit_busy) {
                     busy_text = "Committing...";
                 } else {
                     mcode_git_op_kind opk = mcode_ui_active_git_op_kind(app, workdir);
@@ -1649,7 +1729,7 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
                                .tooltip = has_changes
                                    ? (staged_count > 0 ? "Commit Staged Changes" : "Commit All Changes")
                                    : "No changes to commit")) {
-                    perform_sidebar_commit(app, ui, workdir, MCODE_POST_COMMIT_NONE);
+                    mcode_ui_perform_sidebar_commit(app, ui, workdir, MCODE_POST_COMMIT_NONE);
                 }
 
                 cui_box(ui, .width = CUI_PX(1), .height = CUI_FILL,
@@ -1673,13 +1753,13 @@ static void draw_source_control_commit_box(mcode_app *app, cui_ctx *ui,
                         if (draw_commit_menu_item(ui, "sc-act-cpush", CUI_ICON_UPLOAD,
                                                   "Commit & Push",
                                                   !can_commit || !(sync && sync->has_remote))) {
-                            perform_sidebar_commit(app, ui, workdir, MCODE_POST_COMMIT_PUSH);
+                            mcode_ui_perform_sidebar_commit(app, ui, workdir, MCODE_POST_COMMIT_PUSH);
                             close_pop = true;
                         }
                         if (draw_commit_menu_item(ui, "sc-act-csync", CUI_ICON_REFRESH_CW,
                                                   "Commit & Sync",
                                                   !can_commit || !(sync && (sync->has_upstream || sync->has_remote)))) {
-                            perform_sidebar_commit(app, ui, workdir, MCODE_POST_COMMIT_SYNC);
+                            mcode_ui_perform_sidebar_commit(app, ui, workdir, MCODE_POST_COMMIT_SYNC);
                             close_pop = true;
                         }
                         cui_separator(ui);

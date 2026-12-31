@@ -5083,6 +5083,7 @@ void mcode_app_shutdown(mcode_app *app) {
         mcode_agent_commit_msg_destroy(app->commit_gen_run);
         app->commit_gen_run = NULL;
         app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
+        app->commit_gen_post_action = MCODE_POST_COMMIT_NONE;
         app->commit_gen_workdir[0] = '\0';
     }
     if (app->pr_gen_run) {
@@ -5166,6 +5167,7 @@ void mcode_ui_cancel_commit_msg_gen(mcode_app *app) {
     app->commit_gen_remote_pending = false;
     app->commit_gen_remote_req[0] = '\0';
     app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
+    app->commit_gen_post_action = MCODE_POST_COMMIT_NONE;
     app->commit_gen_workdir[0] = '\0';
     app->commit_gen_focus_target = MCODE_COMMIT_GEN_NONE;
 }
@@ -5176,10 +5178,11 @@ bool mcode_ui_is_generating_commit_msg(const mcode_app *app, mcode_commit_gen_ta
     return app->commit_gen_target == target;
 }
 
-static void start_commit_msg_with_context(mcode_app *app, cui_ctx *ui, const char *workdir,
+static bool start_commit_msg_with_context(mcode_app *app, cui_ctx *ui, const char *workdir,
                                           bool is_remote, mcode_commit_gen_target target,
+                                          mcode_post_commit_action post_action,
                                           const char *ctx) {
-    if (!app || !ctx || !ctx[0]) return;
+    if (!app || !ctx || !ctx[0]) return false;
     const app_settings *settings = app_chrome_settings(app->chrome);
     const mcode_thread *sel = mcode_store_selected_thread(&app->store);
 
@@ -5208,12 +5211,15 @@ static void start_commit_msg_with_context(mcode_app *app, cui_ctx *ui, const cha
     }
 
     if (!resolved) {
+        app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
+        app->commit_gen_post_action = MCODE_POST_COMMIT_NONE;
+        app->commit_gen_workdir[0] = '\0';
         if (ui) {
             app_chrome_notify(app->chrome, ui,
                               "No AI CLI found (Claude, Codex, or Antigravity) to generate a commit message.",
                               CUI_TONE_WARNING);
         }
-        return;
+        return false;
     }
     if (settings && app_text_gen_to_agent(settings->mcode.text_gen_agent, &configured_tg) &&
         configured_tg != chosen) {
@@ -5226,24 +5232,30 @@ static void start_commit_msg_with_context(mcode_app *app, cui_ctx *ui, const cha
                                                                 sel, exec_wd, settings, &app->models,
                                                                 app->one_shot_pool, ctx);
     if (!run) {
+        app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
+        app->commit_gen_post_action = MCODE_POST_COMMIT_NONE;
+        app->commit_gen_workdir[0] = '\0';
         if (ui) {
             app_chrome_notify(app->chrome, ui,
                               "Could not start commit message generation.",
                               CUI_TONE_DANGER);
         }
-        return;
+        return false;
     }
 
     app->commit_gen_run = run;
     app->commit_gen_target = target;
+    app->commit_gen_post_action = post_action;
     snprintf(app->commit_gen_workdir, sizeof app->commit_gen_workdir, "%s", workdir ? workdir : "");
     app->commit_gen_focus_target = MCODE_COMMIT_GEN_NONE;
     if (ui) cui_request_redraw(ui);
+    return true;
 }
 
-void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *workdir,
-                                   bool staged_only, mcode_commit_gen_target target) {
-    if (!app || !workdir || !workdir[0]) return;
+bool mcode_ui_start_commit_msg_gen_ex(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                      bool staged_only, mcode_commit_gen_target target,
+                                      mcode_post_commit_action post_action) {
+    if (!app || !workdir || !workdir[0]) return false;
     if (app->commit_gen_run || app->commit_gen_remote_pending) {
         mcode_ui_cancel_commit_msg_gen(app);
     }
@@ -5257,14 +5269,15 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
                 app_chrome_notify(app->chrome, ui,
                                   "Could not fetch remote diff context.", CUI_TONE_DANGER);
             }
-            return;
+            return false;
         }
         app->commit_gen_remote_pending = true;
         app->commit_gen_target = target;
+        app->commit_gen_post_action = post_action;
         snprintf(app->commit_gen_workdir, sizeof app->commit_gen_workdir, "%s", workdir);
         app->commit_gen_focus_target = MCODE_COMMIT_GEN_NONE;
         if (ui) cui_request_redraw(ui);
-        return;
+        return true;
     }
 
     char *ctx = NULL;
@@ -5276,11 +5289,18 @@ void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *work
                                           : "No changes to summarize.",
                               CUI_TONE_INFO);
         }
-        return;
+        return false;
     }
 
-    start_commit_msg_with_context(app, ui, workdir, false, target, ctx);
+    bool started = start_commit_msg_with_context(app, ui, workdir, false, target, post_action, ctx);
     free(ctx);
+    return started;
+}
+
+void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                   bool staged_only, mcode_commit_gen_target target) {
+    (void)mcode_ui_start_commit_msg_gen_ex(app, ui, workdir, staged_only, target,
+                                           MCODE_POST_COMMIT_NONE);
 }
 
 void mcode_ui_cancel_pr_desc_gen(mcode_app *app) {
@@ -5520,12 +5540,14 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
         bool ok = false;
         if (mcode_agent_poll_commit_msg(app->commit_gen_run, generated, sizeof generated, &ok)) {
             mcode_commit_gen_target target = app->commit_gen_target;
+            mcode_post_commit_action post_action = app->commit_gen_post_action;
             char gen_wd[MCODE_PATH_MAX];
             snprintf(gen_wd, sizeof gen_wd, "%s", app->commit_gen_workdir);
 
             mcode_agent_commit_msg_destroy(app->commit_gen_run);
             app->commit_gen_run = NULL;
             app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
+            app->commit_gen_post_action = MCODE_POST_COMMIT_NONE;
             app->commit_gen_workdir[0] = '\0';
             any_finished = true;
 
@@ -5534,7 +5556,11 @@ static void poll_background_work(mcode_app *app, cui_ctx *ui, int *out_running_c
                     strcmp(app->git_workdir, gen_wd) == 0) {
                     snprintf(app->sidebar_commit_msg, sizeof app->sidebar_commit_msg,
                              "%s", generated);
-                    app->commit_gen_focus_target = MCODE_COMMIT_GEN_SIDEBAR;
+                    if (post_action != MCODE_POST_COMMIT_NONE) {
+                        mcode_ui_perform_sidebar_commit(app, ui, gen_wd, post_action);
+                    } else {
+                        app->commit_gen_focus_target = MCODE_COMMIT_GEN_SIDEBAR;
+                    }
                 } else if (target == MCODE_COMMIT_GEN_DIALOG && app->git_dialog_open) {
                     mcode_thread *sel = mcode_store_selected_thread(&app->store);
                     if (sel && strcmp(sel->workdir, gen_wd) == 0) {
@@ -8378,12 +8404,14 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
             return;
         }
         mcode_commit_gen_target tgt = app->commit_gen_target;
+        mcode_post_commit_action post_action = app->commit_gen_post_action;
         char gen_wd[MCODE_PATH_MAX];
         snprintf(gen_wd, sizeof gen_wd, "%s", app->commit_gen_workdir);
         app->commit_gen_remote_pending = false;
         app->commit_gen_remote_req[0] = '\0';
         if (!ev->ok || !ev->context || !ev->context[0]) {
             app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
+            app->commit_gen_post_action = MCODE_POST_COMMIT_NONE;
             app->commit_gen_workdir[0] = '\0';
             if (ui) {
                 app_chrome_notify(app->chrome, ui,
@@ -8392,7 +8420,7 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
             }
             return;
         }
-        start_commit_msg_with_context(app, ui, gen_wd, true, tgt, ev->context);
+        (void)start_commit_msg_with_context(app, ui, gen_wd, true, tgt, post_action, ev->context);
     } else if (ev->kind == MCODE_REM_WS_GIT_CREATE_PR) {
         app->remote_pr_busy = false;
         app->remote_pr_req[0] = '\0';
@@ -8489,6 +8517,8 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
             app->commit_gen_remote_pending = false;
             app->commit_gen_remote_req[0] = '\0';
             app->commit_gen_target = MCODE_COMMIT_GEN_NONE;
+            app->commit_gen_post_action = MCODE_POST_COMMIT_NONE;
+            app->commit_gen_workdir[0] = '\0';
         }
         for (int pass = -1; pass < app->saved_workspace_count; ++pass) {
             mcode_inspector_tab *tabs = (pass < 0) ? app->tabs : app->saved_workspaces[pass].tabs;
@@ -8588,6 +8618,11 @@ void mcode_app_frame(mcode_app *app, cui_ctx *ui) {
         if (app->remote_commit_active &&
             !mcode_ui_remote_ws_is_ready(app, &app->remote_commit_ws)) {
             mcode_ui_clear_remote_commit(app);
+            cui_request_redraw(ui);
+        }
+        if (app->commit_gen_remote_pending &&
+            !mcode_ui_remote_ws_is_ready(app, &app->git_remote)) {
+            mcode_ui_cancel_commit_msg_gen(app);
             cui_request_redraw(ui);
         }
         if (rem_err[0]) {

@@ -648,6 +648,7 @@ typedef struct {
     char pr_gen_workdir[MCODE_PATH_MAX];
     mcode_one_shot_pool *one_shot_pool;
     mcode_commit_gen_target commit_gen_target;
+    mcode_post_commit_action commit_gen_post_action;
     char commit_gen_workdir[MCODE_PATH_MAX];
     mcode_commit_gen_target commit_gen_focus_target;
     bool commit_gen_remote_pending;

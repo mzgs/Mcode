@@ -19781,6 +19781,280 @@ int main(int argc, char **argv) {
         step_frames(&h, 4);
     }
 
+    /* Interactive test: Commit input push icon auto-generates commit message, commits, and pushes */
+    {
+        char saved_sel_pid[MCODE_ID_MAX];
+        char saved_sel_tid[MCODE_ID_MAX];
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        bool saved_chg_exp = h.mcode.store.changes_expanded;
+        bool saved_files_exp = h.mcode.store.files_expanded;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+
+        char prev_codex[sizeof h.chrome.settings.mcode.codex_bin];
+        char prev_claude[sizeof h.chrome.settings.mcode.claude_bin];
+        char prev_agy[sizeof h.chrome.settings.mcode.agy_bin];
+        snprintf(prev_codex, sizeof prev_codex, "%s", h.chrome.settings.mcode.codex_bin);
+        snprintf(prev_claude, sizeof prev_claude, "%s", h.chrome.settings.mcode.claude_bin);
+        snprintf(prev_agy, sizeof prev_agy, "%s", h.chrome.settings.mcode.agy_bin);
+        app_text_gen_agent prev_tg_agent = h.chrome.settings.mcode.text_gen_agent;
+        char prev_tg_model[sizeof h.chrome.settings.mcode.text_gen_model];
+        char prev_tg_effort[sizeof h.chrome.settings.mcode.text_gen_effort];
+        snprintf(prev_tg_model, sizeof prev_tg_model, "%s", h.chrome.settings.mcode.text_gen_model);
+        snprintf(prev_tg_effort, sizeof prev_tg_effort, "%s", h.chrome.settings.mcode.text_gen_effort);
+
+        char ap_bare[MCODE_PATH_MAX], ap_loc[MCODE_PATH_MAX];
+        char err[256] = "";
+        make_temp_dir(ap_bare, sizeof ap_bare, "ui-ap-bare");
+        make_temp_dir(ap_loc, sizeof ap_loc, "ui-ap-loc");
+
+        const char *init_bare[] = { "git", "init", "--bare", NULL };
+        const char *set_main[] = { "git", "checkout", "-B", "main", NULL };
+        const char *cfg_name[] = { "git", "config", "user.name", "Mcode UI Test", NULL };
+        const char *cfg_mail[] = { "git", "config", "user.email", "ui@mcode.local", NULL };
+        const char *add_origin[] = { "git", "remote", "add", "origin", ap_bare, NULL };
+        const char *push_init[] = { "git", "push", "-u", "origin", "main", NULL };
+        CHECK(run_git(ap_bare, init_bare));
+        CHECK(mcode_git_init_repo(ap_loc, err, sizeof err));
+        CHECK(run_git(ap_loc, set_main));
+        CHECK(run_git(ap_loc, cfg_name));
+        CHECK(run_git(ap_loc, cfg_mail));
+        CHECK(run_git(ap_loc, add_origin));
+        CHECK(mcode_file_write(ap_loc, "base.txt", "initial\n", 8, err, sizeof err));
+        CHECK(mcode_git_commit_all(ap_loc, "chore: initial commit", err, sizeof err));
+        CHECK(run_git(ap_loc, push_init));
+
+        char mock_ok[MCODE_PATH_MAX], mock_fail[MCODE_PATH_MAX], mock_slow[MCODE_PATH_MAX];
+#ifdef _WIN32
+        snprintf(mock_ok, sizeof mock_ok, "%s/mock-ap-ok.cmd", tmp_base);
+        snprintf(mock_fail, sizeof mock_fail, "%s/mock-ap-fail.cmd", tmp_base);
+        snprintf(mock_slow, sizeof mock_slow, "%s/mock-ap-slow.cmd", tmp_base);
+        write_text_file(mock_ok,
+            "@echo off\r\n"
+            "findstr /r \".*\" >nul\r\n"
+            "echo {\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"feat: auto-generated and pushed\"}}\r\n");
+        write_text_file(mock_fail,
+            "@echo off\r\n"
+            "findstr /r \".*\" >nul\r\n"
+            "exit /b 1\r\n");
+        write_text_file(mock_slow,
+            "@echo off\r\n"
+            "ping -n 6 127.0.0.1 >nul\r\n"
+            "echo {\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"chore: late\"}}\r\n");
+#else
+        snprintf(mock_ok, sizeof mock_ok, "%s/mock-ap-ok.sh", tmp_base);
+        snprintf(mock_fail, sizeof mock_fail, "%s/mock-ap-fail.sh", tmp_base);
+        snprintf(mock_slow, sizeof mock_slow, "%s/mock-ap-slow.sh", tmp_base);
+        write_text_file(mock_ok,
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"feat: auto-generated and pushed\"}}\\n'\n");
+        write_text_file(mock_fail,
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            "exit 1\n");
+        write_text_file(mock_slow,
+            "#!/bin/sh\n"
+            "sleep 5\n"
+            "printf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"chore: late\"}}\\n'\n");
+        (void)chmod(mock_ok, 0755);
+        (void)chmod(mock_fail, 0755);
+        (void)chmod(mock_slow, 0755);
+#endif
+
+        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", mock_ok);
+        snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin, "%s", "/nonexistent-ap-claude");
+        snprintf(h.chrome.settings.mcode.agy_bin, sizeof h.chrome.settings.mcode.agy_bin, "%s", "/nonexistent-ap-agy");
+        h.chrome.settings.mcode.text_gen_agent = APP_TEXT_GEN_CODEX;
+        snprintf(h.chrome.settings.mcode.text_gen_model, sizeof h.chrome.settings.mcode.text_gen_model, "o4-mini");
+        h.chrome.settings.mcode.text_gen_effort[0] = '\0';
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+
+        char ap_pid[MCODE_ID_MAX] = "";
+        char ap_tid[MCODE_ID_MAX] = "";
+        mcode_project *ap_proj = mcode_store_add_project(&h.mcode.store, ap_loc, "AutoPushRepo");
+        CHECK(ap_proj != NULL);
+        if (ap_proj) {
+            ap_proj->is_git_repo = true;
+            snprintf(ap_pid, sizeof ap_pid, "%s", ap_proj->id);
+            mcode_thread *ap_th = mcode_store_add_thread(&h.mcode.store, ap_proj, "AutoPushThread",
+                                                         APP_AGENT_CODEX, "", false, ap_loc, "main");
+            CHECK(ap_th != NULL);
+            if (ap_th) {
+                snprintf(ap_tid, sizeof ap_tid, "%s", ap_th->id);
+                mcode_ui_select_thread(&h.mcode, ap_tid);
+            }
+        }
+
+        h.mcode.store.show_sidebar = true;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.show_terminal_panel = false;
+        h.mcode.store.changes_expanded = true;
+        h.mcode.store.files_expanded = false;
+        h.mcode.sidebar_commit_msg[0] = '\0';
+
+        CHECK(mcode_file_write(ap_loc, "change.txt", "hello auto push\n", 16, err, sizeof err));
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 4);
+        CHECK(h.mcode.git_file_count == 1);
+        CHECK(h.mcode.git_sync.valid && h.mcode.git_sync.has_remote);
+
+        /* 1. Verify layout geometry of autogen and autogen-push icons inside sc-commit-msg */
+        cui_push_id(h.ui, "sc-commit-msg");
+        cui_rect field_r = cui_get_rect(h.ui, cui_make_id(h.ui, "field"));
+        cui_rect gen_r = cui_get_rect(h.ui, cui_make_id(h.ui, "autogen"));
+        cui_rect push_r = cui_get_rect(h.ui, cui_make_id(h.ui, "autogen-push"));
+        cui_pop_id(h.ui);
+        CHECK(field_r.w > 100.0f && field_r.h >= 24.0f);
+        CHECK(gen_r.w >= 20.0f && gen_r.h >= 20.0f);
+        CHECK(push_r.w >= 20.0f && push_r.h >= 20.0f);
+        CHECK(gen_r.x + gen_r.w <= push_r.x + 0.5f);
+        CHECK(fabsf(gen_r.y - push_r.y) < 1.5f);
+        CHECK(push_r.x + push_r.w <= field_r.x + field_r.w + 0.5f);
+
+        /* Capture dark & light screenshots (with long text and hover tooltip on push icon) */
+        snprintf(h.mcode.sidebar_commit_msg, sizeof h.mcode.sidebar_commit_msg,
+                 "feat: verify long commit message clears both icons");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        cui_input_mouse_move(h.ui, push_r.x + push_r.w * 0.5f, push_r.y + push_r.h * 0.5f);
+        step_frames(&h, 52);
+        save_screenshot(&h, "215_commit_autogen_push_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 4);
+        save_screenshot(&h, "216_commit_autogen_push_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        cui_input_mouse_leave(h.ui);
+        h.mcode.sidebar_commit_msg[0] = '\0';
+        step_frames(&h, 3);
+
+        /* 2. Click push icon -> auto-generates commit message, commits, and pushes to bare remote */
+        if (push_r.w >= 20.0f && push_r.h >= 20.0f) {
+            uint64_t seq0 = h.chrome.last_notify_seq;
+            click_rect_center(&h, push_r);
+            CHECK(h.mcode.commit_gen_run != NULL);
+            CHECK(h.mcode.commit_gen_post_action == MCODE_POST_COMMIT_PUSH);
+            for (int w = 0; w < 400 && (h.mcode.commit_gen_run != NULL || h.mcode.git_op != NULL ||
+                                        h.chrome.last_notify_seq == seq0); ++w) {
+#ifdef _WIN32
+                Sleep(10);
+#else
+                usleep(10000);
+#endif
+                step_frame(&h);
+            }
+            CHECK(h.mcode.commit_gen_run == NULL);
+            CHECK(h.mcode.commit_gen_post_action == MCODE_POST_COMMIT_NONE);
+            CHECK(h.mcode.git_op == NULL);
+            CHECK(h.mcode.git_file_count == 0);
+            CHECK(h.mcode.git_sync.ahead == 0);
+            CHECK(h.mcode.sidebar_commit_msg[0] == '\0');
+            CHECK(h.chrome.last_notify_tone == CUI_TONE_SUCCESS);
+            CHECK(strstr(h.chrome.last_notify_message, "Committed") != NULL);
+
+            mcode_git_commit remote_commits[4];
+            int rc_n = mcode_git_log(ap_bare, 4, remote_commits);
+            CHECK(rc_n >= 2);
+            if (rc_n >= 1) {
+                CHECK_STR(remote_commits[0].subject, "feat: auto-generated and pushed");
+            }
+        }
+
+        /* 3. Clicking push icon when generation fails warns and does not commit or push */
+        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", mock_fail);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+        CHECK(mcode_file_write(ap_loc, "fail.txt", "do not commit\n", 14, err, sizeof err));
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 3);
+        CHECK(h.mcode.git_file_count == 1);
+        cui_push_id(h.ui, "sc-commit-msg");
+        push_r = cui_get_rect(h.ui, cui_make_id(h.ui, "autogen-push"));
+        cui_pop_id(h.ui);
+        if (push_r.w >= 20.0f && push_r.h >= 20.0f) {
+            uint64_t seq0 = h.chrome.last_notify_seq;
+            click_rect_center(&h, push_r);
+            for (int w = 0; w < 300 && (h.mcode.commit_gen_run != NULL || h.chrome.last_notify_seq == seq0); ++w) {
+#ifdef _WIN32
+                Sleep(10);
+#else
+                usleep(10000);
+#endif
+                step_frame(&h);
+            }
+            CHECK(h.mcode.commit_gen_run == NULL);
+            CHECK(h.mcode.commit_gen_post_action == MCODE_POST_COMMIT_NONE);
+            CHECK(h.mcode.git_op == NULL);
+            CHECK(h.mcode.git_file_count == 1);
+            CHECK(h.chrome.last_notify_tone == CUI_TONE_WARNING);
+        }
+
+        /* 4. Clicking push icon again while generating cancels auto-gen & push */
+        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", mock_slow);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+        step_frames(&h, 2);
+        cui_push_id(h.ui, "sc-commit-msg");
+        push_r = cui_get_rect(h.ui, cui_make_id(h.ui, "autogen-push"));
+        cui_pop_id(h.ui);
+        if (push_r.w >= 20.0f && push_r.h >= 20.0f) {
+            click_rect_center(&h, push_r);
+            CHECK(h.mcode.commit_gen_run != NULL);
+            CHECK(h.mcode.commit_gen_post_action == MCODE_POST_COMMIT_PUSH);
+            step_frames(&h, 2);
+            click_rect_center(&h, push_r);
+            step_frames(&h, 2);
+            CHECK(h.mcode.commit_gen_run == NULL);
+            CHECK(h.mcode.commit_gen_post_action == MCODE_POST_COMMIT_NONE);
+            CHECK(h.mcode.git_op == NULL);
+            CHECK(h.mcode.git_file_count == 1);
+        }
+
+        /* 5. Push icon is disabled when repo has no remote */
+        const char *rm_origin[] = { "git", "remote", "remove", "origin", NULL };
+        CHECK(run_git(ap_loc, rm_origin));
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 3);
+        CHECK(h.mcode.git_sync.valid && !h.mcode.git_sync.has_remote);
+        cui_push_id(h.ui, "sc-commit-msg");
+        push_r = cui_get_rect(h.ui, cui_make_id(h.ui, "autogen-push"));
+        cui_pop_id(h.ui);
+        if (push_r.w >= 20.0f && push_r.h >= 20.0f) {
+            click_rect_center(&h, push_r);
+            step_frames(&h, 2);
+            CHECK(h.mcode.commit_gen_run == NULL);
+            CHECK(h.mcode.commit_gen_post_action == MCODE_POST_COMMIT_NONE);
+        }
+
+        /* Cleanup */
+        mcode_ui_cancel_commit_msg_gen(&h.mcode);
+        snprintf(h.chrome.settings.mcode.codex_bin, sizeof h.chrome.settings.mcode.codex_bin, "%s", prev_codex);
+        snprintf(h.chrome.settings.mcode.claude_bin, sizeof h.chrome.settings.mcode.claude_bin, "%s", prev_claude);
+        snprintf(h.chrome.settings.mcode.agy_bin, sizeof h.chrome.settings.mcode.agy_bin, "%s", prev_agy);
+        h.chrome.settings.mcode.text_gen_agent = prev_tg_agent;
+        snprintf(h.chrome.settings.mcode.text_gen_model, sizeof h.chrome.settings.mcode.text_gen_model, "%s", prev_tg_model);
+        snprintf(h.chrome.settings.mcode.text_gen_effort, sizeof h.chrome.settings.mcode.text_gen_effort, "%s", prev_tg_effort);
+        mcode_agent_detect_clis(&h.chrome.settings, &h.mcode.cli_status);
+        h.mcode.sidebar_commit_msg[0] = '\0';
+        if (ap_tid[0]) mcode_ui_delete_thread(&h.mcode, h.ui, ap_tid);
+        if (ap_pid[0]) mcode_ui_remove_project(&h.mcode, h.ui, ap_pid);
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.mcode.store.changes_expanded = saved_chg_exp;
+        h.mcode.store.files_expanded = saved_files_exp;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        h.chrome.last_notify_message[0] = '\0';
+        if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
+
     mcode_app_shutdown(&h.mcode);
     cui_destroy(h.ui);
     cui_sw_destroy(h.sw);

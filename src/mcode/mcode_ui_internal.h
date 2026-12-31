@@ -52,6 +52,8 @@ bool mcode_ui_start_local_commit(mcode_app *app, cui_ctx *ui, const char *workdi
                                  const char *project_id, const char *message,
                                  bool staged_only, bool from_dialog,
                                  mcode_post_commit_action post_action);
+void mcode_ui_perform_sidebar_commit(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                     mcode_post_commit_action post_action);
 bool mcode_ui_is_git_op_running(const mcode_app *app, const char *workdir);
 bool mcode_ui_is_remote_commit_running(const mcode_app *app, const char *workdir);
 void mcode_ui_clear_remote_commit(mcode_app *app);
@@ -177,6 +179,9 @@ bool mcode_ui_open_in_editor(mcode_app *app, cui_ctx *ui, const char *target_pat
 /* Commit message auto-generation & shared input with trailing sparkle button */
 void mcode_ui_start_commit_msg_gen(mcode_app *app, cui_ctx *ui, const char *workdir,
                                    bool staged_only, mcode_commit_gen_target target);
+bool mcode_ui_start_commit_msg_gen_ex(mcode_app *app, cui_ctx *ui, const char *workdir,
+                                      bool staged_only, mcode_commit_gen_target target,
+                                      mcode_post_commit_action post_action);
 void mcode_ui_cancel_commit_msg_gen(mcode_app *app);
 bool mcode_ui_is_generating_commit_msg(const mcode_app *app, mcode_commit_gen_target target);
 void mcode_ui_start_pr_desc_gen(mcode_app *app, cui_ctx *ui, const char *workdir);
