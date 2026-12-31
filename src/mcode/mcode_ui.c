@@ -2792,7 +2792,7 @@ void mcode_ui_open_project_dialog(mcode_app *app, mcode_project_dialog_mode mode
     app->project_dialog_mode = (int)mode;
     app->project_dialog_err[0] = '\0';
     app->new_proj_name[0] = '\0';
-    app->new_proj_init_git = true;
+    app->new_proj_init_git = false;
     app->clone_url[0] = '\0';
     app->clone_folder[0] = '\0';
     app->clone_folder_edited = false;

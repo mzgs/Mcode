@@ -2535,7 +2535,7 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
         const char *parent_in = jstr_or(root, "parent_dir", "");
         const char *name = jstr_or(root, "name", "");
         yyjson_val *igv = yyjson_obj_get(root, "init_git");
-        bool init_git = yyjson_is_bool(igv) ? yyjson_get_bool(igv) : true;
+        bool init_git = yyjson_is_bool(igv) ? yyjson_get_bool(igv) : false;
         char parent_buf[MCODE_PATH_MAX] = "";
         const char *parent = parent_in;
         if (!parent[0]) {

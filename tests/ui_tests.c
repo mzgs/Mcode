@@ -3953,6 +3953,7 @@ int main(int argc, char **argv) {
             step_frames(&h, 2);
             CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
             CHECK_STR(h.mcode.new_proj_parent, expected_dir);
+            CHECK(!h.mcode.new_proj_init_git);
 
             h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
             step_frames(&h, 2);
@@ -4158,6 +4159,7 @@ int main(int argc, char **argv) {
             step_frames(&h, 2);
             CHECK(h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
             CHECK_STR(h.mcode.new_proj_parent, expected_dir);
+            CHECK(!h.mcode.new_proj_init_git);
 
             /* Switching to New Project auto-focuses Project name so typing works immediately */
             cui_push_id_int(h.ui, (int)dlg_id);
@@ -4181,17 +4183,31 @@ int main(int argc, char **argv) {
 #else
                 snprintf(created_proj, sizeof created_proj, "%s/sandbox-app", expected_dir);
 #endif
-                CHECK(mcode_store_find_project_by_path(&h.mcode.store, created_proj) != NULL);
+                mcode_project *created_p = mcode_store_find_project_by_path(&h.mcode.store, created_proj);
+                CHECK(created_p != NULL);
+                if (created_p) CHECK(!created_p->is_git_repo);
             }
         }
 
-        /* Opening directly in New Project mode also ignores remembered default_project_dir */
+        /* Opening directly in New Project mode also ignores remembered default_project_dir
+         * and defaults Initialize Git repository to disabled (while remaining toggleable). */
         snprintf(h.mcode.store.default_project_dir, sizeof h.mcode.store.default_project_dir,
                  "%s", dev_dir);
         mcode_ui_open_project_dialog(&h.mcode, MCODE_PROJ_DIALOG_CREATE);
         step_frames(&h, 2);
         CHECK(h.mcode.project_dialog_open && h.mcode.project_dialog_mode == MCODE_PROJ_DIALOG_CREATE);
         CHECK_STR(h.mcode.new_proj_parent, expected_dir);
+        CHECK(!h.mcode.new_proj_init_git);
+        cui_push_id_int(h.ui, (int)dlg_id);
+        cui_rect init_git_r = cui_get_rect(
+            h.ui, cui_make_id(h.ui, "Initialize Git repository") ^ 0x5D17C002u);
+        cui_pop_id(h.ui);
+        CHECK(init_git_r.w > 80.0f && init_git_r.h >= 20.0f);
+        if (init_git_r.w > 80.0f && init_git_r.h >= 20.0f) {
+            click_rect_center(&h, init_git_r);
+            step_frames(&h, 2);
+            CHECK(h.mcode.new_proj_init_git);
+        }
         press_key(&h, CUI_KEY_ESCAPE, 0);
         step_frames(&h, 2);
         CHECK(!h.mcode.project_dialog_open);
@@ -10739,7 +10755,7 @@ int main(int argc, char **argv) {
                 step_frames(&h, 3);
                 CHECK(h.mcode.remote_proj_modal_open);
                 CHECK(h.mcode.remote_proj_mode == 0);
-                CHECK(h.mcode.remote_proj_init_git);
+                CHECK(!h.mcode.remote_proj_init_git);
                 CHECK(h.mcode.remote_proj_parent[0] != '\0');
                 if (ww) CHECK_STR(h.mcode.remote_proj_parent, ww->default_project_dir);
 
@@ -10912,7 +10928,7 @@ int main(int argc, char **argv) {
                 }
                 CHECK(created_rem_pi >= 0);
                 if (created_rem_pi >= 0) {
-                    CHECK(h.mcode.store.projects[created_rem_pi].is_git_repo);
+                    CHECK(!h.mcode.store.projects[created_rem_pi].is_git_repo);
                     /* Remove the extra test project so subsequent single-remote-project assertions stay exact */
                     char crid[MCODE_ID_MAX];
                     snprintf(crid, sizeof crid, "%s", h.mcode.store.projects[created_rem_pi].remote_project_id);

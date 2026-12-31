@@ -437,7 +437,7 @@ void mcode_ui_open_remote_project_modal(mcode_app *app, const char *worker_id) {
     snprintf(app->remote_proj_worker_id, sizeof app->remote_proj_worker_id, "%s", w->id);
     snprintf(app->remote_proj_worker_name, sizeof app->remote_proj_worker_name, "%s", w->name);
     app->remote_proj_mode = REMOTE_PROJ_MODE_CREATE;
-    app->remote_proj_init_git = true;
+    app->remote_proj_init_git = false;
     app->remote_proj_new_name[0] = '\0';
     if (w->default_project_dir[0]) {
         snprintf(app->remote_proj_parent, sizeof app->remote_proj_parent, "%s",
