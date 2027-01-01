@@ -1174,13 +1174,21 @@ bool mcode_android_grpc_set_rotation(int port, const char *token, float z_degree
     return ok;
 }
 
-bool mcode_android_grpc_shutdown_vm(int port, const char *token) {
+static bool grpc_set_vm_state(int port, const char *token, uint32_t state) {
     pb_writer vm = { 0 };
-    pb_put_uint32(&vm, 1, 5); /* VmRunState.SHUTDOWN = 5 */
+    pb_put_uint32(&vm, 1, state);
     bool ok = !vm.oom &&
               unary_grpc_call(port, token,
                               "/android.emulation.control.EmulatorController/setVmState",
                               vm.data, vm.len);
     free(vm.data);
     return ok;
+}
+
+bool mcode_android_grpc_shutdown_vm(int port, const char *token) {
+    return grpc_set_vm_state(port, token, 5); /* VmRunState.SHUTDOWN = 5 */
+}
+
+bool mcode_android_grpc_terminate_vm(int port, const char *token) {
+    return grpc_set_vm_state(port, token, 7); /* VmRunState.TERMINATE = 7 */
 }

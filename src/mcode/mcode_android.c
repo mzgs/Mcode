@@ -35,6 +35,9 @@ enum {
     ANDROID_SCREENCAP_TIMEOUT_MS = 4000,
     ANDROID_APK_TIMEOUT_MS = 120000,
     ANDROID_MEDIA_MAX_BATCH = 64,
+    ANDROID_STOP_FALLBACK_SEC = 4,
+    ANDROID_STOP_FORCE_SEC = 9,
+    ANDROID_STOP_TIMEOUT_SEC = 30,
 };
 
 typedef enum {
@@ -124,6 +127,8 @@ struct mcode_android_mgr {
     bool stopping;
     char stopping_serial[MCODE_ANDROID_SERIAL_MAX];
     double stop_started_at;
+    int stop_stage;
+    bool stop_used_grpc;
     bool connected;
     bool using_grpc;
     int grpc_port;
@@ -1716,6 +1721,66 @@ static void query_emulator_avd_name(mcode_android_mgr *mgr, const char *adb_path
     free(buf);
 }
 
+static void push_stop_cmd_locked(mcode_android_mgr *mgr, const char *serial, int stage) {
+    if (!mgr || !serial || !serial[0]) return;
+    android_cmd cmd;
+    memset(&cmd, 0, sizeof cmd);
+    cmd.kind = ANDROID_CMD_STOP_EMU;
+    cmd.arg = stage;
+    snprintf(cmd.serial, sizeof cmd.serial, "%s", serial);
+    if (mgr->input_count >= ANDROID_INPUT_QUEUE_CAP) {
+        mgr->input_head = (mgr->input_head + 1) % ANDROID_INPUT_QUEUE_CAP;
+        mgr->input_count--;
+    }
+    int tail = (mgr->input_head + mgr->input_count) % ANDROID_INPUT_QUEUE_CAP;
+    mgr->input_q[tail] = cmd;
+    mgr->input_count++;
+}
+
+static const char *device_avd_for_serial_locked(const mcode_android_mgr *mgr, const char *serial) {
+    for (int i = 0; i < mgr->device_count; ++i) {
+        if (strcmp(mgr->devices[i].serial, serial) == 0) return mgr->devices[i].avd_name;
+    }
+    return "";
+}
+
+static int find_launched_grpc_port_locked(const mcode_android_mgr *mgr, const char *serial) {
+    if (!mgr || !serial || !serial[0]) return 0;
+    const char *dev_avd = device_avd_for_serial_locked(mgr, serial);
+    for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
+        const launched_emu_slot *slot = mgr->launched[i];
+        if (!slot || slot->exited || slot->grpc_port <= 0) continue;
+        if (slot->serial[0] && strcmp(slot->serial, serial) != 0) continue;
+        if ((slot->serial[0] && strcmp(slot->serial, serial) == 0) ||
+            (dev_avd[0] && slot->avd_name[0] && strcmp(slot->avd_name, dev_avd) == 0)) {
+            return slot->grpc_port;
+        }
+    }
+    return 0;
+}
+
+static bool signal_launched_slot_for_serial_locked(mcode_android_mgr *mgr,
+                                                   const char *serial,
+                                                   int gport,
+                                                   bool force_kill) {
+    if (!mgr || !serial || !serial[0]) return false;
+    const char *dev_avd = device_avd_for_serial_locked(mgr, serial);
+    bool signaled = false;
+    for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
+        launched_emu_slot *slot = mgr->launched[i];
+        if (!slot || slot->exited || !slot->proc) continue;
+        if (slot->serial[0] && strcmp(slot->serial, serial) != 0) continue;
+        bool match = (slot->serial[0] && strcmp(slot->serial, serial) == 0) ||
+                     (gport > 0 && slot->grpc_port == gport) ||
+                     (dev_avd[0] && slot->avd_name[0] && strcmp(slot->avd_name, dev_avd) == 0);
+        if (!match) continue;
+        if (force_kill) mcode_proc_kill(slot->proc);
+        else mcode_proc_stop(slot->proc);
+        signaled = true;
+    }
+    return signaled;
+}
+
 static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
     char custom_sdk[1024] = "";
     mcode_mutex_lock(&mgr->mu);
@@ -1864,7 +1929,7 @@ static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
         }
     }
 
-    /* Clear stopping state once the target emulator disconnects or times out */
+    /* Clear stopping state once the target emulator disconnects, or escalate if stalled */
     if (mgr->stopping) {
         bool still_present = false;
         for (int i = 0; i < mgr->device_count; ++i) {
@@ -1876,11 +1941,26 @@ static void refresh_devices_and_avds(mcode_android_mgr *mgr) {
         if (!still_present) {
             mgr->stopping = false;
             mgr->stopping_serial[0] = '\0';
-        } else if ((mcode_now_mono() - mgr->stop_started_at) > 30.0) {
-            mgr->stopping = false;
-            mgr->stopping_serial[0] = '\0';
-            snprintf(mgr->error, sizeof mgr->error,
-                     "Timed out waiting for emulator to stop.");
+            mgr->stop_stage = 0;
+            mgr->stop_used_grpc = false;
+        } else {
+            double elapsed = mcode_now_mono() - mgr->stop_started_at;
+            if (mgr->stop_stage < 1 && elapsed >= (double)ANDROID_STOP_FALLBACK_SEC) {
+                mgr->stop_stage = 1;
+                push_stop_cmd_locked(mgr, mgr->stopping_serial, 1);
+                mcode_cond_broadcast(&mgr->input_cond);
+            } else if (mgr->stop_stage < 2 && elapsed >= (double)ANDROID_STOP_FORCE_SEC) {
+                mgr->stop_stage = 2;
+                push_stop_cmd_locked(mgr, mgr->stopping_serial, 2);
+                mcode_cond_broadcast(&mgr->input_cond);
+            } else if (elapsed > (double)ANDROID_STOP_TIMEOUT_SEC) {
+                mgr->stopping = false;
+                mgr->stopping_serial[0] = '\0';
+                mgr->stop_stage = 0;
+                mgr->stop_used_grpc = false;
+                snprintf(mgr->error, sizeof mgr->error,
+                         "Timed out waiting for emulator to stop.");
+            }
         }
     }
 
@@ -2688,6 +2768,74 @@ static void *input_thread_main(void *arg) {
 
         if (!cmd.serial[0]) continue;
 
+        if (cmd.kind == ANDROID_CMD_STOP_EMU) {
+            if (is_sel) drop_grpc_input_conn(mgr, &in_conn, &in_port, in_token);
+            if (cmd.arg > 0) {
+                mcode_mutex_lock(&mgr->mu);
+                bool still_stopping = !mgr->shutdown && mgr->stopping &&
+                                      strcmp(mgr->stopping_serial, cmd.serial) == 0;
+                mcode_mutex_unlock(&mgr->mu);
+                if (!still_stopping) continue;
+            }
+            if (gport <= 0) {
+                mcode_android_grpc_endpoint ep;
+                if (mcode_android_grpc_find_endpoint(cmd.serial, &ep)) {
+                    gport = ep.port;
+                    snprintf(gtoken, sizeof gtoken, "%s", ep.token);
+                } else {
+                    mcode_mutex_lock(&mgr->mu);
+                    gport = find_launched_grpc_port_locked(mgr, cmd.serial);
+                    mcode_mutex_unlock(&mgr->mu);
+                }
+            }
+            if (cmd.arg == 0) {
+                bool ok = false;
+                if (gport > 0) {
+                    ok = mcode_android_grpc_shutdown_vm(gport, gtoken);
+                    if (ok) {
+                        mcode_mutex_lock(&mgr->mu);
+                        if (mgr->stopping && strcmp(mgr->stopping_serial, cmd.serial) == 0) {
+                            mgr->stop_used_grpc = true;
+                        }
+                        mcode_mutex_unlock(&mgr->mu);
+                    }
+                }
+                if (!ok && adb_path[0]) {
+                    int ec = -1;
+                    const char *argv[] = { adb_path, "-s", cmd.serial, "emu", "kill", NULL };
+                    (void)run_proc_cancellable(mgr, false, argv, false, 4096, 4000, &ec, NULL, NULL);
+                }
+            } else if (cmd.arg == 1) {
+                /* Headless emulator gRPC shutdown can stall in sigsuspend; fall back to adb + SIGTERM. */
+                mcode_mutex_lock(&mgr->mu);
+                bool try_adb = mgr->stopping && strcmp(mgr->stopping_serial, cmd.serial) == 0 &&
+                               mgr->stop_used_grpc;
+#ifndef _WIN32
+                (void)signal_launched_slot_for_serial_locked(mgr, cmd.serial, gport, false);
+#endif
+                mcode_mutex_unlock(&mgr->mu);
+                if (try_adb && adb_path[0]) {
+                    int ec = -1;
+                    const char *argv[] = { adb_path, "-s", cmd.serial, "emu", "kill", NULL };
+                    (void)run_proc_cancellable(mgr, false, argv, false, 4096, 4000, &ec, NULL, NULL);
+                }
+            } else {
+                /* Final escalation: force-kill stalled emulator process / VM. */
+                mcode_mutex_lock(&mgr->mu);
+                bool killed_launched = signal_launched_slot_for_serial_locked(
+                    mgr, cmd.serial, gport, true);
+                mcode_mutex_unlock(&mgr->mu);
+                if (!killed_launched && gport > 0) {
+                    (void)mcode_android_grpc_terminate_vm(gport, gtoken);
+                }
+            }
+            mcode_mutex_lock(&mgr->mu);
+            mgr->refresh_requested = true;
+            mcode_cond_broadcast(&mgr->cond);
+            mcode_mutex_unlock(&mgr->mu);
+            continue;
+        }
+
         /* Fast direct gRPC path (<1ms latency, continuous live multi-touch) */
         if (gport > 0) {
             if (cmd.kind == ANDROID_CMD_ROTATE) {
@@ -2705,20 +2853,6 @@ static void *input_thread_main(void *arg) {
                                          "system", "user_rotation", rs, NULL };
                     (void)run_proc_cancellable(mgr, false, a2, false, 4096, 2500, &ec, NULL, NULL);
                 }
-                continue;
-            }
-            if (cmd.kind == ANDROID_CMD_STOP_EMU) {
-                drop_grpc_input_conn(mgr, &in_conn, &in_port, in_token);
-                bool ok = mcode_android_grpc_shutdown_vm(gport, gtoken);
-                if (!ok && adb_path[0]) {
-                    int ec = -1;
-                    const char *argv[] = { adb_path, "-s", cmd.serial, "emu", "kill", NULL };
-                    (void)run_proc_cancellable(mgr, false, argv, false, 4096, 4000, &ec, NULL, NULL);
-                }
-                mcode_mutex_lock(&mgr->mu);
-                mgr->refresh_requested = true;
-                mcode_cond_broadcast(&mgr->cond);
-                mcode_mutex_unlock(&mgr->mu);
                 continue;
             }
 
@@ -2827,14 +2961,6 @@ static void *input_thread_main(void *arg) {
             const char *a2[] = { adb_path, "-s", cmd.serial, "shell", "settings", "put",
                                  "system", "user_rotation", rs, NULL };
             (void)run_proc_cancellable(mgr, false, a2, false, 4096, 2500, &ec, NULL, NULL);
-        } else if (cmd.kind == ANDROID_CMD_STOP_EMU) {
-            const char *argv[] = { adb_path, "-s", cmd.serial, "emu", "kill", NULL };
-            (void)run_proc_cancellable(mgr, false, argv, false, 4096, 4000, &ec, NULL, NULL);
-            mcode_mutex_lock(&mgr->mu);
-            mgr->refresh_requested = true;
-            mcode_cond_broadcast(&mgr->cond);
-            mcode_mutex_unlock(&mgr->mu);
-            continue;
         }
 
         /* Wake capture thread immediately after user action so frame refreshes fast */
@@ -6169,19 +6295,15 @@ static bool enqueue_stop_emu_locked(mcode_android_mgr *mgr, const char *serial,
         mgr->stopping = true;
         snprintf(mgr->stopping_serial, sizeof mgr->stopping_serial, "%s", serial);
         mgr->stop_started_at = mcode_now_mono();
+        mgr->stop_stage = 0;
+        mgr->stop_used_grpc = false;
+        mgr->error[0] = '\0';
     }
-
-    android_cmd cmd;
-    memset(&cmd, 0, sizeof cmd);
-    cmd.kind = ANDROID_CMD_STOP_EMU;
-    snprintf(cmd.serial, sizeof cmd.serial, "%s", serial);
-    if (mgr->input_count >= ANDROID_INPUT_QUEUE_CAP) {
-        mgr->input_head = (mgr->input_head + 1) % ANDROID_INPUT_QUEUE_CAP;
-        mgr->input_count--;
+    if (strcmp(mgr->selected_serial, serial) == 0) {
+        if (mgr->active_grpc_stream) mcode_android_grpc_abort(mgr->active_grpc_stream);
+        if (mgr->active_grpc_input) mcode_android_grpc_abort(mgr->active_grpc_input);
     }
-    int tail = (mgr->input_head + mgr->input_count) % ANDROID_INPUT_QUEUE_CAP;
-    mgr->input_q[tail] = cmd;
-    mgr->input_count++;
+    push_stop_cmd_locked(mgr, serial, 0);
     return true;
 }
 

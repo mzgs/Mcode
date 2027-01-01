@@ -75,6 +75,9 @@ bool mcode_android_grpc_set_rotation(int port, const char *token, float z_degree
 /* Perform unary setVmState(SHUTDOWN) to cleanly shut down an emulator. */
 bool mcode_android_grpc_shutdown_vm(int port, const char *token);
 
+/* Perform unary setVmState(TERMINATE) to force-terminate a stalled emulator. */
+bool mcode_android_grpc_terminate_vm(int port, const char *token);
+
 /* Protobuf codec helpers (exposed for unit testing) */
 bool mcode_android_grpc_decode_image_pb(const unsigned char *pb, size_t len,
                                         mcode_android_grpc_frame *out_frame);

@@ -43,6 +43,7 @@
 #define getpid _getpid
 #else
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -9670,6 +9671,7 @@ typedef struct {
     bool saw_text_hello;
     bool saw_rotate;
     bool saw_shutdown;
+    bool saw_terminate;
     bool stop;
 } mock_grpc_srv;
 
@@ -9859,7 +9861,10 @@ static void *mock_grpc_conn_handler(void *arg) {
                 mcode_mutex_lock(&s->mu); s->saw_rotate = true; mcode_mutex_unlock(&s->mu);
                 (void)srv_send_h2(fd, 0x01, 0x05, sid, resp_hdr, 1);
             } else if (strstr(cur_path, "setVmState")) {
-                mcode_mutex_lock(&s->mu); s->saw_shutdown = true; mcode_mutex_unlock(&s->mu);
+                mcode_mutex_lock(&s->mu);
+                if (pay && flen >= 7 && pay[5] == 0x08 && pay[6] == 7) s->saw_terminate = true;
+                else if (pay && flen >= 7 && pay[5] == 0x08 && pay[6] == 5) s->saw_shutdown = true;
+                mcode_mutex_unlock(&s->mu);
                 (void)srv_send_h2(fd, 0x01, 0x05, sid, resp_hdr, 1);
             }
         }
@@ -9984,16 +9989,17 @@ static void test_android_grpc(void) {
                 mcode_android_grpc_close(ic);
             }
 
-            /* Unary rotation & VM shutdown */
+            /* Unary rotation & VM shutdown / terminate */
             CHECK(mcode_android_grpc_set_rotation(port, "tok-abc", 90.0f));
             CHECK(mcode_android_grpc_shutdown_vm(port, "tok-abc"));
+            CHECK(mcode_android_grpc_terminate_vm(port, "tok-abc"));
 
             for (int i = 0; i < 40; ++i) {
                 mcode_mutex_lock(&srv.mu);
                 bool done = srv.saw_preface && srv.saw_settings_ack && srv.saw_ping_ack &&
                             srv.saw_touch_down && srv.saw_touch_up &&
                             srv.saw_key_goback && srv.saw_text_hello &&
-                            srv.saw_rotate && srv.saw_shutdown;
+                            srv.saw_rotate && srv.saw_shutdown && srv.saw_terminate;
                 mcode_mutex_unlock(&srv.mu);
                 if (done) break;
                 remote_test_sleep_ms(25);
@@ -10005,7 +10011,7 @@ static void test_android_grpc(void) {
             CHECK(srv.input_msgs == 5);
             CHECK(srv.saw_touch_down && srv.saw_touch_up);
             CHECK(srv.saw_key_goback && srv.saw_text_hello);
-            CHECK(srv.saw_rotate && srv.saw_shutdown);
+            CHECK(srv.saw_rotate && srv.saw_shutdown && srv.saw_terminate);
             srv.stop = true;
             mcode_mutex_unlock(&srv.mu);
 
@@ -12321,6 +12327,232 @@ static void test_emulator_and_ios_detached_shutdown(void) {
 
                 free(snap);
                 mcode_android_destroy(tmgr);
+            }
+        }
+
+        /* 1c. Stalled stop escalation: when graceful gRPC setVmState(SHUTDOWN) + adb emu kill
+         *     fail to stop an emulator (e.g. headless macOS sigsuspend bug), Mcode escalates
+         *     to adb/SIGTERM fallback and then SIGKILL (launched) or gRPC TERMINATE (external)
+         *     instead of timing out after 30s. */
+        if (mcode_net_init()) {
+            int port_l = 0, port_e = 0;
+            mcode_sock lfd_l = mcode_net_listen("127.0.0.1", 0, &port_l, NULL, 0);
+            mcode_sock lfd_e = mcode_net_listen("127.0.0.1", 0, &port_e, NULL, 0);
+            CHECK(lfd_l != MCODE_SOCK_INVALID && port_l > 0);
+            CHECK(lfd_e != MCODE_SOCK_INVALID && port_e > 0);
+
+            if (lfd_l != MCODE_SOCK_INVALID && lfd_e != MCODE_SOCK_INVALID) {
+                mock_grpc_srv srv_l, srv_e;
+                memset(&srv_l, 0, sizeof srv_l);
+                memset(&srv_e, 0, sizeof srv_e);
+                srv_l.listen_fd = lfd_l;
+                srv_e.listen_fd = lfd_e;
+                mcode_mutex_init(&srv_l.mu);
+                mcode_mutex_init(&srv_e.mu);
+                mcode_thread_handle th_l, th_e;
+                bool st_l = mcode_thread_create(&th_l, mock_grpc_accept_loop, &srv_l);
+                bool st_e = mcode_thread_create(&th_e, mock_grpc_accept_loop, &srv_e);
+                CHECK(st_l && st_e);
+
+                char sgdir[MCODE_PATH_MAX + 32];
+                char sadb[MCODE_PATH_MAX + 32];
+                char semu[MCODE_PATH_MAX + 32];
+                char slog[MCODE_PATH_MAX + 32];
+                char spid[MCODE_PATH_MAX + 32];
+                char eflag[MCODE_PATH_MAX + 32];
+                char ini_l[MCODE_PATH_MAX + 64];
+                char ini_e[MCODE_PATH_MAX + 64];
+                snprintf(sgdir, sizeof sgdir, "%s/sgrpc", tdir);
+                snprintf(sadb, sizeof sadb, "%s/adb_stuck", tdir);
+                snprintf(semu, sizeof semu, "%s/emu_stuck", tdir);
+                snprintf(slog, sizeof slog, "%s/stuck.log", tdir);
+                snprintf(spid, sizeof spid, "%s/stuck.pid", tdir);
+                snprintf(eflag, sizeof eflag, "%s/ext.alive", tdir);
+                snprintf(ini_l, sizeof ini_l, "%s/pid_111111.ini", sgdir);
+                snprintf(ini_e, sizeof ini_e, "%s/pid_222222.ini", sgdir);
+                (void)mkdir(sgdir, 0755);
+
+                FILE *fl = fopen(ini_l, "wb");
+                if (fl) {
+                    fprintf(fl, "port.serial=5554\navd.id=Pixel_Stuck\ngrpc.port=%d\n", port_l);
+                    fclose(fl);
+                }
+                FILE *fe = fopen(ini_e, "wb");
+                if (fe) {
+                    fprintf(fe, "port.serial=5556\navd.id=Pixel_Ext\ngrpc.port=%d\n", port_e);
+                    fclose(fe);
+                }
+                FILE *ff = fopen(eflag, "wb");
+                if (ff) { fputs("1\n", ff); fclose(ff); }
+
+                FILE *saf = fopen(sadb, "wb");
+                CHECK(saf != NULL);
+                if (saf) {
+                    fprintf(saf,
+                            "#!/bin/sh\n"
+                            "if [ \"$1\" = \"devices\" ]; then\n"
+                            "  printf 'List of devices attached\\n'\n"
+                            "  if [ -f '%s' ]; then\n"
+                            "    p=$(cat '%s' 2>/dev/null)\n"
+                            "    if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then\n"
+                            "      printf 'emulator-5554\\tdevice model:StuckEmu\\n'\n"
+                            "    fi\n"
+                            "  fi\n"
+                            "  if [ -f '%s' ]; then\n"
+                            "    printf 'emulator-5556\\tdevice model:ExtStuckEmu\\n'\n"
+                            "  fi\n"
+                            "  exit 0\n"
+                            "fi\n"
+                            "if [ \"$1\" = \"-s\" ] && [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ]; then\n"
+                            "  if [ \"$2\" = \"emulator-5554\" ]; then printf 'Pixel_Stuck\\nOK\\n';\n"
+                            "  else printf 'Pixel_Ext\\nOK\\n'; fi\n"
+                            "  exit 0\n"
+                            "fi\n"
+                            "if [ \"$1\" = \"-s\" ] && [ \"$3\" = \"emu\" ] && [ \"$4\" = \"kill\" ]; then\n"
+                            "  echo \"adb-emu-kill $2\" >> '%s'\n"
+                            "  exit 0\n"
+                            "fi\n"
+                            "exit 0\n",
+                            spid, spid, eflag, slog);
+                    fclose(saf);
+                    (void)chmod(sadb, 0755);
+                }
+
+                FILE *sef = fopen(semu, "wb");
+                CHECK(sef != NULL);
+                if (sef) {
+                    fprintf(sef,
+                            "#!/bin/sh\n"
+                            "if [ \"$1\" = \"-list-avds\" ]; then\n"
+                            "  printf 'Pixel_Stuck\\n'\n"
+                            "  exit 0\n"
+                            "fi\n"
+                            "exec >/dev/null 2>&1\n"
+                            "echo \"$$\" > '%s'\n"
+                            "trap 'echo stuck-term >> \"%s\"' TERM\n"
+                            "while :; do sleep 0.1; done\n",
+                            spid, slog);
+                    fclose(sef);
+                    (void)chmod(semu, 0755);
+                }
+
+                android_test_setenv("MCODE_ANDROID_ADB", sadb);
+                android_test_setenv("MCODE_ANDROID_EMULATOR", semu);
+                android_test_setenv("MCODE_ANDROID_GRPC_DIR", sgdir);
+
+                mcode_android_mgr *mgr_l = mcode_android_create();
+                mcode_android_mgr *mgr_e = mcode_android_create();
+                mcode_android_snapshot *snap_l = (mcode_android_snapshot *)calloc(1, sizeof *snap_l);
+                mcode_android_snapshot *snap_e = (mcode_android_snapshot *)calloc(1, sizeof *snap_e);
+                CHECK(mgr_l != NULL && mgr_e != NULL && snap_l != NULL && snap_e != NULL);
+
+                if (mgr_l && mgr_e && snap_l && snap_e) {
+                    mcode_android_set_active(mgr_l, true);
+                    mcode_android_set_active(mgr_e, true);
+                    mcode_android_refresh(mgr_l);
+                    mcode_android_refresh(mgr_e);
+                    for (int i = 0; i < 120; ++i) {
+                        mcode_android_get_snapshot(mgr_l, snap_l);
+                        mcode_android_get_snapshot(mgr_e, snap_e);
+                        if (snap_l->discover_gen > 0 && snap_l->has_emulator &&
+                            snap_e->discover_gen > 0 && snap_e->connected &&
+                            snap_e->frame_gen > 0 &&
+                            strcmp(snap_e->selected_serial, "emulator-5556") == 0) {
+                            break;
+                        }
+                        remote_test_sleep_ms(25);
+                    }
+                    CHECK(snap_l->has_emulator);
+                    CHECK(snap_e->connected && strcmp(snap_e->selected_serial, "emulator-5556") == 0);
+
+                    mcode_android_launch_avd(mgr_l, "Pixel_Stuck");
+                    bool launched_ready = false;
+                    for (int i = 0; i < 160; ++i) {
+                        mcode_android_get_snapshot(mgr_l, snap_l);
+                        if (!snap_l->launching && snap_l->connected &&
+                            strcmp(snap_l->selected_serial, "emulator-5554") == 0 &&
+                            snap_l->frame_gen > 0) {
+                            launched_ready = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(25);
+                    }
+                    CHECK(launched_ready);
+
+                    /* Trigger stop on both stalled emulators in parallel */
+                    mcode_android_stop_emulator(mgr_l, "emulator-5554");
+                    mcode_android_stop_emulator(mgr_e, "emulator-5556");
+
+                    bool both_cleared = false;
+                    bool ext_removed = false;
+                    for (int i = 0; i < 640; ++i) {
+                        if (!ext_removed) {
+                            mcode_mutex_lock(&srv_e.mu);
+                            bool term = srv_e.saw_terminate;
+                            mcode_mutex_unlock(&srv_e.mu);
+                            if (term) {
+                                (void)unlink(eflag);
+                                ext_removed = true;
+                            }
+                        }
+                        mcode_android_get_snapshot(mgr_l, snap_l);
+                        mcode_android_get_snapshot(mgr_e, snap_e);
+                        if (!snap_l->stopping && !snap_e->stopping && ext_removed) {
+                            both_cleared = true;
+                            break;
+                        }
+                        remote_test_sleep_ms(25);
+                    }
+                    CHECK(both_cleared);
+                    CHECK_STR(snap_l->error, "");
+                    CHECK_STR(snap_e->error, "");
+
+                    mcode_mutex_lock(&srv_l.mu);
+                    CHECK(srv_l.saw_shutdown);
+                    mcode_mutex_unlock(&srv_l.mu);
+                    mcode_mutex_lock(&srv_e.mu);
+                    CHECK(srv_e.saw_shutdown);
+                    CHECK(srv_e.saw_terminate);
+                    mcode_mutex_unlock(&srv_e.mu);
+
+                    char ltxt[4096] = "";
+                    read_small_file(slog, ltxt, sizeof ltxt);
+                    CHECK(strstr(ltxt, "adb-emu-kill emulator-5554") != NULL);
+                    CHECK(strstr(ltxt, "adb-emu-kill emulator-5556") != NULL);
+                    CHECK(strstr(ltxt, "stuck-term") != NULL);
+
+                    char pbuf[64] = "";
+                    read_small_file(spid, pbuf, sizeof pbuf);
+                    long sp = strtol(pbuf, NULL, 10);
+                    CHECK(sp > 0);
+                    if (sp > 0) {
+                        bool dead = false;
+                        for (int i = 0; i < 40; ++i) {
+                            if (kill((pid_t)sp, 0) != 0) { dead = true; break; }
+                            remote_test_sleep_ms(25);
+                        }
+                        CHECK(dead);
+                        if (!dead) kill((pid_t)sp, SIGKILL);
+                    }
+                }
+
+                free(snap_l);
+                free(snap_e);
+                mcode_android_destroy(mgr_l);
+                mcode_android_destroy(mgr_e);
+
+                mcode_mutex_lock(&srv_l.mu); srv_l.stop = true; mcode_mutex_unlock(&srv_l.mu);
+                mcode_mutex_lock(&srv_e.mu); srv_e.stop = true; mcode_mutex_unlock(&srv_e.mu);
+                mcode_net_shutdown(lfd_l); mcode_net_close(lfd_l);
+                mcode_net_shutdown(lfd_e); mcode_net_close(lfd_e);
+                if (st_l) mcode_thread_join(th_l);
+                if (st_e) mcode_thread_join(th_e);
+                remote_test_sleep_ms(30);
+                mcode_mutex_destroy(&srv_l.mu);
+                mcode_mutex_destroy(&srv_e.mu);
+            } else {
+                if (lfd_l != MCODE_SOCK_INVALID) mcode_net_close(lfd_l);
+                if (lfd_e != MCODE_SOCK_INVALID) mcode_net_close(lfd_e);
             }
         }
 
