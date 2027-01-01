@@ -12139,6 +12139,191 @@ static void test_emulator_and_ios_detached_shutdown(void) {
             CHECK(!saw_ext_kill);
         }
 
+        /* 1b. Tab-close helper (mcode_android_stop_emulators):
+         *     - stops a still-booting Mcode-launched emulator in the background without error
+         *     - ignores physical USB devices when selected
+         *     - stops the selected online emulator asynchronously without duplicate emu kill */
+        {
+            char boot_adb[MCODE_PATH_MAX + 32];
+            char boot_emu[MCODE_PATH_MAX + 32];
+            char boot_log[MCODE_PATH_MAX + 32];
+            char boot_pid[MCODE_PATH_MAX + 32];
+            char online_flag[MCODE_PATH_MAX + 32];
+            snprintf(boot_adb, sizeof boot_adb, "%s/adb_tabclose", tdir);
+            snprintf(boot_emu, sizeof boot_emu, "%s/emu_tabclose", tdir);
+            snprintf(boot_log, sizeof boot_log, "%s/tabclose.log", tdir);
+            snprintf(boot_pid, sizeof boot_pid, "%s/boot.pid", tdir);
+            snprintf(online_flag, sizeof online_flag, "%s/online.flag", tdir);
+
+            FILE *baf = fopen(boot_adb, "wb");
+            CHECK(baf != NULL);
+            if (baf) {
+                fprintf(baf,
+                        "#!/bin/sh\n"
+                        "if [ \"$1\" = \"devices\" ]; then\n"
+                        "  printf 'List of devices attached\\n'\n"
+                        "  if [ -f '%s' ]; then\n"
+                        "    printf 'R5CR12345\\tdevice model:Pixel_USB\\n'\n"
+                        "    printf 'emulator-5554\\tdevice model:TabCloseEmu\\n'\n"
+                        "  fi\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "if [ \"$1\" = \"-s\" ] && [ \"$3\" = \"emu\" ] && [ \"$4\" = \"avd\" ]; then\n"
+                        "  printf 'Pixel_BootTest\\nOK\\n'\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "if [ \"$1\" = \"-s\" ] && [ \"$3\" = \"emu\" ] && [ \"$4\" = \"kill\" ]; then\n"
+                        "  echo \"adb-emu-kill $2\" >> '%s'\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "exit 0\n",
+                        online_flag, boot_log);
+                fclose(baf);
+                (void)chmod(boot_adb, 0755);
+            }
+
+            FILE *bef = fopen(boot_emu, "wb");
+            CHECK(bef != NULL);
+            if (bef) {
+                fprintf(bef,
+                        "#!/bin/sh\n"
+                        "if [ \"$1\" = \"-list-avds\" ]; then\n"
+                        "  printf 'Pixel_BootTest\\n'\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "exec >/dev/null 2>&1\n"
+                        "echo \"$$\" > '%s'\n"
+                        "trap 'echo boot-emu-term >> \"%s\"; sleep 0.4; echo boot-emu-done >> \"%s\"; exit 0' TERM\n"
+                        "while :; do sleep 0.1; done\n",
+                        boot_pid, boot_log, boot_log);
+                fclose(bef);
+                (void)chmod(boot_emu, 0755);
+            }
+
+            android_test_setenv("MCODE_ANDROID_ADB", boot_adb);
+            android_test_setenv("MCODE_ANDROID_EMULATOR", boot_emu);
+
+            mcode_android_mgr *tmgr = mcode_android_create();
+            CHECK(tmgr != NULL);
+            if (tmgr) {
+                mcode_android_set_active(tmgr, true);
+                mcode_android_refresh(tmgr);
+                mcode_android_snapshot *snap = (mcode_android_snapshot *)calloc(1, sizeof *snap);
+                CHECK(snap != NULL);
+                for (int i = 0; i < 120 && snap; ++i) {
+                    mcode_android_get_snapshot(tmgr, snap);
+                    if (snap->discover_gen > 0 && snap->has_emulator) break;
+                    remote_test_sleep_ms(20);
+                }
+                CHECK(snap && snap->has_emulator && snap->device_count == 0);
+
+                /* Launch AVD while offline (stays in launching state) and stop on tab close */
+                mcode_android_launch_avd(tmgr, "Pixel_BootTest");
+                bool spawned = false;
+                for (int i = 0; i < 100; ++i) {
+                    char pbuf[64] = "";
+                    read_small_file(boot_pid, pbuf, sizeof pbuf);
+                    if (pbuf[0]) { spawned = true; break; }
+                    remote_test_sleep_ms(20);
+                }
+                CHECK(spawned);
+                mcode_android_get_snapshot(tmgr, snap);
+                CHECK(snap && snap->launching);
+
+                double t0 = mcode_now_mono();
+                mcode_android_stop_emulators(tmgr);
+                double elapsed = mcode_now_mono() - t0;
+                CHECK(elapsed < 0.35);
+
+                mcode_android_get_snapshot(tmgr, snap);
+                CHECK(snap && !snap->launching && snap->error[0] == '\0');
+
+                bool saw_boot_done = false;
+                for (int i = 0; i < 120; ++i) {
+                    char ltxt[4096] = "";
+                    read_small_file(boot_log, ltxt, sizeof ltxt);
+                    if (strstr(ltxt, "boot-emu-done") != NULL) {
+                        saw_boot_done = true;
+                        break;
+                    }
+                    remote_test_sleep_ms(30);
+                }
+                CHECK(saw_boot_done);
+
+                /* Now expose USB device + online emulator; USB selection must NOT be killed */
+                FILE *of = fopen(online_flag, "wb");
+                CHECK(of != NULL);
+                if (of) { fputs("1\n", of); fclose(of); }
+                (void)unlink(boot_log);
+                mcode_android_refresh(tmgr);
+                for (int i = 0; i < 120 && snap; ++i) {
+                    mcode_android_get_snapshot(tmgr, snap);
+                    if (snap->device_count == 2) break;
+                    remote_test_sleep_ms(20);
+                }
+                CHECK(snap && snap->device_count == 2);
+
+                mcode_android_select_device(tmgr, "R5CR12345");
+                mcode_android_stop_emulators(tmgr);
+                mcode_android_get_snapshot(tmgr, snap);
+                CHECK(snap && !snap->stopping);
+                remote_test_sleep_ms(120);
+                {
+                    char ltxt[4096] = "";
+                    read_small_file(boot_log, ltxt, sizeof ltxt);
+                    CHECK(strstr(ltxt, "adb-emu-kill") == NULL);
+                }
+
+                /* Selecting the online emulator and calling stop_emulators stops it once */
+                mcode_android_select_device(tmgr, "emulator-5554");
+                mcode_android_stop_emulators(tmgr);
+                mcode_android_stop_emulators(tmgr); /* duplicate call while stopping must be ignored */
+                mcode_android_get_snapshot(tmgr, snap);
+                CHECK(snap && snap->stopping && strcmp(snap->stopping_serial, "emulator-5554") == 0);
+
+                int kill_hits = 0;
+                for (int i = 0; i < 120; ++i) {
+                    char ltxt[4096] = "";
+                    read_small_file(boot_log, ltxt, sizeof ltxt);
+                    kill_hits = 0;
+                    const char *p = ltxt;
+                    while ((p = strstr(p, "adb-emu-kill emulator-5554")) != NULL) {
+                        kill_hits++;
+                        p += 26;
+                    }
+                    if (kill_hits > 0) break;
+                    remote_test_sleep_ms(20);
+                }
+                remote_test_sleep_ms(100);
+                {
+                    char ltxt[4096] = "";
+                    read_small_file(boot_log, ltxt, sizeof ltxt);
+                    kill_hits = 0;
+                    const char *p = ltxt;
+                    while ((p = strstr(p, "adb-emu-kill emulator-5554")) != NULL) {
+                        kill_hits++;
+                        p += 26;
+                    }
+                    CHECK(kill_hits == 1);
+                    CHECK(strstr(ltxt, "R5CR12345") == NULL);
+                }
+
+                /* Removing online_flag clears stopping cleanly even while inactive */
+                mcode_android_set_active(tmgr, false);
+                (void)unlink(online_flag);
+                bool cleared = false;
+                for (int i = 0; i < 150 && snap; ++i) {
+                    mcode_android_get_snapshot(tmgr, snap);
+                    if (!snap->stopping && !snap->connected) { cleared = true; break; }
+                    remote_test_sleep_ms(25);
+                }
+                CHECK(cleared);
+
+                free(snap);
+                mcode_android_destroy(tmgr);
+            }
+        }
+
         android_test_setenv("MCODE_ANDROID_ADB", old_adb[0] ? old_adb : NULL);
         android_test_setenv("MCODE_ANDROID_EMULATOR", old_emu[0] ? old_emu : NULL);
         android_test_setenv("MCODE_ANDROID_GRPC_DIR", old_gdir[0] ? old_gdir : NULL);
@@ -12297,6 +12482,136 @@ static void test_emulator_and_ios_detached_shutdown(void) {
                 remote_test_sleep_ms(30);
             }
             CHECK(saw_shut_c);
+        }
+
+        /* 2c. Tab-close helper (mcode_ios_stop_simulators):
+         *     - shuts down booted simulator asynchronously without blocking or duplicates,
+         *       and clears stopping/connected even while inactive
+         *     - cancels a slow in-flight simctl boot immediately without error status and shuts it down
+         *     - is a no-op when all simulators are already shut down */
+        (void)unlink(log_path);
+        (void)unlink(state_path);
+        mcode_ios_mgr *imgr3 = mcode_ios_create();
+        CHECK(imgr3 != NULL);
+        if (imgr3) {
+            mcode_ios_set_active(imgr3, true);
+            mcode_ios_refresh(imgr3);
+            mcode_ios_snapshot *isnap = (mcode_ios_snapshot *)calloc(1, sizeof *isnap);
+            CHECK(isnap != NULL);
+            for (int i = 0; i < 120 && isnap; ++i) {
+                mcode_ios_get_snapshot(imgr3, isnap);
+                if (isnap->discover_gen > 0 && isnap->device_count == 3) break;
+                remote_test_sleep_ms(20);
+            }
+            CHECK(isnap && isnap->device_count == 3);
+
+            CHECK(mcode_ios_boot_device(imgr3, "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"));
+            bool booted = false;
+            for (int i = 0; i < 120 && isnap; ++i) {
+                mcode_ios_get_snapshot(imgr3, isnap);
+                if (isnap->connected &&
+                    strcmp(isnap->selected_udid, "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB") == 0) {
+                    booted = true;
+                    break;
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(booted);
+
+            /* Closing tab while booted: non-blocking, deduplicated, refreshes while inactive */
+            (void)unlink(log_path);
+            mcode_ios_set_active(imgr3, false);
+            double t0 = mcode_now_mono();
+            mcode_ios_stop_simulators(imgr3);
+            mcode_ios_stop_simulators(imgr3); /* duplicate must be ignored */
+            double elapsed = mcode_now_mono() - t0;
+            CHECK(elapsed < 0.35);
+
+            mcode_ios_get_snapshot(imgr3, isnap);
+            CHECK(isnap && isnap->stopping &&
+                  strcmp(isnap->stopping_udid, "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB") == 0);
+
+            bool stopped_b = false;
+            for (int i = 0; i < 150 && isnap; ++i) {
+                mcode_ios_get_snapshot(imgr3, isnap);
+                if (!isnap->stopping) {
+                    for (int di = 0; di < isnap->device_count; ++di) {
+                        if (strcmp(isnap->devices[di].udid,
+                                   "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB") == 0 &&
+                            isnap->devices[di].state == MCODE_IOS_DEV_SHUTDOWN) {
+                            stopped_b = true;
+                            break;
+                        }
+                    }
+                    if (stopped_b) break;
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(stopped_b);
+            {
+                char log_txt[4096] = "";
+                read_small_file(log_path, log_txt, sizeof log_txt);
+                int hits_b = 0;
+                const char *p = log_txt;
+                while ((p = strstr(p, "shutdown BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB")) != NULL) {
+                    hits_b++;
+                    p += 45;
+                }
+                CHECK(hits_b == 1);
+                CHECK(strstr(log_txt, "shutdown AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA") == NULL);
+            }
+
+            /* Closing tab while slow 10s boot is in flight: cancels immediately & shuts down cleanly */
+            (void)unlink(log_path);
+            mcode_ios_get_snapshot(imgr3, isnap);
+            uint64_t seq_before = isnap ? isnap->status_seq : 0;
+            CHECK(mcode_ios_boot_device(imgr3, "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC"));
+            bool boot_started = false;
+            for (int i = 0; i < 100; ++i) {
+                char log_txt[4096] = "";
+                read_small_file(log_path, log_txt, sizeof log_txt);
+                if (strstr(log_txt, "boot CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC") != NULL) {
+                    boot_started = true;
+                    break;
+                }
+                remote_test_sleep_ms(20);
+            }
+            CHECK(boot_started);
+
+            t0 = mcode_now_mono();
+            mcode_ios_stop_simulators(imgr3);
+            elapsed = mcode_now_mono() - t0;
+            CHECK(elapsed < 0.35);
+
+            mcode_ios_get_snapshot(imgr3, isnap);
+            CHECK(isnap && !isnap->booting && isnap->stopping &&
+                  strcmp(isnap->stopping_udid, "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC") == 0);
+
+            bool stopped_c = false;
+            for (int i = 0; i < 150 && isnap; ++i) {
+                mcode_ios_get_snapshot(imgr3, isnap);
+                if (!isnap->stopping) {
+                    char log_txt[4096] = "";
+                    read_small_file(log_path, log_txt, sizeof log_txt);
+                    if (strstr(log_txt, "shutdown CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC") != NULL) {
+                        stopped_c = true;
+                        break;
+                    }
+                }
+                remote_test_sleep_ms(25);
+            }
+            CHECK(stopped_c);
+            /* Cancelled boot must not emit a spurious error status */
+            CHECK(isnap && (isnap->status_seq == seq_before || isnap->status_ok));
+
+            /* Calling stop_simulators when selected simulator is already Shutdown is a no-op */
+            mcode_ios_select_device(imgr3, "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC");
+            mcode_ios_stop_simulators(imgr3);
+            mcode_ios_get_snapshot(imgr3, isnap);
+            CHECK(isnap && !isnap->stopping);
+
+            free(isnap);
+            mcode_ios_destroy(imgr3);
         }
 
         android_test_setenv("MCODE_IOS_XCRUN_BIN", old_xcrun[0] ? old_xcrun : NULL);

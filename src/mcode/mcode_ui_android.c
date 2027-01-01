@@ -2291,16 +2291,35 @@ void mcode_ui_open_android_emulator(mcode_app *app, cui_ctx *ui) {
     if (ui) cui_request_redraw(ui);
 }
 
+void mcode_ui_close_android_emulator(mcode_app *app, cui_ctx *ui) {
+    if (!app) return;
+    app->emulator_open = false;
+    app->emulator_active = false;
+    app->emulator_auto_opened = false;
+    if (app->android_ui) {
+        mcode_android_ui *au = app->android_ui;
+        if (au->pending_run || au->snap.app_running) {
+            mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_ANDROID);
+        }
+        au->pending_run = false;
+        if (au->mgr) {
+            if (au->snap.app_running) mcode_android_cancel_run(au->mgr);
+            mcode_android_set_active(au->mgr, false);
+            mcode_android_stop_emulators(au->mgr);
+            mcode_android_get_snapshot(au->mgr, &au->snap);
+        }
+    }
+    if (ui) {
+        if (cui_popover_is_open(ui, "an-dev-pop")) cui_popover_close(ui, "an-dev-pop");
+        if (cui_popover_is_open(ui, "an-more-pop")) cui_popover_close(ui, "an-more-pop");
+        cui_request_redraw(ui);
+    }
+}
+
 void mcode_ui_toggle_android_emulator(mcode_app *app, cui_ctx *ui) {
     if (!app) return;
     if (app->store.show_diff_panel && app->emulator_open && app->emulator_active) {
-        app->emulator_open = false;
-        app->emulator_active = false;
-        app->emulator_auto_opened = false;
-        if (app->android_ui && app->android_ui->mgr) {
-            mcode_android_set_active(app->android_ui->mgr, false);
-        }
-        if (ui) cui_request_redraw(ui);
+        mcode_ui_close_android_emulator(app, ui);
         return;
     }
     mcode_ui_open_android_emulator(app, ui);
@@ -3177,7 +3196,9 @@ void mcode_ui_android_poll(mcode_app *app, cui_ctx *ui) {
             mcode_android_set_wakeup(au->mgr, cui_app_native_window(NULL), cui_app_backend(NULL));
             au->wakeup_bound = true;
         }
-        mcode_android_set_active(au->mgr, visible || au->pending_run || au->snap.app_running);
+        mcode_android_set_active(au->mgr,
+                                 visible || (app->emulator_open &&
+                                             (au->pending_run || au->snap.app_running)));
         mcode_android_get_snapshot(au->mgr, &au->snap);
 
         /* Drive pending debug run once emulator/device is discovered or finishes booting */

@@ -1984,6 +1984,20 @@ static void draw_change_group_header(mcode_app *app, cui_ctx *ui, const char *wo
     cui_pop_id(ui);
 }
 
+static void draw_filename_text(cui_ctx *ui, const char *box_id, const char *strike_id,
+                               const char *text, cui_font font, float size,
+                               cui_color color, bool strikethrough) {
+    cui_color col = cui_color_of(ui, color);
+    cui_box(ui, .id = box_id, .dir = CUI_STACK, .justify = CUI_JUSTIFY_CENTER) {
+        cui_text(ui, text, .font = font, .size = size, .color = col, .nowrap = true);
+        app_chrome_suppress_last_text_tooltip(ui);
+        if (strikethrough) {
+            cui_box(ui, .id = strike_id, .width = CUI_FILL, .height = CUI_PX(1),
+                    .bg = cui_alpha(col, 0.85f)) {}
+        }
+    }
+}
+
 /* Returns true if the list was mutated (e.g. stage/unstage triggered a refresh). */
 static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workdir,
                                   bool want_staged, float list_w) {
@@ -2080,20 +2094,18 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
                 .bg = row_bg,
             });
 
+            bool is_deleted = (strcmp(f->status, "D") == 0);
+            cui_color name_col = selected
+                ? cui_color_of(ui, CUI_COLOR_FOREGROUND)
+                : cui_mix(cui_color_of(ui, CUI_COLOR_FOREGROUND),
+                          cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY),
+                          0.20f);
+
             mcode_ui_draw_file_type_icon(ui, base_name, false);
 
             cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER, .clip = true) {
-                cui_box(ui, .id = "fname") {
-                    cui_text(ui, base_name,
-                             .font = name_font,
-                             .size = 13.0f,
-                             .color = selected ? CUI_COLOR_FOREGROUND
-                                               : cui_mix(cui_color_of(ui, CUI_COLOR_FOREGROUND),
-                                                         cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY),
-                                                         0.20f),
-                             .nowrap = true);
-                    app_chrome_suppress_last_text_tooltip(ui);
-                }
+                draw_filename_text(ui, "fname", "fname-strike", base_name,
+                                   name_font, 13.0f, name_col, is_deleted);
                 if (show_dir) {
                     cui_text(ui, dir_part, .size = 11.5f,
                              .color = CUI_COLOR_TEXT_MUTED,
@@ -2132,7 +2144,6 @@ static bool draw_change_file_rows(mcode_app *app, cui_ctx *ui, const char *workd
             /* Context menu */
             char path_copy[512];
             snprintf(path_copy, sizeof path_copy, "%s", f->path);
-            bool is_deleted = (strcmp(f->status, "D") == 0);
             bool is_untracked = f->untracked;
             bool is_conflicted = f->conflicted;
 
@@ -2870,13 +2881,12 @@ static void draw_file_tree_nodes(mcode_app *app, cui_ctx *ui,
             name_col = cui_mix(fg, cui_color_of(ui, CUI_COLOR_TEXT_SECONDARY), 0.22f);
         }
 
-        cui_text(ui, node.name,
-                 .font = selected ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
-                 .size = 13.0f,
-                 .color = name_col,
-                 .width = CUI_FILL,
-                 .nowrap = true);
-        app_chrome_suppress_last_text_tooltip(ui);
+        bool is_deleted = (!node.is_dir && node.git_status == 'D');
+        cui_row(ui, .width = CUI_FILL, .align = CUI_ALIGN_CENTER, .clip = true) {
+            draw_filename_text(ui, "fs-fname", "fs-fname-strike", node.name,
+                               selected ? CUI_FONT_MEDIUM : CUI_FONT_BODY,
+                               13.0f, name_col, is_deleted);
+        }
 
         if (drop && hit) {
             cui_text(ui, "Move here", .font = CUI_FONT_MEDIUM, .size = 11.5f,
@@ -3461,9 +3471,7 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
                 }
             }
             if (close_emu) {
-                app->emulator_open = false;
-                app->emulator_active = false;
-                app->emulator_auto_opened = false;
+                mcode_ui_close_android_emulator(app, ui);
             }
         }
 
@@ -3520,9 +3528,7 @@ static void draw_right_sidebar_tabs(mcode_app *app, cui_ctx *ui) {
                 }
             }
             if (close_ios) {
-                app->ios_open = false;
-                app->ios_active = false;
-                app->ios_auto_opened = false;
+                mcode_ui_close_ios_simulator(app, ui);
             }
         }
     }

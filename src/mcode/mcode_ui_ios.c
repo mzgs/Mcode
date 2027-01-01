@@ -819,14 +819,42 @@ void mcode_ui_open_ios_simulator(mcode_app *app, cui_ctx *ui) {
     if (ui) cui_request_redraw(ui);
 }
 
+static void ios_clear_pending_run(mcode_ios_ui *iu) {
+    if (!iu) return;
+    iu->pending_run = false;
+    iu->pending_run_booted = false;
+    iu->pending_run_force_rebuild = false;
+}
+
+void mcode_ui_close_ios_simulator(mcode_app *app, cui_ctx *ui) {
+    if (!app) return;
+    app->ios_open = false;
+    app->ios_active = false;
+    app->ios_auto_opened = false;
+    if (app->ios_ui) {
+        mcode_ios_ui *iu = app->ios_ui;
+        if (iu->pending_run) {
+            mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_IOS);
+        }
+        ios_clear_pending_run(iu);
+        iu->suppress_boot_toast = false;
+        if (!iu->test_override && iu->mgr) {
+            mcode_ios_set_active(iu->mgr, false);
+            mcode_ios_stop_simulators(iu->mgr);
+            mcode_ios_get_snapshot(iu->mgr, &iu->snap);
+        }
+    }
+    if (ui) {
+        if (cui_popover_is_open(ui, "ios-dev-pop")) cui_popover_close(ui, "ios-dev-pop");
+        if (cui_popover_is_open(ui, "ios-more-pop")) cui_popover_close(ui, "ios-more-pop");
+        cui_request_redraw(ui);
+    }
+}
+
 void mcode_ui_toggle_ios_simulator(mcode_app *app, cui_ctx *ui) {
     if (!app) return;
     if (app->store.show_diff_panel && app->ios_open && app->ios_active) {
-        app->ios_open = false;
-        app->ios_active = false;
-        app->ios_auto_opened = false;
-        if (app->ios_ui && app->ios_ui->mgr) mcode_ios_set_active(app->ios_ui->mgr, false);
-        if (ui) cui_request_redraw(ui);
+        mcode_ui_close_ios_simulator(app, ui);
     } else {
         mcode_ui_open_ios_simulator(app, ui);
     }
@@ -926,13 +954,6 @@ static void dispatch_ios_run(mcode_app *app, cui_ctx *ui, mcode_ios_ui *iu,
         }
     }
     mcode_ui_run_terminal_cmd(app, ui, cmd, workdir);
-}
-
-static void ios_clear_pending_run(mcode_ios_ui *iu) {
-    if (!iu) return;
-    iu->pending_run = false;
-    iu->pending_run_booted = false;
-    iu->pending_run_force_rebuild = false;
 }
 
 static bool ios_start_boot_for_run(mcode_app *app, cui_ctx *ui, mcode_ios_ui *iu,
@@ -1072,6 +1093,10 @@ bool mcode_ui_ios_is_connected(const mcode_app *app) {
     return app && app->ios_ui && app->ios_ui->snap.connected;
 }
 
+bool mcode_ui_ios_is_stopping(const mcode_app *app) {
+    return app && app->ios_ui && app->ios_ui->snap.stopping;
+}
+
 bool mcode_ui_ios_has_modal_open(const mcode_app *app) {
     return app && app->ios_ui && app->ios_ui->url_dialog_open;
 }
@@ -1131,9 +1156,14 @@ void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui) {
         iu->suppress_boot_toast = false;
     }
 
+    bool visible = app->store.show_diff_panel && app->ios_open && app->ios_active;
+    if (!visible) {
+        if (cui_popover_is_open(ui, "ios-dev-pop")) cui_popover_close(ui, "ios-dev-pop");
+        if (cui_popover_is_open(ui, "ios-more-pop")) cui_popover_close(ui, "ios-more-pop");
+    }
+
     if (!iu->test_override && iu->mgr) {
-        bool visible = app->store.show_diff_panel && app->ios_open && app->ios_active;
-        mcode_ios_set_active(iu->mgr, visible || iu->pending_run);
+        mcode_ios_set_active(iu->mgr, visible || (app->ios_open && iu->pending_run));
         mcode_ios_get_snapshot(iu->mgr, &iu->snap);
 
         /* Drive pending app run once simulator is discovered and booted */

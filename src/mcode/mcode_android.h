@@ -261,6 +261,7 @@ void mcode_android_refresh(mcode_android_mgr *mgr);
 void mcode_android_select_device(mcode_android_mgr *mgr, const char *serial);
 void mcode_android_launch_avd(mcode_android_mgr *mgr, const char *avd_name);
 void mcode_android_stop_emulator(mcode_android_mgr *mgr, const char *serial);
+void mcode_android_stop_emulators(mcode_android_mgr *mgr);
 void mcode_android_clear_error(mcode_android_mgr *mgr);
 
 /* Async APK / XAPK installation, media copy, ADB tools & Gradle debug run (non-blocking) */

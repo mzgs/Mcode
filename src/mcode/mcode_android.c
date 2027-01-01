@@ -2680,9 +2680,10 @@ static void *input_thread_main(void *arg) {
         mgr->input_count--;
         char adb_path[1024];
         snprintf(adb_path, sizeof adb_path, "%s", mgr->adb_path);
-        int gport = mgr->grpc_port;
-        char gtoken[256];
-        snprintf(gtoken, sizeof gtoken, "%s", mgr->grpc_token);
+        bool is_sel = (cmd.serial[0] && strcmp(mgr->selected_serial, cmd.serial) == 0);
+        int gport = is_sel ? mgr->grpc_port : 0;
+        char gtoken[256] = "";
+        if (is_sel) snprintf(gtoken, sizeof gtoken, "%s", mgr->grpc_token);
         mcode_mutex_unlock(&mgr->mu);
 
         if (!cmd.serial[0]) continue;
@@ -6149,6 +6150,41 @@ void mcode_android_touch_up(mcode_android_mgr *mgr, int x, int y) {
     enqueue_cmd(mgr, &cmd);
 }
 
+static bool device_is_online_emu_locked(const mcode_android_mgr *mgr, const char *serial) {
+    if (!mgr || !serial || !serial[0]) return false;
+    for (int i = 0; i < mgr->device_count; ++i) {
+        if (strcmp(mgr->devices[i].serial, serial) == 0) {
+            return mgr->devices[i].is_emulator &&
+                   mgr->devices[i].state == MCODE_ANDROID_DEV_ONLINE;
+        }
+    }
+    return false;
+}
+
+static bool enqueue_stop_emu_locked(mcode_android_mgr *mgr, const char *serial,
+                                    bool overwrite_stopping) {
+    if (!mgr || !serial || !serial[0] || !mgr->has_adb) return false;
+    if (mgr->stopping && strcmp(mgr->stopping_serial, serial) == 0) return false;
+    if (!mgr->stopping || overwrite_stopping) {
+        mgr->stopping = true;
+        snprintf(mgr->stopping_serial, sizeof mgr->stopping_serial, "%s", serial);
+        mgr->stop_started_at = mcode_now_mono();
+    }
+
+    android_cmd cmd;
+    memset(&cmd, 0, sizeof cmd);
+    cmd.kind = ANDROID_CMD_STOP_EMU;
+    snprintf(cmd.serial, sizeof cmd.serial, "%s", serial);
+    if (mgr->input_count >= ANDROID_INPUT_QUEUE_CAP) {
+        mgr->input_head = (mgr->input_head + 1) % ANDROID_INPUT_QUEUE_CAP;
+        mgr->input_count--;
+    }
+    int tail = (mgr->input_head + mgr->input_count) % ANDROID_INPUT_QUEUE_CAP;
+    mgr->input_q[tail] = cmd;
+    mgr->input_count++;
+    return true;
+}
+
 void mcode_android_stop_emulator(mcode_android_mgr *mgr, const char *serial) {
     if (!mgr) return;
     mcode_mutex_lock(&mgr->mu);
@@ -6162,29 +6198,93 @@ void mcode_android_stop_emulator(mcode_android_mgr *mgr, const char *serial) {
     } else if (mgr->connected && mgr->selected_serial[0]) {
         snprintf(target, sizeof target, "%s", mgr->selected_serial);
     }
-    if (!target[0] || (mgr->stopping && strcmp(mgr->stopping_serial, target) == 0)) {
+    if (!enqueue_stop_emu_locked(mgr, target, true)) {
         mcode_mutex_unlock(&mgr->mu);
         return;
     }
-    mgr->stopping = true;
-    snprintf(mgr->stopping_serial, sizeof mgr->stopping_serial, "%s", target);
-    mgr->stop_started_at = mcode_now_mono();
-
-    android_cmd cmd;
-    memset(&cmd, 0, sizeof cmd);
-    cmd.kind = ANDROID_CMD_STOP_EMU;
-    snprintf(cmd.serial, sizeof cmd.serial, "%s", target);
-    if (mgr->input_count >= ANDROID_INPUT_QUEUE_CAP) {
-        mgr->input_head = (mgr->input_head + 1) % ANDROID_INPUT_QUEUE_CAP;
-        mgr->input_count--;
-    }
-    int tail = (mgr->input_head + mgr->input_count) % ANDROID_INPUT_QUEUE_CAP;
-    mgr->input_q[tail] = cmd;
-    mgr->input_count++;
     mcode_cond_broadcast(&mgr->input_cond);
     mcode_cond_broadcast(&mgr->cond);
     mcode_mutex_unlock(&mgr->mu);
     wake_ui(mgr);
+}
+
+void mcode_android_stop_emulators(mcode_android_mgr *mgr) {
+    if (!mgr) return;
+    launched_emu_slot *to_stop[ANDROID_MAX_LAUNCHED_EMUS];
+    int stop_count = 0;
+    char adb_path[1024] = "";
+    bool changed = false;
+
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown) {
+        mcode_mutex_unlock(&mgr->mu);
+        return;
+    }
+    snprintf(adb_path, sizeof adb_path, "%s", mgr->adb_path);
+
+    if (mgr->launching) {
+        mgr->launching = false;
+        mgr->launching_avd[0] = '\0';
+        changed = true;
+    }
+
+    char serials[MCODE_ANDROID_MAX_DEVICES][MCODE_ANDROID_SERIAL_MAX];
+    int serial_count = 0;
+
+    if (device_is_online_emu_locked(mgr, mgr->selected_serial)) {
+        snprintf(serials[serial_count++], MCODE_ANDROID_SERIAL_MAX, "%s", mgr->selected_serial);
+    }
+
+    for (int i = 0; i < ANDROID_MAX_LAUNCHED_EMUS; ++i) {
+        launched_emu_slot *slot = mgr->launched[i];
+        if (!slot || slot->exited) continue;
+        if (!slot->serial[0] && slot->avd_name[0]) {
+            for (int j = 0; j < mgr->device_count; ++j) {
+                const mcode_android_device *d = &mgr->devices[j];
+                if (d->is_emulator && d->serial[0] && d->avd_name[0] &&
+                    strcmp(d->avd_name, slot->avd_name) == 0) {
+                    snprintf(slot->serial, sizeof slot->serial, "%s", d->serial);
+                    break;
+                }
+            }
+        }
+        if (device_is_online_emu_locked(mgr, slot->serial)) {
+            bool dup = false;
+            for (int k = 0; k < serial_count; ++k) {
+                if (strcmp(serials[k], slot->serial) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && serial_count < MCODE_ANDROID_MAX_DEVICES) {
+                snprintf(serials[serial_count++], MCODE_ANDROID_SERIAL_MAX, "%s", slot->serial);
+            }
+        } else {
+            /* Booting/offline Mcode-launched emulator cannot be stopped via ADB yet; detach and terminate it. */
+            mgr->launched[i] = NULL;
+            to_stop[stop_count++] = slot;
+        }
+    }
+
+    for (int i = 0; i < serial_count; ++i) {
+        if (enqueue_stop_emu_locked(mgr, serials[i], false)) {
+            changed = true;
+        }
+    }
+    if (stop_count > 0) {
+        mgr->refresh_requested = true;
+        changed = true;
+    }
+    if (changed) {
+        mcode_cond_broadcast(&mgr->input_cond);
+        mcode_cond_broadcast(&mgr->cond);
+    }
+    mcode_mutex_unlock(&mgr->mu);
+
+    if (stop_count > 0) {
+        android_stop_launched_slots(to_stop, stop_count, adb_path);
+    }
+    if (changed) wake_ui(mgr);
 }
 
 void mcode_android_clear_error(mcode_android_mgr *mgr) {

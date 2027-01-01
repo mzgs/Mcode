@@ -715,6 +715,10 @@ static void register_all_actions(app_chrome *chrome, mcode_app *mcode) {
           .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_D }, .checked = true, .on_trigger = mcode_app_action_toggle_diff },
         { .id = "toggle_android", .title = "Android Emulator Preview", .icon = CUI_ICON_PHONE, .group = "View",
           .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_M }, .on_trigger = mcode_app_action_toggle_android },
+#ifdef __APPLE__
+        { .id = "toggle_ios", .title = "iOS Simulator Preview", .icon = CUI_ICON_PHONE, .group = "View",
+          .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY | CUI_MOD_SHIFT, CUI_KEY_I }, .on_trigger = mcode_app_action_toggle_ios },
+#endif
         { .id = "toggle_terminal", .title = "Toggle Integrated Terminal", .icon = CUI_ICON_SQUARE_TERMINAL, .group = "View",
           .menu = APP_MENU_VIEW, .default_combo = { CUI_MOD_PRIMARY, CUI_KEY_J }, .on_trigger = mcode_app_action_toggle_terminal },
         { .id = "quick_open", .title = "Quick Open File...", .icon = CUI_ICON_FILE_TEXT, .group = "Navigation",
@@ -14057,6 +14061,179 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Interactive test: Deleted files show strikethrough filename in Changes (staged/unstaged) and Files */
+    {
+        char del_dir[MCODE_PATH_MAX];
+        make_temp_dir(del_dir, sizeof del_dir, "del-strike");
+        const char *const git_init[] = { "git", "init", "-b", "main", NULL };
+        const char *const git_email[] = { "git", "config", "user.email", "test@mcode.dev", NULL };
+        const char *const git_name[] = { "git", "config", "user.name", "Mcode Test", NULL };
+        const char *const git_add[] = { "git", "add", "-A", NULL };
+        const char *const git_commit[] = { "git", "commit", "-m", "initial", NULL };
+        const char *const git_rm_staged[] = { "git", "rm", "-q", "src/staged_del.c", NULL };
+        const char *const git_rm_cached[] = { "git", "rm", "-q", "--cached", "cached_del.c", NULL };
+        CHECK(run_git(del_dir, git_init));
+        CHECK(run_git(del_dir, git_email));
+        CHECK(run_git(del_dir, git_name));
+
+        CHECK(mcode_file_write(del_dir, "keep.c", "int keep(void) { return 1; }\n", 29, NULL, 0));
+        CHECK(mcode_file_write(del_dir, "removed.c", "int old(void) { return 0; }\n", 28, NULL, 0));
+        CHECK(mcode_file_write(del_dir, "src/staged_del.c", "int staged(void) { return 2; }\n", 31, NULL, 0));
+        CHECK(mcode_file_write(del_dir, "cached_del.c", "int cached(void) { return 3; }\n", 31, NULL, 0));
+        CHECK(run_git(del_dir, git_add));
+        CHECK(run_git(del_dir, git_commit));
+
+        CHECK(mcode_file_write(del_dir, "keep.c", "int keep(void) { return 42; }\n", 30, NULL, 0));
+        CHECK(mcode_file_write(del_dir, "added.c", "int added(void) { return 7; }\n", 30, NULL, 0));
+        {
+            char rm_full[MCODE_PATH_MAX + 32];
+            snprintf(rm_full, sizeof rm_full, "%s/removed.c", del_dir);
+            CHECK(remove(rm_full) == 0);
+        }
+        CHECK(run_git(del_dir, git_rm_staged));
+        CHECK(run_git(del_dir, git_rm_cached));
+
+        float saved_diff_ratio = h.mcode.store.diff_ratio;
+        float saved_right_split = h.mcode.store.right_split_ratio;
+        bool saved_show_diff = h.mcode.store.show_diff_panel;
+        bool saved_changes_exp = h.mcode.store.changes_expanded;
+        bool saved_files_exp = h.mcode.store.files_expanded;
+        bool saved_staged_exp = h.mcode.staged_expanded;
+
+        mcode_project *dp = mcode_store_add_project(&h.mcode.store, del_dir, "del-strike");
+        CHECK(dp != NULL);
+        char dp_id[MCODE_ID_MAX] = "";
+        if (dp) snprintf(dp_id, sizeof dp_id, "%s", dp->id);
+        mcode_thread *dt = dp ? mcode_store_add_thread(&h.mcode.store, dp,
+                                                       "Deleted file strikethrough",
+                                                       APP_AGENT_CLAUDE, "", false,
+                                                       del_dir, "") : NULL;
+        CHECK(dt != NULL);
+        char dt_id[MCODE_ID_MAX] = "";
+        if (dt) {
+            snprintf(dt_id, sizeof dt_id, "%s", dt->id);
+            dt->is_draft = false;
+            mcode_ui_select_thread(&h.mcode, dt->id);
+        }
+        h.mcode.active_tab = -1;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.changes_expanded = true;
+        h.mcode.store.files_expanded = true;
+        h.mcode.staged_expanded = true;
+        h.mcode.store.diff_ratio = 0.72f;
+        h.mcode.store.right_split_ratio = 0.56f;
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 6);
+
+        int removed_idx = -1, staged_del_idx = -1, keep_idx = -1;
+        for (int i = 0; i < h.mcode.git_file_count; ++i) {
+            const mcode_diff_file *gf = &h.mcode.git_files[i];
+            if (!gf->staged && strcmp(gf->path, "removed.c") == 0) removed_idx = i;
+            if (gf->staged && strcmp(gf->path, "src/staged_del.c") == 0) staged_del_idx = i;
+            if (!gf->staged && strcmp(gf->path, "keep.c") == 0) keep_idx = i;
+        }
+        CHECK(removed_idx >= 0 && staged_del_idx >= 0 && keep_idx >= 0);
+
+        /* Unstaged deleted file renders a 1px strikethrough across fname */
+        if (removed_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, removed_idx);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_rect st_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname-strike"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(fn_r.w > 30.0f && st_r.w > 30.0f);
+            CHECK(fabsf(st_r.w - fn_r.w) < 0.5f);
+            CHECK(fabsf(st_r.x - fn_r.x) < 0.5f);
+            CHECK(st_r.h >= 0.9f && st_r.h <= 1.5f);
+            CHECK(st_r.y > fn_r.y && st_r.y < fn_r.y + fn_r.h);
+            CHECK(st_r.x + st_r.w < row_r.x + row_r.w - 16.0f);
+        }
+
+        /* Staged deleted file renders a 1px strikethrough across fname (excluding dir_part) */
+        if (staged_del_idx >= 0) {
+            cui_push_id(h.ui, "stg");
+            cui_push_id_int(h.ui, staged_del_idx);
+            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_rect st_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname-strike"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(fn_r.w > 40.0f && fabsf(st_r.w - fn_r.w) < 0.5f);
+            CHECK(st_r.h >= 0.9f && st_r.h <= 1.5f);
+            CHECK(st_r.y > fn_r.y && st_r.y < fn_r.y + fn_r.h);
+        }
+
+        /* Non-deleted modified file does NOT render a strikethrough */
+        if (keep_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, keep_idx);
+            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_rect st_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname-strike"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(fn_r.w > 20.0f);
+            CHECK(st_r.w == 0.0f);
+        }
+
+        /* Files tree entry with git_status == 'D' (cached_del.c) renders strikethrough over filename only */
+        {
+            cui_push_id(h.ui, "cached_del.c");
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-row"));
+            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-fname"));
+            cui_rect st_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-fname-strike"));
+            cui_pop_id(h.ui);
+            CHECK(fn_r.w > 40.0f && fabsf(st_r.w - fn_r.w) < 0.5f);
+            CHECK(st_r.h >= 0.9f && st_r.h <= 1.5f);
+            CHECK(st_r.y > fn_r.y && st_r.y < fn_r.y + fn_r.h);
+            CHECK(st_r.x + st_r.w < row_r.x + row_r.w - 20.0f);
+
+            cui_push_id(h.ui, "keep.c");
+            cui_rect keep_fn = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-fname"));
+            cui_rect keep_st = cui_get_rect(h.ui, cui_make_id(h.ui, "fs-fname-strike"));
+            cui_pop_id(h.ui);
+            CHECK(keep_fn.w > 20.0f && keep_st.w == 0.0f);
+        }
+
+        save_screenshot(&h, "142b_changes_deleted_strike_dark.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_LIGHT;
+        step_frames(&h, 2);
+        save_screenshot(&h, "142c_changes_deleted_strike_light.png");
+        h.chrome.settings.appearance.theme_mode = APP_THEME_DARK;
+        step_frames(&h, 2);
+
+        /* Clicking the deleted file row still opens its Diff tab (strike does not block clicks) */
+        if (removed_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, removed_idx);
+            cui_rect fn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "fname"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            click_rect_center(&h, fn_r);
+            step_frames(&h, 4);
+            CHECK(h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count);
+            if (h.mcode.active_tab >= 0 && h.mcode.active_tab < h.mcode.tab_count) {
+                CHECK(h.mcode.tabs[h.mcode.active_tab].kind == MCODE_TAB_DIFF);
+                CHECK_STR(h.mcode.tabs[h.mcode.active_tab].rel_path, "removed.c");
+            }
+            mcode_ui_close_inspector(&h.mcode);
+            step_frames(&h, 2);
+        }
+
+        h.mcode.store.diff_ratio = saved_diff_ratio;
+        h.mcode.store.right_split_ratio = saved_right_split;
+        h.mcode.store.show_diff_panel = saved_show_diff;
+        h.mcode.store.changes_expanded = saved_changes_exp;
+        h.mcode.store.files_expanded = saved_files_exp;
+        h.mcode.staged_expanded = saved_staged_exp;
+        if (dt_id[0]) CHECK(mcode_store_remove_thread(&h.mcode.store, dt_id));
+        if (dp_id[0]) {
+            CHECK(mcode_store_remove_project(&h.mcode.store, dp_id));
+            step_frames(&h, 2);
+        }
+    }
+
     /* Interactive test: Quick Open shows full filename first, then truncated dir path */
     {
         char qo_dir[MCODE_PATH_MAX];
@@ -15724,16 +15901,142 @@ int main(int argc, char **argv) {
             CHECK_STR(h.chrome.last_notify_message, "");
         }
 
-        /* Close Android tab via its tab X button, then verify Cmd+Shift+M re-opens & toggles closed */
-        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x")));
-        step_frames(&h, 2);
-        CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+        /* Closing the Android tab (X button or Cmd+Shift+M) while an emulator is running
+         * automatically starts shutting down the emulator in the background; switching tabs does not. */
+        {
+            FILE *mf = fopen(mode_path, "wb");
+            CHECK(mf != NULL);
+            if (mf) { fputs("live\n", mf); fclose(mf); }
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-dev-picker")));
+            step_frames(&h, 2);
+            click_android_pop_refresh(&h);
+            for (int i = 0; i < 200; ++i) {
+                step_frame(&h);
+                if (mcode_ui_android_is_connected(&h.mcode)) break;
+                ui_sleep_ms(20);
+            }
+            CHECK(mcode_ui_android_is_connected(&h.mcode));
+            CHECK(!mcode_ui_android_is_stopping(&h.mcode));
+
+            /* Switching to Files tab leaves emulator running */
+            remove(log_path);
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-files")));
+            step_frames(&h, 4);
+            CHECK(h.mcode.emulator_open && !h.mcode.emulator_active);
+            CHECK(mcode_ui_android_is_connected(&h.mcode));
+            CHECK(!mcode_ui_android_is_stopping(&h.mcode));
+
+            /* Clicking Close Android Tab (X) closes tab immediately and triggers background emu kill */
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x")));
+            step_frames(&h, 2);
+            CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+            CHECK(mcode_ui_android_is_stopping(&h.mcode));
+
+            bool saw_tab_close_kill = false;
+            int kill_count = 0;
+            for (int i = 0; i < 120; ++i) {
+                step_frame(&h);
+                FILE *lf = fopen(log_path, "rb");
+                if (lf) {
+                    char lbuf[4096] = "";
+                    size_t ln = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                    lbuf[ln] = '\0';
+                    fclose(lf);
+                    const char *p = lbuf;
+                    kill_count = 0;
+                    while ((p = strstr(p, "emu kill")) != NULL) {
+                        kill_count++;
+                        p += 8;
+                    }
+                    if (kill_count > 0) {
+                        saw_tab_close_kill = true;
+                        break;
+                    }
+                }
+                ui_sleep_ms(20);
+            }
+            CHECK(saw_tab_close_kill);
+            CHECK(kill_count == 1);
+
+            /* Re-opening while still stopping preserves stopping state; disconnecting clears it */
+            press_key(&h, CUI_KEY_M, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            CHECK(h.mcode.emulator_open && h.mcode.emulator_active);
+            CHECK(mcode_ui_android_is_stopping(&h.mcode));
+
+            remove(mode_path);
+            bool stop_cleared = false;
+            for (int i = 0; i < 200; ++i) {
+                step_frame(&h);
+                if (!mcode_ui_android_is_stopping(&h.mcode) &&
+                    !mcode_ui_android_is_connected(&h.mcode)) {
+                    stop_cleared = true;
+                    break;
+                }
+                ui_sleep_ms(20);
+            }
+            CHECK(stop_cleared);
+
+            /* Toggling closed with Cmd+Shift+M while an emulator is running also stops it */
+            mf = fopen(mode_path, "wb");
+            CHECK(mf != NULL);
+            if (mf) { fputs("live\n", mf); fclose(mf); }
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-dev-picker")));
+            step_frames(&h, 2);
+            click_android_pop_refresh(&h);
+            for (int i = 0; i < 200; ++i) {
+                step_frame(&h);
+                if (mcode_ui_android_is_connected(&h.mcode)) break;
+                ui_sleep_ms(20);
+            }
+            CHECK(mcode_ui_android_is_connected(&h.mcode));
+
+            remove(log_path);
+            press_key(&h, CUI_KEY_M, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+            CHECK(mcode_ui_android_is_stopping(&h.mcode));
+
+            bool saw_toggle_kill = false;
+            for (int i = 0; i < 120; ++i) {
+                step_frame(&h);
+                FILE *lf = fopen(log_path, "rb");
+                if (lf) {
+                    char lbuf[4096] = "";
+                    size_t ln = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                    lbuf[ln] = '\0';
+                    fclose(lf);
+                    if (strstr(lbuf, "emu kill") != NULL) {
+                        saw_toggle_kill = true;
+                        break;
+                    }
+                }
+                ui_sleep_ms(20);
+            }
+            CHECK(saw_toggle_kill);
+
+            remove(mode_path);
+            stop_cleared = false;
+            for (int i = 0; i < 200; ++i) {
+                step_frame(&h);
+                if (!mcode_ui_android_is_stopping(&h.mcode) &&
+                    !mcode_ui_android_is_connected(&h.mcode)) {
+                    stop_cleared = true;
+                    break;
+                }
+                ui_sleep_ms(20);
+            }
+            CHECK(stop_cleared);
+        }
+
+        /* Re-open via Cmd+Shift+M, then close via tab X button with no emulator running */
         press_key(&h, CUI_KEY_M, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
         step_frames(&h, 2);
         CHECK(h.mcode.emulator_open && h.mcode.emulator_active);
-        press_key(&h, CUI_KEY_M, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+        click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-android-x")));
         step_frames(&h, 2);
         CHECK(!h.mcode.emulator_open && !h.mcode.emulator_active);
+        CHECK(!mcode_ui_android_is_stopping(&h.mcode));
 
         /* Clean up test isolation completely */
         h.mcode.project_search_open = false;
@@ -18941,7 +19244,7 @@ int main(int argc, char **argv) {
                     "  exit 0\n"
                     "fi\n"
                     "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"ui\" ]; then echo light; exit 0; fi\n"
-                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"shutdown\" ]; then rm -f '%s'; exit 0; fi\n"
+                    "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"shutdown\" ]; then echo \"shutdown $3\" >> '%s'; rm -f '%s'; exit 0; fi\n"
                     "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"get_app_container\" ]; then echo '%s'; exit 0; fi\n"
                     "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"bootstatus\" ]; then exit 0; fi\n"
                     "if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"install\" ]; then echo \"install $3 $4\" >> '%s'; exit 0; fi\n"
@@ -18959,7 +19262,7 @@ int main(int argc, char **argv) {
                     "  exit 0\n"
                     "fi\n"
                     "exit 1\n",
-                    mock_xcrun, booted_flag, boot_log, booted_flag, booted_flag,
+                    mock_xcrun, booted_flag, boot_log, booted_flag, boot_log, booted_flag,
                     ios_built_app, run_log, run_log);
             fclose(xf);
             (void)chmod(mock_xcrun, 0755);
@@ -19409,6 +19712,139 @@ int main(int argc, char **argv) {
         }
         CHECK(ios_stopped);
         CHECK_STR(h.chrome.last_notify_message, "");
+
+        /* Closing the iOS tab (X button or Cmd+Shift+I) while a simulator is booted
+         * automatically shuts down the simulator in the background; switching tabs does not. */
+        {
+            step_frames(&h, 3);
+            cui_rect ios_start_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-btn-start"));
+            CHECK(ios_start_btn.w >= 24.0f && ios_start_btn.h >= 24.0f);
+            click_rect_center(&h, ios_start_btn);
+            bool ios_rebooted = false;
+            for (int wi = 0; wi < 120; ++wi) {
+                step_frame(&h);
+                if (mcode_ui_ios_is_connected(&h.mcode)) {
+                    ios_rebooted = true;
+                    break;
+                }
+                ui_sleep_ms(25);
+            }
+            CHECK(ios_rebooted);
+            if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+            h.chrome.last_notify_message[0] = '\0';
+            unlink(boot_log);
+
+            /* Switching to Files tab leaves simulator booted */
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-files")));
+            step_frames(&h, 4);
+            CHECK(h.mcode.ios_open && !h.mcode.ios_active);
+            CHECK(mcode_ui_ios_is_connected(&h.mcode));
+            CHECK(!mcode_ui_ios_is_stopping(&h.mcode));
+            {
+                FILE *lf = fopen(boot_log, "rb");
+                if (lf) {
+                    char lbuf[1024] = "";
+                    size_t ln = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                    lbuf[ln] = '\0';
+                    fclose(lf);
+                    CHECK(strstr(lbuf, "shutdown ") == NULL);
+                }
+            }
+
+            /* Clicking Close iOS Tab (X) closes tab immediately and shuts down simulator in background */
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-ios-x")));
+            step_frames(&h, 2);
+            CHECK(!h.mcode.ios_open && !h.mcode.ios_active);
+
+            bool closed_shut = false;
+            for (int wi = 0; wi < 120; ++wi) {
+                step_frame(&h);
+                if (!mcode_ui_ios_is_connected(&h.mcode) && !mcode_ui_ios_is_stopping(&h.mcode)) {
+                    FILE *lf = fopen(boot_log, "rb");
+                    if (lf) {
+                        char lbuf[2048] = "";
+                        size_t ln = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                        lbuf[ln] = '\0';
+                        fclose(lf);
+                        if (strstr(lbuf, "shutdown BBBB2222-2222-2222-2222-222222222222") != NULL) {
+                            closed_shut = true;
+                            break;
+                        }
+                    }
+                }
+                ui_sleep_ms(25);
+            }
+            CHECK(closed_shut);
+            CHECK_STR(h.chrome.last_notify_message, "");
+
+            /* Re-open via Cmd+Shift+I, boot again, then toggle closed via Cmd+Shift+I -> shuts down too */
+            press_key(&h, CUI_KEY_I, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+            step_frames(&h, 3);
+            CHECK(h.mcode.ios_open && h.mcode.ios_active);
+
+            ios_start_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "ios-btn-start"));
+            CHECK(ios_start_btn.w >= 24.0f && ios_start_btn.h >= 24.0f);
+            click_rect_center(&h, ios_start_btn);
+            ios_rebooted = false;
+            for (int wi = 0; wi < 120; ++wi) {
+                step_frame(&h);
+                if (mcode_ui_ios_is_connected(&h.mcode)) {
+                    ios_rebooted = true;
+                    break;
+                }
+                ui_sleep_ms(25);
+            }
+            CHECK(ios_rebooted);
+            if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+            h.chrome.last_notify_message[0] = '\0';
+            unlink(boot_log);
+
+            press_key(&h, CUI_KEY_I, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+            step_frames(&h, 2);
+            CHECK(!h.mcode.ios_open && !h.mcode.ios_active);
+
+            bool toggle_shut = false;
+            for (int wi = 0; wi < 120; ++wi) {
+                step_frame(&h);
+                if (!mcode_ui_ios_is_connected(&h.mcode) && !mcode_ui_ios_is_stopping(&h.mcode)) {
+                    FILE *lf = fopen(boot_log, "rb");
+                    if (lf) {
+                        char lbuf[2048] = "";
+                        size_t ln = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                        lbuf[ln] = '\0';
+                        fclose(lf);
+                        if (strstr(lbuf, "shutdown BBBB2222-2222-2222-2222-222222222222") != NULL) {
+                            toggle_shut = true;
+                            break;
+                        }
+                    }
+                }
+                ui_sleep_ms(25);
+            }
+            CHECK(toggle_shut);
+            CHECK_STR(h.chrome.last_notify_message, "");
+
+            /* Closing the tab when already shut down must NOT trigger a shutdown */
+            unlink(boot_log);
+            press_key(&h, CUI_KEY_I, CUI_MOD_PRIMARY | CUI_MOD_SHIFT);
+            step_frames(&h, 3);
+            CHECK(h.mcode.ios_open && h.mcode.ios_active);
+            click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "rs-tab-ios-x")));
+            step_frames(&h, 3);
+            CHECK(!h.mcode.ios_open && !h.mcode.ios_active);
+            CHECK(!mcode_ui_ios_is_stopping(&h.mcode));
+            ui_sleep_ms(60);
+            {
+                FILE *lf = fopen(boot_log, "rb");
+                if (lf) {
+                    char lbuf[1024] = "";
+                    size_t ln = fread(lbuf, 1, sizeof lbuf - 1, lf);
+                    lbuf[ln] = '\0';
+                    fclose(lf);
+                    CHECK(strstr(lbuf, "shutdown ") == NULL);
+                }
+            }
+        }
 
         /* Close temporary terminal tabs belonging to this project before cleanup */
         for (int ti = h.mcode.term_count - 1; ti >= 0; --ti) {

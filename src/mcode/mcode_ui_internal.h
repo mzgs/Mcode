@@ -108,6 +108,7 @@ void mcode_ui_open_fs_modal(mcode_app *app, mcode_fs_modal_kind kind,
 void mcode_ui_open_quick_open(mcode_app *app, cui_ctx *ui);
 void mcode_ui_open_project_search(mcode_app *app, cui_ctx *ui);
 void mcode_ui_open_android_emulator(mcode_app *app, cui_ctx *ui);
+void mcode_ui_close_android_emulator(mcode_app *app, cui_ctx *ui);
 void mcode_ui_toggle_android_emulator(mcode_app *app, cui_ctx *ui);
 int mcode_ui_active_android_project_kind(mcode_app *app);
 bool mcode_ui_android_is_starting_run(const mcode_app *app);
@@ -136,6 +137,7 @@ bool mcode_ui_android_logcat_ctx_info(const mcode_app *app, bool *out_has_sel,
 void mcode_ui_android_logcat_ctx_action(mcode_app *app, cui_ctx *ui,
                                         mcode_logcat_ctx_action action);
 void mcode_ui_open_ios_simulator(mcode_app *app, cui_ctx *ui);
+void mcode_ui_close_ios_simulator(mcode_app *app, cui_ctx *ui);
 void mcode_ui_toggle_ios_simulator(mcode_app *app, cui_ctx *ui);
 int mcode_ui_active_ios_project_kind(mcode_app *app);
 bool mcode_ui_ios_is_starting_run(const mcode_app *app);
@@ -143,6 +145,7 @@ bool mcode_ui_ios_is_launching(const mcode_app *app);
 void mcode_ui_run_ios_app(mcode_app *app, cui_ctx *ui);
 void mcode_ui_rebuild_ios_app(mcode_app *app, cui_ctx *ui);
 bool mcode_ui_ios_is_connected(const mcode_app *app);
+bool mcode_ui_ios_is_stopping(const mcode_app *app);
 bool mcode_ui_ios_has_modal_open(const mcode_app *app);
 void mcode_ui_ios_draw_dialogs(mcode_app *app, cui_ctx *ui);
 void mcode_ui_ios_poll(mcode_app *app, cui_ctx *ui);

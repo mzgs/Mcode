@@ -154,6 +154,7 @@ void mcode_ios_refresh(mcode_ios_mgr *mgr);
 void mcode_ios_select_device(mcode_ios_mgr *mgr, const char *udid);
 bool mcode_ios_boot_device(mcode_ios_mgr *mgr, const char *udid);
 bool mcode_ios_shutdown_device(mcode_ios_mgr *mgr, const char *udid);
+void mcode_ios_stop_simulators(mcode_ios_mgr *mgr);
 bool mcode_ios_toggle_appearance(mcode_ios_mgr *mgr);
 bool mcode_ios_open_simulator_app(mcode_ios_mgr *mgr);
 bool mcode_ios_open_url(mcode_ios_mgr *mgr, const char *url);

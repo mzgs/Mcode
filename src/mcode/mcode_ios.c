@@ -159,6 +159,8 @@ struct mcode_ios_mgr {
 
     mcode_proc *active_capture_proc;
     mcode_proc *active_op_proc;
+    char active_boot_udid[MCODE_IOS_UDID_MAX];
+    bool cancel_boot;
 
     /* Persistent SWBBuildService (swbuild) daemon for fast incremental builds (POSIX/macOS) */
     int swb_pid;
@@ -2113,7 +2115,7 @@ static bool ios_run_proc_cancellable(mcode_ios_mgr *mgr, bool is_capture_slot,
     }
 
     mcode_mutex_lock(&mgr->mu);
-    if (mgr->shutdown) {
+    if (mgr->shutdown || (!is_capture_slot && mgr->cancel_boot)) {
         mcode_mutex_unlock(&mgr->mu);
         mcode_proc_kill(proc);
         mcode_proc_destroy_timeout(proc, 0);
@@ -2132,7 +2134,7 @@ static bool ios_run_proc_cancellable(mcode_ios_mgr *mgr, bool is_capture_slot,
     mcode_mutex_lock(&ctx.mu);
     while (!ctx.done) {
         mcode_mutex_lock(&mgr->mu);
-        cancelled = mgr->shutdown;
+        cancelled = mgr->shutdown || (!is_capture_slot && mgr->cancel_boot);
         mcode_mutex_unlock(&mgr->mu);
         if (cancelled) break;
 
@@ -2233,11 +2235,11 @@ static void ios_untrack_opened_udid_locked(mcode_ios_mgr *mgr, const char *udid)
     }
 }
 
-static bool ios_has_pending_boot_locked(const mcode_ios_mgr *mgr, const char *udid) {
+static bool ios_has_pending_op_locked(const mcode_ios_mgr *mgr, ios_op_kind kind, const char *udid) {
     if (!mgr || !udid || !udid[0]) return false;
     for (int i = 0; i < mgr->op_count; ++i) {
         int slot = (mgr->op_head + i) % IOS_CMD_QUEUE_CAP;
-        if (mgr->op_q[slot].kind == IOS_OP_BOOT &&
+        if (mgr->op_q[slot].kind == kind &&
             strcmp(mgr->op_q[slot].udid, udid) == 0) {
             return true;
         }
@@ -2656,7 +2658,7 @@ static void ios_discover(mcode_ios_mgr *mgr) {
     if (!mgr->booting && !mgr->active_op_proc && mgr->opened_gen == start_opened_gen) {
         for (int oi = mgr->opened_udid_count - 1; oi >= 0; --oi) {
             const char *u = mgr->opened_udids[oi];
-            if (ios_has_pending_boot_locked(mgr, u)) continue;
+            if (ios_has_pending_op_locked(mgr, IOS_OP_BOOT, u)) continue;
             for (int di = 0; di < dev_count; ++di) {
                 if (strcmp(mgr->devices[di].udid, u) == 0) {
                     if (mgr->devices[di].state == MCODE_IOS_DEV_SHUTDOWN) {
@@ -3674,6 +3676,10 @@ static void *ios_op_worker(void *arg) {
         mgr->op_head = (mgr->op_head + 1) % IOS_CMD_QUEUE_CAP;
         mgr->op_count--;
         mgr->tool_busy = true;
+        if (op.kind == IOS_OP_BOOT) {
+            snprintf(mgr->active_boot_udid, sizeof mgr->active_boot_udid, "%s", op.udid);
+            mgr->cancel_boot = false;
+        }
         char xcrun[1024];
         snprintf(xcrun, sizeof xcrun, "%s", mgr->xcrun_path);
         mcode_ios_appearance cur_app = mgr->appearance;
@@ -3694,20 +3700,23 @@ static void *ios_op_worker(void *arg) {
         char *out = NULL;
         bool ok = false;
 
-        if (op.kind == IOS_OP_BOOT && xcrun[0] && op.udid[0]) {
+        if (op.kind == IOS_OP_BOOT) {
             mcode_mutex_lock(&mgr->mu);
-            bool abort_now = mgr->shutdown;
-            if (!abort_now) ios_track_opened_udid_locked(mgr, op.udid);
+            bool abort_now = mgr->shutdown || mgr->cancel_boot;
+            if (!abort_now && xcrun[0] && op.udid[0]) ios_track_opened_udid_locked(mgr, op.udid);
             mcode_mutex_unlock(&mgr->mu);
 
-            if (!abort_now) {
+            if (!abort_now && xcrun[0] && op.udid[0]) {
                 const char *argv[] = { xcrun, "simctl", "boot", op.udid, NULL };
                 bool ran = ios_run_proc_cancellable(mgr, false, argv, true, 60000, &rc, &out);
                 bool already_booted = (out && strstr(out, "Unable to boot device in current state: Booted") != NULL);
                 ok = ran && (rc == 0 || already_booted);
                 mcode_mutex_lock(&mgr->mu);
                 bool shutting_down = mgr->shutdown;
-                if (already_booted || (!ok && !shutting_down)) {
+                bool boot_cancelled = mgr->cancel_boot;
+                mgr->active_boot_udid[0] = '\0';
+                mgr->cancel_boot = false;
+                if (already_booted || (!ok && !shutting_down && !boot_cancelled)) {
                     ios_untrack_opened_udid_locked(mgr, op.udid);
                 }
                 if (!ok) {
@@ -3717,14 +3726,23 @@ static void *ios_op_worker(void *arg) {
                 mgr->refresh_requested = true;
                 mcode_cond_broadcast(&mgr->cond);
                 mcode_mutex_unlock(&mgr->mu);
-                if (!shutting_down) {
+                if (!shutting_down && !boot_cancelled) {
                     ios_set_status(mgr, ok, ok ? "Simulator booted."
                                                : ((out && out[0]) ? out : "Could not boot iOS Simulator."));
                 }
+            } else {
+                mcode_mutex_lock(&mgr->mu);
+                mgr->active_boot_udid[0] = '\0';
+                mgr->cancel_boot = false;
+                mgr->booting = false;
+                mgr->booting_name[0] = '\0';
+                mcode_mutex_unlock(&mgr->mu);
             }
         } else if (op.kind == IOS_OP_SHUTDOWN && xcrun[0] && op.udid[0]) {
             const char *argv[] = { xcrun, "simctl", "shutdown", op.udid, NULL };
-            ok = ios_run_proc_cancellable(mgr, false, argv, true, 30000, &rc, &out) && rc == 0;
+            bool ran = ios_run_proc_cancellable(mgr, false, argv, true, 30000, &rc, &out);
+            bool already_shut = (out && strstr(out, "current state: Shutdown") != NULL);
+            ok = ran && (rc == 0 || already_shut);
             mcode_mutex_lock(&mgr->mu);
             if (ok) ios_untrack_opened_udid_locked(mgr, op.udid);
             if (strcmp(mgr->stopping_udid, op.udid) == 0) {
@@ -4206,6 +4224,7 @@ void mcode_ios_set_active(mcode_ios_mgr *mgr, bool active) {
     mcode_mutex_lock(&mgr->mu);
     if (mgr->active != active) {
         mgr->active = active;
+        mgr->log_dirty = true;
         if (active) mgr->refresh_requested = true;
         mcode_cond_broadcast(&mgr->cond);
     }
@@ -4370,19 +4389,126 @@ bool mcode_ios_boot_device(mcode_ios_mgr *mgr, const char *udid) {
     return ios_enqueue_op(mgr, &op);
 }
 
-bool mcode_ios_shutdown_device(mcode_ios_mgr *mgr, const char *udid) {
+static void ios_add_unique_udid(char udids[MCODE_IOS_MAX_DEVICES][MCODE_IOS_UDID_MAX],
+                                int *count, const char *udid) {
+    if (!udids || !count || !udid || !udid[0] || *count >= MCODE_IOS_MAX_DEVICES) return;
+    for (int i = 0; i < *count; ++i) {
+        if (strcmp(udids[i], udid) == 0) return;
+    }
+    snprintf(udids[*count], MCODE_IOS_UDID_MAX, "%s", udid);
+    (*count)++;
+}
+
+static bool ios_device_is_active_locked(const mcode_ios_mgr *mgr, const char *udid) {
     if (!mgr || !udid || !udid[0]) return false;
+    for (int i = 0; i < mgr->device_count; ++i) {
+        if (strcmp(mgr->devices[i].udid, udid) == 0) {
+            return mgr->devices[i].state == MCODE_IOS_DEV_BOOTED ||
+                   mgr->devices[i].state == MCODE_IOS_DEV_BOOTING;
+        }
+    }
+    return false;
+}
+
+static bool ios_enqueue_shutdown_locked(mcode_ios_mgr *mgr, const char *udid,
+                                        bool overwrite_stopping) {
+    if (!mgr || !udid || !udid[0] || mgr->shutdown) return false;
+    if ((mgr->stopping && strcmp(mgr->stopping_udid, udid) == 0) ||
+        ios_has_pending_op_locked(mgr, IOS_OP_SHUTDOWN, udid)) {
+        return false;
+    }
+    if (mgr->op_count >= IOS_CMD_QUEUE_CAP) return false;
     ios_op op;
     memset(&op, 0, sizeof op);
     op.kind = IOS_OP_SHUTDOWN;
     snprintf(op.udid, sizeof op.udid, "%s", udid);
-    if (!ios_enqueue_op(mgr, &op)) return false;
-    mcode_mutex_lock(&mgr->mu);
-    mgr->stopping = true;
-    snprintf(mgr->stopping_udid, sizeof mgr->stopping_udid, "%s", udid);
-    ios_wake_ui_locked(mgr);
-    mcode_mutex_unlock(&mgr->mu);
+    int slot = (mgr->op_head + mgr->op_count) % IOS_CMD_QUEUE_CAP;
+    mgr->op_q[slot] = op;
+    mgr->op_count++;
+    mgr->tool_busy = true;
+    if (!mgr->stopping || overwrite_stopping) {
+        mgr->stopping = true;
+        snprintf(mgr->stopping_udid, sizeof mgr->stopping_udid, "%s", udid);
+    }
     return true;
+}
+
+bool mcode_ios_shutdown_device(mcode_ios_mgr *mgr, const char *udid) {
+    if (!mgr || !udid || !udid[0]) return false;
+    mcode_mutex_lock(&mgr->mu);
+    bool enqueued = ios_enqueue_shutdown_locked(mgr, udid, true);
+    if (enqueued) {
+        mcode_cond_broadcast(&mgr->op_cond);
+        ios_wake_ui_locked(mgr);
+    }
+    mcode_mutex_unlock(&mgr->mu);
+    return enqueued;
+}
+
+void mcode_ios_stop_simulators(mcode_ios_mgr *mgr) {
+    if (!mgr) return;
+    char udids[MCODE_IOS_MAX_DEVICES][MCODE_IOS_UDID_MAX];
+    int udid_count = 0;
+    bool changed = false;
+
+    mcode_mutex_lock(&mgr->mu);
+    if (mgr->shutdown) {
+        mcode_mutex_unlock(&mgr->mu);
+        return;
+    }
+
+    if (mgr->selected_udid[0] &&
+        (mgr->connected || ios_device_is_active_locked(mgr, mgr->selected_udid))) {
+        ios_add_unique_udid(udids, &udid_count, mgr->selected_udid);
+    }
+    if (mgr->active_boot_udid[0]) {
+        ios_add_unique_udid(udids, &udid_count, mgr->active_boot_udid);
+        mgr->cancel_boot = true;
+        if (mgr->active_op_proc) mcode_proc_kill(mgr->active_op_proc);
+        changed = true;
+    }
+
+    /* Drop any queued-but-unstarted boot ops so closing the tab won't boot them afterwards. */
+    int kept = 0;
+    for (int qi = 0; qi < mgr->op_count; ++qi) {
+        int src = (mgr->op_head + qi) % IOS_CMD_QUEUE_CAP;
+        if (mgr->op_q[src].kind == IOS_OP_BOOT) {
+            ios_free_op(&mgr->op_q[src]);
+            changed = true;
+            continue;
+        }
+        int dst = (mgr->op_head + kept) % IOS_CMD_QUEUE_CAP;
+        if (dst != src) {
+            mgr->op_q[dst] = mgr->op_q[src];
+            memset(&mgr->op_q[src], 0, sizeof mgr->op_q[src]);
+        }
+        kept++;
+    }
+    mgr->op_count = kept;
+
+    for (int i = 0; i < mgr->opened_udid_count; ++i) {
+        ios_add_unique_udid(udids, &udid_count, mgr->opened_udids[i]);
+    }
+
+    if (mgr->booting) {
+        mgr->booting = false;
+        mgr->booting_name[0] = '\0';
+        changed = true;
+    }
+
+    for (int i = 0; i < udid_count; ++i) {
+        if (ios_enqueue_shutdown_locked(mgr, udids[i], false)) {
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        mgr->tool_busy = (mgr->op_count > 0 || mgr->active_op_proc != NULL);
+        mcode_cond_broadcast(&mgr->op_cond);
+        mcode_cond_broadcast(&mgr->cond);
+        ios_wake_ui_locked(mgr);
+    }
+    mcode_mutex_unlock(&mgr->mu);
 }
 
 bool mcode_ios_toggle_appearance(mcode_ios_mgr *mgr) {
