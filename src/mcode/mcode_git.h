@@ -88,6 +88,11 @@ bool mcode_git_discard_all(const char *workdir, char *err, size_t err_cap);
 bool mcode_git_discard_file(const char *workdir, const char *rel_path,
                             bool is_untracked, char *err, size_t err_cap);
 
+/* Append `rel_path` to `.gitignore` (if not already present) and remove it from the Git index
+ * (`git rm --cached`) without deleting the working-tree file. */
+bool mcode_git_add_to_gitignore(const char *workdir, const char *rel_path,
+                                char *err, size_t err_cap);
+
 /* Resolve a merge conflict on `rel_path` by taking --ours or --theirs and staging it. */
 bool mcode_git_resolve_conflict(const char *workdir, const char *rel_path,
                                 bool use_ours, char *err, size_t err_cap);

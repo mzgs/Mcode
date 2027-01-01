@@ -4516,6 +4516,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
 
     bool tree_ext = !app->file_ctx_is_dir && app->file_ctx_is_external;
     bool chg_can_open = !app->file_ctx_is_deleted && has_workdir && !app->file_ctx_is_external;
+    bool chg_can_gitignore = has_rel && strcmp(rel_path, ".gitignore") != 0;
     bool chat_ext = !app->file_ctx_is_dir && !app->file_ctx_is_image && app->file_ctx_is_external;
 
     int item_count = 0;
@@ -4540,6 +4541,7 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
         if (has_workdir) {
             sep_count = 1 + (has_rel ? 1 : 0);
             item_count += 1 + (!app->file_ctx_is_staged ? 1 : 0) +
+                          (chg_can_gitignore ? 1 : 0) +
                           (app->file_ctx_is_conflicted ? 2 : 0) +
                           (!app->file_ctx_is_deleted && !ctx_remote ? 3 : 0) +
                           (has_rel ? 2 : 0);
@@ -4916,6 +4918,32 @@ void mcode_ui_draw_file_context_menu(mcode_app *app, cui_ctx *ui) {
                                                        false)) {
                                 mcode_ui_open_discard_file_dialog(app, workdir, rel_path,
                                                                   app->file_ctx_is_untracked);
+                                close_now = true;
+                            }
+                        }
+                        if (chg_can_gitignore) {
+                            if (draw_context_menu_item(ui, "chg-gitignore", CUI_ICON_EYE_OFF,
+                                                       "Add to .gitignore", false)) {
+                                if (ctx_remote) {
+                                    if (!mcode_remote_git_action(app->remote, &app->file_ctx_remote,
+                                                                 "add_to_gitignore", rel_path,
+                                                                 NULL, NULL, false, false, NULL, 0)) {
+                                        app_chrome_notify(app->chrome, ui,
+                                                          "Remote machine is not connected.",
+                                                          CUI_TONE_DANGER);
+                                    }
+                                } else {
+                                    char err[256] = "";
+                                    if (mcode_git_add_to_gitignore(workdir, rel_path, err, sizeof err)) {
+                                        promote_project_for_workdir(app, workdir);
+                                        mcode_ui_refresh_workspace_git(app);
+                                        app_chrome_notify(app->chrome, ui,
+                                                          "Added to .gitignore.",
+                                                          CUI_TONE_SUCCESS);
+                                    } else if (err[0]) {
+                                        app_chrome_notify(app->chrome, ui, err, CUI_TONE_DANGER);
+                                    }
+                                }
                                 close_now = true;
                             }
                         }

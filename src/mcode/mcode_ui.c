@@ -6287,9 +6287,11 @@ void mcode_ui_draw_status_mobile_run(mcode_app *app, cui_ctx *ui) {
             }
             if (reveal_now) {
                 (void)mcode_ui_android_reveal_file(mr->action_path);
+                dismiss_now = true;
             }
             if (dismiss_now) {
                 mcode_ui_mobile_run_clear(app, MCODE_RUN_TARGET_NONE);
+                cui_request_redraw(ui);
             }
             return;
         }
@@ -8269,12 +8271,14 @@ static void handle_remote_ws_event(mcode_app *app, cui_ctx *ui, mcode_remote_ws_
             }
             if (strcmp(ev->op, "discard") == 0 || strcmp(ev->op, "discard_all") == 0 ||
                 strcmp(ev->op, "branch_checkout") == 0 || strcmp(ev->op, "stash_pop") == 0 ||
-                strcmp(ev->op, "stash_apply") == 0 || strcmp(ev->op, "stash_push") == 0) {
+                strcmp(ev->op, "stash_apply") == 0 || strcmp(ev->op, "stash_push") == 0 ||
+                strcmp(ev->op, "add_to_gitignore") == 0) {
                 for (int i = app->tab_count - 1; i >= 0; --i) {
                     mcode_inspector_tab *tab = &app->tabs[i];
                     if (tab->kind == MCODE_TAB_FILE && !tab->dirty &&
                         mcode_remote_ws_eq(&tab->remote, &ev->ws) &&
-                        (strcmp(ev->op, "discard") != 0 || strcmp(tab->rel_path, ev->rel_path) == 0)) {
+                        (strcmp(ev->op, "discard") != 0 || strcmp(tab->rel_path, ev->rel_path) == 0) &&
+                        (strcmp(ev->op, "add_to_gitignore") != 0 || strcmp(tab->rel_path, ".gitignore") == 0)) {
                         mcode_ui_reload_inspector_tab(app, NULL, i);
                     }
                 }

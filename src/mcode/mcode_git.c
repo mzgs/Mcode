@@ -3266,6 +3266,156 @@ bool mcode_git_discard_file(const char *workdir, const char *rel_path,
     return git_run_ok(root, argv_r, argv_c, err, err_cap, "Could not discard file changes.");
 }
 
+static bool gitignore_line_matches(const char *line, size_t len, const char *pattern) {
+    size_t plen = strlen(pattern);
+    if (len == plen && memcmp(line, pattern, len) == 0) return true;
+    if (pattern[0] == '/' && len == plen - 1 && memcmp(line, pattern + 1, len) == 0) return true;
+    return false;
+}
+
+bool mcode_git_add_to_gitignore(const char *workdir, const char *rel_path,
+                                char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = '\0';
+    if (!workdir || !workdir[0] || !mcode_rel_path_is_safe(rel_path)) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid file path.");
+        return false;
+    }
+
+    char norm[512];
+    size_t rlen = strlen(rel_path);
+    if (rlen == 0 || rlen >= sizeof norm) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid file path.");
+        return false;
+    }
+    for (size_t i = 0; i < rlen; ++i) {
+        char c = rel_path[i];
+        if (c == '\r' || c == '\n') {
+            if (err && err_cap) snprintf(err, err_cap, "Invalid file path.");
+            return false;
+        }
+        norm[i] = (c == '\\') ? '/' : c;
+    }
+    norm[rlen] = '\0';
+
+    if (strcmp(norm, ".gitignore") == 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Cannot add .gitignore to itself.");
+        return false;
+    }
+    if (strcmp(norm, ".git") == 0 || strncmp(norm, ".git/", 5) == 0) {
+        if (err && err_cap) snprintf(err, err_cap, "Invalid file path.");
+        return false;
+    }
+
+    char top[MCODE_PATH_MAX] = "";
+    if (!git_show_toplevel(workdir, top, sizeof top)) {
+        if (err && err_cap) snprintf(err, err_cap, "Not a Git repository.");
+        return false;
+    }
+    const char *root = top;
+    {
+        char wd_full[MCODE_PATH_MAX + 512], top_full[MCODE_PATH_MAX + 512];
+        int wn = snprintf(wd_full, sizeof wd_full, "%s/%s", workdir, norm);
+        int tn = snprintf(top_full, sizeof top_full, "%s/%s", top, norm);
+        if (wn > 0 && (size_t)wn < sizeof wd_full &&
+            tn > 0 && (size_t)tn < sizeof top_full &&
+            !path_exists(top_full) && path_exists(wd_full)) {
+            root = workdir;
+        }
+    }
+
+    /* Anchor to the .gitignore directory and escape glob metacharacters and trailing spaces. */
+    char pattern[1088];
+    size_t pw = 0;
+    pattern[pw++] = '/';
+    size_t trail_start = rlen;
+    while (trail_start > 0 && norm[trail_start - 1] == ' ') --trail_start;
+    for (size_t i = 0; i < rlen; ++i) {
+        char c = norm[i];
+        bool esc = (c == '*' || c == '?' || c == '[' || i >= trail_start);
+        if (pw + (esc ? 2u : 1u) >= sizeof pattern) {
+            if (err && err_cap) snprintf(err, err_cap, "File path is too long for .gitignore.");
+            return false;
+        }
+        if (esc) pattern[pw++] = '\\';
+        pattern[pw++] = c;
+    }
+    pattern[pw] = '\0';
+
+    char *existing = NULL;
+    if (mcode_file_stat(root, ".gitignore", NULL, NULL, NULL)) {
+        bool is_bin = false, truncated = false;
+        if (!mcode_file_read_preview(root, ".gitignore", &existing, NULL,
+                                     &is_bin, &truncated, NULL) ||
+            is_bin || truncated || !existing) {
+            free(existing);
+            if (err && err_cap) snprintf(err, err_cap, "Could not update .gitignore safely.");
+            return false;
+        }
+    }
+
+    bool already_ignored = false;
+    size_t elen = existing ? strlen(existing) : 0;
+    if (existing && elen > 0) {
+        const char *p = existing;
+        bool first_line = true;
+        while (*p) {
+            const char *eol = strchr(p, '\n');
+            size_t llen = eol ? (size_t)(eol - p) : strlen(p);
+            const char *ls = p;
+            if (first_line && llen >= 3 &&
+                (unsigned char)ls[0] == 0xEF &&
+                (unsigned char)ls[1] == 0xBB &&
+                (unsigned char)ls[2] == 0xBF) {
+                ls += 3;
+                llen -= 3;
+            }
+            first_line = false;
+            while (llen > 0 && ls[llen - 1] == '\r') --llen;
+            if (llen > 0 && ls[0] == '!') {
+                if (gitignore_line_matches(ls + 1, llen - 1, pattern)) {
+                    already_ignored = false;
+                }
+            } else if (gitignore_line_matches(ls, llen, pattern)) {
+                already_ignored = true;
+            }
+            if (!eol) break;
+            p = eol + 1;
+        }
+    }
+
+    if (!already_ignored) {
+        const char *nl = (existing && strstr(existing, "\r\n") != NULL) ? "\r\n" : "\n";
+        size_t nllen = strlen(nl);
+        bool need_lead_nl = (elen > 0 && existing[elen - 1] != '\n');
+        size_t total = elen + (need_lead_nl ? nllen : 0) + pw + nllen;
+        char *next = malloc(total + 1);
+        if (!next) {
+            free(existing);
+            if (err && err_cap) snprintf(err, err_cap, "Out of memory.");
+            return false;
+        }
+        size_t w = 0;
+        if (elen > 0) { memcpy(next + w, existing, elen); w += elen; }
+        if (need_lead_nl) { memcpy(next + w, nl, nllen); w += nllen; }
+        memcpy(next + w, pattern, pw); w += pw;
+        memcpy(next + w, nl, nllen); w += nllen;
+        next[w] = '\0';
+        bool wrote = mcode_file_write(root, ".gitignore", next, w, err, err_cap);
+        free(next);
+        if (!wrote) {
+            free(existing);
+            return false;
+        }
+    }
+    free(existing);
+
+    const char *argv_rm[] = {
+        "git", "--literal-pathspecs", "rm", "--cached", "-f", "--ignore-unmatch", "--", norm, NULL
+    };
+    return git_run_ok(root, argv_rm, NULL, err, err_cap,
+                      "Could not remove file from Git cache.");
+}
+
 bool mcode_git_resolve_conflict(const char *workdir, const char *rel_path,
                                 bool use_ours, char *err, size_t err_cap) {
     if (err && err_cap) err[0] = '\0';

@@ -16976,7 +16976,16 @@ int main(int argc, char **argv) {
             CHECK_STR(ap->android_sign_key_alias, "upload");
             CHECK_STR(ap->android_sign_key_pass, "releasepass1");
         }
-        mcode_ui_mobile_run_clear(&h.mcode, MCODE_RUN_TARGET_NONE);
+        /* Dismiss first AAB success notification via the X button */
+        {
+            cui_push_id(h.ui, "mcode-status");
+            cui_rect close_btn_r = cui_get_rect(h.ui, cui_make_id(h.ui, "sb-mobile-run-close"));
+            cui_pop_id(h.ui);
+            CHECK(close_btn_r.w >= 18.0f && close_btn_r.h >= 20.0f);
+            click_rect_center(&h, close_btn_r);
+            step_frames(&h, 3);
+            CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_IDLE);
+        }
 
         /* Re-opening 3-dot menu now surfaces Release Signing… and Reveal Release AAB alongside ADB tools */
         step_frames(&h, 3);
@@ -17023,7 +17032,7 @@ int main(int argc, char **argv) {
         CHECK(saw_second_aab);
         CHECK(h.chrome.last_notify_message[0] == '\0');
         CHECK(!mcode_ui_android_has_modal_open(&h.mcode));
-        /* Stays visible past 2s so user can click Show in Finder, then dismisses via X */
+        /* Stays visible past 2s so user can click Show in Finder, which reveals and dismisses it */
         step_frames(&h, 130);
         CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_SUCCESS);
         save_screenshot(&h, "183a_android_aab_success_dark.png");
@@ -17044,12 +17053,15 @@ int main(int argc, char **argv) {
             CHECK(close_btn_r.w >= 18.0f && close_btn_r.h >= 20.0f);
             click_rect_center(&h, reveal_btn_r);
             step_frames(&h, 3);
-            mcode_ui_set_test_reveal_file(NULL, NULL);
             CHECK(rev_cap.calls == 1);
             CHECK(strstr(rev_cap.last_path, "app-release.aab") != NULL);
-            click_rect_center(&h, close_btn_r);
-            step_frames(&h, 3);
             CHECK(h.mcode.mobile_run.state == MCODE_RUN_STATUS_IDLE);
+            CHECK(h.mcode.mobile_run.action_path[0] == '\0');
+            /* Clicking the previous button rect is now a no-op since the pill closed */
+            click_rect_center(&h, reveal_btn_r);
+            step_frames(&h, 2);
+            mcode_ui_set_test_reveal_file(NULL, NULL);
+            CHECK(rev_cap.calls == 1);
         }
 
         /* Failed Release AAB build: no toast, persistent error in status bar with X button,
@@ -20057,6 +20069,243 @@ int main(int argc, char **argv) {
         h.mcode.store.show_diff_panel = saved_diff;
         h.mcode.store.show_terminal_panel = saved_term;
         h.mcode.store.changes_expanded = saved_chg_exp;
+        h.mcode.store.files_expanded = saved_files_exp;
+        h.chrome.settings.appearance.theme_mode = saved_theme;
+        h.chrome.last_notify_message[0] = '\0';
+        if (h.chrome.last_notify_handle > 0) cui_toast_dismiss(h.ui, h.chrome.last_notify_handle);
+        cui_input_mouse_leave(h.ui);
+        step_frames(&h, 4);
+    }
+
+    /* TEST: Source Control Changes context menu -> Add to .gitignore (and remove from Git cache) */
+    {
+        char saved_sel_pid[MCODE_ID_MAX];
+        char saved_sel_tid[MCODE_ID_MAX];
+        snprintf(saved_sel_pid, sizeof saved_sel_pid, "%s", h.mcode.store.selected_project_id);
+        snprintf(saved_sel_tid, sizeof saved_sel_tid, "%s", h.mcode.store.selected_thread_id);
+        bool saved_sidebar = h.mcode.store.show_sidebar;
+        bool saved_diff = h.mcode.store.show_diff_panel;
+        bool saved_term = h.mcode.store.show_terminal_panel;
+        bool saved_chg_exp = h.mcode.store.changes_expanded;
+        bool saved_staged_exp = h.mcode.staged_expanded;
+        bool saved_files_exp = h.mcode.store.files_expanded;
+        app_theme_mode saved_theme = h.chrome.settings.appearance.theme_mode;
+
+        char gi_repo[MCODE_PATH_MAX];
+        char err[256] = "";
+        make_temp_dir(gi_repo, sizeof gi_repo, "ui-gitignore");
+
+        const char *set_main[] = { "git", "checkout", "-B", "main", NULL };
+        const char *cfg_name[] = { "git", "config", "user.name", "Mcode UI Test", NULL };
+        const char *cfg_mail[] = { "git", "config", "user.email", "ui@mcode.local", NULL };
+        CHECK(mcode_git_init_repo(gi_repo, err, sizeof err));
+        CHECK(run_git(gi_repo, set_main));
+        CHECK(run_git(gi_repo, cfg_name));
+        CHECK(run_git(gi_repo, cfg_mail));
+
+        CHECK(mcode_file_write(gi_repo, "tracked.cfg", "base=1\n", 7, err, sizeof err));
+        CHECK(mcode_git_commit_all(gi_repo, "init", err, sizeof err));
+
+        /* Create a modified tracked file, a newly staged file, and an untracked file */
+        CHECK(mcode_file_write(gi_repo, "tracked.cfg", "base=2\n", 7, err, sizeof err));
+        CHECK(mcode_file_write(gi_repo, "staged_new.tmp", "staged\n", 7, err, sizeof err));
+        CHECK(mcode_git_stage_file(gi_repo, "staged_new.tmp", err, sizeof err));
+        CHECK(mcode_file_write(gi_repo, "local.log", "log line\n", 9, err, sizeof err));
+
+        char gi_pid[MCODE_ID_MAX] = "";
+        char gi_tid[MCODE_ID_MAX] = "";
+        mcode_project *gi_proj = mcode_store_add_project(&h.mcode.store, gi_repo, "GitIgnoreRepo");
+        CHECK(gi_proj != NULL);
+        if (gi_proj) {
+            gi_proj->is_git_repo = true;
+            snprintf(gi_pid, sizeof gi_pid, "%s", gi_proj->id);
+            mcode_thread *gi_th = mcode_store_add_thread(&h.mcode.store, gi_proj, "GitIgnoreThread",
+                                                         APP_AGENT_CODEX, "", false, gi_repo, "main");
+            CHECK(gi_th != NULL);
+            if (gi_th) {
+                snprintf(gi_tid, sizeof gi_tid, "%s", gi_th->id);
+                mcode_ui_select_thread(&h.mcode, gi_tid);
+            }
+        }
+
+        h.mcode.store.show_sidebar = true;
+        h.mcode.store.show_diff_panel = true;
+        h.mcode.store.show_terminal_panel = false;
+        h.mcode.store.changes_expanded = true;
+        h.mcode.staged_expanded = true;
+        h.mcode.store.files_expanded = false;
+        mcode_ui_refresh_workspace_git(&h.mcode);
+        step_frames(&h, 4);
+
+        /* 1. Right-click tracked.cfg -> Add to .gitignore removes it from cache while keeping file on disk */
+        int tracked_idx = -1;
+        for (int i = 0; i < h.mcode.git_file_count; ++i) {
+            if (!h.mcode.git_files[i].staged && strcmp(h.mcode.git_files[i].path, "tracked.cfg") == 0) {
+                tracked_idx = i;
+                break;
+            }
+        }
+        CHECK(tracked_idx >= 0);
+        cui_rect menu_normal_r = {0};
+        if (tracked_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, tracked_idx);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(row_r.w > 40.0f && row_r.h >= 16.0f);
+            if (row_r.w > 40.0f) {
+                right_click_point(&h, row_r.x + row_r.w * 0.4f, row_r.y + row_r.h * 0.5f);
+                cui_rect mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                step_frames(&h, 2);
+                menu_normal_r = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_CHANGE);
+                CHECK(mf1.h > 0.0f && fabsf(mf1.h - menu_normal_r.h) < 0.5f &&
+                      fabsf(mf1.y - menu_normal_r.y) < 0.5f);
+
+                cui_rect gi_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "chg-gitignore"));
+                CHECK(gi_btn.w > 80.0f && gi_btn.h >= 18.0f);
+                click_rect_center(&h, gi_btn);
+                step_frames(&h, 3);
+                CHECK(!h.mcode.file_ctx_open);
+                CHECK(strstr(h.chrome.last_notify_message, ".gitignore") != NULL);
+            }
+        }
+        check_file_contains(gi_repo, ".gitignore", "/tracked.cfg");
+        check_file_contains(gi_repo, "tracked.cfg", "base=2");
+        {
+            bool saw_del = false, saw_unstaged = false;
+            for (int i = 0; i < h.mcode.git_file_count; ++i) {
+                if (strcmp(h.mcode.git_files[i].path, "tracked.cfg") == 0) {
+                    if (h.mcode.git_files[i].staged && strcmp(h.mcode.git_files[i].status, "D") == 0) {
+                        saw_del = true;
+                    }
+                    if (!h.mcode.git_files[i].staged) saw_unstaged = true;
+                }
+            }
+            CHECK(saw_del && !saw_unstaged);
+        }
+
+        /* 2. Right-click newly staged file (staged_new.tmp) -> Add to .gitignore untracks & hides it */
+        int staged_idx = -1;
+        for (int i = 0; i < h.mcode.git_file_count; ++i) {
+            if (h.mcode.git_files[i].staged && strcmp(h.mcode.git_files[i].path, "staged_new.tmp") == 0) {
+                staged_idx = i;
+                break;
+            }
+        }
+        CHECK(staged_idx >= 0);
+        if (staged_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, staged_idx);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(row_r.w > 40.0f && row_r.h >= 16.0f);
+            if (row_r.w > 40.0f) {
+                right_click_point(&h, row_r.x + row_r.w * 0.4f, row_r.y + row_r.h * 0.5f);
+                cui_rect mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                step_frames(&h, 2);
+                cui_rect mr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_CHANGE);
+                CHECK(mf1.h > 0.0f && fabsf(mf1.h - mr.h) < 0.5f && fabsf(mf1.y - mr.y) < 0.5f);
+
+                cui_rect gi_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "chg-gitignore"));
+                CHECK(gi_btn.w > 80.0f && gi_btn.h >= 18.0f);
+                click_rect_center(&h, gi_btn);
+                step_frames(&h, 3);
+                CHECK(!h.mcode.file_ctx_open);
+            }
+        }
+        check_file_contains(gi_repo, ".gitignore", "/staged_new.tmp");
+        check_file_contains(gi_repo, "staged_new.tmp", "staged");
+        {
+            bool still_listed = false;
+            for (int i = 0; i < h.mcode.git_file_count; ++i) {
+                if (strcmp(h.mcode.git_files[i].path, "staged_new.tmp") == 0) still_listed = true;
+            }
+            CHECK(!still_listed);
+        }
+
+        /* 3. Right-click untracked file (local.log) -> Add to .gitignore hides it & keeps file on disk */
+        int untracked_idx = -1;
+        for (int i = 0; i < h.mcode.git_file_count; ++i) {
+            if (!h.mcode.git_files[i].staged && strcmp(h.mcode.git_files[i].path, "local.log") == 0) {
+                untracked_idx = i;
+                break;
+            }
+        }
+        CHECK(untracked_idx >= 0);
+        if (untracked_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, untracked_idx);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(row_r.w > 40.0f && row_r.h >= 16.0f);
+            if (row_r.w > 40.0f) {
+                right_click_point(&h, row_r.x + row_r.w * 0.4f, row_r.y + row_r.h * 0.5f);
+                step_frames(&h, 2);
+                cui_rect gi_btn = cui_get_rect(h.ui, cui_make_id(h.ui, "chg-gitignore"));
+                CHECK(gi_btn.w > 80.0f && gi_btn.h >= 18.0f);
+                click_rect_center(&h, gi_btn);
+                step_frames(&h, 3);
+                CHECK(!h.mcode.file_ctx_open);
+            }
+        }
+        check_file_contains(gi_repo, ".gitignore", "/local.log");
+        check_file_contains(gi_repo, "local.log", "log line");
+        {
+            bool still_listed = false;
+            for (int i = 0; i < h.mcode.git_file_count; ++i) {
+                if (strcmp(h.mcode.git_files[i].path, "local.log") == 0) still_listed = true;
+            }
+            CHECK(!still_listed);
+        }
+
+        /* 4. Right-click .gitignore itself -> Add to .gitignore item is omitted (menu is 1 row shorter) */
+        int gi_self_idx = -1;
+        for (int i = 0; i < h.mcode.git_file_count; ++i) {
+            if (!h.mcode.git_files[i].staged && strcmp(h.mcode.git_files[i].path, ".gitignore") == 0) {
+                gi_self_idx = i;
+                break;
+            }
+        }
+        CHECK(gi_self_idx >= 0);
+        if (gi_self_idx >= 0) {
+            cui_push_id(h.ui, "chg");
+            cui_push_id_int(h.ui, gi_self_idx);
+            cui_rect row_r = cui_get_rect(h.ui, cui_make_id(h.ui, "row"));
+            cui_pop_id(h.ui);
+            cui_pop_id(h.ui);
+            CHECK(row_r.w > 40.0f && row_r.h >= 16.0f);
+            if (row_r.w > 40.0f) {
+                right_click_point(&h, row_r.x + row_r.w * 0.4f, row_r.y + row_r.h * 0.5f);
+                cui_rect mf1 = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                step_frames(&h, 2);
+                cui_rect mr = cui_get_rect(h.ui, cui_make_id(h.ui, "mcode-file-ctx-menu"));
+                CHECK(h.mcode.file_ctx_open && h.mcode.file_ctx_kind == MCODE_FILE_CTX_CHANGE);
+                CHECK(mf1.h > 0.0f && fabsf(mf1.h - mr.h) < 0.5f && fabsf(mf1.y - mr.y) < 0.5f);
+                CHECK(menu_normal_r.h > 0.0f && mr.h + 20.0f < menu_normal_r.h);
+                press_key(&h, CUI_KEY_ESCAPE, 0);
+                step_frames(&h, 2);
+                CHECK(!h.mcode.file_ctx_open);
+            }
+        }
+
+        /* Cleanup */
+        if (gi_tid[0]) mcode_ui_delete_thread(&h.mcode, h.ui, gi_tid);
+        if (gi_pid[0]) mcode_ui_remove_project(&h.mcode, h.ui, gi_pid);
+        snprintf(h.mcode.store.selected_project_id, sizeof h.mcode.store.selected_project_id,
+                 "%s", saved_sel_pid);
+        if (saved_sel_tid[0] && mcode_store_find_thread(&h.mcode.store, saved_sel_tid)) {
+            mcode_ui_select_thread(&h.mcode, saved_sel_tid);
+        }
+        h.mcode.store.show_sidebar = saved_sidebar;
+        h.mcode.store.show_diff_panel = saved_diff;
+        h.mcode.store.show_terminal_panel = saved_term;
+        h.mcode.store.changes_expanded = saved_chg_exp;
+        h.mcode.staged_expanded = saved_staged_exp;
         h.mcode.store.files_expanded = saved_files_exp;
         h.chrome.settings.appearance.theme_mode = saved_theme;
         h.chrome.last_notify_message[0] = '\0';

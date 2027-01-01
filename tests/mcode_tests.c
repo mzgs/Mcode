@@ -6135,6 +6135,36 @@ static void test_remote_workspace_git_and_files(void) {
         CHECK(ev.ok);
         mcode_remote_ws_event_free(&ev);
 
+        /* Remote add_to_gitignore appends to .gitignore, untracks staged file, and rejects unsafe paths */
+        CHECK(mcode_file_write(repo_dir, "remote_cache.log", "cached\n", 7, err, sizeof err));
+        CHECK(mcode_git_stage_file(repo_dir, "remote_cache.log", err, sizeof err));
+        CHECK(mcode_remote_git_action(rc, &ws, "add_to_gitignore", "remote_cache.log", NULL, NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(ev.ok);
+        mcode_remote_ws_event_free(&ev);
+        CHECK(mcode_file_stat(repo_dir, "remote_cache.log", NULL, NULL, NULL));
+        {
+            char *gi = NULL;
+            CHECK(mcode_file_read_preview(repo_dir, ".gitignore", &gi, NULL, NULL, NULL, NULL) &&
+                  gi && strstr(gi, "/remote_cache.log") != NULL);
+            free(gi);
+            mcode_diff_file *rem_df = NULL;
+            int rem_dc = 0;
+            CHECK(mcode_git_list_changes(repo_dir, &rem_df, &rem_dc, NULL, NULL));
+            bool found_cached = false;
+            for (int i = 0; i < rem_dc; ++i) {
+                if (strcmp(rem_df[i].path, "remote_cache.log") == 0) found_cached = true;
+            }
+            CHECK(!found_cached);
+            free(rem_df);
+        }
+        CHECK(mcode_remote_git_action(rc, &ws, "add_to_gitignore", "../outside/secret.txt", NULL, NULL,
+                                      false, false, req, sizeof req));
+        CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_GIT_ACTION, req, &ev));
+        CHECK(!ev.ok);
+        mcode_remote_ws_event_free(&ev);
+
         /* 8. Trust-boundary & path traversal rejections */
         CHECK(mcode_remote_fs_read(rc, &ws, "../outside/secret.txt", 0, req, sizeof req));
         CHECK(wait_ws_event(rc, &cl_store, MCODE_REM_WS_FILE_READ, req, &ev));
@@ -12375,7 +12405,135 @@ static void test_async_agent_launch_checkpoint_steer_stop(void) {
 #endif
 }
 
+static void test_git_add_to_gitignore(void) {
+    char tmp[MCODE_PATH_MAX], repo[MCODE_PATH_MAX], plain[MCODE_PATH_MAX], sub[MCODE_PATH_MAX];
+    char err[256] = "";
+    make_temp_dir(tmp, sizeof tmp, "gitignore-test");
+    snprintf(repo, sizeof repo, "%s/repo", tmp);
+    snprintf(plain, sizeof plain, "%s/plain", tmp);
+    snprintf(sub, sizeof sub, "%s/sub", repo);
+    CHECK(mcode_mkdir_p(repo));
+    CHECK(mcode_mkdir_p(plain));
+    CHECK(mcode_git_init_repo(repo, err, sizeof err));
+
+    const char *cfg_n[] = { "git", "config", "user.name", "Tester", NULL };
+    const char *cfg_e[] = { "git", "config", "user.email", "t@example.com", NULL };
+    CHECK(run_git_cmd(repo, cfg_n));
+    CHECK(run_git_cmd(repo, cfg_e));
+
+    /* 1. Untracked file creates .gitignore, removes it from Changes, and keeps it on disk */
+    CHECK(mcode_file_write(repo, "untracked.log", "hello\n", 6, err, sizeof err));
+    CHECK(mcode_git_add_to_gitignore(repo, "untracked.log", err, sizeof err));
+    check_file_eq(repo, "untracked.log", "hello\n");
+    check_file_eq(repo, ".gitignore", "/untracked.log\n");
+
+    mcode_diff_file *files = NULL;
+    int count = 0;
+    CHECK(mcode_git_list_changes(repo, &files, &count, NULL, NULL));
+    CHECK(count == 1 && files && strcmp(files[0].path, ".gitignore") == 0);
+    free(files);
+    files = NULL;
+
+    /* 2. Tracked committed file (including MM staged+unstaged changes) is removed from Git cache
+     *    without touching the working-tree file, and handles missing trailing newline in .gitignore */
+    CHECK(mcode_file_write(repo, "tracked.cfg", "v1\n", 3, err, sizeof err));
+    CHECK(mcode_file_write(repo, "foo1.txt", "keep\n", 5, err, sizeof err));
+    CHECK(mcode_file_write(repo, "foo[1].txt", "glob-name\n", 10, err, sizeof err));
+    CHECK(mcode_file_write(repo, "#hash.txt", "hash-name\n", 10, err, sizeof err));
+    CHECK(mcode_file_write(repo, "sub/local.env", "k=1\n", 4, err, sizeof err));
+    CHECK(mcode_git_commit_all(repo, "initial", err, sizeof err));
+
+    CHECK(mcode_file_write(repo, ".gitignore", "/untracked.log", 14, err, sizeof err)); /* no trailing LF */
+    CHECK(mcode_file_write(repo, "tracked.cfg", "v2\n", 3, err, sizeof err));
+    CHECK(mcode_git_stage_file(repo, "tracked.cfg", err, sizeof err));
+    CHECK(mcode_file_write(repo, "tracked.cfg", "v3\n", 3, err, sizeof err)); /* MM state */
+    CHECK(mcode_git_add_to_gitignore(repo, "tracked.cfg", err, sizeof err));
+
+    check_file_eq(repo, "tracked.cfg", "v3\n");
+    check_file_eq(repo, ".gitignore", "/untracked.log\n/tracked.cfg\n");
+    CHECK(mcode_git_list_changes(repo, &files, &count, NULL, NULL));
+    bool saw_staged_del = false, saw_unstaged_tracked = false;
+    for (int i = 0; i < count; ++i) {
+        if (strcmp(files[i].path, "tracked.cfg") == 0) {
+            if (files[i].staged && strcmp(files[i].status, "D") == 0) saw_staged_del = true;
+            if (!files[i].staged) saw_unstaged_tracked = true;
+        }
+    }
+    CHECK(saw_staged_del && !saw_unstaged_tracked);
+    free(files);
+    files = NULL;
+
+    /* 3. Newly staged file (never committed) disappears completely from Changes and stays on disk */
+    CHECK(mcode_file_write(repo, "staged_only.tmp", "temp\n", 5, err, sizeof err));
+    CHECK(mcode_git_stage_file(repo, "staged_only.tmp", err, sizeof err));
+    CHECK(mcode_file_write(repo, "staged_only.tmp", "temp2\n", 6, err, sizeof err)); /* AM state */
+    CHECK(mcode_git_add_to_gitignore(repo, "staged_only.tmp", err, sizeof err));
+    check_file_eq(repo, "staged_only.tmp", "temp2\n");
+    CHECK(mcode_git_list_changes(repo, &files, &count, NULL, NULL));
+    bool saw_staged_only = false;
+    for (int i = 0; i < count; ++i) {
+        if (strcmp(files[i].path, "staged_only.tmp") == 0) saw_staged_only = true;
+    }
+    CHECK(!saw_staged_only);
+    free(files);
+    files = NULL;
+
+    /* 4. Duplicate protection: repeated calls and unanchored matches do not duplicate lines;
+     *    re-appends when an earlier rule was negated with '!' */
+    CHECK(mcode_git_add_to_gitignore(repo, "tracked.cfg", err, sizeof err));
+    check_file_eq(repo, ".gitignore", "/untracked.log\n/tracked.cfg\n/staged_only.tmp\n");
+
+    CHECK(mcode_file_write(repo, ".gitignore", "existing.log\n/neg.log\n!/neg.log\n", 32, err, sizeof err));
+    CHECK(mcode_file_write(repo, "existing.log", "x\n", 2, err, sizeof err));
+    CHECK(mcode_file_write(repo, "neg.log", "y\n", 2, err, sizeof err));
+    CHECK(mcode_git_add_to_gitignore(repo, "existing.log", err, sizeof err));
+    check_file_eq(repo, ".gitignore", "existing.log\n/neg.log\n!/neg.log\n");
+    CHECK(mcode_git_add_to_gitignore(repo, "neg.log", err, sizeof err));
+    check_file_eq(repo, ".gitignore", "existing.log\n/neg.log\n!/neg.log\n/neg.log\n");
+
+    /* 5. Literal pathspec & glob/comment escaping: foo[1].txt ignores & untracks only foo[1].txt, not foo1.txt */
+    CHECK(mcode_git_add_to_gitignore(repo, "foo[1].txt", err, sizeof err));
+    CHECK(mcode_git_add_to_gitignore(repo, "#hash.txt", err, sizeof err));
+    check_file_eq(repo, "foo[1].txt", "glob-name\n");
+    check_file_eq(repo, "foo1.txt", "keep\n");
+    {
+        const char *ls_keep[] = { "git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--", "foo1.txt", NULL };
+        const char *ls_drop[] = { "git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--", "foo[1].txt", NULL };
+        const char *ls_hash[] = { "git", "--literal-pathspecs", "ls-files", "--error-unmatch", "--", "#hash.txt", NULL };
+        const char *ci_glob[] = { "git", "check-ignore", "-q", "--no-index", "--", "foo[1].txt", NULL };
+        const char *ci_keep[] = { "git", "check-ignore", "-q", "--no-index", "--", "foo1.txt", NULL };
+        const char *ci_hash[] = { "git", "check-ignore", "-q", "--no-index", "--", "#hash.txt", NULL };
+        CHECK(run_git_cmd(repo, ls_keep));
+        CHECK(!run_git_cmd(repo, ls_drop));
+        CHECK(!run_git_cmd(repo, ls_hash));
+        CHECK(run_git_cmd(repo, ci_glob));
+        CHECK(!run_git_cmd(repo, ci_keep));
+        CHECK(run_git_cmd(repo, ci_hash));
+    }
+
+    /* 6. Monorepo subdirectory workdir with repo-root-relative path & CRLF preservation */
+    CHECK(mcode_file_write(repo, ".gitignore", "existing.log\r\n", 14, err, sizeof err));
+    CHECK(mcode_git_add_to_gitignore(sub, "sub/local.env", err, sizeof err));
+    check_file_eq(repo, ".gitignore", "existing.log\r\n/sub/local.env\r\n");
+    check_file_eq(repo, "sub/local.env", "k=1\n");
+    {
+        const char *ls_sub[] = { "git", "ls-files", "--error-unmatch", "--", "sub/local.env", NULL };
+        const char *ci_sub[] = { "git", "check-ignore", "-q", "--", "sub/local.env", NULL };
+        CHECK(!run_git_cmd(repo, ls_sub));
+        CHECK(run_git_cmd(repo, ci_sub));
+    }
+
+    /* 7. Reject .gitignore itself, traversal, newline injection, .git internals, and non-git folders */
+    CHECK(!mcode_git_add_to_gitignore(repo, ".gitignore", err, sizeof err));
+    CHECK(err[0] != '\0');
+    CHECK(!mcode_git_add_to_gitignore(repo, "../escape.txt", err, sizeof err));
+    CHECK(!mcode_git_add_to_gitignore(repo, "bad\nline.txt", err, sizeof err));
+    CHECK(!mcode_git_add_to_gitignore(repo, ".git/config", err, sizeof err));
+    CHECK(!mcode_git_add_to_gitignore(plain, "any.txt", err, sizeof err));
+}
+
 int main(void) {
+    test_git_add_to_gitignore();
     test_async_agent_launch_checkpoint_steer_stop();
     test_pr_desc_context_and_parser();
     test_android_logcat_crash_extraction();

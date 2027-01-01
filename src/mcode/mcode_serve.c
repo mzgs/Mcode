@@ -3655,6 +3655,9 @@ static void handle_rpc(mcode_serve *s, const char *json, size_t len) {
         } else if (strcmp(action, "discard_all") == 0) {
             ok = mcode_git_discard_all(wd, err, sizeof err);
             if (ok) snprintf(ok_msg, sizeof ok_msg, "Discarded all unstaged changes.");
+        } else if (strcmp(action, "add_to_gitignore") == 0) {
+            ok = mcode_rel_path_is_safe(rel) && mcode_git_add_to_gitignore(wd, rel, err, sizeof err);
+            if (ok) snprintf(ok_msg, sizeof ok_msg, "Added to .gitignore.");
         } else if (strcmp(action, "resolve_conflict") == 0) {
             bool use_ours = jbool_or(root, "use_ours", true);
             ok = mcode_rel_path_is_safe(rel) && mcode_git_resolve_conflict(wd, rel, use_ours, err, sizeof err);
