@@ -189,6 +189,28 @@ static void click_rect_center(ui_harness *h, cui_rect r) {
     step_frame(h);
 }
 
+/* Click an-pop-refresh without letting async device/AVD insertion shift another row under mouse-down. */
+static void click_android_pop_refresh(ui_harness *h) {
+    cui_id pop_id = cui_make_id(h->ui, "an-dev-pop");
+    for (int tries = 0; tries < 5 && cui_popover_is_open(h->ui, "an-dev-pop"); ++tries) {
+        cui_push_id_int(h->ui, (int)pop_id);
+        cui_rect r = cui_get_rect(h->ui, cui_make_id(h->ui, "an-pop-refresh"));
+        cui_pop_id(h->ui);
+        CHECK(r.w > 100.0f && r.h > 18.0f);
+        float tx = r.x + r.w * 0.5f, ty = r.y + r.h * 0.5f;
+        cui_input_mouse_move(h->ui, tx, ty);
+        step_frame(h);
+        cui_push_id_int(h->ui, (int)pop_id);
+        cui_rect r2 = cui_get_rect(h->ui, cui_make_id(h->ui, "an-pop-refresh"));
+        cui_pop_id(h->ui);
+        if (tx < r2.x || tx > r2.x + r2.w || ty < r2.y || ty > r2.y + r2.h) continue;
+        cui_input_mouse_button(h->ui, CUI_MOUSE_LEFT, true);
+        step_frame(h);
+        cui_input_mouse_button(h->ui, CUI_MOUSE_LEFT, false);
+        step_frames(h, 3);
+    }
+}
+
 static void click_rect_center_mods(ui_harness *h, cui_rect r, int mods) {
     cui_input_key(h->ui, CUI_KEY_NONE, false, mods);
     cui_input_mouse_move(h->ui, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
@@ -15035,16 +15057,8 @@ int main(int argc, char **argv) {
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-dev-picker")));
         step_frames(&h, 2);
         CHECK(cui_popover_is_open(h.ui, "an-dev-pop"));
-        /* Async discovery can insert AVD/device rows above an-pop-refresh mid-click; re-read if still open. */
-        for (int tries = 0; tries < 3 && cui_popover_is_open(h.ui, "an-dev-pop"); ++tries) {
-            cui_id pop_id = cui_make_id(h.ui, "an-dev-pop");
-            cui_push_id_int(h.ui, (int)pop_id);
-            cui_rect pop_ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-pop-refresh"));
-            cui_pop_id(h.ui);
-            CHECK(pop_ref_r.w > 100.0f && pop_ref_r.h > 18.0f);
-            click_rect_center(&h, pop_ref_r);
-            step_frames(&h, 2);
-        }
+        /* Async discovery can insert AVD/device rows above an-pop-refresh mid-click; re-verify before mouse-down. */
+        click_android_pop_refresh(&h);
         CHECK(!cui_popover_is_open(h.ui, "an-dev-pop"));
 
         cui_rect avd0_r = { 0 };
@@ -15066,15 +15080,7 @@ int main(int argc, char **argv) {
         click_rect_center(&h, cui_get_rect(h.ui, cui_make_id(h.ui, "an-dev-picker")));
         step_frames(&h, 2);
         CHECK(cui_popover_is_open(h.ui, "an-dev-pop"));
-        for (int tries = 0; tries < 3 && cui_popover_is_open(h.ui, "an-dev-pop"); ++tries) {
-            cui_id pop_id = cui_make_id(h.ui, "an-dev-pop");
-            cui_push_id_int(h.ui, (int)pop_id);
-            cui_rect pop_ref_r = cui_get_rect(h.ui, cui_make_id(h.ui, "an-pop-refresh"));
-            cui_pop_id(h.ui);
-            CHECK(pop_ref_r.w > 100.0f && pop_ref_r.h > 18.0f);
-            click_rect_center(&h, pop_ref_r);
-            step_frames(&h, 2);
-        }
+        click_android_pop_refresh(&h);
         CHECK(!cui_popover_is_open(h.ui, "an-dev-pop"));
         cui_rect vp_r = { 0 };
         for (int i = 0; i < 240; ++i) {
